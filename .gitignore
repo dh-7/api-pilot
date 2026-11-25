@@ -1,0 +1,25 @@
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+
+# Testing & linting caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Environment & local runtime artifacts
+.env
+*.db
+*.sqlite3
+runs/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
