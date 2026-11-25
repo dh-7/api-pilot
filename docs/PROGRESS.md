@@ -19,6 +19,10 @@
   1. 修复 [runner_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/runner_service.py) 在 Windows `SelectorEventLoop`（`uvicorn --reload`）下 `asyncio.create_subprocess_exec` 抛出 `NotImplementedError` 并被静默吞掉的 P0 缺陷，增加 `asyncio.to_thread(subprocess.run, ...)` 隔离回退与异常日志；
   2. 扩展 [openapi_parser.py](file:///d:/Projects/api-pilot/src/api_pilot/specs/openapi_parser.py)、[ai_generator.py](file:///d:/Projects/api-pilot/src/api_pilot/services/ai_generator.py) 与 [llm_client.py](file:///d:/Projects/api-pilot/src/api_pilot/core/llm_client.py) 解析 OpenAPI `security` / `components.securitySchemes` 并自动补充认证头指引；
   3. 完善 [llm_configs.py](file:///d:/Projects/api-pilot/src/api_pilot/api/llm_configs.py) 连接清理、[ai_diagnoser.py](file:///d:/Projects/api-pilot/src/api_pilot/services/ai_diagnoser.py) 围栏剥离、[README.md](file:///d:/Projects/api-pilot/README.md) 启动命令（`--app-dir src`），以及 [test_t01_models_and_api.py](file:///d:/Projects/api-pilot/tests/test_t01_models_and_api.py)/`test_t04`/`test_t05`/`test_e2e_pipeline` 的 `.env` 与 `cwd` 隔离校验；`scripts/verify.ps1` 全绿通过。
+- **[Phase 1.5 实用性增强]**：
+  1. 新增多接口场景化串联生成能力（`POST /api/v1/projects/{pid}/generate-flow` 及单接口 `available_vars` 提示），在 [ai_generator.py](file:///d:/Projects/api-pilot/src/api_pilot/services/ai_generator.py) 复用自修复重试闭环并在 [llm_client.py](file:///d:/Projects/api-pilot/src/api_pilot/core/llm_client.py) 支持离线 Mock 串联，支持自动创建有序 `TestSuite`；
+  2. 扩展 [openapi_parser.py](file:///d:/Projects/api-pilot/src/api_pilot/specs/openapi_parser.py) 支持 OpenAPI 3.x YAML 文档导入与非字符串响应码/日期类型归一化（在 [pyproject.toml](file:///d:/Projects/api-pilot/pyproject.toml) 显式声明 `pyyaml>=6.0` 并补充 `ADR-009`）；
+  3. 在 [runner_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/runner_service.py) 与 [main.py](file:///d:/Projects/api-pilot/src/api_pilot/main.py) `lifespan` 中增加启动兜底 `recover_interrupted_runs()`，自动将服务重启遗留的 `pending`/`running` 批次标记为 `failed`。
 
 ## 跨会话接力说明（给下一个 Codex 会话）
 1. MVP Phase 1（`T00`~`T07`）全部后端核心引擎与 REST API 已完成并通过 `scripts/verify.ps1` 验收。

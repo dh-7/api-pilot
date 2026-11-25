@@ -35,3 +35,10 @@
 - **决策**：
   1. 用例生成 Prompt 约定返回 `{"cases": [<TestCaseSpec>, ...]}`（解析层同时容错剥离 ```` ```json ```` 围栏并兼容裸数组 `[...]`）。
   2. `LLM_MODE=mock` 下基于接口 `method` + `path` + `request_schema` 确定性生成覆盖 `positive`/`boundary`/`negative`/`security` 的合法 `TestCaseSpec`，并对 `target_app` 预埋缺陷接口产出能触发真实失败与 AI 诊断的结果。
+
+## ADR-009：Phase 1.5 实用性增强（PyYAML 支持、多接口串联生成与重启状态兜底）
+- **背景**：真实联调中存在三项工程短板：① 常见 OpenAPI 文档为 YAML 格式；② 单接口独立生成用例缺少跨步骤变量对齐能力；③ 服务在执行中途重启会遗留僵尸 `pending`/`running` 状态 `TestRun`。
+- **决策**：
+  1. 在 `pyproject.toml` 显式声明 `pyyaml>=6.0`（已在虚拟环境中存在），在 `openapi_parser` 保持 JSON 严格报错兼容的前提下支持 YAML OpenAPI 3.x 解析及非字符串状态码键归一化。
+  2. 新增 `POST /api/v1/projects/{pid}/generate-flow` 与单接口可选 `available_vars` 提示，沿用 `TestCaseSpec` 校验与自修复重试闭环生成有序串联用例并可选自动创建 `TestSuite`。
+  3. 在 FastAPI `lifespan` 启动阶段调用 `runner_service.recover_interrupted_runs()`，将异常中断残留的 `pending`/`running` 批次统一标记为 `failed`。

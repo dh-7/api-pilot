@@ -1117,6 +1117,82 @@ def _generate_mock_diagnosis(mock_context: dict[str, Any]) -> str:
     )
 
 
+def _build_mock_flow_cases(
+    endpoints: list[dict[str, Any]],
+    *,
+    include_defect_probes: bool = False,
+) -> list[dict[str, Any]]:
+    """Build an ordered, variable-chained sequence of mock TestCaseSpec dicts."""
+    flow_cases: list[dict[str, Any]] = []
+    extracted_vars: list[str] = []
+
+    for idx, ep in enumerate(endpoints, start=1):
+        method = str(ep.get("method", "GET")).upper()
+        path = str(ep.get("path", "/"))
+        request_schema = dict(ep.get("request_schema") or {})
+        response_schema = dict(ep.get("response_schema") or {})
+
+        target_cases = _build_target_app_mock_cases(method, path, ["positive"])
+        if target_cases is not None:
+            case = dict(target_cases[0])
+            flow_cases.append(case)
+            for ext in case.get("extract") or []:
+                if isinstance(ext, dict) and isinstance(ext.get("var_name"), str):
+                    extracted_vars.append(ext["var_name"])
+            continue
+
+        generic = _build_generic_mock_cases(
+            method,
+            path,
+            request_schema,
+            response_schema,
+            ["positive"],
+        )[0]
+        req = dict(generic["request"])
+        path_params = request_schema.get("path_params") or {}
+        if path_params and extracted_vars:
+            first_param = next(iter(path_params))
+            req["path"] = path.replace(f"{{{first_param}}}", f"{{{{{extracted_vars[-1]}}}}}")
+        generic["request"] = req
+        generic["name"] = f"Step {idx}: {method} {path} - positive"
+
+        resp_props = (
+            (response_schema.get("schema") or {}).get("properties")
+            if isinstance(response_schema.get("schema"), dict)
+            else None
+        )
+        if isinstance(resp_props, dict):
+            if "id" in resp_props:
+                var_name = f"step_{idx}_id"
+                generic["extract"] = [{"var_name": var_name, "jsonpath": "$.id"}]
+                extracted_vars.append(var_name)
+            elif "data" in resp_props:
+                var_name = f"step_{idx}_id"
+                generic["extract"] = [{"var_name": var_name, "jsonpath": "$.data.id"}]
+                extracted_vars.append(var_name)
+        flow_cases.append(generic)
+
+    if include_defect_probes:
+        probe_strategies_by_key: dict[tuple[str, str], list[CaseType]] = {
+            ("POST", "/orders"): ["boundary", "negative"],
+            ("GET", "/orders"): ["security"],
+        }
+        seen_probes: set[tuple[str, str]] = set()
+        for ep in endpoints:
+            method = str(ep.get("method", "GET")).upper()
+            path = str(ep.get("path", "/"))
+            key = (method, path)
+            if key in seen_probes:
+                continue
+            seen_probes.add(key)
+            if key in probe_strategies_by_key:
+                probes = _build_target_app_mock_cases(method, path, probe_strategies_by_key[key])
+                if probes:
+                    flow_cases.extend(probes)
+
+    return flow_cases
+
+
 def generate_mock_completion(
     messages: list[dict[str, str]],
     resolved: ResolvedLLMConfig,
@@ -1127,6 +1203,12 @@ def generate_mock_completion(
     _ = resolved
     if mock_context and mock_context.get("task") == "diagnose_case":
         return _generate_mock_diagnosis(mock_context)
+
+    if mock_context and mock_context.get("task") == "generate_flow":
+        endpoints = list(mock_context.get("endpoints") or [])
+        include_probes = bool(mock_context.get("include_defect_probes", False))
+        flow_cases = _build_mock_flow_cases(endpoints, include_defect_probes=include_probes)
+        return json.dumps({"cases": flow_cases}, ensure_ascii=False)
 
     if mock_context and mock_context.get("task") == "generate_cases":
         endpoint_info = mock_context.get("endpoint") or {}

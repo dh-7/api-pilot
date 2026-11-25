@@ -667,3 +667,138 @@ async def test_generate_cases_api_and_t04_runner_integration(
     assert not (Path.cwd() / "api_pilot.db").exists()
     repo_runs_after = set(repo_runs_dir.iterdir()) if repo_runs_dir.exists() else None
     assert repo_runs_after == repo_runs_before
+
+
+async def test_generate_flow_api_chaining_repair_and_suite_execution(
+    client: httpx.AsyncClient,
+    db_session: Session,
+    live_target_base_url: str,
+    tmp_path: Path,
+) -> None:
+    """Verify multi-endpoint flow generation, self-repair, suite creation, and execution."""
+    proj_resp = await client.post("/api/v1/projects", json={"name": "Flow Project"})
+    assert proj_resp.status_code == 201
+    pid = proj_resp.json()["id"]
+
+    other_proj = await client.post("/api/v1/projects", json={"name": "Other Flow Project"})
+    other_pid = other_proj.json()["id"]
+
+    env_resp = await client.post(
+        f"/api/v1/projects/{pid}/environments",
+        json={"name": "target", "base_url": live_target_base_url, "global_vars": {}},
+    )
+    env_id = env_resp.json()["id"]
+
+    spec_bytes = json.dumps(target_app.openapi()).encode("utf-8")
+    imp = await client.post(
+        f"/api/v1/projects/{pid}/openapi/import",
+        files={"file": ("openapi.json", spec_bytes, "application/json")},
+    )
+    ep_map = {(ep["method"], ep["path"]): ep["id"] for ep in imp.json()["endpoints"]}
+
+    other_imp = await client.post(
+        f"/api/v1/projects/{other_pid}/openapi/import",
+        files={"file": ("openapi.json", spec_bytes, "application/json")},
+    )
+    other_ep_id = other_imp.json()["endpoints"][0]["id"]
+
+    # Cross-project endpoint -> 404
+    bad_flow = await client.post(
+        f"/api/v1/projects/{pid}/generate-flow",
+        json={"endpoint_ids": [ep_map[("POST", "/auth/register")], other_ep_id]},
+    )
+    assert bad_flow.status_code == 404
+
+    # Single-endpoint available_vars hint is accepted cleanly
+    hinted_resp = await client.post(
+        f"/api/v1/endpoints/{ep_map[('POST', '/orders')]}/generate-cases",
+        json={
+            "strategies": ["positive"],
+            "available_vars": ["auth_token", "product_id"],
+            "save": False,
+        },
+    )
+    assert hinted_resp.status_code == 200
+    assert hinted_resp.json()["total"] == 1
+
+    # Self-repair path for generate-flow
+    repair_replies = iter(
+        [
+            "{not-json",
+            json.dumps(
+                {
+                    "cases": [
+                        {
+                            "name": "Step 1 Health",
+                            "case_type": "positive",
+                            "request": {"method": "GET", "path": "/health"},
+                            "extract": [],
+                            "assertions": [{"type": "status_code", "target": "", "expected": 200}],
+                        }
+                    ]
+                }
+            ),
+        ]
+    )
+    app.dependency_overrides[get_llm_client] = lambda: LLMClient(
+        transport=lambda _msgs, _cfg: next(repair_replies)
+    )
+    try:
+        repaired_flow = await client.post(
+            f"/api/v1/projects/{pid}/generate-flow",
+            json={
+                "endpoint_ids": [ep_map[("GET", "/health")]],
+                "save": False,
+            },
+        )
+        assert repaired_flow.status_code == 200
+        assert repaired_flow.json()["retries"] == 1
+        assert repaired_flow.json()["suite_id"] is None
+    finally:
+        app.dependency_overrides.pop(get_llm_client, None)
+
+    # Full offline mock flow: register -> login -> products -> create order -> order detail
+    ordered_eids = [
+        ep_map[("POST", "/auth/register")],
+        ep_map[("POST", "/auth/login")],
+        ep_map[("GET", "/products")],
+        ep_map[("POST", "/orders")],
+        ep_map[("GET", "/orders/{order_id}")],
+        ep_map[("GET", "/orders")],
+    ]
+    flow_resp = await client.post(
+        f"/api/v1/projects/{pid}/generate-flow",
+        json={
+            "endpoint_ids": ordered_eids,
+            "scenario": "电商注册登录下单全链路并探测预埋缺陷",
+            "include_defect_probes": True,
+            "save": True,
+            "create_suite": True,
+            "suite_name": "Auto Chained E2E Flow",
+        },
+    )
+    assert flow_resp.status_code == 200
+    flow_data = flow_resp.json()
+    assert flow_data["saved"] is True
+    assert flow_data["suite_id"] is not None
+    assert flow_data["total"] == 9
+    suite_id = flow_data["suite_id"]
+
+    # Execute generated suite directly without any manual PUT /cases patching
+    run_resp = await client.post(f"/api/v1/suites/{suite_id}/run", json={"env_id": env_id})
+    assert run_resp.status_code == 202
+    run_id = run_resp.json()["run_id"]
+
+    detail: dict[str, Any] = {}
+    for _ in range(150):
+        poll = await client.get(f"/api/v1/runs/{run_id}")
+        detail = poll.json()
+        if detail["status"] in {"completed", "failed"}:
+            break
+        await asyncio.sleep(0.1)
+
+    assert detail["status"] == "completed"
+    assert detail["total"] == 9
+    assert detail["passed"] == 6
+    assert detail["failed"] == 3
+    assert (tmp_path / "runs" / str(run_id) / "result.json").is_file()

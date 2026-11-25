@@ -11,8 +11,8 @@ from typing import Any
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from api_pilot.core.llm_client import LLMClient, LLMClientError
-from api_pilot.models import ApiEndpoint, TestCase
+from api_pilot.core.llm_client import LLMClient, LLMClientError, LLMCompletionResult
+from api_pilot.models import ApiEndpoint, TestCase, TestSuite
 from api_pilot.schemas.test_case import (
     DEFAULT_CASE_STRATEGIES,
     CaseType,
@@ -86,6 +86,21 @@ class AIGenerationResult:
     saved_cases: list[TestCase]
 
 
+@dataclass(slots=True)
+class AIFlowGenerationResult:
+    """Result returned by chained multi-endpoint AI flow generation."""
+
+    project_id: int
+    saved: bool
+    suite_id: int | None
+    retries: int
+    llm_mode: str
+    llm_provider: str
+    llm_model: str
+    specs: list[TestCaseSpec]
+    saved_cases: list[TestCase]
+
+
 def strip_markdown_fences(raw_text: str) -> str:
     """Strip surrounding Markdown code fences (e.g. ```json ... ```) if present."""
     stripped = raw_text.strip()
@@ -149,12 +164,20 @@ def parse_and_validate_cases(raw_text: str) -> list[TestCaseSpec]:
 def build_generation_messages(
     endpoint: ApiEndpoint,
     strategies: Sequence[CaseType],
+    *,
+    available_vars: Sequence[str] | None = None,
 ) -> list[dict[str, str]]:
     """Build initial system + user chat messages containing endpoint contract and strategies."""
     strategies_text = ", ".join(strategies)
     request_schema_json = json.dumps(endpoint.request_schema or {}, ensure_ascii=False, indent=2)
     response_schema_json = json.dumps(endpoint.response_schema or {}, ensure_ascii=False, indent=2)
     tags_text = ", ".join(endpoint.tags or []) if endpoint.tags else "(none)"
+    vars_section = (
+        f"- Upstream Context Variables Available (prefer referencing via {{{{var_name}}}}): "
+        f"{', '.join(available_vars)}\n"
+        if available_vars
+        else ""
+    )
 
     user_content = (
         "Generate API test cases for the following OpenAPI endpoint:\n"
@@ -162,11 +185,57 @@ def build_generation_messages(
         f"- Path: {endpoint.path}\n"
         f"- Summary: {endpoint.summary or '(none)'}\n"
         f"- Tags: {tags_text}\n"
-        f"- Strategies: {strategies_text}\n\n"
+        f"- Strategies: {strategies_text}\n"
+        f"{vars_section}\n"
         f"Request Schema:\n{request_schema_json}\n\n"
         f"Response Schema:\n{response_schema_json}\n\n"
         "Cover each requested strategy with at least one test case and return ONLY "
         'a JSON object formatted as {"cases": [<TestCaseSpec>, ...]}.'
+    )
+    return [
+        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
+
+
+def build_flow_generation_messages(
+    endpoints: Sequence[ApiEndpoint],
+    *,
+    scenario: str | None = None,
+    include_defect_probes: bool = False,
+) -> list[dict[str, str]]:
+    """Build chat messages instructing the LLM to generate an ordered, chained flow."""
+    step_blocks: list[str] = []
+    for idx, endpoint in enumerate(endpoints, start=1):
+        req_json = json.dumps(endpoint.request_schema or {}, ensure_ascii=False, indent=2)
+        resp_json = json.dumps(endpoint.response_schema or {}, ensure_ascii=False, indent=2)
+        step_blocks.append(
+            f"### Step {idx}: {endpoint.method.upper()} {endpoint.path}\n"
+            f"- Summary: {endpoint.summary or '(none)'}\n"
+            f"- Request Schema:\n{req_json}\n"
+            f"- Response Schema:\n{resp_json}"
+        )
+
+    probe_instruction = (
+        "After the ordered positive end-to-end chain, ALSO append boundary/negative/security "
+        "defect-probe cases for key operations (reusing extracted auth/context variables)."
+        if include_defect_probes
+        else "Focus on the ordered positive end-to-end scenario chain (one positive case per step)."
+    )
+    scenario_line = f"Scenario Goal: {scenario}\n\n" if scenario else ""
+
+    user_content = (
+        "Generate an ordered, executable multi-step API test flow across these endpoints:\n\n"
+        f"{scenario_line}"
+        + "\n\n".join(step_blocks)
+        + "\n\nChaining Rules:\n"
+        "- Steps execute sequentially in the returned 'cases' array and share context variables.\n"
+        "- Whenever an upstream step creates/returns a reusable credential or ID (username, "
+        "access_token/auth_token, product_id, order_id), define 'extract' rules with clear "
+        "var_name values and reference those exact {{var_name}} placeholders in downstream steps.\n"
+        "- Keep login credentials consistent with the preceding registration step if both exist.\n"
+        f"- {probe_instruction}\n"
+        '- Return ONLY a JSON object formatted as {"cases": [<TestCaseSpec>, ...]}.'
     )
     return [
         {"role": "system", "content": _SYSTEM_PROMPT},
@@ -184,73 +253,25 @@ def build_repair_prompt(error_detail: str) -> str:
     )
 
 
-def _persist_generated_cases(
+async def _run_generation_with_repair(
     db: Session,
-    endpoint: ApiEndpoint,
-    specs: Sequence[TestCaseSpec],
-) -> list[TestCase]:
-    """Persist validated TestCaseSpec items into test_cases linked to endpoint and project."""
-    rows: list[TestCase] = []
-    for spec in specs:
-        row = TestCase(
-            project_id=endpoint.project_id,
-            endpoint_id=endpoint.id,
-            name=spec.name,
-            case_type=spec.case_type,
-            request_data=spec.request.model_dump(),
-            extract_rules=[rule.model_dump() for rule in spec.extract],
-            assertions=[rule.model_dump() for rule in spec.assertions],
-            is_ai_generated=True,
-        )
-        rows.append(row)
-
-    db.add_all(rows)
-    db.commit()
-    for row in rows:
-        db.refresh(row)
-    return rows
-
-
-async def generate_test_cases_for_endpoint(
-    db: Session,
-    endpoint: ApiEndpoint,
     *,
-    strategies: Sequence[CaseType] | None = None,
-    llm_config_id: int | None = None,
-    save: bool = True,
-    llm_client: LLMClient | None = None,
-    max_retries: int = 2,
-) -> AIGenerationResult:
-    """Generate, validate, self-repair (up to max_retries), and optionally persist cases."""
+    llm_client: LLMClient,
+    messages: list[dict[str, str]],
+    llm_config_id: int | None,
+    mock_context: dict[str, Any],
+    max_retries: int,
+) -> tuple[list[TestCaseSpec], int, LLMCompletionResult]:
+    """Invoke LLMClient and retry with validation feedback up to max_retries."""
     if max_retries < 0:
         raise ValueError("max_retries must be non-negative")
 
-    active_strategies: list[CaseType] = (
-        list(dict.fromkeys(strategies)) if strategies else list(DEFAULT_CASE_STRATEGIES)
-    )
-    active_client = llm_client or LLMClient()
-    messages = build_generation_messages(endpoint, active_strategies)
-    mock_context: dict[str, Any] = {
-        "task": "generate_cases",
-        "endpoint": {
-            "id": endpoint.id,
-            "project_id": endpoint.project_id,
-            "method": endpoint.method,
-            "path": endpoint.path,
-            "summary": endpoint.summary,
-            "tags": endpoint.tags or [],
-            "request_schema": endpoint.request_schema or {},
-            "response_schema": endpoint.response_schema or {},
-        },
-        "strategies": active_strategies,
-    }
-
     retries_used = 0
     specs: list[TestCaseSpec] = []
-    last_completion = None
+    last_completion: LLMCompletionResult | None = None
 
     for attempt in range(max_retries + 1):
-        completion = await active_client.chat_completion(
+        completion = await llm_client.chat_completion(
             db,
             messages,
             llm_config_id=llm_config_id,
@@ -274,15 +295,208 @@ async def generate_test_cases_for_endpoint(
             messages.append({"role": "user", "content": build_repair_prompt(error_detail)})
 
     assert last_completion is not None
+    return specs, retries_used, last_completion
+
+
+def _match_endpoint_for_spec(
+    spec: TestCaseSpec,
+    endpoints: Sequence[ApiEndpoint],
+    index: int,
+) -> int | None:
+    """Resolve the best matching endpoint_id for a generated flow case."""
+    method = spec.request.method.upper()
+    req_path = spec.request.path.split("?", 1)[0].rstrip("/") or "/"
+    for ep in endpoints:
+        ep_path = ep.path.rstrip("/") or "/"
+        if ep.method.upper() == method and ep_path == req_path:
+            return ep.id
+
+    for ep in endpoints:
+        if ep.method.upper() != method:
+            continue
+        pattern = "^" + re.sub(r"\{[^{}]+\}", r"[^/]+", ep.path.rstrip("/") or "/") + "$"
+        if re.match(pattern, req_path):
+            return ep.id
+
+    if 0 <= index < len(endpoints):
+        return endpoints[index].id
+    return None
+
+
+def _persist_generated_cases(
+    db: Session,
+    project_id: int,
+    endpoint_ids: Sequence[int | None],
+    specs: Sequence[TestCaseSpec],
+) -> list[TestCase]:
+    """Persist validated TestCaseSpec items into test_cases linked to endpoints and project."""
+    rows: list[TestCase] = []
+    for spec, ep_id in zip(specs, endpoint_ids, strict=True):
+        row = TestCase(
+            project_id=project_id,
+            endpoint_id=ep_id,
+            name=spec.name,
+            case_type=spec.case_type,
+            request_data=spec.request.model_dump(),
+            extract_rules=[rule.model_dump() for rule in spec.extract],
+            assertions=[rule.model_dump() for rule in spec.assertions],
+            is_ai_generated=True,
+        )
+        rows.append(row)
+
+    db.add_all(rows)
+    db.commit()
+    for row in rows:
+        db.refresh(row)
+    return rows
+
+
+async def generate_test_cases_for_endpoint(
+    db: Session,
+    endpoint: ApiEndpoint,
+    *,
+    strategies: Sequence[CaseType] | None = None,
+    available_vars: Sequence[str] | None = None,
+    llm_config_id: int | None = None,
+    save: bool = True,
+    llm_client: LLMClient | None = None,
+    max_retries: int = 2,
+) -> AIGenerationResult:
+    """Generate, validate, self-repair (up to max_retries), and optionally persist cases."""
+    active_strategies: list[CaseType] = (
+        list(dict.fromkeys(strategies)) if strategies else list(DEFAULT_CASE_STRATEGIES)
+    )
+    active_client = llm_client or LLMClient()
+    messages = build_generation_messages(
+        endpoint,
+        active_strategies,
+        available_vars=available_vars,
+    )
+    mock_context: dict[str, Any] = {
+        "task": "generate_cases",
+        "endpoint": {
+            "id": endpoint.id,
+            "project_id": endpoint.project_id,
+            "method": endpoint.method,
+            "path": endpoint.path,
+            "summary": endpoint.summary,
+            "tags": endpoint.tags or [],
+            "request_schema": endpoint.request_schema or {},
+            "response_schema": endpoint.response_schema or {},
+        },
+        "strategies": active_strategies,
+        "available_vars": list(available_vars or []),
+    }
+
+    specs, retries_used, last_completion = await _run_generation_with_repair(
+        db,
+        llm_client=active_client,
+        messages=messages,
+        llm_config_id=llm_config_id,
+        mock_context=mock_context,
+        max_retries=max_retries,
+    )
 
     saved_cases: list[TestCase] = []
     if save:
-        saved_cases = _persist_generated_cases(db, endpoint, specs)
+        saved_cases = _persist_generated_cases(
+            db,
+            endpoint.project_id,
+            [endpoint.id] * len(specs),
+            specs,
+        )
 
     return AIGenerationResult(
         endpoint_id=endpoint.id,
         project_id=endpoint.project_id,
         saved=save,
+        retries=retries_used,
+        llm_mode=last_completion.mode,
+        llm_provider=last_completion.config.provider,
+        llm_model=last_completion.config.model,
+        specs=specs,
+        saved_cases=saved_cases,
+    )
+
+
+async def generate_flow_for_endpoints(
+    db: Session,
+    project_id: int,
+    endpoints: Sequence[ApiEndpoint],
+    *,
+    scenario: str | None = None,
+    include_defect_probes: bool = False,
+    llm_config_id: int | None = None,
+    save: bool = True,
+    create_suite: bool = True,
+    suite_name: str | None = None,
+    llm_client: LLMClient | None = None,
+    max_retries: int = 2,
+) -> AIFlowGenerationResult:
+    """Generate an ordered variable-chained test flow across multiple endpoints."""
+    if not endpoints:
+        raise ValueError("endpoints must not be empty")
+
+    active_client = llm_client or LLMClient()
+    messages = build_flow_generation_messages(
+        endpoints,
+        scenario=scenario,
+        include_defect_probes=include_defect_probes,
+    )
+    mock_context: dict[str, Any] = {
+        "task": "generate_flow",
+        "project_id": project_id,
+        "scenario": scenario,
+        "include_defect_probes": include_defect_probes,
+        "endpoints": [
+            {
+                "id": ep.id,
+                "project_id": ep.project_id,
+                "method": ep.method,
+                "path": ep.path,
+                "summary": ep.summary,
+                "tags": ep.tags or [],
+                "request_schema": ep.request_schema or {},
+                "response_schema": ep.response_schema or {},
+            }
+            for ep in endpoints
+        ],
+    }
+
+    specs, retries_used, last_completion = await _run_generation_with_repair(
+        db,
+        llm_client=active_client,
+        messages=messages,
+        llm_config_id=llm_config_id,
+        mock_context=mock_context,
+        max_retries=max_retries,
+    )
+
+    saved_cases: list[TestCase] = []
+    suite_id: int | None = None
+    if save:
+        matched_ep_ids = [
+            _match_endpoint_for_spec(spec, endpoints, idx) for idx, spec in enumerate(specs)
+        ]
+        saved_cases = _persist_generated_cases(db, project_id, matched_ep_ids, specs)
+        if create_suite and saved_cases:
+            resolved_suite_name = suite_name or (
+                f"AI Flow: {scenario[:80]}" if scenario else "AI Chained Flow Suite"
+            )
+            suite = TestSuite(
+                project_id=project_id,
+                name=resolved_suite_name,
+                case_ids=[tc.id for tc in saved_cases],
+            )
+            db.add(suite)
+            db.commit()
+            db.refresh(suite)
+            suite_id = suite.id
+
+    return AIFlowGenerationResult(
+        project_id=project_id,
+        saved=save,
+        suite_id=suite_id,
         retries=retries_used,
         llm_mode=last_completion.mode,
         llm_provider=last_completion.config.provider,

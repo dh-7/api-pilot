@@ -338,3 +338,30 @@ def create_and_schedule_suite_run(
     task.add_done_callback(_background_tasks.discard)
 
     return test_run
+
+
+def recover_interrupted_runs(session_factory: sessionmaker[Session] | None = None) -> int:
+    """Mark leftover pending/running TestRun records as failed on application startup."""
+    from api_pilot.core.db import SessionLocal
+
+    active_factory = session_factory or SessionLocal
+    now = utc_now()
+    with active_factory() as session:
+        interrupted = list(
+            session.scalars(
+                select(TestRun).where(TestRun.status.in_(["pending", "running"]))
+            ).all()
+        )
+        if not interrupted:
+            return 0
+        for run in interrupted:
+            if run.started_at is None:
+                run.started_at = now
+            run.status = "failed"
+            run.finished_at = now
+        session.commit()
+        logger.warning(
+            "Recovered %d interrupted test run(s) left in pending/running state",
+            len(interrupted),
+        )
+        return len(interrupted)

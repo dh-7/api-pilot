@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from typing import Any
 from urllib.parse import unquote
+
+import yaml
 
 HTTP_METHODS: frozenset[str] = frozenset(
     {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
@@ -283,14 +286,15 @@ class OpenAPIParser:
         if not raw_responses:
             return {}
 
-        two_xx_codes = [str(code) for code in raw_responses if _is_2xx_status(str(code))]
+        responses_by_code = {str(code): resp for code, resp in raw_responses.items()}
+        two_xx_codes = [code for code in responses_by_code if _is_2xx_status(code)]
         selected_codes = (
-            sorted(two_xx_codes) if two_xx_codes else self._fallback_codes(raw_responses)
+            sorted(two_xx_codes) if two_xx_codes else self._fallback_codes(responses_by_code)
         )
 
         normalized_responses: dict[str, Any] = {}
         for code in selected_codes:
-            resolved_resp = self.resolve_node(raw_responses[code])
+            resolved_resp = self.resolve_node(responses_by_code[code])
             if not isinstance(resolved_resp, dict):
                 raise OpenAPIParseError(f"Response {code!r} must resolve to a JSON object")
 
@@ -433,6 +437,17 @@ def parse_openapi_dict(document: dict[str, Any], *, max_depth: int = 64) -> list
     return OpenAPIParser(document, max_depth=max_depth).parse()
 
 
+def _normalize_yaml_value(value: Any) -> Any:
+    """Convert YAML-specific scalar/key types (e.g. date, int keys) into JSON-safe values."""
+    if isinstance(value, dict):
+        return {str(k): _normalize_yaml_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_yaml_value(item) for item in value]
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    return value
+
+
 def parse_openapi_json(raw_json: str, *, max_depth: int = 64) -> list[ParsedEndpoint]:
     """Parse an OpenAPI 3.x JSON string into normalized endpoints."""
     if not raw_json.strip():
@@ -447,10 +462,35 @@ def parse_openapi_json(raw_json: str, *, max_depth: int = 64) -> list[ParsedEndp
     return parse_openapi_dict(parsed, max_depth=max_depth)
 
 
+def parse_openapi_yaml(raw_yaml: str, *, max_depth: int = 64) -> list[ParsedEndpoint]:
+    """Parse an OpenAPI 3.x YAML string into normalized endpoints."""
+    if not raw_yaml.strip():
+        raise OpenAPIParseError("OpenAPI document is empty")
+    try:
+        parsed = yaml.safe_load(raw_yaml)
+    except yaml.YAMLError as exc:
+        raise OpenAPIParseError(f"Invalid YAML in OpenAPI document: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise OpenAPIParseError("OpenAPI document root must be a JSON/YAML mapping object")
+    normalized = _normalize_yaml_value(parsed)
+    return parse_openapi_dict(normalized, max_depth=max_depth)
+
+
+def parse_openapi_text(raw_text: str, *, max_depth: int = 64) -> list[ParsedEndpoint]:
+    """Parse an OpenAPI 3.x JSON or YAML string into normalized endpoints."""
+    stripped = raw_text.lstrip()
+    if not stripped:
+        raise OpenAPIParseError("OpenAPI document is empty")
+    if stripped.startswith(("{", "[")):
+        return parse_openapi_json(raw_text, max_depth=max_depth)
+    return parse_openapi_yaml(raw_text, max_depth=max_depth)
+
+
 def parse_openapi_bytes(raw_bytes: bytes, *, max_depth: int = 64) -> list[ParsedEndpoint]:
-    """Decode UTF-8 bytes and parse an OpenAPI 3.x JSON document into normalized endpoints."""
+    """Decode UTF-8 bytes and parse an OpenAPI 3.x JSON or YAML document."""
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise OpenAPIParseError("OpenAPI file must be UTF-8 encoded") from exc
-    return parse_openapi_json(text, max_depth=max_depth)
+    return parse_openapi_text(text, max_depth=max_depth)

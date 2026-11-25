@@ -115,6 +115,7 @@ class GenerateCasesRequest(BaseModel):
         default_factory=lambda: list(DEFAULT_CASE_STRATEGIES),
         min_length=1,
     )
+    available_vars: list[str] = Field(default_factory=list)
     llm_config_id: int | None = None
     save: bool = True
 
@@ -130,6 +131,32 @@ class GenerateCasesResponse(BaseModel):
     endpoint_id: int
     project_id: int
     saved: bool
+    total: int
+    retries: int
+    llm_mode: str
+    llm_provider: str
+    llm_model: str
+    cases: list[TestCaseRead | TestCaseSpec]
+
+
+class GenerateFlowRequest(BaseModel):
+    """Request payload for AI-assisted chained multi-endpoint flow generation."""
+
+    endpoint_ids: list[int] = Field(min_length=1)
+    scenario: str | None = Field(default=None, max_length=1000)
+    include_defect_probes: bool = False
+    llm_config_id: int | None = None
+    save: bool = True
+    create_suite: bool = True
+    suite_name: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class GenerateFlowResponse(BaseModel):
+    """Response payload returned after chained multi-endpoint flow generation."""
+
+    project_id: int
+    saved: bool
+    suite_id: int | None = None
     total: int
     retries: int
     llm_mode: str

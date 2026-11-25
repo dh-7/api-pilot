@@ -807,3 +807,67 @@ async def test_runner_selector_event_loop_fallback_on_not_implemented(
             assert refreshed_2.status == "completed"
             assert refreshed_2.passed == 1
             assert refreshed_2.failed == 0
+
+
+def test_recover_interrupted_runs_marks_pending_and_running_as_failed(
+    db_engine: Engine,
+) -> None:
+    """Verify startup recovery marks leftover pending/running TestRuns as failed."""
+    from api_pilot.models import Environment, Project, TestCase, TestRun, TestSuite
+    from api_pilot.services import recover_interrupted_runs
+
+    session_factory = sessionmaker(
+        bind=db_engine,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    with session_factory() as db:
+        project = Project(name="Recovery Project")
+        db.add(project)
+        db.commit()
+        db.refresh(project)
+
+        env = Environment(project_id=project.id, name="local", base_url="http://127.0.0.1:8001")
+        tc = TestCase(
+            project_id=project.id,
+            name="health",
+            case_type="positive",
+            request_data={"method": "GET", "path": "/health"},
+        )
+        db.add_all([env, tc])
+        db.commit()
+        db.refresh(env)
+        db.refresh(tc)
+
+        suite = TestSuite(project_id=project.id, name="Recovery Suite", case_ids=[tc.id])
+        db.add(suite)
+        db.commit()
+        db.refresh(suite)
+
+        run_pending = TestRun(suite_id=suite.id, env_id=env.id, status="pending", total=1)
+        run_running = TestRun(suite_id=suite.id, env_id=env.id, status="running", total=1)
+        run_done = TestRun(
+            suite_id=suite.id,
+            env_id=env.id,
+            status="completed",
+            total=1,
+            passed=1,
+        )
+        db.add_all([run_pending, run_running, run_done])
+        db.commit()
+        pending_id, running_id, done_id = run_pending.id, run_running.id, run_done.id
+
+    recovered = recover_interrupted_runs(session_factory)
+    assert recovered == 2
+
+    with session_factory() as db:
+        r_pending = db.get(TestRun, pending_id)
+        r_running = db.get(TestRun, running_id)
+        r_done = db.get(TestRun, done_id)
+        assert r_pending is not None and r_pending.status == "failed"
+        assert r_pending.finished_at is not None
+        assert r_running is not None and r_running.status == "failed"
+        assert r_running.finished_at is not None
+        assert r_done is not None and r_done.status == "completed"
+        assert r_done.finished_at is None

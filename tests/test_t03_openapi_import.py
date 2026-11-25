@@ -19,6 +19,7 @@ from api_pilot.specs import (
     parse_openapi_bytes,
     parse_openapi_dict,
     parse_openapi_json,
+    parse_openapi_yaml,
 )
 from target_app.main import app as target_app
 
@@ -487,3 +488,79 @@ async def test_openapi_import_upsert_and_endpoint_queries(
     assert [(ep["method"], ep["path"]) for ep in combined_eps.json()] == [
         ("GET", "/orders/{order_id}")
     ]
+
+
+async def test_openapi_yaml_parsing_and_import_endpoint(client: httpx.AsyncClient) -> None:
+    """Verify YAML OpenAPI 3.x specs (with int status keys & date examples) import cleanly."""
+    yaml_spec = """
+openapi: "3.0.3"
+info:
+  title: YAML Demo API
+  version: "1.0.0"
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    ItemOut:
+      type: object
+      properties:
+        id:
+          type: integer
+        release_date:
+          type: string
+          example: 2026-01-15
+paths:
+  /items/{item_id}:
+    get:
+      summary: Get YAML item
+      tags: [items]
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        200:
+          description: Item found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ItemOut"
+"""
+    parsed = parse_openapi_yaml(yaml_spec)
+    assert len(parsed) == 1
+    assert parsed[0].response_schema["status_code"] == "200"
+    assert (
+        parsed[0].response_schema["schema"]["properties"]["release_date"]["example"]
+        == "2026-01-15"
+    )
+    assert parsed[0].request_schema["security"][0]["scheme"] == "bearer"
+
+    with pytest.raises(OpenAPIParseError, match="Invalid YAML"):
+        parse_openapi_bytes(b"openapi: [unclosed")
+
+    proj_resp = await client.post("/api/v1/projects", json={"name": "YAML Project"})
+    assert proj_resp.status_code == 201
+    pid = proj_resp.json()["id"]
+
+    bad_yaml_resp = await client.post(
+        f"/api/v1/projects/{pid}/openapi/import",
+        files={"file": ("broken.yaml", b"openapi: [unclosed", "application/yaml")},
+    )
+    assert bad_yaml_resp.status_code == 400
+
+    import_resp = await client.post(
+        f"/api/v1/projects/{pid}/openapi/import",
+        files={"file": ("openapi.yaml", yaml_spec.encode("utf-8"), "application/yaml")},
+    )
+    assert import_resp.status_code == 200
+    body = import_resp.json()
+    assert body["total"] == 1
+    assert body["created"] == 1
+    assert body["endpoints"][0]["path"] == "/items/{item_id}"
+    assert body["endpoints"][0]["response_schema"]["status_code"] == "200"

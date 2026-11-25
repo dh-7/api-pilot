@@ -7,6 +7,8 @@ from api_pilot.specs.openapi_parser import (
     parse_openapi_bytes,
     parse_openapi_dict,
     parse_openapi_json,
+    parse_openapi_text,
+    parse_openapi_yaml,
 )
 
 __all__ = [
@@ -16,4 +18,6 @@ __all__ = [
     "parse_openapi_bytes",
     "parse_openapi_dict",
     "parse_openapi_json",
+    "parse_openapi_text",
+    "parse_openapi_yaml",
 ]

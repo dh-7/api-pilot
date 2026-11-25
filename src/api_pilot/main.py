@@ -9,12 +9,14 @@ from fastapi import Depends, FastAPI
 from api_pilot.api import api_router
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import init_db
+from api_pilot.services import recover_interrupted_runs
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize database schema on application startup."""
+    """Initialize database schema and recover interrupted runs on startup."""
     init_db()
+    recover_interrupted_runs()
     yield
 
 
