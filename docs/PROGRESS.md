@@ -1,15 +1,26 @@
 # PROGRESS.md — 项目进度与跨会话接力状态
 
 ## 当前状态
-- **Current Phase**: MVP Phase 1（纯后端 0 → 1 引擎构建）
-- **Last Completed**: `T00` 项目骨架与验收链路初始化
-- **Next Task**: `T01` 数据库引擎、8 张核心 ORM 模型及项目/环境/LLM 配置 API
+- **Current Phase**: MVP Phase 1（纯后端 0 → 1 引擎构建，T00~T07 全部完成）
+- **Last Completed**: `T07` 端到端全链路冒烟测试（E2E Smoke Test）与开发收尾
+- **Next Task**: 无（MVP Phase 1 已全部完成，可进入 Phase 2 规划）
 - **Blocked**: 无
 
 ## 已完成里程碑记录
 - **[T00]**：建立 `AGENTS.md`、`docs/`、`scripts/verify.ps1`、`.env.example`、`pyproject.toml`、`src/api_pilot/main.py` 与 `tests/test_smoke.py`，本地 `uv` 环境验收通过。
+- **[T01]**：初始化 Git 仓库；完成 `src/api_pilot/core/db.py`（SQLite WAL + 外键约束 + `init_db`）、8 张核心 ORM 模型（`projects`、`environments`、`llm_configs`、`api_endpoints`、`test_cases`、`test_suites`、`test_runs`、`case_results`）、Pydantic v2 Schema、`/api/v1/projects` / `/environments` / `/llm-configs` CRUD 及连通性检查接口，并新增 `tests/test_t01_models_and_api.py` 验证级联/置空语义、跨项目隔离、密钥脱敏与默认项互斥；`scripts/verify.ps1` 全绿通过。
+- **[T02]**：完成 `src/target_app/main.py` 独立 FastAPI 电商靶场服务（提供 `/health`、`/auth/register`、`/auth/login`、`GET /products`、`GET /products/{product_id}`、`POST /orders`、`GET /orders`、`GET /orders/{order_id}` 共 8 个接口，基于 `pyjwt` 签发 JWT、线程安全内存存储与 `reset_state()`/`/_internal/reset` 状态重置，并预埋 `POST /orders` 未校验 `quantity <= 0` 与库存不足、以及 `GET /orders` / `GET /orders/{order_id}` 水平越权两个典型缺陷），新增 `tests/test_target_app.py` 验证 OpenAPI 3.x Schema、正常业务链路与两项缺陷复现；`scripts/verify.ps1` 全绿通过。
+- **[T03]**：完成 `src/api_pilot/specs/openapi_parser.py`（OpenAPI 3.x 校验、嵌套 `$ref` 展开与循环引用/深度保护、path/operation 级参数合并、`request_schema` 与 2xx `response_schema` 提取）、`src/api_pilot/schemas/endpoint.py`、`src/api_pilot/services/openapi_service.py`（按 `(project_id, method, path)` 幂等 upsert）与 `src/api_pilot/api/endpoints.py`（`POST /api/v1/projects/{pid}/openapi/import` 与 `GET /api/v1/projects/{pid}/endpoints` 多条件过滤），新增 `tests/test_t03_openapi_import.py` 覆盖单测与集成测试；`scripts/verify.ps1` 全绿通过。
+- **[T04]**：完成 `TestCaseSpec` 与测试集/运行批次 Pydantic v2 Schema（`src/api_pilot/schemas/test_case.py`、`src/api_pilot/schemas/test_suite.py`）、用例/测试集 CRUD 与运行/查询路由（`src/api_pilot/api/cases.py`、`src/api_pilot/api/suites.py`、`src/api_pilot/api/runs.py`）、模板替换/JSONPath 提取/5 种断言引擎（`src/api_pilot/engine/extractor.py`）、Pytest 隔离执行器（`src/api_pilot/engine/test_executor.py`）与异步子进程调度及独立 Session 回写服务（`src/api_pilot/services/runner_service.py`），并新增 `tests/test_t04_runner_and_engine.py` 覆盖单测与基于随机端口 `target_app` 的多步骤串联集成测试；`scripts/verify.ps1` 全绿通过。
+- **[T05]**：完成 `src/api_pilot/core/llm_client.py`（实现“显式 `llm_config_id` → DB 默认配置 → `.env` Settings”三级配置解析、`openai_compatible` 多轮对话调用及超时/异常包装、以及完全离线确定性的 `mock` 模式，覆盖 `target_app` 接口与通用 OpenAPI 端点并预留 T06 诊断扩展）、`src/api_pilot/services/ai_generator.py`（Markdown 围栏剥离、`{"cases": [...]}`/`[...]` 兼容解析、`TestCaseSpec` Pydantic v2 严格校验、失败报错回传多轮自修复最多重试 2 次及 `test_cases` 落库）、`GenerateCasesRequest`/`GenerateCasesResponse` Schema 与 `POST /api/v1/endpoints/{eid}/generate-cases` 路由，并新增 `tests/test_t05_ai_generator.py` 覆盖三级优先级、Fake 序列自修复/重试耗尽与结合 T04 引擎执行 `target_app` 缺陷用例的集成测试；`scripts/verify.ps1` 全绿通过。
+- **[T06]**：完成 `src/api_pilot/services/ai_diagnoser.py`（复用 `LLMClient`、校验 `CaseResult` 存在性与非 `passed` 业务状态、聚合 `ApiEndpoint` 契约/预期断言/实际请求响应/断言错误并兼容 `case_id` 或 `endpoint_id` 为 `None` 的快照降级场景、回写持久化 `case_results.ai_diagnosis`）、完善 `src/api_pilot/core/llm_client.py` 中 `_generate_mock_diagnosis` 对 `target_app` 常见缺陷（`quantity <= 0`、库存不足超卖、水平越权 IDOR）与请求错误的离线诊断、将 `get_llm_client` 抽离至 `src/api_pilot/api/deps.py` 共享、新增 `DiagnoseRequest` Schema 与 `POST /api/v1/case-results/{crid}/diagnose` 路由（覆盖 `400`/`404`/`422`/`502` 边界映射），并新增 `tests/test_t06_ai_diagnoser.py` 单测与集成测试；`scripts/verify.ps1` 全绿通过。
+- **[T07]**：新增 `tests/test_e2e_pipeline.py`（在 `LLM_MODE=mock` 与 `tmp_path` 隔离的 SQLite / `RUNS_DIR` 下，通过本地随机端口 `uvicorn` 承载 `target_app` 并全程走 REST API 完成 `/health` → 项目/环境 → 默认 LLM 配置脱敏与连通性测试 → OpenAPI 3.x 导入与资产核对 → 核心端点 AI 生成用例 → 正向串联 + 预埋缺陷用例集编排 → 异步子进程 Pytest 执行轮询 → 混合通过/失败结果与变量串联快照校验 → 失败用例 AI 诊断持久化与历史批次查询），同步完成工作区洁癖检查与 `SPEC.md` 第 4 节全契约核对；`scripts/verify.ps1` 全绿通过，MVP Phase 1（`T00`~`T07`）全部收官。
+- **[Post-MVP BugFix & Hardening]**：完成真实环境（Windows `uvicorn --reload` + `LLM_MODE=openai_compatible` `deepseek-flash`）联调问题修复：
+  1. 修复 [runner_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/runner_service.py) 在 Windows `SelectorEventLoop`（`uvicorn --reload`）下 `asyncio.create_subprocess_exec` 抛出 `NotImplementedError` 并被静默吞掉的 P0 缺陷，增加 `asyncio.to_thread(subprocess.run, ...)` 隔离回退与异常日志；
+  2. 扩展 [openapi_parser.py](file:///d:/Projects/api-pilot/src/api_pilot/specs/openapi_parser.py)、[ai_generator.py](file:///d:/Projects/api-pilot/src/api_pilot/services/ai_generator.py) 与 [llm_client.py](file:///d:/Projects/api-pilot/src/api_pilot/core/llm_client.py) 解析 OpenAPI `security` / `components.securitySchemes` 并自动补充认证头指引；
+  3. 完善 [llm_configs.py](file:///d:/Projects/api-pilot/src/api_pilot/api/llm_configs.py) 连接清理、[ai_diagnoser.py](file:///d:/Projects/api-pilot/src/api_pilot/services/ai_diagnoser.py) 围栏剥离、[README.md](file:///d:/Projects/api-pilot/README.md) 启动命令（`--app-dir src`），以及 [test_t01_models_and_api.py](file:///d:/Projects/api-pilot/tests/test_t01_models_and_api.py)/`test_t04`/`test_t05`/`test_e2e_pipeline` 的 `.env` 与 `cwd` 隔离校验；`scripts/verify.ps1` 全绿通过。
 
 ## 跨会话接力说明（给下一个 Codex 会话）
-1. 开工前先读取 `AGENTS.md` 与 `docs/SPEC.md`。
-2. 严格按 `docs/TASKS.md` 中第一个未勾选任务（当前为 `T01`）推进。
-3. 完成后执行 `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` 验证通过再提交进度更新。
+1. MVP Phase 1（`T00`~`T07`）全部后端核心引擎与 REST API 已完成并通过 `scripts/verify.ps1` 验收。
+2. 开工下一阶段前请先读取 `AGENTS.md`、`docs/SPEC.md`、`docs/DECISIONS.md` 与 `docs/PROGRESS.md`。
+3. 所有本地自动化测试均在 `LLM_MODE=mock`、`tmp_path` 隔离数据库与 `RUNS_DIR` 下运行，确保工作区无残留临时文件。

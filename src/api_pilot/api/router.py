@@ -1,0 +1,22 @@
+"""Top-level /api/v1 router aggregation."""
+
+from fastapi import APIRouter
+
+from api_pilot.api.cases import router as cases_router
+from api_pilot.api.endpoints import endpoint_actions_router
+from api_pilot.api.endpoints import router as endpoints_router
+from api_pilot.api.environments import router as environments_router
+from api_pilot.api.llm_configs import router as llm_configs_router
+from api_pilot.api.projects import router as projects_router
+from api_pilot.api.runs import router as runs_router
+from api_pilot.api.suites import router as suites_router
+
+api_router = APIRouter(prefix="/api/v1")
+api_router.include_router(projects_router)
+api_router.include_router(environments_router)
+api_router.include_router(llm_configs_router)
+api_router.include_router(endpoints_router)
+api_router.include_router(endpoint_actions_router)
+api_router.include_router(cases_router)
+api_router.include_router(suites_router)
+api_router.include_router(runs_router)

@@ -1,0 +1,456 @@
+"""OpenAPI 3.x specification parser and $ref expander (ADR-003)."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import unquote
+
+HTTP_METHODS: frozenset[str] = frozenset(
+    {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
+)
+_OPENAPI_3_VERSION_RE = re.compile(r"^3\.\d+(?:\.\d+)?(?:[-+].*)?$")
+
+
+class OpenAPIParseError(ValueError):
+    """Raised when an OpenAPI document is malformed, unsupported, or has broken $ref pointers."""
+
+
+@dataclass(slots=True)
+class ParsedEndpoint:
+    """Normalized internal contract for a single OpenAPI operation."""
+
+    method: str
+    path: str
+    summary: str | None = None
+    tags: list[str] = field(default_factory=list)
+    request_schema: dict[str, Any] = field(default_factory=dict)
+    response_schema: dict[str, Any] = field(default_factory=dict)
+
+
+class OpenAPIParser:
+    """Stateless OpenAPI 3.x parser that expands internal $ref pointers and normalizes endpoints."""
+
+    def __init__(self, document: dict[str, Any], max_depth: int = 64) -> None:
+        self.document = document
+        self.max_depth = max_depth
+
+    def parse(self) -> list[ParsedEndpoint]:
+        """Validate the OpenAPI 3.x root structure and extract normalized endpoints."""
+        self._validate_root()
+        raw_paths = self.document["paths"]
+        endpoints: list[ParsedEndpoint] = []
+
+        for path, raw_path_item in raw_paths.items():
+            if not isinstance(path, str):
+                raise OpenAPIParseError(f"Invalid path key in OpenAPI paths: {path!r}")
+            if not isinstance(raw_path_item, dict):
+                raise OpenAPIParseError(f"Path item for {path!r} must be a JSON object")
+
+            path_item = self._resolve_path_item(raw_path_item)
+            path_level_params = path_item.get("parameters")
+            path_summary = (
+                path_item["summary"] if isinstance(path_item.get("summary"), str) else None
+            )
+
+            for method_key, raw_operation in path_item.items():
+                method_lower = method_key.lower()
+                if method_lower not in HTTP_METHODS:
+                    continue
+                if not isinstance(raw_operation, dict):
+                    raise OpenAPIParseError(
+                        f"Operation {method_lower.upper()} {path} must be a JSON object"
+                    )
+
+                endpoints.append(
+                    self._parse_operation(
+                        method=method_lower.upper(),
+                        path=path,
+                        operation=raw_operation,
+                        path_level_params=path_level_params,
+                        path_summary=path_summary,
+                    )
+                )
+
+        return endpoints
+
+    def _validate_root(self) -> None:
+        if not isinstance(self.document, dict):
+            raise OpenAPIParseError("OpenAPI document root must be a JSON object")
+
+        version = self.document.get("openapi")
+        if not isinstance(version, str) or not _OPENAPI_3_VERSION_RE.match(version.strip()):
+            raise OpenAPIParseError(
+                f"Unsupported or missing OpenAPI version: {version!r}; expected OpenAPI 3.x"
+            )
+
+        paths = self.document.get("paths")
+        if not isinstance(paths, dict):
+            raise OpenAPIParseError("OpenAPI document must contain a 'paths' object")
+
+    def _resolve_path_item(self, raw_path_item: dict[str, Any]) -> dict[str, Any]:
+        """Resolve a path-level $ref if present without eagerly expanding operations."""
+        if "$ref" not in raw_path_item:
+            return raw_path_item
+
+        ref = raw_path_item["$ref"]
+        if not isinstance(ref, str):
+            raise OpenAPIParseError("Path item $ref must be a string")
+        target = self._lookup_ref(ref)
+        if not isinstance(target, dict):
+            raise OpenAPIParseError(f"Resolved path item $ref {ref!r} is not an object")
+
+        merged = dict(target)
+        for key, value in raw_path_item.items():
+            if key != "$ref":
+                merged[key] = value
+        return merged
+
+    def _parse_operation(
+        self,
+        *,
+        method: str,
+        path: str,
+        operation: dict[str, Any],
+        path_level_params: Any,
+        path_summary: str | None,
+    ) -> ParsedEndpoint:
+        summary_val = operation.get("summary")
+        summary = summary_val if isinstance(summary_val, str) else path_summary
+
+        raw_tags = operation.get("tags")
+        tags = [str(tag) for tag in raw_tags] if isinstance(raw_tags, list) else []
+
+        raw_security = (
+            operation.get("security")
+            if "security" in operation
+            else self.document.get("security")
+        )
+        request_schema = self._extract_request_schema(
+            path_level_params=path_level_params,
+            operation_params=operation.get("parameters"),
+            request_body=operation.get("requestBody"),
+            raw_security=raw_security,
+        )
+        response_schema = self._extract_response_schema(operation.get("responses"))
+
+        return ParsedEndpoint(
+            method=method,
+            path=path,
+            summary=summary,
+            tags=tags,
+            request_schema=request_schema,
+            response_schema=response_schema,
+        )
+
+    def _extract_request_schema(
+        self,
+        *,
+        path_level_params: Any,
+        operation_params: Any,
+        request_body: Any,
+        raw_security: Any = None,
+    ) -> dict[str, Any]:
+        merged_params: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for param_list in (path_level_params, operation_params):
+            if param_list is None:
+                continue
+            if not isinstance(param_list, list):
+                raise OpenAPIParseError("Operation 'parameters' must be a list")
+            for raw_param in param_list:
+                resolved_param = self.resolve_node(raw_param)
+                if not isinstance(resolved_param, dict):
+                    raise OpenAPIParseError("Resolved parameter entry must be a JSON object")
+                name = resolved_param.get("name")
+                location = resolved_param.get("in")
+                if not isinstance(name, str) or not isinstance(location, str):
+                    raise OpenAPIParseError(
+                        "OpenAPI parameter must contain string 'name' and 'in' fields"
+                    )
+                merged_params[(name, location.lower())] = resolved_param
+
+        path_params: dict[str, Any] = {}
+        query_params: dict[str, Any] = {}
+        header_params: dict[str, Any] = {}
+
+        for (name, location), param in merged_params.items():
+            param_schema = param.get("schema")
+            entry: dict[str, Any] = {
+                "required": bool(param.get("required", False)) or location == "path",
+                "schema": param_schema if isinstance(param_schema, dict) else {},
+            }
+            if isinstance(param.get("description"), str):
+                entry["description"] = param["description"]
+            if "example" in param:
+                entry["example"] = param["example"]
+
+            if location == "path":
+                path_params[name] = entry
+            elif location == "query":
+                query_params[name] = entry
+            elif location == "header":
+                header_params[name] = entry
+
+        body_payload: dict[str, Any] = {}
+        if request_body is not None:
+            resolved_body = self.resolve_node(request_body)
+            if not isinstance(resolved_body, dict):
+                raise OpenAPIParseError("Resolved requestBody must be a JSON object")
+            content = resolved_body.get("content")
+            if isinstance(content, dict) and content:
+                content_type, media_schema = self._pick_media_schema(content)
+                body_payload = {
+                    "required": bool(resolved_body.get("required", False)),
+                    "content_type": content_type,
+                    "schema": media_schema,
+                }
+                if isinstance(resolved_body.get("description"), str):
+                    body_payload["description"] = resolved_body["description"]
+
+        security = self._extract_security_requirements(raw_security)
+
+        result: dict[str, Any] = {
+            "path_params": path_params,
+            "query_params": query_params,
+            "header_params": header_params,
+            "body": body_payload,
+        }
+        if security:
+            result["security"] = security
+        return result
+
+    def _extract_security_requirements(self, raw_security: Any) -> list[dict[str, Any]]:
+        """Resolve OpenAPI security requirements against components.securitySchemes."""
+        if not isinstance(raw_security, list):
+            return []
+
+        components = self.document.get("components")
+        raw_schemes = (
+            components.get("securitySchemes") if isinstance(components, dict) else None
+        )
+        schemes_map = raw_schemes if isinstance(raw_schemes, dict) else {}
+
+        extracted: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str | None, str | None]] = set()
+        for requirement in raw_security:
+            if not isinstance(requirement, dict):
+                continue
+            for scheme_name, raw_scopes in requirement.items():
+                if not isinstance(scheme_name, str):
+                    continue
+                resolved_scheme = (
+                    self.resolve_node(schemes_map[scheme_name])
+                    if scheme_name in schemes_map
+                    else {}
+                )
+                scheme_dict = resolved_scheme if isinstance(resolved_scheme, dict) else {}
+                scheme_type = scheme_dict.get("type")
+                scheme_kind = scheme_dict.get("scheme")
+                dedupe_key = (
+                    scheme_name,
+                    str(scheme_type) if scheme_type is not None else None,
+                    str(scheme_kind) if scheme_kind is not None else None,
+                )
+                if dedupe_key in seen_keys:
+                    continue
+                seen_keys.add(dedupe_key)
+
+                entry: dict[str, Any] = {
+                    "scheme_name": scheme_name,
+                    "scopes": [str(s) for s in raw_scopes] if isinstance(raw_scopes, list) else [],
+                }
+                for src_key, dst_key in (
+                    ("type", "type"),
+                    ("scheme", "scheme"),
+                    ("in", "in"),
+                    ("name", "name"),
+                    ("bearerFormat", "bearer_format"),
+                ):
+                    if isinstance(scheme_dict.get(src_key), str):
+                        entry[dst_key] = scheme_dict[src_key]
+                extracted.append(entry)
+
+        return extracted
+
+    def _extract_response_schema(self, raw_responses: Any) -> dict[str, Any]:
+        if raw_responses is None:
+            return {}
+        if not isinstance(raw_responses, dict):
+            raise OpenAPIParseError("Operation 'responses' must be a JSON object")
+        if not raw_responses:
+            return {}
+
+        two_xx_codes = [str(code) for code in raw_responses if _is_2xx_status(str(code))]
+        selected_codes = (
+            sorted(two_xx_codes) if two_xx_codes else self._fallback_codes(raw_responses)
+        )
+
+        normalized_responses: dict[str, Any] = {}
+        for code in selected_codes:
+            resolved_resp = self.resolve_node(raw_responses[code])
+            if not isinstance(resolved_resp, dict):
+                raise OpenAPIParseError(f"Response {code!r} must resolve to a JSON object")
+
+            content = resolved_resp.get("content")
+            content_type: str | None = None
+            schema: dict[str, Any] = {}
+            if isinstance(content, dict) and content:
+                content_type, schema = self._pick_media_schema(content)
+
+            resp_entry: dict[str, Any] = {
+                "content_type": content_type,
+                "schema": schema,
+            }
+            if isinstance(resolved_resp.get("description"), str):
+                resp_entry["description"] = resolved_resp["description"]
+            normalized_responses[code] = resp_entry
+
+        primary_code = selected_codes[0]
+        primary_resp = normalized_responses[primary_code]
+        return {
+            "status_code": primary_code,
+            "content_type": primary_resp["content_type"],
+            "schema": primary_resp["schema"],
+            "responses": normalized_responses,
+        }
+
+    def _pick_media_schema(self, content: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
+        """Select application/json (or +json / first available) media object and its schema."""
+        preferred_order: list[str] = []
+        if "application/json" in content:
+            preferred_order.append("application/json")
+        for media_type in content:
+            lowered = str(media_type).lower()
+            if media_type not in preferred_order and (
+                lowered.startswith("application/json;") or lowered.endswith("+json")
+            ):
+                preferred_order.append(str(media_type))
+        for media_type in content:
+            if str(media_type) not in preferred_order:
+                preferred_order.append(str(media_type))
+
+        for media_type in preferred_order:
+            media_obj = content.get(media_type)
+            if isinstance(media_obj, dict):
+                raw_schema = media_obj.get("schema")
+                return media_type, raw_schema if isinstance(raw_schema, dict) else {}
+        return None, {}
+
+    @staticmethod
+    def _fallback_codes(raw_responses: dict[str, Any]) -> list[str]:
+        if "default" in raw_responses:
+            return ["default"]
+        return sorted(str(code) for code in raw_responses)[:1]
+
+    def resolve_node(
+        self,
+        node: Any,
+        active_refs: frozenset[str] = frozenset(),
+        depth: int = 0,
+    ) -> Any:
+        """Recursively expand internal JSON Pointer $ref references with cycle/depth guards."""
+        if isinstance(node, str | int | float | bool) or node is None:
+            return node
+
+        if depth > self.max_depth:
+            return {"x-max-depth-exceeded": True}
+
+        if isinstance(node, list):
+            return [self.resolve_node(item, active_refs, depth + 1) for item in node]
+
+        if not isinstance(node, dict):
+            return node
+
+        if "$ref" in node:
+            ref = node["$ref"]
+            if not isinstance(ref, str):
+                raise OpenAPIParseError(f"Invalid $ref value: {ref!r}")
+
+            siblings = {
+                key: self.resolve_node(value, active_refs, depth + 1)
+                for key, value in node.items()
+                if key != "$ref"
+            }
+
+            if ref in active_refs:
+                circular: dict[str, Any] = {"type": "object", "x-circular-ref": ref}
+                circular.update(siblings)
+                return circular
+
+            target = self._lookup_ref(ref)
+            resolved_target = self.resolve_node(target, active_refs | {ref}, depth + 1)
+            if isinstance(resolved_target, dict):
+                merged = dict(resolved_target)
+                merged.update(siblings)
+                return merged
+            return resolved_target
+
+        return {
+            key: self.resolve_node(value, active_refs, depth + 1)
+            for key, value in node.items()
+        }
+
+    def _lookup_ref(self, ref: str) -> Any:
+        """Resolve an internal JSON Pointer (#/...) against the root OpenAPI document."""
+        if ref == "#":
+            return self.document
+        if not ref.startswith("#/"):
+            raise OpenAPIParseError(f"Unsupported external or malformed $ref: {ref!r}")
+
+        pointer_parts = ref[2:].split("/")
+        current: Any = self.document
+        for raw_part in pointer_parts:
+            token = unquote(raw_part).replace("~1", "/").replace("~0", "~")
+            if isinstance(current, dict):
+                if token not in current:
+                    raise OpenAPIParseError(f"Unresolved $ref {ref!r}: key {token!r} not found")
+                current = current[token]
+            elif isinstance(current, list):
+                try:
+                    idx = int(token)
+                    current = current[idx]
+                except (ValueError, IndexError) as exc:
+                    raise OpenAPIParseError(
+                        f"Unresolved $ref {ref!r}: invalid array index {token!r}"
+                    ) from exc
+            else:
+                raise OpenAPIParseError(
+                    f"Unresolved $ref {ref!r}: cannot traverse non-container at {token!r}"
+                )
+        return current
+
+
+def _is_2xx_status(code: str) -> bool:
+    upper = code.strip().upper()
+    return len(upper) == 3 and upper.startswith("2") and (upper[1:].isdigit() or upper == "2XX")
+
+
+def parse_openapi_dict(document: dict[str, Any], *, max_depth: int = 64) -> list[ParsedEndpoint]:
+    """Parse an in-memory OpenAPI 3.x dict into normalized endpoints."""
+    return OpenAPIParser(document, max_depth=max_depth).parse()
+
+
+def parse_openapi_json(raw_json: str, *, max_depth: int = 64) -> list[ParsedEndpoint]:
+    """Parse an OpenAPI 3.x JSON string into normalized endpoints."""
+    if not raw_json.strip():
+        raise OpenAPIParseError("OpenAPI document is empty")
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise OpenAPIParseError(f"Invalid JSON in OpenAPI document: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise OpenAPIParseError("OpenAPI document root must be a JSON object")
+    return parse_openapi_dict(parsed, max_depth=max_depth)
+
+
+def parse_openapi_bytes(raw_bytes: bytes, *, max_depth: int = 64) -> list[ParsedEndpoint]:
+    """Decode UTF-8 bytes and parse an OpenAPI 3.x JSON document into normalized endpoints."""
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise OpenAPIParseError("OpenAPI file must be UTF-8 encoded") from exc
+    return parse_openapi_json(text, max_depth=max_depth)

@@ -16,5 +16,10 @@ powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 
 启动后端 API 服务：
 ```powershell
-uv run uvicorn api_pilot.main:app --reload
+uv run python -m uvicorn api_pilot.main:app --app-dir src --reload
+```
+
+启动内置电商靶场服务（可选，另开终端）：
+```powershell
+uv run python -m uvicorn target_app.main:app --app-dir src --port 8001
 ```

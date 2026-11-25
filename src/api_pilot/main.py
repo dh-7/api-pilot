@@ -1,16 +1,31 @@
 """FastAPI application entry point."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI
 
+from api_pilot.api import api_router
 from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.db import init_db
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Initialize database schema on application startup."""
+    init_db()
+    yield
+
 
 app = FastAPI(
     title="ApiPilot",
     version="0.1.0",
     description="AI-assisted OpenAPI test generation, execution, and diagnosis platform",
+    lifespan=lifespan,
 )
+
+app.include_router(api_router)
 
 
 @app.get("/health")

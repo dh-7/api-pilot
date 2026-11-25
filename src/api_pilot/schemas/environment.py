@@ -1,0 +1,35 @@
+"""Pydantic schemas for environment resources."""
+
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class EnvironmentCreate(BaseModel):
+    """Payload to create a test environment under a project."""
+
+    name: str = Field(min_length=1, max_length=200)
+    base_url: str = Field(min_length=1, max_length=500)
+    global_vars: dict[str, Any] = Field(default_factory=dict)
+
+
+class EnvironmentUpdate(BaseModel):
+    """Payload to update an existing test environment."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    base_url: str | None = Field(default=None, min_length=1, max_length=500)
+    global_vars: dict[str, Any] | None = None
+
+
+class EnvironmentRead(BaseModel):
+    """Serialized test environment representation."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    project_id: int
+    name: str
+    base_url: str
+    global_vars: dict[str, Any]
+    created_at: datetime

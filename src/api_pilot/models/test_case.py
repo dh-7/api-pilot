@@ -1,0 +1,87 @@
+"""ORM models for standardized test cases and ordered test suites."""
+
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
+
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from api_pilot.core.db import Base
+from api_pilot.models.base import utc_now
+
+if TYPE_CHECKING:
+    from api_pilot.models.project import Project
+    from api_pilot.models.test_run import TestRun
+
+
+class TestCase(Base):
+    """Persisted test case following the standardized TestCaseSpec protocol."""
+
+    __test__ = False
+    __tablename__ = "test_cases"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    endpoint_id: Mapped[int | None] = mapped_column(
+        ForeignKey("api_endpoints.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    case_type: Mapped[str] = mapped_column(String(32), default="positive", nullable=False)
+    request_data: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        default=dict,
+        nullable=False,
+    )
+    extract_rules: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON,
+        default=list,
+        nullable=False,
+    )
+    assertions: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON,
+        default=list,
+        nullable=False,
+    )
+    is_ai_generated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )
+
+    project: Mapped["Project"] = relationship(back_populates="test_cases")
+
+
+class TestSuite(Base):
+    """Ordered collection of test case IDs executable against an environment."""
+
+    __test__ = False
+    __tablename__ = "test_suites"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    case_ids: Mapped[list[int]] = mapped_column(JSON, default=list, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        nullable=False,
+    )
+
+    project: Mapped["Project"] = relationship(back_populates="test_suites")
+    runs: Mapped[list["TestRun"]] = relationship(
+        back_populates="suite",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
