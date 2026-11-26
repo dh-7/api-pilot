@@ -6,9 +6,15 @@ export type AssertionType =
   | 'jsonpath_eq'
   | 'jsonpath_contains'
   | 'jsonpath_exists'
-  | 'response_time_lt';
+  | 'response_time_lt'
+  | 'json_schema'
+  | 'header_eq'
+  | 'jsonpath_gt'
+  | 'jsonpath_gte'
+  | 'jsonpath_lt'
+  | 'jsonpath_lte';
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS';
-export type TestRunStatus = 'pending' | 'running' | 'completed' | 'failed';
+export type TestRunStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
 export type CaseResultStatus = 'passed' | 'failed' | 'error';
 
 export interface HealthResponse {
@@ -124,6 +130,7 @@ export interface EndpointRead {
   tags: string[];
   request_schema: Record<string, unknown>;
   response_schema: Record<string, unknown>;
+  is_deprecated?: boolean;
   created_at: string;
 }
 
@@ -132,7 +139,65 @@ export interface OpenAPIImportResult {
   total: number;
   created: number;
   updated: number;
+  deprecated?: number;
+  removed?: number;
   endpoints: EndpointRead[];
+}
+
+export interface OpenAPIUrlImportRequest {
+  url: string;
+  headers?: Record<string, string>;
+  timeout_seconds?: number;
+  sync_deprecated?: boolean;
+  remove_deprecated?: boolean;
+}
+
+export interface OpenAPIUrlDiffRequest {
+  url: string;
+  headers?: Record<string, string>;
+  timeout_seconds?: number;
+}
+
+export interface EndpointDiffItem {
+  method: string;
+  path: string;
+  summary: string | null;
+  tags: string[];
+  endpoint_id: number | null;
+  changed_fields: string[];
+  linked_case_count: number;
+}
+
+export interface OpenAPIDiffResult {
+  project_id: number;
+  total_incoming: number;
+  added: EndpointDiffItem[];
+  changed: EndpointDiffItem[];
+  deprecated: EndpointDiffItem[];
+  unchanged_count: number;
+}
+
+export interface CurlImportRequest {
+  command: string;
+  case_name?: string | null;
+  module?: string | null;
+  create_endpoint?: boolean;
+}
+
+export interface CurlImportResponse {
+  project_id: number;
+  endpoint: EndpointRead | null;
+  case: TestCaseRead;
+}
+
+export interface PostmanImportResponse {
+  project_id: number;
+  collection_name: string;
+  endpoints_created: number;
+  endpoints_updated: number;
+  cases_created: number;
+  suite: TestSuiteRead | null;
+  cases: TestCaseRead[];
 }
 
 export interface RequestSpec {
@@ -141,6 +206,9 @@ export interface RequestSpec {
   headers: Record<string, unknown>;
   query: Record<string, unknown>;
   json_body: unknown;
+  form_body?: Record<string, unknown> | null;
+  multipart_body?: Record<string, unknown> | null;
+  timeout_ms?: number | null;
 }
 
 export interface ExtractRule {
@@ -352,6 +420,24 @@ export interface CaseResultRead {
 
 export interface DiagnoseRequest {
   llm_config_id?: number | null;
+}
+
+export interface DiagnoseFailedRequest {
+  llm_config_id?: number | null;
+  force?: boolean;
+}
+
+export interface RunBatchDiagnoseResponse {
+  run_id: number;
+  total_failed: number;
+  diagnosed: number;
+  skipped: number;
+  failed_diagnoses: Array<{
+    case_result_id: number;
+    case_name: string;
+    error: string;
+  }>;
+  case_results: CaseResultRead[];
 }
 
 export interface TestRunRead {

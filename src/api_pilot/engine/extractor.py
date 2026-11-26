@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
 from faker import Faker
 from jsonpath_ng.ext import parse as parse_jsonpath
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
 
 _faker = Faker()
 
@@ -157,13 +160,47 @@ def render_request_spec(
         else None
     )
 
-    return {
+    raw_form_body = request.get("form_body")
+    rendered_form_body: dict[str, Any] | None = None
+    if raw_form_body is not None:
+        rendered_form_raw = render_template(
+            raw_form_body,
+            context_vars=context_vars,
+            global_vars=global_vars,
+        )
+        rendered_form_body = (
+            dict(rendered_form_raw) if isinstance(rendered_form_raw, dict) else {}
+        )
+
+    raw_multipart_body = request.get("multipart_body")
+    rendered_multipart_body: dict[str, Any] | None = None
+    if raw_multipart_body is not None:
+        rendered_mp_raw = render_template(
+            raw_multipart_body,
+            context_vars=context_vars,
+            global_vars=global_vars,
+        )
+        rendered_multipart_body = (
+            dict(rendered_mp_raw) if isinstance(rendered_mp_raw, dict) else {}
+        )
+
+    raw_timeout_ms = request.get("timeout_ms")
+    timeout_ms = int(raw_timeout_ms) if isinstance(raw_timeout_ms, (int, float)) else None
+
+    result: dict[str, Any] = {
         "method": str(request.get("method", "GET")).strip().upper(),
         "path": rendered_path,
         "headers": rendered_headers,
         "query": rendered_query,
         "json_body": rendered_body,
     }
+    if rendered_form_body is not None:
+        result["form_body"] = rendered_form_body
+    if rendered_multipart_body is not None:
+        result["multipart_body"] = rendered_multipart_body
+    if timeout_ms is not None:
+        result["timeout_ms"] = timeout_ms
+    return result
 
 
 def _collect_unresolved(value: Any, seen: list[str]) -> None:
@@ -242,18 +279,118 @@ def _evaluate_jsonpath_target(
     return True, matches[0].value, None
 
 
+def _as_finite_number(value: Any) -> float | None:
+    """Convert numeric scalar or numeric string to finite float, rejecting booleans."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            num = float(stripped)
+        except ValueError:
+            return None
+        return num if math.isfinite(num) else None
+    return None
+
+
+def _normalize_openapi_schema_for_jsonschema(node: Any) -> Any:
+    """Convert OpenAPI 3.0 schema extensions (e.g. nullable: true) into JSON Schema."""
+    if isinstance(node, list):
+        return [_normalize_openapi_schema_for_jsonschema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    normalized: dict[str, Any] = {}
+    for key, val in node.items():
+        if key == "nullable":
+            continue
+        normalized[key] = _normalize_openapi_schema_for_jsonschema(val)
+
+    if node.get("nullable") is True:
+        schema_type = normalized.get("type")
+        if isinstance(schema_type, str):
+            if schema_type != "null":
+                normalized["type"] = [schema_type, "null"]
+        elif isinstance(schema_type, list):
+            if "null" not in schema_type:
+                normalized["type"] = [*schema_type, "null"]
+        else:
+            for composite_key in ("anyOf", "oneOf"):
+                variants = normalized.get(composite_key)
+                if isinstance(variants, list):
+                    if not any(
+                        isinstance(v, dict) and v.get("type") == "null" for v in variants
+                    ):
+                        variants.append({"type": "null"})
+                    break
+
+    return normalized
+
+
+def _resolve_json_schema_for_assertion(
+    expected: Any,
+    status_code: int,
+    endpoint_response_schema: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Select an inline JSON Schema from expected or reuse api_endpoints.response_schema."""
+    if isinstance(expected, dict) and expected:
+        return _normalize_openapi_schema_for_jsonschema(expected), None
+
+    if expected is not None and expected != "" and expected != "endpoint" and expected != {}:
+        return None, f"Invalid json_schema expected value: {expected!r}"
+
+    if not isinstance(endpoint_response_schema, dict) or not endpoint_response_schema:
+        return None, "No response_schema available on endpoint or assertion expected"
+
+    responses = endpoint_response_schema.get("responses")
+    if isinstance(responses, dict):
+        for candidate_code in (
+            str(status_code),
+            str(endpoint_response_schema.get("status_code", "")),
+            "default",
+        ):
+            if not candidate_code:
+                continue
+            entry = responses.get(candidate_code)
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("schema"), dict)
+                and entry["schema"]
+            ):
+                return _normalize_openapi_schema_for_jsonschema(entry["schema"]), None
+
+    primary_schema = endpoint_response_schema.get("schema")
+    if isinstance(primary_schema, dict) and primary_schema:
+        return _normalize_openapi_schema_for_jsonschema(primary_schema), None
+
+    if "type" in endpoint_response_schema or "properties" in endpoint_response_schema:
+        return _normalize_openapi_schema_for_jsonschema(endpoint_response_schema), None
+
+    return None, "Endpoint response_schema contains no JSON Schema definition"
+
+
 def evaluate_assertions(
     assertions: list[dict[str, Any]],
     *,
     status_code: int,
     response_json: Any,
     duration_ms: int | float,
+    response_headers: dict[str, str] | None = None,
+    endpoint_response_schema: dict[str, Any] | None = None,
     context_vars: dict[str, Any] | None = None,
     global_vars: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate all configured assertions (rendering {{var}} templates) and return results."""
     results: list[dict[str, Any]] = []
     should_render = context_vars is not None or global_vars is not None
+    headers_lower = {
+        str(k).strip().lower(): str(v) for k, v in (response_headers or {}).items()
+    }
 
     for rule in assertions:
         assertion_type = str(rule.get("type", ""))
@@ -374,6 +511,110 @@ def evaluate_assertions(
                 except (TypeError, ValueError):
                     passed = False
                     error = f"Invalid response_time_lt threshold: {expected!r}"
+
+        elif assertion_type == "json_schema":
+            schema_obj, schema_err = _resolve_json_schema_for_assertion(
+                expected,
+                status_code,
+                endpoint_response_schema,
+            )
+            if schema_err is not None or schema_obj is None:
+                passed = False
+                error = schema_err or "Missing JSON Schema"
+            else:
+                if target.strip() and target.strip() != "$":
+                    matched, value, lookup_err = _evaluate_jsonpath_target(response_json, target)
+                    if not matched:
+                        passed = False
+                        error = lookup_err
+                        target_data: Any = None
+                    else:
+                        target_data = value
+                elif response_json is None:
+                    passed = False
+                    error = "Response body is not valid JSON"
+                    target_data = None
+                else:
+                    target_data = response_json
+
+                if error is None:
+                    actual = target_data
+                    try:
+                        Draft202012Validator.check_schema(schema_obj)
+                        validator = Draft202012Validator(schema_obj)
+                        schema_errors = sorted(
+                            validator.iter_errors(target_data),
+                            key=lambda err: list(err.path),
+                        )
+                    except SchemaError as exc:
+                        passed = False
+                        error = f"Invalid JSON Schema definition: {exc.message}"
+                    else:
+                        if not schema_errors:
+                            passed = True
+                        else:
+                            first_err = schema_errors[0]
+                            err_path = ".".join(str(part) for part in first_err.path) or "$"
+                            passed = False
+                            error = (
+                                f"JSON Schema mismatch at '{err_path}': {first_err.message}"
+                            )
+
+        elif assertion_type == "header_eq":
+            header_name = target.strip()
+            if not header_name:
+                passed = False
+                error = "Assertion target header name is empty"
+            else:
+                lookup_key = header_name.lower()
+                if lookup_key not in headers_lower:
+                    actual = None
+                    passed = False
+                    error = f"Response header '{header_name}' not found"
+                else:
+                    actual = headers_lower[lookup_key]
+                    expected_str = "" if expected is None else str(expected)
+                    passed = actual == expected_str
+                    if not passed:
+                        error = (
+                            f"Header '{header_name}' expected {expected_str!r}, got {actual!r}"
+                        )
+
+        elif assertion_type in {"jsonpath_gt", "jsonpath_gte", "jsonpath_lt", "jsonpath_lte"}:
+            matched, value, lookup_err = _evaluate_jsonpath_target(response_json, target)
+            if not matched:
+                error = lookup_err
+            else:
+                actual = value
+                actual_num = _as_finite_number(value)
+                expected_num = _as_finite_number(expected)
+                if actual_num is None:
+                    passed = False
+                    error = (
+                        f"JSONPath '{target}' value {value!r} is not a finite number "
+                        f"for {assertion_type}"
+                    )
+                elif expected_num is None:
+                    passed = False
+                    error = f"Invalid numeric threshold {expected!r} for {assertion_type}"
+                else:
+                    if assertion_type == "jsonpath_gt":
+                        passed = actual_num > expected_num
+                        op_desc = "greater than"
+                    elif assertion_type == "jsonpath_gte":
+                        passed = actual_num >= expected_num
+                        op_desc = "greater than or equal to"
+                    elif assertion_type == "jsonpath_lt":
+                        passed = actual_num < expected_num
+                        op_desc = "less than"
+                    else:
+                        passed = actual_num <= expected_num
+                        op_desc = "less than or equal to"
+                    if not passed:
+                        error = (
+                            f"JSONPath '{target}' value {actual!r} was not {op_desc} "
+                            f"{expected!r}"
+                        )
 
         else:
             error = f"Unsupported assertion type: {assertion_type}"

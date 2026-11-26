@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -35,6 +36,40 @@ def _build_target_url(base_url: str, path: str) -> str:
     return f"{clean_base}/{clean_path}" if clean_path else clean_base
 
 
+def _build_multipart_payload(
+    multipart_body: dict[str, Any],
+) -> tuple[dict[str, str], dict[str, tuple[str, bytes, str]], dict[str, Any]]:
+    """Split declarative multipart_body into httpx form data, files, and snapshot preview."""
+    form_fields: dict[str, str] = {}
+    file_parts: dict[str, tuple[str, bytes, str]] = {}
+    snapshot: dict[str, Any] = {}
+
+    for field_name, raw_val in multipart_body.items():
+        key = str(field_name)
+        if isinstance(raw_val, dict) and (
+            "filename" in raw_val or "content" in raw_val or "content_base64" in raw_val
+        ):
+            filename = str(raw_val.get("filename") or f"{key}.bin")
+            content_type = str(raw_val.get("content_type") or "application/octet-stream")
+            if "content_base64" in raw_val and raw_val["content_base64"] is not None:
+                raw_bytes = base64.b64decode(str(raw_val["content_base64"]))
+            else:
+                text_content = raw_val.get("content")
+                raw_bytes = ("" if text_content is None else str(text_content)).encode("utf-8")
+            file_parts[key] = (filename, raw_bytes, content_type)
+            snapshot[key] = {
+                "filename": filename,
+                "content_type": content_type,
+                "size_bytes": len(raw_bytes),
+            }
+        elif raw_val is not None:
+            str_val = str(raw_val)
+            form_fields[key] = str_val
+            snapshot[key] = str_val
+
+    return form_fields, file_parts, snapshot
+
+
 def execute_single_case(
     client: httpx.Client,
     base_url: str,
@@ -51,6 +86,7 @@ def execute_single_case(
     raw_request = dict(case_payload.get("request") or {})
     extract_rules = list(case_payload.get("extract") or [])
     assertions = list(case_payload.get("assertions") or [])
+    endpoint_response_schema = case_payload.get("endpoint_response_schema")
     effective_context = {**context_vars, **(row_vars or {})}
 
     rendered_request = render_request_spec(
@@ -60,6 +96,18 @@ def execute_single_case(
     )
     target_url = _build_target_url(base_url, rendered_request["path"])
     unresolved_vars = find_unresolved_placeholders(rendered_request)
+
+    request_kwargs: dict[str, Any] = {
+        "method": rendered_request["method"],
+        "url": target_url,
+        "headers": rendered_request["headers"] or None,
+        "params": rendered_request["query"] or None,
+    }
+
+    timeout_ms = rendered_request.get("timeout_ms")
+    if isinstance(timeout_ms, (int, float)) and timeout_ms > 0:
+        request_kwargs["timeout"] = float(timeout_ms) / 1000.0
+
     actual_request: dict[str, Any] = {
         "method": rendered_request["method"],
         "url": target_url,
@@ -68,18 +116,37 @@ def execute_single_case(
         "query": rendered_request["query"],
         "json_body": rendered_request["json_body"],
     }
+    if timeout_ms is not None:
+        actual_request["timeout_ms"] = timeout_ms
+
+    if rendered_request.get("multipart_body") is not None:
+        mp_data, mp_files, mp_snapshot = _build_multipart_payload(
+            rendered_request["multipart_body"]
+        )
+        if mp_data:
+            request_kwargs["data"] = mp_data
+        if mp_files:
+            request_kwargs["files"] = mp_files
+        elif not mp_data:
+            # Ensure multipart/form-data Content-Type even with empty dict
+            request_kwargs["files"] = {}
+        actual_request["multipart_body"] = mp_snapshot
+    elif rendered_request.get("form_body") is not None:
+        form_data = {
+            str(k): "" if v is None else str(v)
+            for k, v in rendered_request["form_body"].items()
+        }
+        request_kwargs["data"] = form_data
+        actual_request["form_body"] = form_data
+    elif rendered_request["json_body"] is not None:
+        request_kwargs["json"] = rendered_request["json_body"]
+
     if unresolved_vars:
         actual_request["unresolved_vars"] = unresolved_vars
 
     started = time.perf_counter()
     try:
-        response = client.request(
-            method=rendered_request["method"],
-            url=target_url,
-            headers=rendered_request["headers"] or None,
-            params=rendered_request["query"] or None,
-            json=rendered_request["json_body"],
-        )
+        response = client.request(**request_kwargs)
         duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
     except Exception as exc:
         duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
@@ -100,9 +167,10 @@ def execute_single_case(
     except ValueError:
         response_json = None
 
+    response_headers = dict(response.headers)
     actual_response: dict[str, Any] = {
         "status_code": response.status_code,
-        "headers": dict(response.headers),
+        "headers": response_headers,
         "json": response_json,
         "text": response.text[:_MAX_TEXT_PREVIEW],
         "duration_ms": duration_ms,
@@ -116,6 +184,10 @@ def execute_single_case(
         status_code=response.status_code,
         response_json=response_json,
         duration_ms=duration_ms,
+        response_headers=response_headers,
+        endpoint_response_schema=(
+            endpoint_response_schema if isinstance(endpoint_response_schema, dict) else None
+        ),
         context_vars=effective_context,
         global_vars=global_vars,
     )

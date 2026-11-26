@@ -18,7 +18,14 @@ dependencies = [
     "python-multipart>=0.0.12",
     "pyjwt>=2.9.0",
     "pyyaml>=6.0",
+    "jsonschema>=4.23.0",
 ]
+
+[project.scripts]
+api-pilot = "api_pilot.cli:main"
+
+[tool.uv]
+package = true
 
 [dependency-groups]
 dev = [

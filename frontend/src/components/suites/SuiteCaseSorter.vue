@@ -17,7 +17,7 @@ import {
 } from 'naive-ui';
 import { AlertTriangle, GripVertical, Plus, Trash2 } from 'lucide-vue-next';
 import type { EnvironmentRead, TestCaseRead } from '@/api/types';
-import { getHttpMethodTagType } from '@/utils/format';
+import { formatModuleLabel, getHttpMethodTagType } from '@/utils/format';
 import { analyzeSuiteDependencies } from '@/utils/templateVars';
 
 interface Props {
@@ -63,7 +63,7 @@ const availableCases = computed(() => {
   return props.cases.filter((c) => {
     if (selectedSet.has(c.id)) return false;
     if (!kw) return true;
-    return `${c.case_code} ${c.module} ${c.name} ${c.request.path}`.toLowerCase().includes(kw);
+    return `${c.case_code} ${c.module} ${formatModuleLabel(c.module)} ${c.name} ${c.request.path}`.toLowerCase().includes(kw);
   });
 });
 

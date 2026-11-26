@@ -1,9 +1,9 @@
 # PROGRESS.md — 项目进度与跨会话接力状态
 
 ## 当前状态
-- **Current Phase**: Phase 2 前端平台建设（Stage 1~4 全部完成）
-- **Last Completed**: 前端第四阶段（设计令牌与亮/暗主题定制、多端响应式抽屉与自适应布局、Vite `manualChunks` 分包优化、端到端托管与构建验收）
-- **Next Task**: 无（Phase 2 前端四阶段建设全部收官）
+- **Current Phase**: Phase 3 平台能力全面扩展（Stage 1~3 全部完成）
+- **Last Completed**: Phase 3 Stage 3（CI/CD 集成：JUnit XML & 独立 HTML 测试报告、Webhook 触发与异步回调、无头 CLI `run` / `run-yaml` / `trigger`、`docs/CI_CD.md` 与前端报告导出）
+- **Next Task**: 无（Phase 3 三阶段全部完成并验收通过）
 - **Blocked**: 无
 
 ## 已完成里程碑记录
@@ -49,6 +49,22 @@
   2. 优化 [vite.config.ts](file:///d:/Projects/api-pilot/frontend/vite.config.ts) `manualChunks`（增拆 `utils-vendor`）消除构建告警，并为 7 个核心业务表格的操作列补充 `fixed: 'right'` 修复 `1280x800` 下横向溢出裁切问题；
   3. 更新 [README.md](file:///d:/Projects/api-pilot/README.md) 补充单端口静态托管、前后端分离开发、内置靶场 `target_app` 联调与前后端验收指令；
   4. 启动 `api_pilot`（独立临时库）与 `target_app` 完成真实浏览器全链路 E2E 验证（OpenAPI 导入 → 含缺陷探测的串联流生成 → 异步执行轮询 → 失败用例 `AI 诊断` 与 `DiagnosisCard` 三段式展示），0 控制台/网络报错通过后完成 Phase 2 Git 提交。
+- **[Phase 3 Stage 1（执行引擎、断言矩阵与运行控制增强）]**：
+  1. 在 [pyproject.toml](file:///d:/Projects/api-pilot/pyproject.toml) 新增 `jsonschema>=4.23.0`（补充 `ADR-013`），扩展 [test_case.py](file:///d:/Projects/api-pilot/src/api_pilot/schemas/test_case.py) `RequestSpec` 支持互斥可选体 `form_body` / `multipart_body` 与单用例 `timeout_ms`（100~300000ms）；
+  2. 扩展 [extractor.py](file:///d:/Projects/api-pilot/src/api_pilot/engine/extractor.py) 与 [test_executor.py](file:///d:/Projects/api-pilot/src/api_pilot/engine/test_executor.py) 支持 `json_schema`（复用 `api_endpoints.response_schema` 并兼容 OpenAPI `nullable: true`）、`header_eq` 及数值比较（`jsonpath_gt`/`gte`/`lt`/`lte`）断言；
+  3. 改造 [runner_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/runner_service.py) 维护 `_active_runs` 句柄与可中断 `Popen` 回退，新增 `POST /api/v1/runs/{rid}/cancel` 中止运行与 `POST /api/v1/runs/{rid}/diagnose-failed` 一键并发诊断全部失败用例，同步更新 [CaseFormDrawer.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/CaseFormDrawer.vue) 与 [RunDetailView.vue](file:///d:/Projects/api-pilot/frontend/src/views/RunDetailView.vue)；补充 [test_engine_extensions_and_run_control.py](file:///d:/Projects/api-pilot/tests/test_engine_extensions_and_run_control.py)，`scripts/verify.ps1` 全绿通过（56 passed）。
+- **[Phase 3 Stage 2（多源接口导入与差量同步）]**：
+  1. 在 `api_endpoints` 新增 `is_deprecated` 字段（在 [db.py](file:///d:/Projects/api-pilot/src/api_pilot/core/db.py) 自动迁移补列，补充 `ADR-014`），在 [openapi_parser.py](file:///d:/Projects/api-pilot/src/api_pilot/specs/openapi_parser.py) 新增 `parse_swagger_or_openapi_bytes` 兼容 Swagger 2.0；
+  2. 在 [openapi_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/openapi_service.py) 与 [endpoints.py](file:///d:/Projects/api-pilot/src/api_pilot/api/endpoints.py) 新增 `/openapi/import-url`、`/openapi/diff` 与 `/openapi/diff-url`，支持识别新增/变更/废弃接口及 `sync_deprecated`/`remove_deprecated` 同步策略；
+  3. 新增 [curl_parser.py](file:///d:/Projects/api-pilot/src/api_pilot/specs/curl_parser.py)、[postman_parser.py](file:///d:/Projects/api-pilot/src/api_pilot/specs/postman_parser.py) 与 [import_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/import_service.py)，实现 `POST /import/curl` 与 `POST /import/postman`，并升级 [EndpointsView.vue](file:///d:/Projects/api-pilot/frontend/src/views/EndpointsView.vue) 多源导入与差量预览弹窗；补充 [test_import_sync_curl_postman.py](file:///d:/Projects/api-pilot/tests/test_import_sync_curl_postman.py)，`scripts/verify.ps1` 全绿通过（61 passed）。
+- **[Phase 3 Stage 3（CI/CD 集成与报告导出）]**：
+  1. 新增 [report_exporter.py](file:///d:/Projects/api-pilot/src/api_pilot/services/report_exporter.py) 生成标准 `JUnit XML` 与零外部依赖 XSS 转义独立单文件 `HTML` 测试报告，并在 [runs.py](file:///d:/Projects/api-pilot/src/api_pilot/api/runs.py) 与 [RunDetailView.vue](file:///d:/Projects/api-pilot/frontend/src/views/RunDetailView.vue) 提供导出接口与下载按钮；
+  2. 新增 [webhooks.py](file:///d:/Projects/api-pilot/src/api_pilot/api/webhooks.py)（`POST /api/v1/webhooks/trigger`）支持可选 `WEBHOOK_SECRET` 鉴权、`wait` 同步等待与完成 `callback_url` 推送；
+  3. 新增无头 CLI [cli.py](file:///d:/Projects/api-pilot/src/api_pilot/cli.py)（`api-pilot run`、`run-yaml`、`trigger`）及 [CI_CD.md](file:///d:/Projects/api-pilot/docs/CI_CD.md) GitHub Actions / GitLab CI 集成指南（补充 `ADR-015`）；补充 [test_cicd_cli_webhook_reports.py](file:///d:/Projects/api-pilot/tests/test_cicd_cli_webhook_reports.py)，`scripts/verify.ps1` 全绿通过（64 passed）。
+- **[Phase 3 收口验收（README 同步、浏览器联调与 Git 提交）]**：
+  1. 同步更新 [README.md](file:///d:/Projects/api-pilot/README.md) 补充 Phase 3 多源导入与差量同步、11 种断言、运行中止与批量诊断、CLI/Webhook/报告导出及 [CI_CD.md](file:///d:/Projects/api-pilot/docs/CI_CD.md) 入口；
+  2. 启动隔离 `api_pilot`（`18000`）与 `target_app`（`18001`）完成真实浏览器全链路联调：OpenAPI URL 差量预览与导入 → cURL/Postman 导入 → 含缺陷探测的串联向导 → 扩展断言与 `timeout_ms` 表单检查 → 批量并发诊断（`diagnose-failed`）与 `DiagnosisCard` 展示 → `JUnit XML`/`HTML` 报告导出（HTTP 200），0 控制台/HTTP 报错通过；
+  3. 执行 `scripts/verify.ps1` 全绿通过并完成 Phase 3 Git 提交。
 
 ## 跨会话接力说明（给下一个 Codex 会话）
 1. MVP Phase 1（`T00`~`T07`）全部后端核心引擎与 REST API 已完成并通过 `scripts/verify.ps1` 验收。

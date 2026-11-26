@@ -61,3 +61,25 @@
   1. 在仓库根目录 `frontend/` 建立独立的 Vue 3 + TypeScript + Vite + Naive UI + Pinia + Vue Query 前端工程；开发期通过 Vite `server.proxy` 转发 `/api` 与 `/health` 至 `http://127.0.0.1:8000`。
   2. 在 `src/api_pilot/main.py` 中增加 `serve_spa_frontend` 兜底路由，托管 `frontend/dist` 静态资源与 SPA 客户端路由回退，同时显式隔离 `/api/*` 与 `/health` 确保未匹配 API 仍返回 JSON 404。
   3. 补充 `PUT /api/v1/projects/{pid}`、`GET /api/v1/cases/{cid}` 与 `GET /api/v1/suites/{sid}` 三个前端详情/编辑接口。
+
+## ADR-013：执行引擎扩展（form/multipart、timeout_ms、json_schema/header/数值断言、运行中止与批量诊断）
+- **背景**：平台需要支持非 JSON 表单/文件上传接口、慢接口单用例超时隔离、基于 OpenAPI `response_schema` 的自动契约校验、响应头与数值区间断言，以及运行期中止和一键批量诊断。
+- **决策**：
+  1. 在 `pyproject.toml` 新增轻量依赖 `jsonschema>=4.23.0`（L2），在 `extractor.py` 中对 OpenAPI 3.0 `nullable: true` 进行标准 JSON Schema 兼容归一化；当 `json_schema` 断言未显式传 `expected` 时，由 `runner_service` 自动注入关联 `api_endpoints.response_schema`。
+  2. `RequestSpec` 新增互斥可选体 `form_body` / `multipart_body` 与 `timeout_ms`（100~300000ms），`multipart_body` 采用纯声明式内联结构（含 `filename`、`content` / `content_base64`、`content_type`）以确保 YAML 与 CI 沙箱可移植安全。
+  3. `runner_service` 维护活动任务句柄 `_active_runs` 并将 Windows `SelectorEventLoop` 回退升级为可中断 `subprocess.Popen`，使 `POST /api/v1/runs/{rid}/cancel` 可即时终止子进程并防止后台任务回写覆盖 `cancelled` 状态。
+  4. `POST /api/v1/runs/{rid}/diagnose-failed` 在主线程预先解析配置并组装上下文后，使用 `asyncio.Semaphore(3)` 并发调用 `LLMClient.complete_with_config`，最后在单 Session 内统一回写数据库，避免跨协程共享 SQLAlchemy Session。
+
+## ADR-014：多源接口导入（URL/Swagger 2.0/cURL/Postman）与差量更新同步
+- **背景**：手工上传 OpenAPI 3.x 文件无法覆盖在线 Swagger/OpenAPI 链接同步、团队存量 cURL/Postman 资产迁移以及接口迭代后的变更/废弃识别。
+- **决策**：
+  1. 保持既有 `parse_openapi_*` 与 `POST /openapi/import` 对 OpenAPI 3.x 的严格校验不变，新增 `parse_swagger_or_openapi_bytes` 在 URL 导入及差量预览场景自动将 Swagger 2.0（`basePath`、`definitions`、`in: body/formData`）转换为 OpenAPI 3.0 后统一解析。
+  2. 在 `api_endpoints` 新增 `is_deprecated`（由 `core/db.py` 自动迁移补列），提供 `/openapi/diff` 与 `/openapi/diff-url` 识别新增/变更（精确至 `summary`/`tags`/`request_schema`/`response_schema`）/废弃（含关联用例计数）接口，支持显式 `sync_deprecated` 或 `remove_deprecated` 同步策略。
+  3. 在 `specs/` 层新增零外部依赖的 `curl_parser.py`（基于 `shlex`）与 `postman_parser.py`（支持 Collection v2.0/v2.1 嵌套目录、`:param` 路径参数归一化、`auth` 与多类 Body），导入后直接生成标准 8 要素用例及可选端点/测试集。
+
+## ADR-015：CI/CD 无头 CLI、Webhook 触发与 JUnit XML / 独立 HTML 报告
+- **背景**：团队需要将接口自动化回归接入 GitHub Actions / GitLab CI，并在无外部 CDN 的环境下保留可离线浏览、可被 CI 平台原生解析的测试报告。
+- **决策**：
+  1. 新增 `report_exporter.py`，基于 Python 标准库 `xml.etree.ElementTree` 生成 JUnit XML，并生成零外部 CDN 依赖、严格 `html.escape` 转义的单文件交互式 HTML 报告，同时提供 `GET /api/v1/runs/{rid}/report/junit` 与 `/report/html` 接口及前端下载按钮。
+  2. 新增 `POST /api/v1/webhooks/trigger`（支持可选 `WEBHOOK_SECRET` 常量时间校验、`wait` 同步等待及异步 `callback_url` 结果推送）。
+  3. 在 `pyproject.toml` 启用 `[tool.uv] package = true` 并注册 `api-pilot` CLI 入口（`src/api_pilot/cli.py`），同时提供 `run`（本地 DB）、`run-yaml`（零数据库 GitOps 读取 `cases/project_{pid}`）与 `trigger`（远程服务触发与轮询）三种无头模式。

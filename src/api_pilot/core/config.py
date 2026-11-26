@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     llm_api_key: str = "sk-mock-replace-me"
     llm_model: str = "deepseek-chat"
     llm_timeout_seconds: int = 60
+    webhook_secret: str = ""
 
     model_config = SettingsConfigDict(
         env_file=".env",

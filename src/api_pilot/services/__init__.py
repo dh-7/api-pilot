@@ -1,12 +1,15 @@
 """Business service layer package."""
 
 from api_pilot.services.ai_diagnoser import (
+    BatchDiagnoseResult,
     CaseResultNotFoundError,
     DiagnosisContext,
     InvalidCaseDiagnosisStateError,
+    RunNotDiagnosableStateError,
     build_diagnosis_context,
     build_diagnosis_messages,
     diagnose_case_result,
+    diagnose_run_failed_cases,
 )
 from api_pilot.services.ai_generator import (
     AIFlowGenerationResult,
@@ -35,9 +38,20 @@ from api_pilot.services.case_storage import (
     save_cases_yaml_batch,
     save_project_data_file,
 )
+from api_pilot.services.import_service import (
+    CurlImportResult,
+    PostmanImportResult,
+    import_curl_to_project,
+    import_postman_to_project,
+)
 from api_pilot.services.openapi_service import (
     EndpointUpsertSummary,
+    OpenAPIUrlFetchError,
+    diff_openapi_for_project,
+    diff_openapi_url_for_project,
+    diff_parsed_endpoints,
     import_openapi_for_project,
+    import_openapi_url_for_project,
     list_project_endpoints,
     upsert_parsed_endpoints,
 )
@@ -52,41 +66,68 @@ from api_pilot.services.portable_yaml import (
     sync_project_environments_yaml,
     sync_project_suites_yaml,
 )
+from api_pilot.services.report_exporter import (
+    build_report_payload_from_run,
+    export_run_html_report,
+    export_run_junit_xml,
+)
 from api_pilot.services.runner_service import (
+    InvalidRunCancelStateError,
     SuiteRunValidationError,
+    TestRunNotFoundError,
+    cancel_suite_run,
     create_and_schedule_suite_run,
     recover_interrupted_runs,
+    wait_for_run_completion,
 )
 
 __all__ = [
     "AIFlowGenerationResult",
     "AIGenerationError",
     "AIGenerationResult",
+    "BatchDiagnoseResult",
     "CaseResultNotFoundError",
     "CaseYamlError",
+    "CurlImportResult",
     "DiagnosisContext",
     "EndpointUpsertSummary",
     "InvalidCaseDiagnosisStateError",
+    "InvalidRunCancelStateError",
+    "OpenAPIUrlFetchError",
     "PortableYamlError",
+    "PostmanImportResult",
+    "RunNotDiagnosableStateError",
     "SuiteRunValidationError",
+    "TestRunNotFoundError",
     "apply_spec_to_case",
     "build_diagnosis_context",
     "build_diagnosis_messages",
+    "build_report_payload_from_run",
+    "cancel_suite_run",
     "create_and_schedule_suite_run",
     "delete_case_yaml",
     "delete_project_cases_dir",
     "delete_project_data_file",
     "diagnose_case_result",
+    "diagnose_run_failed_cases",
+    "diff_openapi_for_project",
+    "diff_openapi_url_for_project",
+    "diff_parsed_endpoints",
     "dump_case_yaml",
     "export_environments_yaml",
     "export_project_bundle_yaml",
     "export_project_cases_yaml",
+    "export_run_html_report",
+    "export_run_junit_xml",
     "export_suites_yaml",
     "generate_flow_for_endpoints",
     "generate_test_cases_for_endpoint",
     "hydrate_case_from_yaml",
+    "import_curl_to_project",
     "import_environments_yaml",
     "import_openapi_for_project",
+    "import_openapi_url_for_project",
+    "import_postman_to_project",
     "import_project_bundle_yaml",
     "import_suites_yaml",
     "list_project_data_files",
@@ -104,4 +145,5 @@ __all__ = [
     "sync_project_environments_yaml",
     "sync_project_suites_yaml",
     "upsert_parsed_endpoints",
+    "wait_for_run_completion",
 ]

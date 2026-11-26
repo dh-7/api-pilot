@@ -27,7 +27,12 @@ import { listProjectRuns } from '@/api/runs';
 import { listSuites } from '@/api/suites';
 import type { ProjectRead, TestRunRead } from '@/api/types';
 import { useProjectStore } from '@/stores/project';
-import { downloadTextFile, formatDateTime, getRunStatusTagType } from '@/utils/format';
+import {
+  downloadTextFile,
+  formatDateTime,
+  formatRunStatusLabel,
+  getRunStatusTagType,
+} from '@/utils/format';
 
 const route = useRoute();
 const router = useRouter();
@@ -126,7 +131,8 @@ const runColumns = computed<DataTableColumns<TestRunRead>>(() => [
     title: '状态',
     key: 'status',
     width: 110,
-    render: (row) => h(NTag, { type: getRunStatusTagType(row.status), size: 'small' }, () => row.status),
+    render: (row) =>
+      h(NTag, { type: getRunStatusTagType(row.status), size: 'small' }, () => formatRunStatusLabel(row.status)),
   },
   {
     title: '通过 / 总数',

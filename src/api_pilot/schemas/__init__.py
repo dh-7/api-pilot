@@ -1,7 +1,17 @@
 """Pydantic schema exports for API request/response validation."""
 
 from api_pilot.schemas.common import DeleteResponse
-from api_pilot.schemas.endpoint import EndpointRead, OpenAPIImportResult
+from api_pilot.schemas.endpoint import (
+    CurlImportRequest,
+    CurlImportResponse,
+    EndpointDiffItem,
+    EndpointRead,
+    OpenAPIDiffResult,
+    OpenAPIImportResult,
+    OpenAPIUrlDiffRequest,
+    OpenAPIUrlImportRequest,
+    PostmanImportResponse,
+)
 from api_pilot.schemas.environment import (
     EnvironmentCreate,
     EnvironmentRead,
@@ -43,15 +53,20 @@ from api_pilot.schemas.test_case import (
 )
 from api_pilot.schemas.test_suite import (
     CaseResultRead,
+    DiagnoseFailedRequest,
     DiagnoseRequest,
+    RunBatchDiagnoseResponse,
     TestRunDetailRead,
     TestRunRead,
+    TestRunStatus,
     TestSuiteCreate,
     TestSuiteRead,
     TestSuiteRunRequest,
     TestSuiteRunResponse,
     TestSuiteUpdate,
     TestSuiteYamlImportResult,
+    WebhookTriggerRequest,
+    WebhookTriggerResponse,
 )
 
 __all__ = [
@@ -60,12 +75,16 @@ __all__ = [
     "CasePriority",
     "CaseResultRead",
     "CaseType",
+    "CurlImportRequest",
+    "CurlImportResponse",
     "DEFAULT_CASE_STRATEGIES",
     "DataFileRead",
     "DataFileSummary",
     "DataFileUpsert",
     "DeleteResponse",
+    "DiagnoseFailedRequest",
     "DiagnoseRequest",
+    "EndpointDiffItem",
     "EndpointRead",
     "EnvironmentCreate",
     "EnvironmentRead",
@@ -80,12 +99,17 @@ __all__ = [
     "LLMConfigRead",
     "LLMConfigTestResult",
     "LLMConfigUpdate",
+    "OpenAPIDiffResult",
     "OpenAPIImportResult",
+    "OpenAPIUrlDiffRequest",
+    "OpenAPIUrlImportRequest",
+    "PostmanImportResponse",
     "ProjectBundleImportResult",
     "ProjectCreate",
     "ProjectRead",
     "ProjectUpdate",
     "RequestSpec",
+    "RunBatchDiagnoseResponse",
     "TestCaseCreate",
     "TestCaseRead",
     "TestCaseSpec",
@@ -93,10 +117,13 @@ __all__ = [
     "TestCaseYamlImportResult",
     "TestRunDetailRead",
     "TestRunRead",
+    "TestRunStatus",
     "TestSuiteCreate",
     "TestSuiteRead",
     "TestSuiteRunRequest",
     "TestSuiteRunResponse",
     "TestSuiteUpdate",
     "TestSuiteYamlImportResult",
+    "WebhookTriggerRequest",
+    "WebhookTriggerResponse",
 ]

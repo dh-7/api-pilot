@@ -72,6 +72,24 @@ def _ensure_sqlite_test_cases_columns(target_engine: Engine) -> None:
                 conn.execute(text(f"ALTER TABLE test_cases ADD COLUMN {col_name} {ddl}"))
 
 
+def _ensure_sqlite_api_endpoints_columns(target_engine: Engine) -> None:
+    """Backfill new ApiEndpoint columns on existing SQLite databases without Alembic."""
+    if target_engine.dialect.name != "sqlite":
+        return
+    inspector = inspect(target_engine)
+    if not inspector.has_table("api_endpoints"):
+        return
+    existing = {col["name"] for col in inspector.get_columns("api_endpoints")}
+    if "is_deprecated" not in existing:
+        with target_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE api_endpoints "
+                    "ADD COLUMN is_deprecated BOOLEAN NOT NULL DEFAULT 0"
+                )
+            )
+
+
 def init_db(target_engine: Engine | None = None) -> None:
     """Import all ORM models and create missing database tables."""
     import api_pilot.models  # noqa: F401
@@ -79,6 +97,7 @@ def init_db(target_engine: Engine | None = None) -> None:
     active_engine = target_engine or engine
     Base.metadata.create_all(bind=active_engine)
     _ensure_sqlite_test_cases_columns(active_engine)
+    _ensure_sqlite_api_endpoints_columns(active_engine)
 
 
 def get_db() -> Generator[Session, None, None]:

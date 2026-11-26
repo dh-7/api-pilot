@@ -3,7 +3,13 @@ import axios from 'axios';
 import { ApiClientError, extractApiErrorMessage } from '@/api/client';
 import { parseDiagnosisText } from '@/composables/useDiagnosisParser';
 import {
+  formatCaseTypeLabel,
+  formatEndpointSummary,
   formatJsonPretty,
+  formatModuleLabel,
+  formatRunStatusLabel,
+  formatTagLabel,
+  getCaseTypeTagType,
   getHttpMethodTagType,
   getPriorityTagType,
   getRunStatusTagType,
@@ -138,5 +144,17 @@ describe('API error extraction and format helpers', () => {
     expect(getRunStatusTagType('passed')).toBe('success');
     expect(getRunStatusTagType('failed')).toBe('error');
     expect(formatJsonPretty({ ok: true })).toBe('{\n  "ok": true\n}');
+    expect(formatCaseTypeLabel('positive')).toBe('正向');
+    expect(formatCaseTypeLabel('boundary')).toBe('边界');
+    expect(formatCaseTypeLabel('negative')).toBe('异常');
+    expect(formatCaseTypeLabel('security')).toBe('安全');
+    expect(getCaseTypeTagType('security')).toBe('info');
+    expect(formatModuleLabel('default')).toBe('默认模块');
+    expect(formatModuleLabel('auth')).toBe('认证鉴权');
+    expect(formatTagLabel('orders')).toBe('订单管理');
+    expect(formatEndpointSummary('Create a new order')).toBe('创建新订单');
+    expect(formatRunStatusLabel('completed')).toBe('已完成');
+    expect(formatRunStatusLabel('cancelled')).toBe('已取消');
+    expect(getRunStatusTagType('cancelled')).toBe('default');
   });
 });

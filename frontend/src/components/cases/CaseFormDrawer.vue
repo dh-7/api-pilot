@@ -9,6 +9,7 @@ import {
   NForm,
   NFormItem,
   NInput,
+  NInputNumber,
   NRadioButton,
   NRadioGroup,
   NSelect,
@@ -59,10 +60,10 @@ const activeTab = ref('elements');
 const yamlSource = ref('');
 
 const caseTypeOptions: SelectOption[] = [
-  { label: 'positive (正向)', value: 'positive' },
-  { label: 'boundary (边界)', value: 'boundary' },
-  { label: 'negative (异常)', value: 'negative' },
-  { label: 'security (安全)', value: 'security' },
+  { label: '正向', value: 'positive' },
+  { label: '边界', value: 'boundary' },
+  { label: '异常', value: 'negative' },
+  { label: '安全', value: 'security' },
 ];
 
 const priorityOptions: SelectOption[] = [
@@ -77,11 +78,17 @@ const methodOptions: SelectOption[] = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 
 );
 
 const assertionTypeOptions: SelectOption[] = [
-  { label: 'status_code', value: 'status_code' },
-  { label: 'jsonpath_eq', value: 'jsonpath_eq' },
-  { label: 'jsonpath_contains', value: 'jsonpath_contains' },
-  { label: 'jsonpath_exists', value: 'jsonpath_exists' },
-  { label: 'response_time_lt', value: 'response_time_lt' },
+  { label: '状态码校验 (status_code)', value: 'status_code' },
+  { label: 'JSONPath 等于 (jsonpath_eq)', value: 'jsonpath_eq' },
+  { label: 'JSONPath 包含 (jsonpath_contains)', value: 'jsonpath_contains' },
+  { label: 'JSONPath 存在性 (jsonpath_exists)', value: 'jsonpath_exists' },
+  { label: '响应耗时上限 (response_time_lt)', value: 'response_time_lt' },
+  { label: 'JSON Schema 契约 (json_schema)', value: 'json_schema' },
+  { label: '响应头等于 (header_eq)', value: 'header_eq' },
+  { label: '数值大于 (jsonpath_gt)', value: 'jsonpath_gt' },
+  { label: '数值大于等于 (jsonpath_gte)', value: 'jsonpath_gte' },
+  { label: '数值小于 (jsonpath_lt)', value: 'jsonpath_lt' },
+  { label: '数值小于等于 (jsonpath_lte)', value: 'jsonpath_lte' },
 ];
 
 const endpointOptions = computed<SelectOption[]>(() =>
@@ -119,7 +126,11 @@ const form = reactive({
   path: '/',
   headers: {} as Record<string, unknown>,
   query: {} as Record<string, unknown>,
+  bodyMode: 'none' as 'none' | 'json' | 'form' | 'multipart',
   jsonBodyRaw: '',
+  formBody: {} as Record<string, unknown>,
+  multipartBodyRaw: '',
+  timeoutMs: null as number | null,
   extract: [] as ExtractRule[],
   assertions: [] as AssertionDraft[],
   data_file: null as string | null,
@@ -128,19 +139,33 @@ const form = reactive({
 });
 
 function formatExpectedForInput(val: unknown): string {
+  if (val === null || val === undefined) return '';
   if (typeof val === 'string') return val;
   return JSON.stringify(val);
 }
 
 function parseExpectedValue(raw: string, type: AssertionType): unknown {
   const trimmed = raw.trim();
-  if (type === 'status_code' || type === 'response_time_lt') {
+  if (type === 'json_schema' && trimmed === '') {
+    return null;
+  }
+  if (
+    type === 'status_code' ||
+    type === 'response_time_lt' ||
+    type === 'jsonpath_gt' ||
+    type === 'jsonpath_gte' ||
+    type === 'jsonpath_lt' ||
+    type === 'jsonpath_lte'
+  ) {
     const num = Number(trimmed);
     if (!Number.isNaN(num) && trimmed !== '') return num;
   }
   if (type === 'jsonpath_exists') {
     if (trimmed === 'false') return false;
     if (trimmed === 'true' || trimmed === '') return true;
+  }
+  if (type === 'header_eq') {
+    return raw;
   }
   if (trimmed === 'true') return true;
   if (trimmed === 'false') return false;
@@ -175,10 +200,28 @@ function hydrateFormFromCase(tc: TestCaseRead | null): void {
     form.path = tc.request.path;
     form.headers = { ...(tc.request.headers ?? {}) };
     form.query = { ...(tc.request.query ?? {}) };
-    form.jsonBodyRaw =
-      tc.request.json_body === null || tc.request.json_body === undefined
-        ? ''
-        : JSON.stringify(tc.request.json_body, null, 2);
+    form.timeoutMs = tc.request.timeout_ms ?? null;
+    if (tc.request.multipart_body) {
+      form.bodyMode = 'multipart';
+      form.multipartBodyRaw = JSON.stringify(tc.request.multipart_body, null, 2);
+      form.formBody = {};
+      form.jsonBodyRaw = '';
+    } else if (tc.request.form_body) {
+      form.bodyMode = 'form';
+      form.formBody = { ...tc.request.form_body };
+      form.multipartBodyRaw = '';
+      form.jsonBodyRaw = '';
+    } else if (tc.request.json_body !== null && tc.request.json_body !== undefined) {
+      form.bodyMode = 'json';
+      form.jsonBodyRaw = JSON.stringify(tc.request.json_body, null, 2);
+      form.formBody = {};
+      form.multipartBodyRaw = '';
+    } else {
+      form.bodyMode = 'none';
+      form.jsonBodyRaw = '';
+      form.formBody = {};
+      form.multipartBodyRaw = '';
+    }
     form.extract = tc.extract.map((rule) => ({ ...rule }));
     form.assertions = tc.assertions.map((rule) => ({
       type: rule.type,
@@ -203,7 +246,11 @@ function hydrateFormFromCase(tc: TestCaseRead | null): void {
     form.path = '/health';
     form.headers = {};
     form.query = {};
+    form.bodyMode = 'none';
     form.jsonBodyRaw = '';
+    form.formBody = {};
+    form.multipartBodyRaw = '';
+    form.timeoutMs = null;
     form.extract = [];
     form.assertions = [{ type: 'status_code', target: '', expectedRaw: '200' }];
     form.data_file = null;
@@ -230,8 +277,19 @@ function buildPayloadFromForm(): TestCaseCreate {
   }
 
   let jsonBody: unknown = null;
-  if (form.jsonBodyRaw.trim()) {
+  let formBody: Record<string, unknown> | null = null;
+  let multipartBody: Record<string, unknown> | null = null;
+  if (form.bodyMode === 'json' && form.jsonBodyRaw.trim()) {
     jsonBody = JSON.parse(form.jsonBodyRaw);
+  } else if (form.bodyMode === 'form') {
+    formBody = { ...form.formBody };
+  } else if (form.bodyMode === 'multipart') {
+    const rawMp = form.multipartBodyRaw.trim() || '{}';
+    const parsedMp = JSON.parse(rawMp) as unknown;
+    if (typeof parsedMp !== 'object' || parsedMp === null || Array.isArray(parsedMp)) {
+      throw new Error('multipart_body 必须是合法 JSON 对象');
+    }
+    multipartBody = parsedMp as Record<string, unknown>;
   }
 
   const cleanExtract: ExtractRule[] = form.extract
@@ -263,6 +321,9 @@ function buildPayloadFromForm(): TestCaseCreate {
       headers: form.headers,
       query: form.query,
       json_body: jsonBody,
+      ...(formBody !== null ? { form_body: formBody } : {}),
+      ...(multipartBody !== null ? { multipart_body: multipartBody } : {}),
+      ...(form.timeoutMs !== null ? { timeout_ms: form.timeoutMs } : {}),
     },
     extract: cleanExtract,
     assertions: cleanAssertions,
@@ -312,6 +373,13 @@ function parseYamlToPayload(rawYaml: string): TestCaseCreate {
         unknown
       >,
       json_body: req.json_body ?? null,
+      ...(typeof req.form_body === 'object' && req.form_body !== null
+        ? { form_body: req.form_body as Record<string, unknown> }
+        : {}),
+      ...(typeof req.multipart_body === 'object' && req.multipart_body !== null
+        ? { multipart_body: req.multipart_body as Record<string, unknown> }
+        : {}),
+      ...(typeof req.timeout_ms === 'number' ? { timeout_ms: req.timeout_ms } : {}),
     },
     extract: Array.isArray(obj.extract) ? (obj.extract as ExtractRule[]) : [],
     assertions: Array.isArray(obj.assertions) ? (obj.assertions as AssertionRule[]) : [],
@@ -349,10 +417,28 @@ function handleSwitchViewMode(nextMode: 'form' | 'yaml'): void {
     form.path = payload.request.path;
     form.headers = { ...(payload.request.headers ?? {}) };
     form.query = { ...(payload.request.query ?? {}) };
-    form.jsonBodyRaw =
-      payload.request.json_body === null || payload.request.json_body === undefined
-        ? ''
-        : JSON.stringify(payload.request.json_body, null, 2);
+    form.timeoutMs = payload.request.timeout_ms ?? null;
+    if (payload.request.multipart_body) {
+      form.bodyMode = 'multipart';
+      form.multipartBodyRaw = JSON.stringify(payload.request.multipart_body, null, 2);
+      form.formBody = {};
+      form.jsonBodyRaw = '';
+    } else if (payload.request.form_body) {
+      form.bodyMode = 'form';
+      form.formBody = { ...payload.request.form_body };
+      form.multipartBodyRaw = '';
+      form.jsonBodyRaw = '';
+    } else if (payload.request.json_body !== null && payload.request.json_body !== undefined) {
+      form.bodyMode = 'json';
+      form.jsonBodyRaw = JSON.stringify(payload.request.json_body, null, 2);
+      form.formBody = {};
+      form.multipartBodyRaw = '';
+    } else {
+      form.bodyMode = 'none';
+      form.jsonBodyRaw = '';
+      form.formBody = {};
+      form.multipartBodyRaw = '';
+    }
     form.extract = (payload.extract ?? []).map((r) => ({ ...r }));
     form.assertions = (payload.assertions ?? []).map((r) => ({
       type: r.type,
@@ -497,12 +583,23 @@ async function handleSubmit(): Promise<void> {
 
         <NTabPane name="request" tab="请求与变量提取">
           <NForm label-placement="top" size="small">
-            <div class="grid-req">
-              <NFormItem label="Method" required>
+            <div class="grid-req-3">
+              <NFormItem label="请求方法" required>
                 <NSelect v-model:value="form.method" :options="methodOptions" />
               </NFormItem>
-              <NFormItem label="Path（支持 {{var}} 与 {path_param}）" required>
+              <NFormItem label="请求路径（支持 {{var}} 与 {path_param}）" required>
                 <NInput v-model:value="form.path" class="mono-text" placeholder="/api/orders" />
+              </NFormItem>
+              <NFormItem label="单用例超时 (timeout_ms)">
+                <NInputNumber
+                  v-model:value="form.timeoutMs"
+                  :min="100"
+                  :max="300000"
+                  :step="500"
+                  clearable
+                  placeholder="默认 30000"
+                  style="width: 100%"
+                />
               </NFormItem>
             </div>
             <NFormItem label="Headers">
@@ -511,8 +608,25 @@ async function handleSubmit(): Promise<void> {
             <NFormItem label="Query Params">
               <KeyValueEditor v-model="form.query" />
             </NFormItem>
-            <NFormItem label="JSON Body（无 Body 请留空）">
+            <NFormItem label="请求体类型">
+              <NRadioGroup v-model:value="form.bodyMode" size="small">
+                <NRadioButton value="none">无 Body</NRadioButton>
+                <NRadioButton value="json">JSON Body</NRadioButton>
+                <NRadioButton value="form">Form 表单</NRadioButton>
+                <NRadioButton value="multipart">Multipart 上传</NRadioButton>
+              </NRadioGroup>
+            </NFormItem>
+            <NFormItem v-if="form.bodyMode === 'json'" label="JSON Body">
               <CodeEditor v-model="form.jsonBodyRaw" language="json" min-height="120px" max-height="260px" />
+            </NFormItem>
+            <NFormItem v-else-if="form.bodyMode === 'form'" label="Form Body (application/x-www-form-urlencoded)">
+              <KeyValueEditor v-model="form.formBody" />
+            </NFormItem>
+            <NFormItem
+              v-else-if="form.bodyMode === 'multipart'"
+              label="Multipart Body（文件示例: {&quot;file&quot;: {&quot;filename&quot;: &quot;a.txt&quot;, &quot;content&quot;: &quot;hello&quot;}}）"
+            >
+              <CodeEditor v-model="form.multipartBodyRaw" language="json" min-height="120px" max-height="260px" />
             </NFormItem>
             <NFormItem label="JSONPath 变量提取 (extract)">
               <NSpace vertical style="width: 100%" :size="8">
@@ -592,9 +706,9 @@ async function handleSubmit(): Promise<void> {
   gap: 12px;
 }
 
-.grid-req {
+.grid-req-3 {
   display: grid;
-  grid-template-columns: 140px 1fr;
+  grid-template-columns: 130px 1fr 170px;
   gap: 12px;
 }
 
@@ -614,7 +728,7 @@ async function handleSubmit(): Promise<void> {
 
 @media (max-width: 768px) {
   .grid-3,
-  .grid-req,
+  .grid-req-3,
   .assertion-row {
     grid-template-columns: 1fr;
   }

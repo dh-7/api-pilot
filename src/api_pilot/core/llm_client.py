@@ -210,7 +210,7 @@ def _build_target_app_mock_cases(
     templates: dict[tuple[str, str], dict[CaseType, dict[str, Any]]] = {
         ("GET", "/health"): {
             "positive": {
-                "name": "GET /health - positive - 服务健康检查",
+                "name": "GET /health - 正向 - 服务健康检查",
                 "case_type": "positive",
                 "request": {
                     "method": "GET",
@@ -227,7 +227,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "boundary": {
-                "name": "GET /health - boundary - 冗余查询参数容错",
+                "name": "GET /health - 边界 - 冗余查询参数容错",
                 "case_type": "boundary",
                 "request": {
                     "method": "GET",
@@ -243,7 +243,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "negative": {
-                "name": "GET /health - negative - 不支持POST方法",
+                "name": "GET /health - 异常 - 不支持POST方法",
                 "case_type": "negative",
                 "request": {
                     "method": "POST",
@@ -258,7 +258,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "security": {
-                "name": "GET /health - security - 非法Bearer头不影响公开健康接口",
+                "name": "GET /health - 安全 - 非法Bearer头不影响公开健康接口",
                 "case_type": "security",
                 "request": {
                     "method": "GET",
@@ -276,7 +276,7 @@ def _build_target_app_mock_cases(
         },
         ("POST", "/auth/register"): {
             "positive": {
-                "name": "POST /auth/register - positive - 正常注册用户",
+                "name": "POST /auth/register - 正向 - 正常注册用户",
                 "case_type": "positive",
                 "request": {
                     "method": "POST",
@@ -300,7 +300,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "boundary": {
-                "name": "POST /auth/register - boundary - 用户名长度低于最小限制",
+                "name": "POST /auth/register - 边界 - 用户名长度低于最小限制",
                 "case_type": "boundary",
                 "request": {
                     "method": "POST",
@@ -319,7 +319,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "negative": {
-                "name": "POST /auth/register - negative - 缺少必填邮箱字段",
+                "name": "POST /auth/register - 异常 - 缺少必填邮箱字段",
                 "case_type": "negative",
                 "request": {
                     "method": "POST",
@@ -337,7 +337,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "security": {
-                "name": "POST /auth/register - security - 空密码拒绝注册",
+                "name": "POST /auth/register - 安全 - 空密码拒绝注册",
                 "case_type": "security",
                 "request": {
                     "method": "POST",
@@ -358,7 +358,7 @@ def _build_target_app_mock_cases(
         },
         ("POST", "/auth/login"): {
             "positive": {
-                "name": "POST /auth/login - positive - 登录签发JWT",
+                "name": "POST /auth/login - 正向 - 登录签发JWT",
                 "case_type": "positive",
                 "request": {
                     "method": "POST",
@@ -380,7 +380,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "boundary": {
-                "name": "POST /auth/login - boundary - 空密码校验失败",
+                "name": "POST /auth/login - 边界 - 空密码校验失败",
                 "case_type": "boundary",
                 "request": {
                     "method": "POST",
@@ -398,7 +398,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "negative": {
-                "name": "POST /auth/login - negative - 错误密码拒绝登录",
+                "name": "POST /auth/login - 异常 - 错误密码拒绝登录",
                 "case_type": "negative",
                 "request": {
                     "method": "POST",
@@ -416,7 +416,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "security": {
-                "name": "POST /auth/login - security - SQL注入载荷认证拦截",
+                "name": "POST /auth/login - 安全 - SQL注入载荷认证拦截",
                 "case_type": "security",
                 "request": {
                     "method": "POST",
@@ -436,7 +436,7 @@ def _build_target_app_mock_cases(
         },
         ("GET", "/products"): {
             "positive": {
-                "name": "GET /products - positive - 获取商品列表并提取商品ID",
+                "name": "GET /products - 正向 - 获取商品列表并提取商品ID",
                 "case_type": "positive",
                 "request": {
                     "method": "GET",
@@ -455,7 +455,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "boundary": {
-                "name": "GET /products - boundary - 空关键字过滤返回全部商品",
+                "name": "GET /products - 边界 - 空关键字过滤返回全部商品",
                 "case_type": "boundary",
                 "request": {
                     "method": "GET",
@@ -471,7 +471,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "negative": {
-                "name": "GET /products - negative - 不存在的分类返回空列表",
+                "name": "GET /products - 异常 - 不存在的分类返回空列表",
                 "case_type": "negative",
                 "request": {
                     "method": "GET",
@@ -487,7 +487,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "security": {
-                "name": "GET /products - security - 关键字XSS载荷安全过滤",
+                "name": "GET /products - 安全 - 关键字XSS载荷安全过滤",
                 "case_type": "security",
                 "request": {
                     "method": "GET",
@@ -505,7 +505,7 @@ def _build_target_app_mock_cases(
         },
         ("GET", "/products/{product_id}"): {
             "positive": {
-                "name": "GET /products/{product_id} - positive - 查询商品详情",
+                "name": "GET /products/{product_id} - 正向 - 查询商品详情",
                 "case_type": "positive",
                 "request": {
                     "method": "GET",
@@ -522,7 +522,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "boundary": {
-                "name": "GET /products/{product_id} - boundary - 最小合法商品ID=1",
+                "name": "GET /products/{product_id} - 边界 - 最小合法商品ID=1",
                 "case_type": "boundary",
                 "request": {
                     "method": "GET",
@@ -538,7 +538,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "negative": {
-                "name": "GET /products/{product_id} - negative - 商品不存在返回404",
+                "name": "GET /products/{product_id} - 异常 - 商品不存在返回404",
                 "case_type": "negative",
                 "request": {
                     "method": "GET",
@@ -553,7 +553,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "security": {
-                "name": "GET /products/{product_id} - security - 非法字符串路径参数校验",
+                "name": "GET /products/{product_id} - 安全 - 非法字符串路径参数校验",
                 "case_type": "security",
                 "request": {
                     "method": "GET",
@@ -570,7 +570,7 @@ def _build_target_app_mock_cases(
         },
         ("POST", "/orders"): {
             "positive": {
-                "name": "POST /orders - positive - 正常下单并提取订单ID",
+                "name": "POST /orders - 正向 - 正常下单并提取订单ID",
                 "case_type": "positive",
                 "request": {
                     "method": "POST",
@@ -592,7 +592,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "boundary": {
-                "name": "POST /orders - boundary - 购买数量为0应被校验拒绝",
+                "name": "POST /orders - 边界 - 购买数量为0应被校验拒绝",
                 "case_type": "boundary",
                 "request": {
                     "method": "POST",
@@ -610,7 +610,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "negative": {
-                "name": "POST /orders - negative - 负数购买数量应被校验拒绝",
+                "name": "POST /orders - 异常 - 负数购买数量应被校验拒绝",
                 "case_type": "negative",
                 "request": {
                     "method": "POST",
@@ -628,7 +628,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "security": {
-                "name": "POST /orders - security - 未携带Token创建订单返回401",
+                "name": "POST /orders - 安全 - 未携带Token创建订单返回401",
                 "case_type": "security",
                 "request": {
                     "method": "POST",
@@ -648,7 +648,7 @@ def _build_target_app_mock_cases(
         },
         ("GET", "/orders"): {
             "positive": {
-                "name": "GET /orders - positive - 查询当前用户订单列表",
+                "name": "GET /orders - 正向 - 查询当前用户订单列表",
                 "case_type": "positive",
                 "request": {
                     "method": "GET",
@@ -665,7 +665,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "boundary": {
-                "name": "GET /orders - boundary - 无筛选参数响应时间校验",
+                "name": "GET /orders - 边界 - 无筛选参数响应时间校验",
                 "case_type": "boundary",
                 "request": {
                     "method": "GET",
@@ -681,7 +681,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "negative": {
-                "name": "GET /orders - negative - 未认证访问订单列表返回401",
+                "name": "GET /orders - 异常 - 未认证访问订单列表返回401",
                 "case_type": "negative",
                 "request": {
                     "method": "GET",
@@ -696,7 +696,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "security": {
-                "name": "GET /orders - security - 越权传入他人user_id查询应被拒绝",
+                "name": "GET /orders - 安全 - 越权传入他人user_id查询应被拒绝",
                 "case_type": "security",
                 "request": {
                     "method": "GET",
@@ -713,7 +713,7 @@ def _build_target_app_mock_cases(
         },
         ("GET", "/orders/{order_id}"): {
             "positive": {
-                "name": "GET /orders/{order_id} - positive - 查询订单详情",
+                "name": "GET /orders/{order_id} - 正向 - 查询订单详情",
                 "case_type": "positive",
                 "request": {
                     "method": "GET",
@@ -730,7 +730,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "boundary": {
-                "name": "GET /orders/{order_id} - boundary - 订单ID为0返回404",
+                "name": "GET /orders/{order_id} - 边界 - 订单ID为0返回404",
                 "case_type": "boundary",
                 "request": {
                     "method": "GET",
@@ -745,7 +745,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "negative": {
-                "name": "GET /orders/{order_id} - negative - 订单不存在返回404",
+                "name": "GET /orders/{order_id} - 异常 - 订单不存在返回404",
                 "case_type": "negative",
                 "request": {
                     "method": "GET",
@@ -760,7 +760,7 @@ def _build_target_app_mock_cases(
                 ],
             },
             "security": {
-                "name": "GET /orders/{order_id} - security - 未鉴权查询订单返回401",
+                "name": "GET /orders/{order_id} - 安全 - 未鉴权查询订单返回401",
                 "case_type": "security",
                 "request": {
                     "method": "GET",
@@ -843,7 +843,7 @@ def _build_generic_mock_cases(
         if strategy == "positive":
             cases.append(
                 {
-                    "name": f"{upper_method} {path} - positive - 正常请求",
+                    "name": f"{upper_method} {path} - 正向 - 正常请求",
                     "case_type": "positive",
                     "request": {
                         "method": upper_method,
@@ -874,7 +874,7 @@ def _build_generic_mock_cases(
                     boundary_body[first_key] = ""
             cases.append(
                 {
-                    "name": f"{upper_method} {path} - boundary - 边界值测试",
+                    "name": f"{upper_method} {path} - 边界 - 边界值测试",
                     "case_type": "boundary",
                     "request": {
                         "method": upper_method,
@@ -904,7 +904,7 @@ def _build_generic_mock_cases(
                 neg_path = path.replace(f"{{{first_param}}}", "999999")
             cases.append(
                 {
-                    "name": f"{upper_method} {path} - negative - 异常参数测试",
+                    "name": f"{upper_method} {path} - 异常 - 异常参数测试",
                     "case_type": "negative",
                     "request": {
                         "method": upper_method,
@@ -931,7 +931,7 @@ def _build_generic_mock_cases(
                 sec_query["probe"] = "' OR '1'='1"
             cases.append(
                 {
-                    "name": f"{upper_method} {path} - security - 安全与越权检查",
+                    "name": f"{upper_method} {path} - 安全 - 安全与越权检查",
                     "case_type": "security",
                     "request": {
                         "method": upper_method,
@@ -1154,7 +1154,7 @@ def _build_mock_flow_cases(
             first_param = next(iter(path_params))
             req["path"] = path.replace(f"{{{first_param}}}", f"{{{{{extracted_vars[-1]}}}}}")
         generic["request"] = req
-        generic["name"] = f"Step {idx}: {method} {path} - positive"
+        generic["name"] = f"步骤 {idx}: {method} {path} - 正向请求"
 
         resp_props = (
             (response_schema.get("schema") or {}).get("properties")
@@ -1314,6 +1314,25 @@ class LLMClient:
             llm_config_id=llm_config_id,
             settings=active_settings,
         )
+        return await self.complete_with_config(
+            resolved,
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            mock_context=mock_context,
+        )
+
+    async def complete_with_config(
+        self,
+        resolved: ResolvedLLMConfig,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.2,
+        max_tokens: int | None = None,
+        mock_context: dict[str, Any] | None = None,
+    ) -> LLMCompletionResult:
+        """Execute a chat completion with an already-resolved LLM config (DB-free)."""
+        active_settings = self._settings or get_settings()
 
         if self._transport is not None:
             raw_reply = self._transport(messages, resolved)

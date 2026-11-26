@@ -8,13 +8,17 @@ import logging
 import os
 import subprocess
 import sys
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from api_pilot.models import CaseResult, Environment, TestCase, TestRun, TestSuite
+from api_pilot.models import ApiEndpoint, CaseResult, Environment, TestCase, TestRun, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.services.case_storage import CaseYamlError, load_case_execution_payload
 
@@ -23,6 +27,7 @@ SRC_ROOT = Path(__file__).resolve().parent.parent.parent
 PROJECT_ROOT = SRC_ROOT.parent
 
 _SUBPROCESS_TIMEOUT_SECONDS = 120.0
+_TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _background_tasks: set[asyncio.Task[None]] = set()
 logger = logging.getLogger(__name__)
 
@@ -31,27 +36,78 @@ class SuiteRunValidationError(ValueError):
     """Raised when a test suite cannot be scheduled due to invalid state."""
 
 
-def _mark_run_running(session_factory: sessionmaker[Session], run_id: int) -> None:
-    """Transition a TestRun record to running and record started_at."""
+class TestRunNotFoundError(LookupError):
+    """Raised when the target TestRun ID does not exist."""
+
+
+class InvalidRunCancelStateError(ValueError):
+    """Raised when cancellation is requested for a run already in terminal state."""
+
+
+@dataclass(slots=True)
+class _ActiveRunHandle:
+    """In-memory handle used to terminate an active suite subprocess on cancellation."""
+
+    run_id: int
+    cancel_requested: bool = False
+    async_proc: asyncio.subprocess.Process | None = None
+    sync_proc: subprocess.Popen[str] | None = None
+    task: asyncio.Task[None] | None = None
+
+    def request_cancel(self) -> None:
+        self.cancel_requested = True
+        if self.async_proc is not None and self.async_proc.returncode is None:
+            try:
+                self.async_proc.kill()
+            except ProcessLookupError:
+                pass
+        if self.sync_proc is not None and self.sync_proc.poll() is None:
+            try:
+                self.sync_proc.kill()
+            except OSError:
+                pass
+
+
+_active_runs: dict[int, _ActiveRunHandle] = {}
+
+
+def _mark_run_running(session_factory: sessionmaker[Session], run_id: int) -> bool:
+    """Transition a TestRun record to running unless already cancelled."""
     with session_factory() as session:
         run = session.get(TestRun, run_id)
-        if run is None:
-            return
+        if run is None or run.status == "cancelled":
+            return False
         run.status = "running"
         run.started_at = utc_now()
         session.commit()
+        return True
 
 
 def _mark_run_failed(session_factory: sessionmaker[Session], run_id: int) -> None:
     """Transition a TestRun record to failed when subprocess orchestration breaks."""
     with session_factory() as session:
         run = session.get(TestRun, run_id)
-        if run is None:
+        if run is None or run.status == "cancelled":
             return
         if run.started_at is None:
             run.started_at = utc_now()
         run.status = "failed"
         run.finished_at = utc_now()
+        session.commit()
+
+
+def _mark_run_cancelled(session_factory: sessionmaker[Session], run_id: int) -> None:
+    """Ensure a cancelled TestRun stays in cancelled state with finished_at set."""
+    with session_factory() as session:
+        run = session.get(TestRun, run_id)
+        if run is None:
+            return
+        now = utc_now()
+        if run.started_at is None:
+            run.started_at = now
+        run.status = "cancelled"
+        if run.finished_at is None:
+            run.finished_at = now
         session.commit()
 
 
@@ -63,7 +119,7 @@ def _persist_run_result(
     """Persist subprocess execution metrics and CaseResult rows in an isolated session."""
     with session_factory() as session:
         run = session.get(TestRun, run_id)
-        if run is None:
+        if run is None or run.status == "cancelled":
             return
         if run.started_at is None:
             run.started_at = utc_now()
@@ -147,20 +203,82 @@ def _build_subprocess_env(input_path: Path, output_path: Path) -> dict[str, str]
 def _run_pytest_subprocess_sync(
     cmd: list[str],
     proc_env: dict[str, str],
+    handle: _ActiveRunHandle,
+    timeout_seconds: float,
 ) -> tuple[int, str, str]:
-    """Run Pytest synchronously in an isolated OS subprocess (SelectorEventLoop fallback)."""
-    completed = subprocess.run(
+    """Run Pytest in an interruptible Popen subprocess (SelectorEventLoop fallback)."""
+    proc = subprocess.Popen(
         cmd,
         cwd=str(PROJECT_ROOT),
         env=proc_env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=_SUBPROCESS_TIMEOUT_SECONDS,
-        check=False,
     )
-    return completed.returncode, completed.stdout, completed.stderr
+    handle.sync_proc = proc
+    if handle.cancel_requested:
+        handle.request_cancel()
+
+    try:
+        stdout_text, stderr_text = proc.communicate(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    return proc.returncode, stdout_text, stderr_text
+
+
+async def _dispatch_run_callback(
+    session_factory: sessionmaker[Session],
+    run_id: int,
+    callback_url: str,
+    callback_meta: dict[str, Any] | None = None,
+) -> None:
+    """Send best-effort webhook callback POST after a test run reaches terminal status."""
+    parsed = urlsplit(callback_url.strip())
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        logger.warning("Ignoring invalid callback_url for run %s: %r", run_id, callback_url)
+        return
+
+    def _load_summary() -> dict[str, Any] | None:
+        with session_factory() as session:
+            run = session.get(TestRun, run_id)
+            if run is None:
+                return None
+            pass_rate = round((run.passed / run.total) * 100.0, 2) if run.total > 0 else 0.0
+            payload: dict[str, Any] = {
+                "run_id": run.id,
+                "suite_id": run.suite_id,
+                "env_id": run.env_id,
+                "status": run.status,
+                "total": run.total,
+                "passed": run.passed,
+                "failed": run.failed,
+                "pass_rate": pass_rate,
+                "duration_ms": run.duration_ms,
+                "junit_report_url": f"/api/v1/runs/{run.id}/report/junit",
+                "html_report_url": f"/api/v1/runs/{run.id}/report/html",
+            }
+            if callback_meta:
+                payload.update(callback_meta)
+            return payload
+
+    payload = await asyncio.to_thread(_load_summary)
+    if payload is None:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(callback_url.strip(), json=payload)
+            if resp.status_code >= 400:
+                logger.warning(
+                    "Webhook callback for run %s returned HTTP %s",
+                    run_id,
+                    resp.status_code,
+                )
+    except httpx.HTTPError as exc:
+        logger.warning("Webhook callback failed for run %s: %s", run_id, exc)
 
 
 async def _execute_run_in_background(
@@ -168,10 +286,23 @@ async def _execute_run_in_background(
     input_path: Path,
     output_path: Path,
     session_factory: sessionmaker[Session],
+    *,
+    handle: _ActiveRunHandle | None = None,
+    timeout_seconds: float = _SUBPROCESS_TIMEOUT_SECONDS,
+    callback_url: str | None = None,
+    callback_meta: dict[str, Any] | None = None,
 ) -> None:
     """Run Pytest in an isolated subprocess and persist results back to DB."""
+    active_handle = handle or _ActiveRunHandle(run_id=run_id)
     try:
-        await asyncio.to_thread(_mark_run_running, session_factory, run_id)
+        if active_handle.cancel_requested:
+            await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+            return
+
+        should_continue = await asyncio.to_thread(_mark_run_running, session_factory, run_id)
+        if not should_continue or active_handle.cancel_requested:
+            await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+            return
 
         proc_env = _build_subprocess_env(input_path, output_path)
         cmd = [
@@ -191,42 +322,49 @@ async def _execute_run_in_background(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            active_handle.async_proc = proc
+            if active_handle.cancel_requested:
+                active_handle.request_cancel()
         except NotImplementedError:
             # Windows SelectorEventLoop (e.g. uvicorn --reload) raises NotImplementedError
-            # for create_subprocess_exec; delegate isolated subprocess.run to a thread.
+            # for create_subprocess_exec; delegate interruptible Popen to a thread.
             try:
                 returncode, stdout_text, stderr_text = await asyncio.to_thread(
                     _run_pytest_subprocess_sync,
                     cmd,
                     proc_env,
+                    active_handle,
+                    timeout_seconds,
                 )
             except subprocess.TimeoutExpired:
-                logger.warning(
-                    "Suite run %s timed out after %ss",
-                    run_id,
-                    _SUBPROCESS_TIMEOUT_SECONDS,
-                )
-                await asyncio.to_thread(_mark_run_failed, session_factory, run_id)
+                if active_handle.cancel_requested:
+                    await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+                else:
+                    logger.warning("Suite run %s timed out after %ss", run_id, timeout_seconds)
+                    await asyncio.to_thread(_mark_run_failed, session_factory, run_id)
                 return
         else:
             try:
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(
                     proc.communicate(),
-                    timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+                    timeout=timeout_seconds,
                 )
             except TimeoutError:
                 proc.kill()
                 await proc.communicate()
-                logger.warning(
-                    "Suite run %s timed out after %ss",
-                    run_id,
-                    _SUBPROCESS_TIMEOUT_SECONDS,
-                )
-                await asyncio.to_thread(_mark_run_failed, session_factory, run_id)
+                if active_handle.cancel_requested:
+                    await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+                else:
+                    logger.warning("Suite run %s timed out after %ss", run_id, timeout_seconds)
+                    await asyncio.to_thread(_mark_run_failed, session_factory, run_id)
                 return
             returncode = proc.returncode if proc.returncode is not None else -1
             stdout_text = stdout_bytes.decode("utf-8", errors="replace")
             stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+
+        if active_handle.cancel_requested:
+            await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+            return
 
         result_payload: dict[str, Any] | None = None
         if output_path.exists():
@@ -247,9 +385,84 @@ async def _execute_run_in_background(
             )
 
         await asyncio.to_thread(_persist_run_result, session_factory, run_id, result_payload)
+    except asyncio.CancelledError:
+        await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
     except Exception:
+        if active_handle.cancel_requested:
+            await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+            return
         logger.exception("Background suite run %s failed unexpectedly", run_id)
         await asyncio.to_thread(_mark_run_failed, session_factory, run_id)
+    finally:
+        _active_runs.pop(run_id, None)
+        if callback_url:
+            await _dispatch_run_callback(
+                session_factory,
+                run_id,
+                callback_url,
+                callback_meta=callback_meta,
+            )
+
+
+async def wait_for_run_completion(
+    session_factory: sessionmaker[Session],
+    run_id: int,
+    *,
+    timeout_seconds: float = 120.0,
+) -> TestRun | None:
+    """Poll a TestRun until it reaches a terminal status or timeout expires."""
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        def _fetch() -> TestRun | None:
+            with session_factory() as session:
+                return session.get(TestRun, run_id)
+
+        run = await asyncio.to_thread(_fetch)
+        if run is None or run.status in _TERMINAL_RUN_STATUSES:
+            return run
+        if time.monotonic() >= deadline:
+            return run
+        await asyncio.sleep(0.15)
+
+
+def _compute_subprocess_timeout(execution_cases: list[dict[str, Any]]) -> float:
+    """Compute a generous subprocess timeout considering per-case timeout_ms and DDT rows."""
+    total_case_timeout_s = 0.0
+    for item in execution_cases:
+        req = item.get("request")
+        timeout_ms = req.get("timeout_ms") if isinstance(req, dict) else None
+        per_exec_s = (
+            float(timeout_ms) / 1000.0
+            if isinstance(timeout_ms, (int, float)) and timeout_ms > 0
+            else 30.0
+        )
+        row_count = max(1, len(item.get("dataset_rows") or []))
+        total_case_timeout_s += per_exec_s * row_count
+    return max(_SUBPROCESS_TIMEOUT_SECONDS, min(total_case_timeout_s + 30.0, 1800.0))
+
+
+def cancel_suite_run(db: Session, run_id: int) -> TestRun:
+    """Cancel an in-flight (pending or running) test run and kill its subprocess."""
+    run = db.get(TestRun, run_id)
+    if run is None:
+        raise TestRunNotFoundError(f"Test run {run_id} not found")
+    if run.status in _TERMINAL_RUN_STATUSES:
+        raise InvalidRunCancelStateError(
+            f"Test run {run_id} is already in terminal state '{run.status}'"
+        )
+
+    handle = _active_runs.get(run_id)
+    if handle is not None:
+        handle.request_cancel()
+
+    now = utc_now()
+    if run.started_at is None:
+        run.started_at = now
+    run.status = "cancelled"
+    run.finished_at = now
+    db.commit()
+    db.refresh(run)
+    return run
 
 
 def create_and_schedule_suite_run(
@@ -259,6 +472,8 @@ def create_and_schedule_suite_run(
     *,
     runs_dir: Path,
     cases_dir: Path | None = None,
+    callback_url: str | None = None,
+    callback_meta: dict[str, Any] | None = None,
 ) -> TestRun:
     """Create a pending TestRun, write input.json, and schedule async Pytest subprocess."""
     if not suite.case_ids:
@@ -280,9 +495,28 @@ def create_and_schedule_suite_run(
         )
 
     ordered_cases = [cases_by_id[cid] for cid in suite.case_ids]
+    endpoint_ids = {tc.endpoint_id for tc in ordered_cases if tc.endpoint_id is not None}
+    response_schemas_by_endpoint: dict[int, dict[str, Any]] = {}
+    if endpoint_ids:
+        endpoints = list(
+            db.scalars(select(ApiEndpoint).where(ApiEndpoint.id.in_(endpoint_ids))).all()
+        )
+        response_schemas_by_endpoint = {
+            ep.id: dict(ep.response_schema or {}) for ep in endpoints if ep.response_schema
+        }
+
     try:
         execution_cases = [
-            load_case_execution_payload(tc, cases_dir=cases_dir) for tc in ordered_cases
+            load_case_execution_payload(
+                tc,
+                cases_dir=cases_dir,
+                endpoint_response_schema=(
+                    response_schemas_by_endpoint.get(tc.endpoint_id)
+                    if tc.endpoint_id is not None
+                    else None
+                ),
+            )
+            for tc in ordered_cases
         ]
     except CaseYamlError as exc:
         raise SuiteRunValidationError(str(exc)) from exc
@@ -328,14 +562,22 @@ def create_and_schedule_suite_run(
         autoflush=False,
         expire_on_commit=False,
     )
+    handle = _ActiveRunHandle(run_id=test_run.id)
+    _active_runs[test_run.id] = handle
+    timeout_seconds = _compute_subprocess_timeout(execution_cases)
     task = asyncio.create_task(
         _execute_run_in_background(
             run_id=test_run.id,
             input_path=input_path,
             output_path=output_path,
             session_factory=session_factory,
+            handle=handle,
+            timeout_seconds=timeout_seconds,
+            callback_url=callback_url,
+            callback_meta=callback_meta,
         )
     )
+    handle.task = task
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
 

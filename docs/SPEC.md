@@ -60,7 +60,8 @@ assertions:
 ```
 * `case_type`: `"positive" | "boundary" | "negative" | "security"`
 * `priority`: `"P0" | "P1" | "P2" | "P3"`
-* `assertions[].type`: `"status_code" | "jsonpath_eq" | "jsonpath_contains" | "jsonpath_exists" | "response_time_lt"`
+* `request`: 除 `method`、`path`、`headers`、`query`、`json_body` 外，支持互斥可选体 `form_body`（表单键值）与 `multipart_body`（声明式表单与内联文件 `{filename, content|content_base64, content_type}`），以及单用例 `timeout_ms`（100~300000ms）。
+* `assertions[].type`: `"status_code" | "jsonpath_eq" | "jsonpath_contains" | "jsonpath_exists" | "response_time_lt" | "json_schema" | "header_eq" | "jsonpath_gt" | "jsonpath_gte" | "jsonpath_lt" | "jsonpath_lte"`（其中 `json_schema` 缺省 `expected` 时自动复用关联 `api_endpoints.response_schema`）。
 * 动态占位符：`{{var_name}}`（上下文/环境变量/DDT 行参数）、`{{$random_phone}}`、`{{$random_email}}`、`{{$random_str}}`。
 * **参数化 / 数据驱动（DDT）**：用例支持可选 `parameters`（内联参数行列表 `list[dict]`）与 `data_file`（相对 `{CASES_DIR}/project_{project_id}/` 的 YAML 数据集路径，如 `data/orders.yaml`）；运行期按行展开执行（变量优先级：`行参数 row_vars` > `提取上下文 context_vars` > `环境 global_vars`），支持 `assertions[].expected` / `target` 使用 `{{var}}` 动态渲染。
 * **YAML 持久化路径**：单条用例以独立 `.yaml` 文件存储于 `{CASES_DIR}/project_{project_id}/{case_code}_{id}.yaml`（默认 `CASES_DIR=./cases`）；项目数据文件位于 `{CASES_DIR}/project_{project_id}/data/*.yaml`；环境与测试集快照同步至 `environments.yaml` 与 `suites.yaml`。
@@ -69,10 +70,10 @@ assertions:
 1. `projects`: `id`, `name`, `description`, `created_at`
 2. `environments`: `id`, `project_id`(FK), `name`, `base_url`, `global_vars`(JSON), `created_at`
 3. `llm_configs`: `id`, `name`, `provider`, `base_url`, `api_key`, `model`, `is_default`, `created_at`（支持后续前端动态配置 DeepSeek/通义/OpenAI 等云端 API；查询接口返回脱敏后的 `api_key_masked`）
-4. `api_endpoints`: `id`, `project_id`(FK), `method`, `path`, `summary`, `tags`(JSON), `request_schema`(JSON), `response_schema`(JSON), `created_at`；唯一约束 `(project_id, method, path)`
+4. `api_endpoints`: `id`, `project_id`(FK), `method`, `path`, `summary`, `tags`(JSON), `request_schema`(JSON), `response_schema`(JSON), `is_deprecated`(bool), `created_at`；唯一约束 `(project_id, method, path)`
 5. `test_cases`: `id`, `project_id`(FK), `endpoint_id`(FK), `case_code`, `module`, `name`, `case_type`, `priority`, `preconditions`(JSON), `steps`(JSON), `test_data`(JSON), `expected_result`, `parameters`(JSON), `data_file`, `yaml_path`, `request_data`(JSON), `extract_rules`(JSON), `assertions`(JSON), `is_ai_generated`(bool), `updated_at`（作为索引与外键关联表，并与磁盘 `.yaml` 文件双向同步）
 6. `test_suites`: `id`, `project_id`(FK), `name`, `case_ids`(JSON 有序列表), `created_at`
-7. `test_runs`: `id`, `suite_id`(FK), `env_id`(FK), `status`(`pending|running|completed|failed`), `total`, `passed`, `failed`, `duration_ms`, `started_at`, `finished_at`
+7. `test_runs`: `id`, `suite_id`(FK), `env_id`(FK), `status`(`pending|running|completed|failed|cancelled`), `total`, `passed`, `failed`, `duration_ms`, `started_at`, `finished_at`
 8. `case_results`: `id`, `run_id`(FK), `case_id`(FK), `case_name`, `status`(`passed|failed|error`), `duration_ms`, `actual_request`(JSON), `actual_response`(JSON), `assertion_results`(JSON), `error_msg`, `ai_diagnosis`
 
 ### 3.1 表字段约束与外键语义补充
@@ -92,15 +93,17 @@ assertions:
 * `GET/POST /api/v1/projects`, `GET/PUT/DELETE /api/v1/projects/{pid}`, `GET /api/v1/projects/{pid}/export-bundle`, `POST /api/v1/projects/import-bundle`: 项目管理与整项目可移植 YAML Bundle 迁移
 * `GET/POST /api/v1/projects/{pid}/environments`, `PUT/DELETE /api/v1/projects/{pid}/environments/{eid}`, `GET /api/v1/projects/{pid}/environments/export-yaml`, `POST /api/v1/projects/{pid}/environments/import-yaml`: 测试环境管理与 YAML 导入导出
 * `GET/POST /api/v1/llm-configs`, `PUT/DELETE /api/v1/llm-configs/{cid}`, `POST /api/v1/llm-configs/{cid}/test`: 动态 LLM 云端配置管理（含连通性检查、默认项切换互斥，列表与详情响应仅返回脱敏 `api_key_masked`）
-* `POST /api/v1/projects/{pid}/openapi/import`: 通过 `multipart/form-data`（字段名 `file`）上传 `openapi.json` 解析并按 `(project_id, method, path)` upsert 入库
+* `POST /api/v1/projects/{pid}/openapi/import`, `POST /api/v1/projects/{pid}/openapi/import-url`, `POST /api/v1/projects/{pid}/openapi/diff`, `POST /api/v1/projects/{pid}/openapi/diff-url`: 支持上传或通过 HTTP(S) URL 导入 OpenAPI 3.x / Swagger 2.0，以及新增/变更/废弃接口差量对比与同步
+* `POST /api/v1/projects/{pid}/import/curl`, `POST /api/v1/projects/{pid}/import/postman`: 支持 cURL 命令与 Postman Collection v2.0/v2.1 快速导入为标准化用例、接口资产与测试集
 * `GET /api/v1/projects/{pid}/endpoints`: 接口资产列表（支持可选 `method`、`tag`、`keyword` 查询参数）
 * `POST /api/v1/endpoints/{eid}/generate-cases`: 传入策略列表 `strategies`（默认 `["positive", "boundary", "negative", "security"]`）及可选 `llm_config_id`，AI 生成用例校验后入库
 * `GET/POST /api/v1/projects/{pid}/cases`, `GET/PUT/DELETE /api/v1/cases/{cid}`, `GET /api/v1/cases/{cid}/yaml`, `GET /api/v1/projects/{pid}/cases/export-yaml`, `POST /api/v1/projects/{pid}/cases/import-yaml`: 用例管理与 YAML 读写导入导出（列表支持可选 `endpoint_id` 过滤）
 * `GET /api/v1/projects/{pid}/data-files`, `GET/PUT/DELETE /api/v1/projects/{pid}/data-files/{filename}`: 项目 DDT 参数化 YAML 数据文件管理
 * `GET/POST /api/v1/projects/{pid}/suites`, `GET/PUT/DELETE /api/v1/suites/{sid}`, `GET /api/v1/projects/{pid}/suites/export-yaml`, `POST /api/v1/projects/{pid}/suites/import-yaml`: 测试集编排与基于 `case_code` 的 YAML 可移植导入导出
 * `POST /api/v1/suites/{sid}/run`: 传入 `env_id` 异步子进程执行 Pytest，立即返回 `run_id` 与初始 `status`
-* `GET /api/v1/runs/{rid}`, `GET /api/v1/projects/{pid}/runs`: 查询执行结果详情（含 `case_results`）与历史批次
-* `POST /api/v1/case-results/{crid}/diagnose`: 传入可选 `llm_config_id`，触发失败用例 AI 诊断并持久化 `ai_diagnosis`
+* `GET /api/v1/runs/{rid}`, `GET /api/v1/projects/{pid}/runs`, `POST /api/v1/runs/{rid}/cancel`, `GET /api/v1/runs/{rid}/report/junit`, `GET /api/v1/runs/{rid}/report/html`: 查询执行结果详情（含 `case_results`）、历史批次、中止运行与导出 JUnit XML / 独立 HTML 报告
+* `POST /api/v1/webhooks/trigger`: CI/CD Webhook 触发测试集执行（支持 `WEBHOOK_SECRET` 鉴权、`wait` 同步等待与 `callback_url` 完成回调）
+* `POST /api/v1/case-results/{crid}/diagnose`, `POST /api/v1/runs/{rid}/diagnose-failed`: 传入可选 `llm_config_id`，触发单条失败用例或整批失败用例一键 AI 诊断并持久化 `ai_diagnosis`
 
 ### 4.1 错误状态码与特殊接口约定
 - **统一状态码**：`200/201/202`（成功/创建/异步受理）、`400`（非法 OpenAPI 文件或无效业务状态）、`404`（资源不存在或跨项目越权引用）、`422`（请求参数/Schema 校验失败）、`502`（上游 LLM 服务调用异常或自修复耗尽）。错误响应统一沿用 FastAPI `{"detail": "..."}`。

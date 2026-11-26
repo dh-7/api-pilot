@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from api_pilot.core.llm_client import LLMClient, LLMClientError
+from api_pilot.core.config import get_settings
+from api_pilot.core.llm_client import LLMClient, LLMClientError, resolve_llm_config
 from api_pilot.engine.extractor import find_unresolved_placeholders
-from api_pilot.models import ApiEndpoint, CaseResult, TestCase
+from api_pilot.models import ApiEndpoint, CaseResult, TestCase, TestRun
+from api_pilot.services.runner_service import TestRunNotFoundError
 
 _DIAGNOSIS_SYSTEM_PROMPT = """You are a senior API backend & QA reliability engineer.
 Analyze the failed API test execution by comparing the OpenAPI endpoint contract,
@@ -36,6 +40,22 @@ class CaseResultNotFoundError(LookupError):
 
 class InvalidCaseDiagnosisStateError(ValueError):
     """Raised when diagnosis is requested for a case result that is not failed/error."""
+
+
+class RunNotDiagnosableStateError(ValueError):
+    """Raised when batch diagnosis is requested while a run is still in progress."""
+
+
+@dataclass(slots=True, frozen=True)
+class BatchDiagnoseResult:
+    """Result summary returned after diagnosing all failed cases of a test run."""
+
+    run_id: int
+    total_failed: int
+    diagnosed: int
+    skipped: int
+    failed_diagnoses: list[dict[str, Any]]
+    case_results: list[CaseResult]
 
 
 @dataclass(slots=True, frozen=True)
@@ -255,6 +275,20 @@ def _build_mock_context(context: DiagnosisContext) -> dict[str, Any]:
     }
 
 
+def _clean_diagnosis_content(raw_content: str) -> str:
+    """Strip surrounding Markdown code fences and ensure non-empty diagnosis text."""
+    diagnosis_text = raw_content.strip()
+    if diagnosis_text.startswith("```") and diagnosis_text.endswith("```"):
+        lines = diagnosis_text.splitlines()
+        if len(lines) >= 3:
+            unwrapped = "\n".join(lines[1:-1]).strip()
+            if unwrapped:
+                diagnosis_text = unwrapped
+    if not diagnosis_text:
+        raise LLMClientError("LLM returned empty diagnosis content")
+    return diagnosis_text
+
+
 async def diagnose_case_result(
     db: Session,
     crid: int,
@@ -285,18 +319,134 @@ async def diagnose_case_result(
         mock_context=mock_context,
     )
 
-    diagnosis_text = completion.content.strip()
-    if diagnosis_text.startswith("```") and diagnosis_text.endswith("```"):
-        lines = diagnosis_text.splitlines()
-        if len(lines) >= 3:
-            unwrapped = "\n".join(lines[1:-1]).strip()
-            if unwrapped:
-                diagnosis_text = unwrapped
-    if not diagnosis_text:
-        raise LLMClientError("LLM returned empty diagnosis content")
-
+    diagnosis_text = _clean_diagnosis_content(completion.content)
     case_result.ai_diagnosis = diagnosis_text
     db.add(case_result)
     db.commit()
     db.refresh(case_result)
     return case_result
+
+
+async def diagnose_run_failed_cases(
+    db: Session,
+    run_id: int,
+    *,
+    llm_config_id: int | None = None,
+    force: bool = False,
+    llm_client: LLMClient | None = None,
+    concurrency: int = 3,
+) -> BatchDiagnoseResult:
+    """Diagnose all failed/error CaseResults in a finished TestRun with bounded concurrency."""
+    test_run = db.get(TestRun, run_id)
+    if test_run is None:
+        raise TestRunNotFoundError(f"Test run {run_id} not found")
+    if test_run.status in {"pending", "running"}:
+        raise RunNotDiagnosableStateError(
+            f"Test run {run_id} is currently '{test_run.status}'; "
+            "wait for completion or cancel first"
+        )
+
+    active_client = llm_client or LLMClient()
+    resolved_config = resolve_llm_config(
+        db,
+        llm_config_id=llm_config_id,
+        settings=active_client._settings or get_settings(),
+    )
+
+    failed_results = list(
+        db.scalars(
+            select(CaseResult)
+            .where(
+                CaseResult.run_id == run_id,
+                CaseResult.status.in_(sorted(_DIAGNOSABLE_STATUSES)),
+            )
+            .order_by(CaseResult.id)
+        ).all()
+    )
+
+    if not failed_results:
+        return BatchDiagnoseResult(
+            run_id=run_id,
+            total_failed=0,
+            diagnosed=0,
+            skipped=0,
+            failed_diagnoses=[],
+            case_results=[],
+        )
+
+    targets: list[tuple[CaseResult, list[dict[str, str]], dict[str, Any]]] = []
+    skipped = 0
+    for item in failed_results:
+        if not force and item.ai_diagnosis and item.ai_diagnosis.strip():
+            skipped += 1
+            continue
+        context = build_diagnosis_context(db, item)
+        targets.append((item, build_diagnosis_messages(context), _build_mock_context(context)))
+
+    if not targets:
+        return BatchDiagnoseResult(
+            run_id=run_id,
+            total_failed=len(failed_results),
+            diagnosed=0,
+            skipped=skipped,
+            failed_diagnoses=[],
+            case_results=failed_results,
+        )
+
+    semaphore = asyncio.Semaphore(max(1, concurrency))
+
+    async def _run_one(
+        case_result: CaseResult,
+        messages: list[dict[str, str]],
+        mock_context: dict[str, Any],
+    ) -> tuple[CaseResult, str | None, str | None]:
+        async with semaphore:
+            try:
+                completion = await active_client.complete_with_config(
+                    resolved_config,
+                    messages,
+                    mock_context=mock_context,
+                )
+                return case_result, _clean_diagnosis_content(completion.content), None
+            except Exception as exc:
+                return case_result, None, str(exc)
+
+    outcomes = await asyncio.gather(
+        *[_run_one(cr, msgs, mctx) for cr, msgs, mctx in targets]
+    )
+
+    diagnosed_count = 0
+    failed_diagnoses: list[dict[str, Any]] = []
+    for case_result, diagnosis_text, err_msg in outcomes:
+        if diagnosis_text is not None:
+            case_result.ai_diagnosis = diagnosis_text
+            db.add(case_result)
+            diagnosed_count += 1
+        else:
+            failed_diagnoses.append(
+                {
+                    "case_result_id": case_result.id,
+                    "case_name": case_result.case_name,
+                    "error": err_msg or "Unknown diagnosis error",
+                }
+            )
+
+    if diagnosed_count > 0:
+        db.commit()
+        for cr, diagnosis_text, _err in outcomes:
+            if diagnosis_text is not None:
+                db.refresh(cr)
+    elif failed_diagnoses:
+        raise LLMClientError(
+            f"Failed to diagnose all {len(failed_diagnoses)} case(s): "
+            f"{failed_diagnoses[0]['error']}"
+        )
+
+    return BatchDiagnoseResult(
+        run_id=run_id,
+        total_failed=len(failed_results),
+        diagnosed=diagnosed_count,
+        skipped=skipped,
+        failed_diagnoses=failed_diagnoses,
+        case_results=failed_results,
+    )

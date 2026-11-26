@@ -40,23 +40,23 @@ Return ONLY a valid JSON object of the form:
   "cases": [
     {
       "case_code": "TC_MODULE_001",
-      "module": "endpoint module or primary tag",
-      "name": "short descriptive test case title",
+      "module": "所属中文模块名，如：认证鉴权、商品管理、订单管理",
+      "name": "简洁清晰的中文用例标题，如：创建订单-正常下单",
       "case_type": "positive | boundary | negative | security",
       "priority": "P0 | P1 | P2 | P3",
       "preconditions": [
-        "prerequisite condition, e.g. valid {{auth_token}} available"
+        "前置条件中文说明，例如：已登录并获取有效 {{auth_token}}"
       ],
       "steps": [
-        "1. Prepare request payload",
-        "2. Send HTTP request and validate response"
+        "1. 构造合法请求参数",
+        "2. 发送 HTTP 请求并校验响应状态码与返回字段"
       ],
       "test_data": {
         "headers": {},
         "query": {},
         "json_body": null
       },
-      "expected_result": "clear human-readable expected outcome summary",
+      "expected_result": "清晰的中文预期结果描述，如：返回 HTTP 200 且 $.code 为 0",
       "request": {
         "method": "GET | POST | PUT | DELETE | PATCH | HEAD | OPTIONS",
         "path": "/endpoint/path",
@@ -81,10 +81,19 @@ Return ONLY a valid JSON object of the form:
 Rules:
 - Every case MUST include all 8 QA elements: case_code, module, name, priority, preconditions,
   steps, test_data, expected_result, plus case_type, request, extract, assertions.
+- Language requirement: ALL human-readable descriptive fields — specifically "module", "name",
+  "preconditions", "steps", and "expected_result" — MUST be written in concise, clear Simplified
+  Chinese (简体中文). Keep protocol enum/key fields ("case_type", "priority", "request.method",
+  "assertions[].type", "case_code", JSONPath expressions, and {{var_name}}) in their exact
+  canonical ASCII format.
 - Only use allowed case_type values: "positive", "boundary", "negative", "security".
 - Only use allowed priority values: "P0", "P1", "P2", "P3".
 - Allowed assertion types:
-  "status_code", "jsonpath_eq", "jsonpath_contains", "jsonpath_exists", "response_time_lt".
+  "status_code", "jsonpath_eq", "jsonpath_contains", "jsonpath_exists", "response_time_lt",
+  "json_schema", "header_eq", "jsonpath_gt", "jsonpath_gte", "jsonpath_lt", "jsonpath_lte".
+- Request body options (use at most one of json_body, form_body, multipart_body; optional
+  timeout_ms): "json_body" (JSON), "form_body" (application/x-www-form-urlencoded dict),
+  "multipart_body" (dict), "timeout_ms" (integer ms, 100~300000).
 - Dynamic placeholders supported:
   "{{var_name}}", "{{$random_phone}}", "{{$random_email}}", "{{$random_str}}".
 - NEVER invent undefined {{...}} placeholders for dummy or invalid test values (e.g., use literal

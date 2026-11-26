@@ -4,6 +4,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 .Python
+*.egg-info/
 
 # Testing & linting caches
 .pytest_cache/

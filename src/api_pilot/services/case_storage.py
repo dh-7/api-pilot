@@ -19,6 +19,7 @@ from api_pilot.schemas.test_case import (
     CasePriority,
     TestCaseCreate,
     TestCaseSpec,
+    dump_request_spec,
 )
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -193,7 +194,7 @@ def hydrate_case_from_yaml(case: TestCase) -> TestCase:
     case.expected_result = spec.expected_result
     case.parameters = [dict(row) for row in spec.parameters]
     case.data_file = spec.data_file
-    case.request_data = spec.request.model_dump()
+    case.request_data = dump_request_spec(spec.request)
     case.extract_rules = [rule.model_dump() for rule in spec.extract]
     case.assertions = [rule.model_dump() for rule in spec.assertions]
     return case
@@ -380,11 +381,12 @@ def load_case_execution_payload(
     case: TestCase,
     *,
     cases_dir: Path | None = None,
+    endpoint_response_schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Load the latest executable payload for a TestCase (preferring disk YAML)."""
     hydrated = hydrate_case_from_yaml(case)
     dataset_rows = load_case_dataset_rows(hydrated, cases_dir=cases_dir)
-    return {
+    payload: dict[str, Any] = {
         "case_id": hydrated.id,
         "case_code": ensure_case_code(hydrated),
         "module": hydrated.module,
@@ -396,6 +398,9 @@ def load_case_execution_payload(
         "extract": hydrated.extract_rules,
         "assertions": hydrated.assertions,
     }
+    if endpoint_response_schema:
+        payload["endpoint_response_schema"] = dict(endpoint_response_schema)
+    return payload
 
 
 def delete_case_yaml(yaml_path: str | None) -> None:
@@ -503,7 +508,7 @@ def apply_spec_to_case(
     case.expected_result = spec.expected_result
     case.parameters = [dict(row) for row in spec.parameters]
     case.data_file = spec.data_file
-    case.request_data = spec.request.model_dump()
+    case.request_data = dump_request_spec(spec.request)
     case.extract_rules = [rule.model_dump() for rule in spec.extract]
     case.assertions = [rule.model_dump() for rule in spec.assertions]
     if is_ai_generated is not None:

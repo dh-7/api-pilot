@@ -57,6 +57,9 @@ class TestSuiteRunRequest(BaseModel):
     env_id: int
 
 
+TestRunStatus = Literal["pending", "running", "completed", "failed", "cancelled"]
+
+
 class TestSuiteRunResponse(BaseModel):
     """Immediate acceptance payload returned when scheduling a suite run."""
 
@@ -65,7 +68,7 @@ class TestSuiteRunResponse(BaseModel):
     run_id: int
     suite_id: int
     env_id: int
-    status: Literal["pending", "running", "completed", "failed"]
+    status: TestRunStatus
 
 
 class CaseResultRead(BaseModel):
@@ -92,6 +95,24 @@ class DiagnoseRequest(BaseModel):
     llm_config_id: int | None = None
 
 
+class DiagnoseFailedRequest(BaseModel):
+    """Optional request payload to batch-diagnose all failed/error cases in a run."""
+
+    llm_config_id: int | None = None
+    force: bool = False
+
+
+class RunBatchDiagnoseResponse(BaseModel):
+    """Summary and updated results after diagnosing all failed cases in a test run."""
+
+    run_id: int
+    total_failed: int
+    diagnosed: int
+    skipped: int
+    failed_diagnoses: list[dict[str, Any]] = Field(default_factory=list)
+    case_results: list[CaseResultRead] = Field(default_factory=list)
+
+
 class TestRunRead(BaseModel):
     """Serialized summary of a test suite execution batch."""
 
@@ -101,7 +122,7 @@ class TestRunRead(BaseModel):
     id: int
     suite_id: int
     env_id: int | None
-    status: Literal["pending", "running", "completed", "failed"]
+    status: TestRunStatus
     total: int
     passed: int
     failed: int
@@ -114,3 +135,36 @@ class TestRunDetailRead(TestRunRead):
     """Detailed test run representation including ordered per-case results."""
 
     case_results: list[CaseResultRead] = Field(default_factory=list)
+
+
+class WebhookTriggerRequest(BaseModel):
+    """Payload to trigger a suite execution from CI/CD webhooks."""
+
+    suite_id: int | None = None
+    env_id: int | None = None
+    project_id: int | None = None
+    suite_name: str | None = Field(default=None, min_length=1, max_length=200)
+    env_name: str | None = Field(default=None, min_length=1, max_length=120)
+    wait: bool = False
+    timeout_seconds: float = Field(default=120.0, ge=1.0, le=600.0)
+    callback_url: str | None = Field(default=None, max_length=2000)
+    trigger_source: str = Field(default="webhook", max_length=100)
+    ref: str | None = Field(default=None, max_length=200)
+
+
+class WebhookTriggerResponse(BaseModel):
+    """Response returned when triggering a suite run via webhook."""
+
+    run_id: int
+    suite_id: int
+    env_id: int | None
+    status: TestRunStatus
+    total: int = 0
+    passed: int = 0
+    failed: int = 0
+    duration_ms: int = 0
+    pass_rate: float = 0.0
+    trigger_source: str = "webhook"
+    ref: str | None = None
+    junit_report_url: str
+    html_report_url: str

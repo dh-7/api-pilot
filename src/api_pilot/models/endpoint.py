@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api_pilot.core.db import Base
@@ -44,6 +44,11 @@ class ApiEndpoint(Base):
     response_schema: Mapped[dict[str, Any]] = mapped_column(
         JSON,
         default=dict,
+        nullable=False,
+    )
+    is_deprecated: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
         nullable=False,
     )
     created_at: Mapped[datetime] = mapped_column(

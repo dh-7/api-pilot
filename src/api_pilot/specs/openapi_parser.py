@@ -494,3 +494,235 @@ def parse_openapi_bytes(raw_bytes: bytes, *, max_depth: int = 64) -> list[Parsed
     except UnicodeDecodeError as exc:
         raise OpenAPIParseError("OpenAPI file must be UTF-8 encoded") from exc
     return parse_openapi_text(text, max_depth=max_depth)
+
+
+def _rewrite_swagger2_refs(node: Any) -> Any:
+    """Recursively rewrite Swagger 2.0 #/definitions/* refs to OpenAPI 3.0 #/components/*."""
+    if isinstance(node, list):
+        return [_rewrite_swagger2_refs(item) for item in node]
+    if isinstance(node, dict):
+        rewritten: dict[str, Any] = {}
+        for key, val in node.items():
+            if key == "$ref" and isinstance(val, str):
+                if val.startswith("#/definitions/"):
+                    rewritten[key] = "#/components/schemas/" + val[len("#/definitions/") :]
+                elif val.startswith("#/parameters/"):
+                    rewritten[key] = "#/components/parameters/" + val[len("#/parameters/") :]
+                elif val.startswith("#/responses/"):
+                    rewritten[key] = "#/components/responses/" + val[len("#/responses/") :]
+                else:
+                    rewritten[key] = val
+            else:
+                rewritten[key] = _rewrite_swagger2_refs(val)
+        return rewritten
+    return node
+
+
+def _convert_swagger2_to_openapi3(doc: dict[str, Any]) -> dict[str, Any]:
+    """Convert a Swagger 2.0 specification dict into an OpenAPI 3.0.3 dict."""
+    base_path = str(doc.get("basePath") or "").rstrip("/")
+    if base_path == "/":
+        base_path = ""
+    default_consumes = [
+        str(c) for c in (doc.get("consumes") or []) if isinstance(c, str)
+    ] or ["application/json"]
+    default_produces = [
+        str(p) for p in (doc.get("produces") or []) if isinstance(p, str)
+    ] or ["application/json"]
+
+    converted_paths: dict[str, Any] = {}
+    raw_paths = doc.get("paths")
+    if not isinstance(raw_paths, dict):
+        raise OpenAPIParseError("Swagger 2.0 document must contain a 'paths' object")
+
+    for raw_path, raw_path_item in raw_paths.items():
+        if not isinstance(raw_path, str) or not isinstance(raw_path_item, dict):
+            continue
+        full_path = f"{base_path}{raw_path}" if base_path else raw_path
+        if not full_path.startswith("/"):
+            full_path = f"/{full_path}"
+        new_path_item: dict[str, Any] = {}
+
+        if "parameters" in raw_path_item and isinstance(raw_path_item["parameters"], list):
+            new_path_item["parameters"] = [
+                _rewrite_swagger2_refs(p)
+                for p in raw_path_item["parameters"]
+                if isinstance(p, dict) and p.get("in") not in {"body", "formData"}
+            ]
+
+        for method_key, raw_op in raw_path_item.items():
+            if method_key.lower() not in HTTP_METHODS or not isinstance(raw_op, dict):
+                continue
+            op = dict(raw_op)
+            raw_op_consumes = op.pop("consumes", None)
+            op_consumes = (
+                [str(c) for c in raw_op_consumes if isinstance(c, str)]
+                if isinstance(raw_op_consumes, list) and raw_op_consumes
+                else default_consumes
+            )
+            raw_op_produces = op.pop("produces", None)
+            op_produces = (
+                [str(p) for p in raw_op_produces if isinstance(p, str)]
+                if isinstance(raw_op_produces, list) and raw_op_produces
+                else default_produces
+            )
+
+            op_params_raw = op.get("parameters")
+            raw_params = op_params_raw if isinstance(op_params_raw, list) else []
+            kept_params: list[dict[str, Any]] = []
+            body_param: dict[str, Any] | None = None
+            form_params: list[dict[str, Any]] = []
+
+            for param in raw_params:
+                if not isinstance(param, dict):
+                    continue
+                location = str(param.get("in", "")).lower()
+                if location == "body":
+                    body_param = param
+                elif location == "formdata":
+                    form_params.append(param)
+                else:
+                    param_copy = dict(param)
+                    if "schema" not in param_copy:
+                        param_schema: dict[str, Any] = {}
+                        for schema_key in (
+                            "type",
+                            "format",
+                            "enum",
+                            "default",
+                            "minimum",
+                            "maximum",
+                            "items",
+                        ):
+                            if schema_key in param_copy:
+                                param_schema[schema_key] = param_copy.pop(schema_key)
+                        if param_schema:
+                            param_copy["schema"] = param_schema
+                    kept_params.append(_rewrite_swagger2_refs(param_copy))
+
+            if kept_params:
+                op["parameters"] = kept_params
+            else:
+                op.pop("parameters", None)
+
+            if body_param is not None:
+                media_type = op_consumes[0] if op_consumes else "application/json"
+                op["requestBody"] = {
+                    "required": bool(body_param.get("required", False)),
+                    "content": {
+                        media_type: {
+                            "schema": _rewrite_swagger2_refs(body_param.get("schema") or {})
+                        }
+                    },
+                }
+            elif form_params:
+                has_file = any(str(p.get("type", "")).lower() == "file" for p in form_params)
+                media_type = (
+                    "multipart/form-data" if has_file else "application/x-www-form-urlencoded"
+                )
+                props: dict[str, Any] = {}
+                required_fields: list[str] = []
+                for fp in form_params:
+                    fname = str(fp.get("name", ""))
+                    if not fname:
+                        continue
+                    ftype = str(fp.get("type", "string"))
+                    props[fname] = (
+                        {"type": "string", "format": "binary"}
+                        if ftype == "file"
+                        else {"type": ftype}
+                    )
+                    if fp.get("required"):
+                        required_fields.append(fname)
+                schema_obj: dict[str, Any] = {"type": "object", "properties": props}
+                if required_fields:
+                    schema_obj["required"] = required_fields
+                op["requestBody"] = {
+                    "required": bool(required_fields),
+                    "content": {media_type: {"schema": schema_obj}},
+                }
+
+            raw_responses = op.get("responses")
+            if isinstance(raw_responses, dict):
+                new_responses: dict[str, Any] = {}
+                resp_media = op_produces[0] if op_produces else "application/json"
+                for code, resp_obj in raw_responses.items():
+                    if not isinstance(resp_obj, dict):
+                        continue
+                    resp_copy = dict(resp_obj)
+                    if "schema" in resp_copy:
+                        resp_schema = _rewrite_swagger2_refs(resp_copy.pop("schema"))
+                        schema_dict = resp_schema if isinstance(resp_schema, dict) else {}
+                        resp_copy["content"] = {
+                            resp_media: {"schema": schema_dict}
+                        }
+                    new_responses[str(code)] = _rewrite_swagger2_refs(resp_copy)
+                op["responses"] = new_responses
+
+            new_path_item[method_key] = op
+
+        converted_paths[full_path] = new_path_item
+
+    components: dict[str, Any] = {}
+    if isinstance(doc.get("definitions"), dict):
+        components["schemas"] = _rewrite_swagger2_refs(doc["definitions"])
+    if isinstance(doc.get("parameters"), dict):
+        components["parameters"] = _rewrite_swagger2_refs(doc["parameters"])
+    if isinstance(doc.get("responses"), dict):
+        components["responses"] = _rewrite_swagger2_refs(doc["responses"])
+    if isinstance(doc.get("securityDefinitions"), dict):
+        sec_schemes: dict[str, Any] = {}
+        for name, scheme in doc["securityDefinitions"].items():
+            if not isinstance(scheme, dict):
+                continue
+            stype = scheme.get("type")
+            if stype == "basic":
+                sec_schemes[name] = {"type": "http", "scheme": "basic"}
+            else:
+                sec_schemes[name] = dict(scheme)
+        components["securitySchemes"] = sec_schemes
+
+    raw_info = doc.get("info")
+    info = raw_info if isinstance(raw_info, dict) else {"title": "Swagger", "version": "1.0.0"}
+    converted: dict[str, Any] = {
+        "openapi": "3.0.3",
+        "info": info,
+        "paths": converted_paths,
+        "components": components,
+    }
+    if isinstance(doc.get("security"), list):
+        converted["security"] = doc["security"]
+    return converted
+
+
+def parse_swagger_or_openapi_bytes(
+    raw_bytes: bytes,
+    *,
+    max_depth: int = 64,
+) -> list[ParsedEndpoint]:
+    """Parse OpenAPI 3.x or Swagger 2.0 (JSON or YAML) bytes into normalized endpoints."""
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise OpenAPIParseError("OpenAPI/Swagger file must be UTF-8 encoded") from exc
+
+    stripped = text.lstrip()
+    if not stripped:
+        raise OpenAPIParseError("OpenAPI/Swagger document is empty")
+
+    try:
+        loaded = (
+            json.loads(text)
+            if stripped.startswith(("{", "["))
+            else _normalize_yaml_value(yaml.safe_load(text))
+        )
+    except (json.JSONDecodeError, yaml.YAMLError) as exc:
+        raise OpenAPIParseError(f"Invalid JSON/YAML in OpenAPI/Swagger document: {exc}") from exc
+
+    if not isinstance(loaded, dict):
+        raise OpenAPIParseError("OpenAPI/Swagger document root must be an object")
+
+    if str(loaded.get("swagger", "")).strip() == "2.0":
+        loaded = _convert_swagger2_to_openapi3(loaded)
+
+    return parse_openapi_dict(loaded, max_depth=max_depth)

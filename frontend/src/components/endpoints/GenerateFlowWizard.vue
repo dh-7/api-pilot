@@ -32,7 +32,12 @@ import type {
   TestCaseRead,
   TestCaseSpec,
 } from '@/api/types';
-import { getHttpMethodTagType } from '@/utils/format';
+import {
+  formatCaseTypeLabel,
+  formatEndpointSummary,
+  getCaseTypeTagType,
+  getHttpMethodTagType,
+} from '@/utils/format';
 import { analyzeSuiteDependencies } from '@/utils/templateVars';
 
 interface Props {
@@ -83,7 +88,7 @@ const availableEndpoints = computed(() => {
   const kw = searchKeyword.value.trim().toLowerCase();
   return props.endpoints.filter((ep) => {
     if (!kw) return true;
-    return `${ep.method} ${ep.path} ${ep.summary ?? ''}`.toLowerCase().includes(kw);
+    return `${ep.method} ${ep.path} ${ep.summary ?? ''} ${formatEndpointSummary(ep.summary)}`.toLowerCase().includes(kw);
   });
 });
 
@@ -206,7 +211,7 @@ async function handleSavePreview(): Promise<void> {
           v-model:value="searchKeyword"
           size="small"
           clearable
-          placeholder="搜索 Method / 路径 / 摘要"
+          placeholder="搜索请求方法 / 路径 / 摘要"
           style="margin-bottom: 10px"
         />
         <NList bordered size="small" style="max-height: 300px; overflow-y: auto">
@@ -215,6 +220,9 @@ async function handleSavePreview(): Promise<void> {
               <div class="ep-info">
                 <NTag :type="getHttpMethodTagType(ep.method)" size="tiny">{{ ep.method }}</NTag>
                 <span class="mono-text">{{ ep.path }}</span>
+                <span v-if="ep.summary" style="font-size: 12px; opacity: 0.72; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                  {{ formatEndpointSummary(ep.summary) }}
+                </span>
               </div>
               <NButton size="tiny" secondary type="primary" @click="addEndpoint(ep.id)">
                 <template #icon><Plus :size="12" /></template>
@@ -318,7 +326,9 @@ async function handleSavePreview(): Promise<void> {
                 <span class="mono-text">{{ item.request.path }}</span>
                 <strong>{{ item.name }}</strong>
               </NSpace>
-              <NTag size="tiny" :bordered="false">{{ item.case_type }}</NTag>
+              <NTag :type="getCaseTypeTagType(item.case_type)" size="tiny" :bordered="false">
+                {{ formatCaseTypeLabel(item.case_type) }}
+              </NTag>
             </div>
             <div class="chain-vars">
               <NSpace :size="6" wrap>

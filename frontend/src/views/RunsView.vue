@@ -15,7 +15,7 @@ import { listEnvironments } from '@/api/environments';
 import { listProjectRuns } from '@/api/runs';
 import { listSuites } from '@/api/suites';
 import type { EnvironmentRead, TestRunRead, TestSuiteRead } from '@/api/types';
-import { formatDateTime, getRunStatusTagType } from '@/utils/format';
+import { formatDateTime, formatRunStatusLabel, getRunStatusTagType } from '@/utils/format';
 
 const route = useRoute();
 const router = useRouter();
@@ -83,7 +83,7 @@ const columns = computed<DataTableColumns<TestRunRead>>(() => [
     key: 'status',
     width: 110,
     render: (row) =>
-      h(NTag, { type: getRunStatusTagType(row.status), size: 'small' }, () => row.status),
+      h(NTag, { type: getRunStatusTagType(row.status), size: 'small' }, () => formatRunStatusLabel(row.status)),
   },
   {
     title: '结果 (通过/失败/总数)',

@@ -22,6 +22,12 @@ AssertionType = Literal[
     "jsonpath_contains",
     "jsonpath_exists",
     "response_time_lt",
+    "json_schema",
+    "header_eq",
+    "jsonpath_gt",
+    "jsonpath_gte",
+    "jsonpath_lt",
+    "jsonpath_lte",
 ]
 ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
 _PRIORITY_BY_CASE_TYPE: dict[CaseType, CasePriority] = {
@@ -60,6 +66,12 @@ def build_default_test_data(request: "RequestSpec") -> dict[str, Any]:
         data["query"] = dict(request.query)
     if request.json_body is not None:
         data["json_body"] = request.json_body
+    if request.form_body is not None:
+        data["form_body"] = dict(request.form_body)
+    if request.multipart_body is not None:
+        data["multipart_body"] = dict(request.multipart_body)
+    if request.timeout_ms is not None:
+        data["timeout_ms"] = request.timeout_ms
     if not data:
         data["path"] = request.path
     return data
@@ -95,6 +107,19 @@ def build_default_expected_result(assertions: Sequence["AssertionRule"]) -> str:
             parts.append(f"{rule.target} {verb}")
         elif rule.type == "response_time_lt":
             parts.append(f"响应耗时小于 {rule.expected}ms")
+        elif rule.type == "json_schema":
+            scope = rule.target or "响应体"
+            parts.append(f"{scope} 符合 JSON Schema 契约")
+        elif rule.type == "header_eq":
+            parts.append(f"响应头 {rule.target} 等于 {rule.expected!r}")
+        elif rule.type == "jsonpath_gt":
+            parts.append(f"{rule.target} 大于 {rule.expected!r}")
+        elif rule.type == "jsonpath_gte":
+            parts.append(f"{rule.target} 大于等于 {rule.expected!r}")
+        elif rule.type == "jsonpath_lt":
+            parts.append(f"{rule.target} 小于 {rule.expected!r}")
+        elif rule.type == "jsonpath_lte":
+            parts.append(f"{rule.target} 小于等于 {rule.expected!r}")
     return "；".join(parts)
 
 
@@ -106,6 +131,9 @@ class RequestSpec(BaseModel):
     headers: dict[str, Any] = Field(default_factory=dict)
     query: dict[str, Any] = Field(default_factory=dict)
     json_body: Any = None
+    form_body: dict[str, Any] | None = None
+    multipart_body: dict[str, Any] | None = None
+    timeout_ms: int | None = Field(default=None, ge=100, le=300_000)
 
     @field_validator("method")
     @classmethod
@@ -114,6 +142,41 @@ class RequestSpec(BaseModel):
         if normalized not in ALLOWED_HTTP_METHODS:
             raise ValueError(f"Unsupported HTTP method: {value}")
         return normalized
+
+    @model_validator(mode="after")
+    def _validate_exclusive_body_modes(self) -> "RequestSpec":
+        active_modes = [
+            name
+            for name, val in (
+                ("json_body", self.json_body),
+                ("form_body", self.form_body),
+                ("multipart_body", self.multipart_body),
+            )
+            if val is not None
+        ]
+        if len(active_modes) > 1:
+            raise ValueError(
+                f"Only one request body mode may be set, got: {', '.join(active_modes)}"
+            )
+        return self
+
+
+def dump_request_spec(request: RequestSpec) -> dict[str, Any]:
+    """Serialize RequestSpec while omitting unset optional transport fields."""
+    data: dict[str, Any] = {
+        "method": request.method,
+        "path": request.path,
+        "headers": dict(request.headers),
+        "query": dict(request.query),
+        "json_body": request.json_body,
+    }
+    if request.form_body is not None:
+        data["form_body"] = dict(request.form_body)
+    if request.multipart_body is not None:
+        data["multipart_body"] = dict(request.multipart_body)
+    if request.timeout_ms is not None:
+        data["timeout_ms"] = request.timeout_ms
+    return data
 
 
 class ExtractRule(BaseModel):
@@ -128,7 +191,7 @@ class AssertionRule(BaseModel):
 
     type: AssertionType
     target: str = ""
-    expected: Any
+    expected: Any = None
 
 
 def validate_safe_data_file(value: str | None) -> str | None:

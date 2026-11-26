@@ -1,11 +1,17 @@
 import { apiClient } from './client';
 import type {
+  CurlImportRequest,
+  CurlImportResponse,
   EndpointRead,
   GenerateCasesRequest,
   GenerateCasesResponse,
   GenerateFlowRequest,
   GenerateFlowResponse,
+  OpenAPIDiffResult,
   OpenAPIImportResult,
+  OpenAPIUrlDiffRequest,
+  OpenAPIUrlImportRequest,
+  PostmanImportResponse,
 } from './types';
 
 export interface ListEndpointsParams {
@@ -14,12 +20,75 @@ export interface ListEndpointsParams {
   keyword?: string;
 }
 
-export async function importOpenApi(pid: number, file: File): Promise<OpenAPIImportResult> {
+export async function importOpenApi(
+  pid: number,
+  file: File,
+  options: { sync_deprecated?: boolean; remove_deprecated?: boolean } = {},
+): Promise<OpenAPIImportResult> {
   const formData = new FormData();
   formData.append('file', file);
   const { data } = await apiClient.post<OpenAPIImportResult>(
     `/api/v1/projects/${pid}/openapi/import`,
     formData,
+    { params: options },
+  );
+  return data;
+}
+
+export async function importOpenApiUrl(
+  pid: number,
+  payload: OpenAPIUrlImportRequest,
+): Promise<OpenAPIImportResult> {
+  const { data } = await apiClient.post<OpenAPIImportResult>(
+    `/api/v1/projects/${pid}/openapi/import-url`,
+    payload,
+  );
+  return data;
+}
+
+export async function diffOpenApiFile(pid: number, file: File): Promise<OpenAPIDiffResult> {
+  const formData = new FormData();
+  formData.append('file', file);
+  const { data } = await apiClient.post<OpenAPIDiffResult>(
+    `/api/v1/projects/${pid}/openapi/diff`,
+    formData,
+  );
+  return data;
+}
+
+export async function diffOpenApiUrl(
+  pid: number,
+  payload: OpenAPIUrlDiffRequest,
+): Promise<OpenAPIDiffResult> {
+  const { data } = await apiClient.post<OpenAPIDiffResult>(
+    `/api/v1/projects/${pid}/openapi/diff-url`,
+    payload,
+  );
+  return data;
+}
+
+export async function importCurlCommand(
+  pid: number,
+  payload: CurlImportRequest,
+): Promise<CurlImportResponse> {
+  const { data } = await apiClient.post<CurlImportResponse>(
+    `/api/v1/projects/${pid}/import/curl`,
+    payload,
+  );
+  return data;
+}
+
+export async function importPostmanCollection(
+  pid: number,
+  file: File,
+  options: { create_endpoints?: boolean; create_suite?: boolean; suite_name?: string } = {},
+): Promise<PostmanImportResponse> {
+  const formData = new FormData();
+  formData.append('file', file);
+  const { data } = await apiClient.post<PostmanImportResponse>(
+    `/api/v1/projects/${pid}/import/postman`,
+    formData,
+    { params: options },
   );
   return data;
 }

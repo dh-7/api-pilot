@@ -10,6 +10,7 @@ from api_pilot.api.llm_configs import router as llm_configs_router
 from api_pilot.api.projects import router as projects_router
 from api_pilot.api.runs import router as runs_router
 from api_pilot.api.suites import router as suites_router
+from api_pilot.api.webhooks import router as webhooks_router
 
 api_router = APIRouter(prefix="/api/v1")
 api_router.include_router(projects_router)
@@ -20,3 +21,4 @@ api_router.include_router(endpoint_actions_router)
 api_router.include_router(cases_router)
 api_router.include_router(suites_router)
 api_router.include_router(runs_router)
+api_router.include_router(webhooks_router)

@@ -39,8 +39,11 @@ import CaseFormDrawer from '@/components/cases/CaseFormDrawer.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import {
   downloadTextFile,
+  formatCaseTypeLabel,
   formatDateTime,
   formatJsonPretty,
+  formatModuleLabel,
+  getCaseTypeTagType,
   getHttpMethodTagType,
   getPriorityTagType,
 } from '@/utils/format';
@@ -74,10 +77,10 @@ const endpointFilterOptions = computed<SelectOption[]>(() =>
 );
 
 const caseTypeOptions: SelectOption[] = [
-  { label: 'positive', value: 'positive' },
-  { label: 'boundary', value: 'boundary' },
-  { label: 'negative', value: 'negative' },
-  { label: 'security', value: 'security' },
+  { label: '正向', value: 'positive' },
+  { label: '边界', value: 'boundary' },
+  { label: '异常', value: 'negative' },
+  { label: '安全', value: 'security' },
 ];
 
 const filteredCases = computed(() => {
@@ -87,7 +90,7 @@ const filteredCases = computed(() => {
       return false;
     }
     if (kw) {
-      const target = `${item.case_code} ${item.module} ${item.name} ${item.request.path}`.toLowerCase();
+      const target = `${item.case_code} ${item.module} ${formatModuleLabel(item.module)} ${item.name} ${formatCaseTypeLabel(item.case_type)} ${item.request.path}`.toLowerCase();
       if (!target.includes(kw)) {
         return false;
       }
@@ -185,7 +188,12 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
     width: 130,
     render: (row) => h('span', { class: 'mono-text' }, row.case_code || `#${row.id}`),
   },
-  { title: '模块', key: 'module', width: 100 },
+  {
+    title: '模块',
+    key: 'module',
+    width: 110,
+    render: (row) => formatModuleLabel(row.module),
+  },
   {
     title: '用例标题',
     key: 'name',
@@ -195,8 +203,13 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
   {
     title: '类型',
     key: 'case_type',
-    width: 100,
-    render: (row) => h(NTag, { size: 'small', bordered: false }, () => row.case_type),
+    width: 90,
+    render: (row) =>
+      h(
+        NTag,
+        { type: getCaseTypeTagType(row.case_type), size: 'small', bordered: false },
+        () => formatCaseTypeLabel(row.case_type),
+      ),
   },
   {
     title: '优先级',
@@ -341,8 +354,8 @@ onMounted(() => {
           <NTabPane name="structured" tab="八大要素详情">
             <NDescriptions bordered :column="2" size="small" label-placement="left">
               <NDescriptionsItem label="编号">{{ detailCase.case_code }}</NDescriptionsItem>
-              <NDescriptionsItem label="模块">{{ detailCase.module }}</NDescriptionsItem>
-              <NDescriptionsItem label="类型">{{ detailCase.case_type }}</NDescriptionsItem>
+              <NDescriptionsItem label="模块">{{ formatModuleLabel(detailCase.module) }}</NDescriptionsItem>
+              <NDescriptionsItem label="类型">{{ formatCaseTypeLabel(detailCase.case_type) }}</NDescriptionsItem>
               <NDescriptionsItem label="优先级">{{ detailCase.priority }}</NDescriptionsItem>
               <NDescriptionsItem label="前置条件" :span="2">
                 <ul class="compact-list">

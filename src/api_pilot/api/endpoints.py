@@ -12,23 +12,36 @@ from api_pilot.core.db import get_db
 from api_pilot.core.llm_client import LLMClient, LLMClientError, LLMConfigNotFoundError
 from api_pilot.models import ApiEndpoint
 from api_pilot.schemas import (
+    CurlImportRequest,
+    CurlImportResponse,
     EndpointRead,
     GenerateCasesRequest,
     GenerateCasesResponse,
     GenerateFlowRequest,
     GenerateFlowResponse,
+    OpenAPIDiffResult,
     OpenAPIImportResult,
+    OpenAPIUrlDiffRequest,
+    OpenAPIUrlImportRequest,
+    PostmanImportResponse,
     TestCaseRead,
     TestCaseSpec,
+    TestSuiteRead,
 )
 from api_pilot.services import (
+    OpenAPIUrlFetchError,
+    diff_openapi_for_project,
+    diff_openapi_url_for_project,
     generate_flow_for_endpoints,
     generate_test_cases_for_endpoint,
+    import_curl_to_project,
     import_openapi_for_project,
+    import_openapi_url_for_project,
+    import_postman_to_project,
     list_project_endpoints,
     resolve_cases_dir,
 )
-from api_pilot.specs import OpenAPIParseError
+from api_pilot.specs import CurlParseError, OpenAPIParseError, PostmanParseError
 
 router = APIRouter(prefix="/projects/{pid}", tags=["endpoints"])
 endpoint_actions_router = APIRouter(tags=["endpoints"])
@@ -39,13 +52,25 @@ def import_openapi(
     pid: int,
     file: Annotated[UploadFile, File(...)],
     db: Annotated[Session, Depends(get_db)],
+    sync_deprecated: Annotated[
+        bool, Query(description="Mark missing endpoints as deprecated")
+    ] = False,
+    remove_deprecated: Annotated[
+        bool, Query(description="Delete endpoints absent from the incoming spec")
+    ] = False,
 ) -> OpenAPIImportResult:
-    """Import an OpenAPI 3.x JSON file and upsert endpoint definitions for a project."""
+    """Import an OpenAPI 3.x file and upsert endpoint definitions for a project."""
     get_project_or_404(db, pid)
     raw_bytes = file.file.read()
 
     try:
-        result = import_openapi_for_project(db, pid, raw_bytes)
+        result = import_openapi_for_project(
+            db,
+            pid,
+            raw_bytes,
+            sync_deprecated=sync_deprecated,
+            remove_deprecated=remove_deprecated,
+        )
     except OpenAPIParseError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -58,7 +83,166 @@ def import_openapi(
         total=len(endpoints),
         created=result.created,
         updated=result.updated,
+        deprecated=result.deprecated,
+        removed=result.removed,
         endpoints=endpoints,
+    )
+
+
+@router.post("/openapi/import-url", response_model=OpenAPIImportResult)
+async def import_openapi_from_url_route(
+    pid: int,
+    payload: OpenAPIUrlImportRequest,
+    db: Annotated[Session, Depends(get_db)],
+) -> OpenAPIImportResult:
+    """Import an OpenAPI 3.x or Swagger 2.0 spec from a remote HTTP(S) URL."""
+    get_project_or_404(db, pid)
+    try:
+        result = await import_openapi_url_for_project(
+            db,
+            pid,
+            payload.url,
+            headers=payload.headers,
+            timeout_seconds=payload.timeout_seconds,
+            sync_deprecated=payload.sync_deprecated,
+            remove_deprecated=payload.remove_deprecated,
+        )
+    except (OpenAPIParseError, OpenAPIUrlFetchError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    endpoints = [EndpointRead.model_validate(ep) for ep in result.endpoints]
+    return OpenAPIImportResult(
+        project_id=pid,
+        total=len(endpoints),
+        created=result.created,
+        updated=result.updated,
+        deprecated=result.deprecated,
+        removed=result.removed,
+        endpoints=endpoints,
+    )
+
+
+@router.post("/openapi/diff", response_model=OpenAPIDiffResult)
+def diff_openapi_file(
+    pid: int,
+    file: Annotated[UploadFile, File(...)],
+    db: Annotated[Session, Depends(get_db)],
+) -> OpenAPIDiffResult:
+    """Preview added, changed, and deprecated endpoints against an uploaded spec file."""
+    get_project_or_404(db, pid)
+    raw_bytes = file.file.read()
+    try:
+        return diff_openapi_for_project(db, pid, raw_bytes)
+    except OpenAPIParseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post("/openapi/diff-url", response_model=OpenAPIDiffResult)
+async def diff_openapi_url(
+    pid: int,
+    payload: OpenAPIUrlDiffRequest,
+    db: Annotated[Session, Depends(get_db)],
+) -> OpenAPIDiffResult:
+    """Preview added, changed, and deprecated endpoints against a remote OpenAPI/Swagger URL."""
+    get_project_or_404(db, pid)
+    try:
+        return await diff_openapi_url_for_project(
+            db,
+            pid,
+            payload.url,
+            headers=payload.headers,
+            timeout_seconds=payload.timeout_seconds,
+        )
+    except (OpenAPIParseError, OpenAPIUrlFetchError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/import/curl",
+    response_model=CurlImportResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def import_curl_command_route(
+    pid: int,
+    payload: CurlImportRequest,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> CurlImportResponse:
+    """Parse a cURL command and save it as a standardized TestCase (and optional Endpoint)."""
+    get_project_or_404(db, pid)
+    try:
+        result = import_curl_to_project(
+            db,
+            pid,
+            payload.command,
+            case_name=payload.case_name,
+            module=payload.module,
+            create_endpoint=payload.create_endpoint,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except CurlParseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    return CurlImportResponse(
+        project_id=pid,
+        endpoint=EndpointRead.model_validate(result.endpoint) if result.endpoint else None,
+        case=TestCaseRead.model_validate(result.case),
+    )
+
+
+@router.post(
+    "/import/postman",
+    response_model=PostmanImportResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def import_postman_collection_route(
+    pid: int,
+    file: Annotated[UploadFile, File(...)],
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    create_endpoints: Annotated[bool, Query()] = True,
+    create_suite: Annotated[bool, Query()] = True,
+    suite_name: Annotated[str | None, Query()] = None,
+) -> PostmanImportResponse:
+    """Import a Postman Collection v2.0/v2.1 JSON into endpoints, cases, and optional suite."""
+    get_project_or_404(db, pid)
+    raw_bytes = file.file.read()
+    try:
+        result = import_postman_to_project(
+            db,
+            pid,
+            raw_bytes,
+            create_endpoints=create_endpoints,
+            create_suite=create_suite,
+            suite_name=suite_name,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except PostmanParseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    return PostmanImportResponse(
+        project_id=pid,
+        collection_name=result.collection_name,
+        endpoints_created=result.endpoints_created,
+        endpoints_updated=result.endpoints_updated,
+        cases_created=len(result.cases),
+        suite=TestSuiteRead.model_validate(result.suite) if result.suite else None,
+        cases=[TestCaseRead.model_validate(tc) for tc in result.cases],
     )
 
 

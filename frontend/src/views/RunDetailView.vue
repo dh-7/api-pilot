@@ -23,10 +23,16 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui';
-import { ArrowLeft, RefreshCw } from 'lucide-vue-next';
+import { ArrowLeft, Download, RefreshCw, Sparkles, Square } from 'lucide-vue-next';
 import { extractApiErrorMessage } from '@/api/client';
 import { listLlmConfigs } from '@/api/llmConfigs';
-import { diagnoseCaseResult } from '@/api/runs';
+import {
+  cancelRun,
+  diagnoseCaseResult,
+  diagnoseRunFailedCases,
+  fetchRunHtmlReport,
+  fetchRunJunitXml,
+} from '@/api/runs';
 import type {
   AssertionResultItem,
   CaseResultRead,
@@ -35,7 +41,13 @@ import type {
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import DiagnosisCard from '@/components/runs/DiagnosisCard.vue';
 import { useRunPolling } from '@/composables/useRunPolling';
-import { formatDateTime, formatJsonPretty, getRunStatusTagType } from '@/utils/format';
+import {
+  downloadTextFile,
+  formatDateTime,
+  formatJsonPretty,
+  formatRunStatusLabel,
+  getRunStatusTagType,
+} from '@/utils/format';
 
 const route = useRoute();
 const router = useRouter();
@@ -50,6 +62,9 @@ const { data: runDetail, isLoading, isFetching, isPolling, error, refetch } = us
 const llmConfigs = ref<LLMConfigRead[]>([]);
 const selectedLlmConfigId = ref<number | null>(null);
 const diagnosingId = ref<number | null>(null);
+const cancelling = ref(false);
+const batchDiagnosing = ref(false);
+const exportingReport = ref<'junit' | 'html' | null>(null);
 const statusFilter = ref<'all' | 'failed'>('all');
 
 const drawerVisible = ref(false);
@@ -96,6 +111,70 @@ const passRateText = computed(() => {
   return `${passRatePercent.value}%`;
 });
 
+const failedCaseCount = computed<number>(
+  () => (runDetail.value?.case_results ?? []).filter((item) => item.status !== 'passed').length,
+);
+
+async function handleCancelRun(): Promise<void> {
+  cancelling.value = true;
+  try {
+    await cancelRun(rid.value);
+    await refetch();
+    message.success('已中止当前测试运行');
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    cancelling.value = false;
+  }
+}
+
+async function handleBatchDiagnose(): Promise<void> {
+  batchDiagnosing.value = true;
+  try {
+    const res = await diagnoseRunFailedCases(rid.value, {
+      llm_config_id: selectedLlmConfigId.value,
+      force: false,
+    });
+    queryClient.setQueryData(['run-detail', rid.value], (prev: typeof runDetail.value) => {
+      if (!prev) return prev;
+      const updatedMap = new Map(res.case_results.map((item) => [item.id, item]));
+      return {
+        ...prev,
+        case_results: prev.case_results.map((item) => updatedMap.get(item.id) ?? item),
+      };
+    });
+    message.success(`一键诊断完成：新诊断 ${res.diagnosed} 条，跳过已诊断 ${res.skipped} 条`);
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    batchDiagnosing.value = false;
+  }
+}
+
+async function handleExportJunit(): Promise<void> {
+  exportingReport.value = 'junit';
+  try {
+    const xml = await fetchRunJunitXml(rid.value);
+    downloadTextFile(`run_${rid.value}_junit.xml`, xml, 'application/xml;charset=utf-8');
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    exportingReport.value = null;
+  }
+}
+
+async function handleExportHtml(): Promise<void> {
+  exportingReport.value = 'html';
+  try {
+    const htmlDoc = await fetchRunHtmlReport(rid.value);
+    downloadTextFile(`run_${rid.value}_report.html`, htmlDoc, 'text/html;charset=utf-8');
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    exportingReport.value = null;
+  }
+}
+
 async function handleDiagnose(cr: CaseResultRead): Promise<void> {
   diagnosingId.value = cr.id;
   try {
@@ -134,7 +213,8 @@ const resultColumns = computed<DataTableColumns<CaseResultRead>>(() => [
     title: '状态',
     key: 'status',
     width: 96,
-    render: (row) => h(NTag, { type: getRunStatusTagType(row.status), size: 'small' }, () => row.status),
+    render: (row) =>
+      h(NTag, { type: getRunStatusTagType(row.status), size: 'small' }, () => formatRunStatusLabel(row.status)),
   },
   {
     title: '耗时',
@@ -184,14 +264,14 @@ const resultColumns = computed<DataTableColumns<CaseResultRead>>(() => [
 
 const assertionColumns: DataTableColumns<AssertionResultItem> = [
   { title: '类型', key: 'type', width: 145 },
-  { title: 'Target', key: 'target', render: (row) => h('span', { class: 'mono-text' }, row.target || '-') },
+  { title: '目标路径', key: 'target', render: (row) => h('span', { class: 'mono-text' }, row.target || '-') },
   {
-    title: 'Expected',
+    title: '预期值',
     key: 'expected',
     render: (row) => h('span', { class: 'mono-text' }, JSON.stringify(row.expected)),
   },
   {
-    title: 'Actual',
+    title: '实际值',
     key: 'actual',
     render: (row) => h('span', { class: 'mono-text' }, JSON.stringify(row.actual)),
   },
@@ -200,7 +280,7 @@ const assertionColumns: DataTableColumns<AssertionResultItem> = [
     key: 'passed',
     width: 80,
     render: (row) =>
-      h(NTag, { type: row.passed ? 'success' : 'error', size: 'tiny' }, () => (row.passed ? 'PASS' : 'FAIL')),
+      h(NTag, { type: row.passed ? 'success' : 'error', size: 'tiny' }, () => (row.passed ? '通过' : '失败')),
   },
 ];
 
@@ -224,8 +304,39 @@ onMounted(async () => {
         <template #header-extra>
           <NSpace align="center" :size="8">
             <NTag v-if="runDetail" :type="getRunStatusTagType(runDetail.status)" size="small">
-              {{ runDetail.status }}
+              {{ formatRunStatusLabel(runDetail.status) }}
             </NTag>
+            <NButton
+              v-if="isPolling"
+              size="small"
+              type="error"
+              secondary
+              :loading="cancelling"
+              @click="handleCancelRun"
+            >
+              <template #icon><Square :size="14" /></template>
+              中止运行
+            </NButton>
+            <NButton
+              v-if="!isPolling && runDetail"
+              size="small"
+              secondary
+              :loading="exportingReport === 'junit'"
+              @click="handleExportJunit"
+            >
+              <template #icon><Download :size="14" /></template>
+              JUnit XML
+            </NButton>
+            <NButton
+              v-if="!isPolling && runDetail"
+              size="small"
+              secondary
+              :loading="exportingReport === 'html'"
+              @click="handleExportHtml"
+            >
+              <template #icon><Download :size="14" /></template>
+              HTML 报告
+            </NButton>
             <NButton size="small" @click="router.push(`/projects/${pid}/runs`)">
               <template #icon><ArrowLeft :size="14" /></template>
               返回列表
@@ -295,6 +406,16 @@ onMounted(async () => {
               placeholder="诊断默认 LLM"
               style="width: 220px"
             />
+            <NButton
+              v-if="!isPolling && failedCaseCount > 0"
+              size="small"
+              type="primary"
+              :loading="batchDiagnosing"
+              @click="handleBatchDiagnose"
+            >
+              <template #icon><Sparkles :size="14" /></template>
+              一键诊断全部失败用例
+            </NButton>
           </NSpace>
         </template>
 
