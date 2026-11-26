@@ -15,7 +15,8 @@ from typing import Annotated, Any
 import httpx
 import pytest
 import uvicorn
-from fastapi import FastAPI, File, Form, Response, UploadFile
+from fastapi import FastAPI, File, Form, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
 from httpx import ASGITransport
 from pydantic import ValidationError
 from sqlalchemy import Engine
@@ -71,6 +72,35 @@ def _build_echo_test_app() -> FastAPI:
     def slow_endpoint(delay_s: float = 0.8) -> dict[str, Any]:
         time.sleep(delay_s)
         return {"code": 0, "data": {"ok": True}}
+
+    @echo.post("/cookie-login")
+    def cookie_login(response: Response) -> dict[str, Any]:
+        response.set_cookie(key="session_token", value="secret-cookie", httponly=True)
+        return {"access_token": "bearer-secret"}
+
+    @echo.post("/cookie-protected")
+    def cookie_protected(request: Request) -> JSONResponse:
+        auth = request.headers.get("authorization", "")
+        session_cookie = request.cookies.get("session_token", "")
+        manual_cookie = request.cookies.get("manual", "")
+        if auth == "Bearer bearer-secret" or session_cookie == "secret-cookie":
+            return JSONResponse(
+                status_code=201,
+                content={"ok": True, "auth_via_cookie": bool(session_cookie)},
+            )
+        if manual_cookie == "yes":
+            return JSONResponse(
+                status_code=201,
+                content={"ok": True, "manual_cookie": manual_cookie},
+            )
+        return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+
+    @echo.get("/cookie-load-probe")
+    def cookie_load_probe(request: Request, response: Response) -> JSONResponse:
+        if request.headers.get("cookie"):
+            return JSONResponse(status_code=409, content={"detail": "Unexpected leaked cookie"})
+        response.set_cookie(key="load_cookie", value="should-not-persist")
+        return JSONResponse(status_code=200, content={"ok": True})
 
     return echo
 
@@ -565,3 +595,82 @@ async def test_cancel_in_flight_suite_run(
     # Missing run returns 404
     missing_cancel = await client.post("/api/v1/runs/999999/cancel")
     assert missing_cancel.status_code == 404
+
+
+def test_cookie_isolation_across_suite_cases_and_concurrent_load(echo_server_url: str) -> None:
+    """Set-Cookie from login must not leak into unauthenticated cases or load requests."""
+    result = execute_run(
+        {
+            "run_id": 8801,
+            "base_url": echo_server_url,
+            "global_vars": {},
+            "cases": [
+                {
+                    "case_id": 1,
+                    "name": "登录下发 Set-Cookie 并提取 Token",
+                    "request": {"method": "POST", "path": "/cookie-login"},
+                    "extract": [{"var_name": "tok", "jsonpath": "$.access_token"}],
+                    "assertions": [{"type": "status_code", "target": "", "expected": 200}],
+                },
+                {
+                    "case_id": 2,
+                    "name": "无认证头访问受保护接口不被 Cookie 串味",
+                    "request": {"method": "POST", "path": "/cookie-protected"},
+                    "assertions": [{"type": "status_code", "target": "", "expected": 401}],
+                },
+                {
+                    "case_id": 3,
+                    "name": "显式传递 Cookie 请求头仍可正常生效",
+                    "request": {
+                        "method": "POST",
+                        "path": "/cookie-protected",
+                        "headers": {"Cookie": "manual=yes"},
+                    },
+                    "assertions": [
+                        {"type": "status_code", "target": "", "expected": 201},
+                        {"type": "jsonpath_eq", "target": "$.manual_cookie", "expected": "yes"},
+                    ],
+                },
+                {
+                    "case_id": 4,
+                    "name": "并发压测期间不跨请求透传 Set-Cookie",
+                    "load_profile": {
+                        "concurrency": 3,
+                        "total_requests": 9,
+                        "timeout_seconds": 10.0,
+                    },
+                    "request": {"method": "GET", "path": "/cookie-load-probe"},
+                    "assertions": [{"type": "error_rate_lt", "target": "", "expected": 0.01}],
+                },
+            ],
+        }
+    )
+    assert result["total"] == 4
+    assert result["passed"] == 4
+    assert result["failed"] == 0
+
+
+def test_status_code_assertion_list_and_template_normalization() -> None:
+    """status_code assertions should support int lists, stringified int lists, and templates."""
+    results = evaluate_assertions(
+        [
+            {"type": "status_code", "target": "", "expected": [403, 404]},
+            {"type": "status_code", "target": "", "expected": ["403", "404"]},
+            {"type": "status_code", "target": "", "expected": "{{allowed_codes}}"},
+            {"type": "status_code", "target": "", "expected": [True, False]},
+        ],
+        status_code=404,
+        response_json=None,
+        duration_ms=12,
+        context_vars={"allowed_codes": "[403, 404]"},
+    )
+    assert [item["passed"] for item in results] == [True, True, True, False]
+
+    fail_res = evaluate_assertions(
+        [{"type": "status_code", "target": "", "expected": [403, 404]}],
+        status_code=200,
+        response_json=None,
+        duration_ms=10,
+    )
+    assert fail_res[0]["passed"] is False
+    assert "Expected status_code [403, 404], got 200" in str(fail_res[0]["error"])

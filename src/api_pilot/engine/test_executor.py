@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import http.cookiejar
 import json
 import math
 import os
 import sys
 import time
+import urllib.request
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,23 @@ from api_pilot.engine.extractor import (  # noqa: E402
 )
 
 _MAX_TEXT_PREVIEW = 4000
+
+
+class _NoStoreCookiePolicy(http.cookiejar.DefaultCookiePolicy):
+    """Cookie policy preventing httpx from storing Set-Cookie headers across requests."""
+
+    def set_ok(
+        self,
+        cookie: http.cookiejar.Cookie,
+        request: urllib.request.Request,
+    ) -> bool:
+        return False
+
+
+def _disable_cookie_persistence(client: httpx.Client | httpx.AsyncClient) -> None:
+    """Clear stored cookies and attach a non-persisting cookie policy."""
+    client.cookies.clear()
+    client.cookies.jar.set_policy(_NoStoreCookiePolicy())
 
 
 def _build_target_url(base_url: str, path: str) -> str:
@@ -165,6 +184,7 @@ async def _run_concurrent_load(
     first_actual_request: dict[str, Any] = {}
 
     async with httpx.AsyncClient(timeout=timeout_seconds) as async_client:
+        _disable_cookie_persistence(async_client)
 
         async def _send_one(idx: int) -> None:
             nonlocal network_errors, last_response, first_actual_request
@@ -328,6 +348,7 @@ def execute_single_case(
     repeat_count = max(1, int(rendered_request.get("repeat") or 1))
     repeat_statuses: list[int] = []
     response: httpx.Response | None = None
+    client.cookies.clear()
     started = time.perf_counter()
     try:
         for _ in range(repeat_count):
@@ -466,6 +487,7 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
     suite_started = time.perf_counter()
 
     with httpx.Client(timeout=30.0) as client:
+        _disable_cookie_persistence(client)
         try:
             for case_payload in setup_cases + main_cases:
                 _execute_case_entry(

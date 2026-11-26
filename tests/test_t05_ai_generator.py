@@ -33,6 +33,10 @@ from api_pilot.main import app
 from api_pilot.models import ApiEndpoint, LLMConfig, Project, TestCase
 from api_pilot.schemas import TestCaseRead, TestCaseSpec
 from api_pilot.services import AIGenerationError, generate_test_cases_for_endpoint
+from api_pilot.services.ai_generator import (
+    build_flow_generation_messages,
+    build_generation_messages,
+)
 from target_app.main import app as target_app
 from target_app.main import reset_state as reset_target_state
 
@@ -870,3 +874,25 @@ async def test_strict_eight_elements_triggers_self_repair_and_writes_yaml(
     assert saved.priority == "P0"
     assert saved.yaml_path is not None
     assert Path(saved.yaml_path).is_file()
+
+
+def test_generation_prompts_include_hygiene_and_multi_status_idor_rules(
+    db_session: Session,
+) -> None:
+    """Prompts should enforce method consistency, payload hygiene, and [403, 404] IDOR rules."""
+    endpoint = _seed_project_and_endpoint(db_session)
+    single_msgs = build_generation_messages(endpoint, ["positive", "negative"])
+    system_text = single_msgs[0]["content"]
+    user_text = single_msgs[1]["content"]
+    assert "[403, 404]" in system_text
+    assert "Never place malformed raw JSON strings" in system_text
+    assert "Keep request.method strictly equal" in user_text
+
+    flow_msgs = build_flow_generation_messages(
+        [endpoint],
+        flow_mode="security_idor",
+        include_defect_probes=True,
+    )
+    flow_user = flow_msgs[1]["content"]
+    assert "expected=[403, 404]" in flow_user
+    assert "expected=[401, 403]" in flow_user

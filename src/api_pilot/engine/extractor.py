@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from typing import Any
@@ -463,13 +464,31 @@ def evaluate_assertions(
 
         if assertion_type == "status_code":
             actual = status_code
-            if isinstance(expected, list):
-                passed = status_code in expected
-            elif isinstance(expected, bool) or not isinstance(expected, (int, float, str)):
+            normalized_expected: Any = expected
+            if isinstance(expected, str) and expected.strip().startswith("["):
+                try:
+                    parsed_codes = json.loads(expected)
+                    if isinstance(parsed_codes, list):
+                        normalized_expected = parsed_codes
+                except ValueError:
+                    pass
+
+            if isinstance(normalized_expected, list):
+                allowed_codes: list[int] = []
+                for item in normalized_expected:
+                    if not isinstance(item, bool) and isinstance(item, (int, float, str)):
+                        try:
+                            allowed_codes.append(int(item))
+                        except (TypeError, ValueError):
+                            continue
+                passed = bool(allowed_codes) and status_code in allowed_codes
+            elif isinstance(normalized_expected, bool) or not isinstance(
+                normalized_expected, (int, float, str)
+            ):
                 passed = False
             else:
                 try:
-                    passed = status_code == int(expected)
+                    passed = status_code == int(normalized_expected)
                 except (TypeError, ValueError):
                     passed = False
             if not passed:

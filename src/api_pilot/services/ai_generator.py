@@ -102,6 +102,8 @@ Rules:
   "status_code", "jsonpath_eq", "jsonpath_contains", "jsonpath_exists", "response_time_lt",
   "json_schema", "header_eq", "jsonpath_gt", "jsonpath_gte", "jsonpath_lt", "jsonpath_lte",
   "p95_latency_lt", "p99_latency_lt", "error_rate_lt", "rps_gt", "success_count_lte".
+- For "status_code", "expected" may be a single integer (e.g., 200) OR a list of acceptable
+  integers (e.g., [403, 404] for multi-tenant isolation, or [401, 422] when auth varies).
 - Optional lifecycle/request fields: "phase" ("setup" | "main" | "teardown"), "repeat" (1..50),
   "delay_before_ms" (0..60000).
 - If Response Schema contains "error_responses" or "error_codes" (4xx/5xx), generate negative or
@@ -109,6 +111,13 @@ Rules:
 - Request body options (use at most one of json_body, form_body, multipart_body; optional
   timeout_ms): "json_body" (JSON), "form_body" (application/x-www-form-urlencoded dict),
   "multipart_body" (dict), "timeout_ms" (integer ms, 100~300000).
+- Negative/boundary payload hygiene:
+  * Never place malformed raw JSON strings inside "json_body" (a string value is serialized as a
+    valid JSON string literal); test schema violations with missing required fields, {}, null,
+    invalid types, invalid enums, or out-of-range boundaries instead.
+  * Check "required" vs "default" in Request Schema before expecting 422 when omitting a field:
+    optional or defaulted fields (e.g., OAuth2 password with default "") may return [401, 422]
+    rather than strictly 422.
 - Dynamic placeholders supported:
   "{{var_name}}", "{{$random_phone}}", "{{$random_email}}", "{{$random_str}}".
 - NEVER invent undefined {{...}} placeholders for dummy or invalid test values (e.g., use literal
@@ -277,6 +286,8 @@ def build_generation_messages(
         f"Request Schema:\n{request_schema_json}\n\n"
         f"Response Schema:\n{response_schema_json}\n"
         f"{checklist_section}\n"
+        "- Keep request.method strictly equal to the target endpoint method above (do not switch "
+        "to GET/DELETE to guess 405, as the same path may validly serve other HTTP methods).\n"
         f"{depth_instruction} and return ONLY "
         'a JSON object formatted as {"cases": [<TestCaseSpec>, ...]}.'
     )
@@ -318,8 +329,11 @@ def build_flow_generation_messages(
             "  * Register/login User A (extract user_a_token) and create a private resource "
             "(extract user_a_resource_id).\n"
             "  * Register/login User B (extract user_b_token) with a distinct username/email.\n"
-            "  * Send User B's token to read/modify/delete User A's resource and "
-            "assert HTTP 403/404.\n"
+            "  * Send User B's token to read/modify/delete User A's resource and assert "
+            'status_code expected=[403, 404] (multi-tenant APIs often return 404 to hide '
+            "resource existence).\n"
+            "  * For unauthenticated probes, omit Authorization header completely and assert "
+            "status_code expected=[401, 403].\n"
         )
     elif flow_mode == "resilience":
         mode_rules = (
