@@ -9,11 +9,19 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from api_pilot.core.llm_client import LLMClient, LLMClientError
+from api_pilot.engine.extractor import find_unresolved_placeholders
 from api_pilot.models import ApiEndpoint, CaseResult, TestCase
 
 _DIAGNOSIS_SYSTEM_PROMPT = """You are a senior API backend & QA reliability engineer.
 Analyze the failed API test execution by comparing the OpenAPI endpoint contract,
 expected test assertions, actual HTTP request, actual HTTP response, and assertion errors.
+
+Check carefully for confounding test-case or chaining issues before attributing a failure
+solely to server auth or business logic:
+- Unresolved {{var_name}} placeholders in actual_request indicate an upstream extraction
+  failure or an invented undefined placeholder.
+- Missing schema fields with explicit "example"/"default" (e.g., an optional "id" field) or
+  partial OR-alternative security headers may explain unexpected 500 or 200 responses.
 
 Provide a clear, actionable root-cause diagnosis as raw JSON (without markdown code fences)
 with keys "root_cause", "evidence", and "suggestion".
@@ -38,8 +46,13 @@ class DiagnosisContext:
     run_id: int
     case_id: int | None
     endpoint_id: int | None
+    case_code: str
+    module: str
     case_name: str
     case_type: str
+    priority: str
+    preconditions: list[str]
+    expected_result: str
     status: str
     endpoint_known: bool
     endpoint_method: str
@@ -116,10 +129,20 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
         response_schema = {}
 
     if test_case is not None:
+        case_code = test_case.case_code or ""
+        module = test_case.module or "default"
         case_type = test_case.case_type
+        priority = test_case.priority or "P1"
+        preconditions = list(test_case.preconditions or [])
+        expected_result = test_case.expected_result or ""
         expected_assertions = list(test_case.assertions or [])
     else:
+        case_code = ""
+        module = "default"
         case_type = "unknown"
+        priority = "P1"
+        preconditions = []
+        expected_result = ""
         expected_assertions = _fallback_assertions_from_results(assertion_results)
 
     return DiagnosisContext(
@@ -127,8 +150,13 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
         run_id=case_result.run_id,
         case_id=case_result.case_id,
         endpoint_id=endpoint_id,
+        case_code=case_code,
+        module=module,
         case_name=case_result.case_name,
         case_type=case_type,
+        priority=priority,
+        preconditions=preconditions,
+        expected_result=expected_result,
         status=case_result.status,
         endpoint_known=endpoint_known,
         endpoint_method=endpoint_method,
@@ -159,6 +187,14 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
 
     req_schema_json = json.dumps(context.request_schema, ensure_ascii=False, indent=2)
     resp_schema_json = json.dumps(context.response_schema, ensure_ascii=False, indent=2)
+    unresolved_vars = context.actual_request.get("unresolved_vars")
+    if not isinstance(unresolved_vars, list) or not unresolved_vars:
+        unresolved_vars = find_unresolved_placeholders(context.actual_request)
+    unresolved_line = (
+        f"- Unresolved Template Variables Detected: {', '.join(str(v) for v in unresolved_vars)}\n"
+        if unresolved_vars
+        else ""
+    )
     user_content = (
         "请对以下失败的 API 测试用例执行结果进行根因诊断：\n\n"
         f"## 1. 接口文档定义（{endpoint_source_note}）\n"
@@ -168,9 +204,14 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         f"- Request Schema:\n{req_schema_json}\n"
         f"- Response Schema:\n{resp_schema_json}\n\n"
         f"## 2. 用例基本信息（{case_source_note}）\n"
+        f"- Case Code: {context.case_code or '(none)'} | "
+        f"Module: {context.module} | Priority: {context.priority}\n"
         f"- Case Name: {context.case_name}\n"
         f"- Case Type: {context.case_type}\n"
+        f"- Preconditions: {json.dumps(context.preconditions, ensure_ascii=False)}\n"
+        f"- Expected Result Summary: {context.expected_result or '(none)'}\n"
         f"- Execution Status: {context.status}\n"
+        f"{unresolved_line}"
         f"- Expected Assertions:\n"
         f"{json.dumps(context.expected_assertions, ensure_ascii=False, indent=2)}\n\n"
         "## 3. 实际请求报文 (actual_request)\n"

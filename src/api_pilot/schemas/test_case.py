@@ -1,11 +1,21 @@
-"""Pydantic schemas for standardized TestCaseSpec and test case CRUD resources."""
+"""Pydantic schemas for standardized TestCaseSpec (8 elements + executable) and CRUD."""
 
+from collections.abc import Sequence
 from datetime import datetime
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 CaseType = Literal["positive", "boundary", "negative", "security"]
+CasePriority = Literal["P0", "P1", "P2", "P3"]
 AssertionType = Literal[
     "status_code",
     "jsonpath_eq",
@@ -14,6 +24,78 @@ AssertionType = Literal[
     "response_time_lt",
 ]
 ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
+_PRIORITY_BY_CASE_TYPE: dict[CaseType, CasePriority] = {
+    "positive": "P0",
+    "security": "P1",
+    "negative": "P2",
+    "boundary": "P2",
+}
+
+
+def infer_module_from_path(path: str, tags: Sequence[str] | None = None) -> str:
+    """Derive a module name from OpenAPI tags or the first non-empty path segment."""
+    if tags:
+        for tag in tags:
+            cleaned = str(tag).strip()
+            if cleaned:
+                return cleaned[:100]
+    for segment in path.strip("/").split("/"):
+        cleaned = segment.strip()
+        if cleaned and not cleaned.startswith("{"):
+            return cleaned[:100]
+    return "default"
+
+
+def default_priority_for_case_type(case_type: CaseType) -> CasePriority:
+    """Map case_type to a sensible default QA priority."""
+    return _PRIORITY_BY_CASE_TYPE.get(case_type, "P1")
+
+
+def build_default_test_data(request: "RequestSpec") -> dict[str, Any]:
+    """Synthesize structured test_data summary from an HTTP RequestSpec."""
+    data: dict[str, Any] = {}
+    if request.headers:
+        data["headers"] = dict(request.headers)
+    if request.query:
+        data["query"] = dict(request.query)
+    if request.json_body is not None:
+        data["json_body"] = request.json_body
+    if not data:
+        data["path"] = request.path
+    return data
+
+
+def build_default_steps(
+    request: "RequestSpec",
+    extract: Sequence["ExtractRule"],
+) -> list[str]:
+    """Synthesize human-readable steps from RequestSpec and ExtractRule items."""
+    steps = [f"发送 {request.method} {request.path} 请求"]
+    if extract:
+        extracted_names = ", ".join(rule.var_name for rule in extract)
+        steps.append(f"从响应体提取上下文变量: {extracted_names}")
+    steps.append("校验响应状态码与业务断言")
+    return steps
+
+
+def build_default_expected_result(assertions: Sequence["AssertionRule"]) -> str:
+    """Synthesize human-readable expected_result summary from AssertionRule items."""
+    if not assertions:
+        return "接口正常响应，无预期异常"
+    parts: list[str] = []
+    for rule in assertions:
+        if rule.type == "status_code":
+            parts.append(f"HTTP 状态码为 {rule.expected}")
+        elif rule.type == "jsonpath_eq":
+            parts.append(f"{rule.target} 等于 {rule.expected!r}")
+        elif rule.type == "jsonpath_contains":
+            parts.append(f"{rule.target} 包含 {rule.expected!r}")
+        elif rule.type == "jsonpath_exists":
+            verb = "存在" if rule.expected else "不存在"
+            parts.append(f"{rule.target} {verb}")
+        elif rule.type == "response_time_lt":
+            parts.append(f"响应耗时小于 {rule.expected}ms")
+    return "；".join(parts)
 
 
 class RequestSpec(BaseModel):
@@ -49,16 +131,99 @@ class AssertionRule(BaseModel):
     expected: Any
 
 
+def validate_safe_data_file(value: str | None) -> str | None:
+    """Validate that data_file is a safe relative .yaml/.yml path without traversal."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if "\\" in cleaned or ":" in cleaned:
+        raise ValueError("data_file must use relative POSIX paths without drive letters")
+    posix_path = PurePosixPath(cleaned)
+    if posix_path.is_absolute() or ".." in posix_path.parts:
+        raise ValueError("data_file must be relative and cannot contain '..' traversal")
+    if posix_path.suffix.lower() not in {".yaml", ".yml"}:
+        raise ValueError("data_file must have a .yaml or .yml extension")
+    return posix_path.as_posix()
+
+
 class TestCaseSpec(BaseModel):
-    """Canonical intermediate protocol for AI generation, persistence, and execution."""
+    """Canonical intermediate protocol containing 8 QA elements + executable HTTP spec."""
 
     __test__ = False
 
+    case_code: str = Field(default="", max_length=64)
+    module: str = Field(default="", max_length=100)
     name: str = Field(min_length=1, max_length=255)
     case_type: CaseType
+    priority: CasePriority | None = None
+    preconditions: list[str] = Field(default_factory=list)
+    steps: list[str] = Field(default_factory=list)
+    test_data: dict[str, Any] = Field(default_factory=dict)
+    expected_result: str = Field(default="")
+    parameters: list[dict[str, Any]] = Field(default_factory=list)
+    data_file: str | None = Field(default=None, max_length=500)
     request: RequestSpec
     extract: list[ExtractRule] = Field(default_factory=list)
     assertions: list[AssertionRule] = Field(default_factory=list)
+
+    @field_validator("data_file")
+    @classmethod
+    def _check_data_file(cls, value: str | None) -> str | None:
+        return validate_safe_data_file(value)
+
+    @field_validator("preconditions", "steps", mode="before")
+    @classmethod
+    def _normalize_str_list(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return [cleaned] if cleaned else []
+        if isinstance(value, list):
+            return [str(item).strip() for item in value if str(item).strip()]
+        raise ValueError("must be a list of strings")
+
+    @model_validator(mode="after")
+    def _populate_eight_element_defaults(self) -> "TestCaseSpec":
+        if not self.module.strip():
+            self.module = infer_module_from_path(self.request.path)
+        else:
+            self.module = self.module.strip()
+        if self.priority is None:
+            self.priority = default_priority_for_case_type(self.case_type)
+        if not self.preconditions:
+            self.preconditions = ["目标服务可达且测试环境已配置"]
+        if not self.steps:
+            self.steps = build_default_steps(self.request, self.extract)
+        if not self.test_data:
+            self.test_data = build_default_test_data(self.request)
+        if not self.expected_result.strip():
+            self.expected_result = build_default_expected_result(self.assertions)
+        else:
+            self.expected_result = self.expected_result.strip()
+        self.case_code = self.case_code.strip()
+        return self
+
+
+def validate_strict_eight_elements(raw_item: dict[str, Any]) -> list[str]:
+    """Validate that raw AI output explicitly includes all 8 test case elements."""
+    missing_or_empty: list[str] = []
+    for str_field in ("case_code", "module", "name", "priority", "expected_result"):
+        val = raw_item.get(str_field)
+        if not isinstance(val, str) or not val.strip():
+            missing_or_empty.append(f"{str_field} (non-empty string required)")
+
+    for list_field in ("preconditions", "steps"):
+        val = raw_item.get(list_field)
+        if not isinstance(val, list) or not [str(x).strip() for x in val if str(x).strip()]:
+            missing_or_empty.append(f"{list_field} (non-empty string list required)")
+
+    if not isinstance(raw_item.get("test_data"), dict):
+        missing_or_empty.append("test_data (JSON object required)")
+
+    return missing_or_empty
 
 
 class TestCaseCreate(TestCaseSpec):
@@ -74,16 +239,30 @@ class TestCaseUpdate(BaseModel):
     __test__ = False
 
     endpoint_id: int | None = None
+    case_code: str | None = Field(default=None, min_length=1, max_length=64)
+    module: str | None = Field(default=None, min_length=1, max_length=100)
     name: str | None = Field(default=None, min_length=1, max_length=255)
     case_type: CaseType | None = None
+    priority: CasePriority | None = None
+    preconditions: list[str] | None = None
+    steps: list[str] | None = None
+    test_data: dict[str, Any] | None = None
+    expected_result: str | None = Field(default=None, min_length=1)
+    parameters: list[dict[str, Any]] | None = None
+    data_file: str | None = Field(default=None, max_length=500)
     request: RequestSpec | None = None
     extract: list[ExtractRule] | None = None
     assertions: list[AssertionRule] | None = None
     is_ai_generated: bool | None = None
 
+    @field_validator("data_file")
+    @classmethod
+    def _check_data_file(cls, value: str | None) -> str | None:
+        return validate_safe_data_file(value)
+
 
 class TestCaseRead(BaseModel):
-    """Serialized test case resource adhering to TestCaseSpec."""
+    """Serialized test case resource adhering to TestCaseSpec and 8 elements."""
 
     __test__ = False
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
@@ -91,13 +270,51 @@ class TestCaseRead(BaseModel):
     id: int
     project_id: int
     endpoint_id: int | None
+    case_code: str
+    module: str
     name: str
     case_type: CaseType
+    priority: CasePriority
+    preconditions: list[str]
+    steps: list[str]
+    test_data: dict[str, Any]
+    expected_result: str
+    parameters: list[dict[str, Any]] = Field(default_factory=list)
+    data_file: str | None = None
+    yaml_path: str | None = None
     request: RequestSpec = Field(validation_alias=AliasChoices("request", "request_data"))
     extract: list[ExtractRule] = Field(validation_alias=AliasChoices("extract", "extract_rules"))
     assertions: list[AssertionRule]
     is_ai_generated: bool
     updated_at: datetime
+
+
+class DataFileUpsert(BaseModel):
+    """Payload to create or replace a project DDT YAML data file."""
+
+    rows: list[dict[str, Any]] = Field(min_length=1)
+
+
+class DataFileSummary(BaseModel):
+    """Metadata summary for a project DDT YAML data file."""
+
+    filename: str
+    data_file: str
+    row_count: int
+
+
+class DataFileRead(DataFileSummary):
+    """Detailed representation of a project DDT YAML data file."""
+
+    rows: list[dict[str, Any]]
+
+
+class TestCaseYamlImportResult(BaseModel):
+    """Response returned after importing test cases from a YAML document."""
+
+    project_id: int
+    total: int
+    cases: list[TestCaseRead]
 
 
 DEFAULT_CASE_STRATEGIES: tuple[CaseType, ...] = (

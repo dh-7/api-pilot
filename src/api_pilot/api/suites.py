@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -19,8 +19,17 @@ from api_pilot.schemas import (
     TestSuiteRunRequest,
     TestSuiteRunResponse,
     TestSuiteUpdate,
+    TestSuiteYamlImportResult,
 )
-from api_pilot.services import SuiteRunValidationError, create_and_schedule_suite_run
+from api_pilot.services import (
+    PortableYamlError,
+    SuiteRunValidationError,
+    create_and_schedule_suite_run,
+    export_suites_yaml,
+    import_suites_yaml,
+    resolve_cases_dir,
+    sync_project_suites_yaml,
+)
 
 router = APIRouter(tags=["suites"])
 
@@ -84,8 +93,9 @@ def create_suite(
     pid: int,
     payload: TestSuiteCreate,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> TestSuite:
-    """Create a new ordered test suite after validating case ownership."""
+    """Create a new ordered test suite and sync suites.yaml."""
     get_project_or_404(db, pid)
     _validate_suite_case_ids(db, pid, payload.case_ids)
 
@@ -97,7 +107,57 @@ def create_suite(
     db.add(suite)
     db.commit()
     db.refresh(suite)
+    sync_project_suites_yaml(db, pid, cases_dir=resolve_cases_dir(settings))
     return suite
+
+
+@router.get("/projects/{pid}/suites/export-yaml")
+def export_project_suites_yaml(
+    pid: int,
+    db: Annotated[Session, Depends(get_db)],
+) -> Response:
+    """Export all test suites of a project using portable case_code references."""
+    get_project_or_404(db, pid)
+    return Response(
+        content=export_suites_yaml(db, pid),
+        media_type="text/yaml; charset=utf-8",
+    )
+
+
+@router.post(
+    "/projects/{pid}/suites/import-yaml",
+    response_model=TestSuiteYamlImportResult,
+    status_code=status.HTTP_201_CREATED,
+)
+def import_project_suites_yaml(
+    pid: int,
+    file: Annotated[UploadFile, File(...)],
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> TestSuiteYamlImportResult:
+    """Import test suites from YAML (resolving case_codes -> case_ids)."""
+    get_project_or_404(db, pid)
+    raw_bytes = file.file.read()
+    try:
+        created, updated, suites = import_suites_yaml(
+            db,
+            pid,
+            raw_bytes,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except PortableYamlError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    return TestSuiteYamlImportResult(
+        project_id=pid,
+        created=created,
+        updated=updated,
+        total=len(suites),
+        suites=[TestSuiteRead.model_validate(item) for item in suites],
+    )
 
 
 @router.put("/suites/{sid}", response_model=TestSuiteRead)
@@ -105,8 +165,9 @@ def update_suite(
     sid: int,
     payload: TestSuiteUpdate,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> TestSuite:
-    """Update an existing test suite, validating any updated case_ids."""
+    """Update an existing test suite, validating case ownership and syncing suites.yaml."""
     suite = _get_suite_or_404(db, sid)
     updates = payload.model_dump(exclude_unset=True)
 
@@ -119,6 +180,7 @@ def update_suite(
 
     db.commit()
     db.refresh(suite)
+    sync_project_suites_yaml(db, suite.project_id, cases_dir=resolve_cases_dir(settings))
     return suite
 
 
@@ -126,11 +188,14 @@ def update_suite(
 def delete_suite(
     sid: int,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> DeleteResponse:
-    """Delete a test suite by ID."""
+    """Delete a test suite by ID and sync suites.yaml."""
     suite = _get_suite_or_404(db, sid)
+    project_id = suite.project_id
     db.delete(suite)
     db.commit()
+    sync_project_suites_yaml(db, project_id, cases_dir=resolve_cases_dir(settings))
     return DeleteResponse(id=sid)
 
 
@@ -155,8 +220,15 @@ async def run_suite(
         )
 
     runs_dir = _resolve_runs_dir(settings)
+    cases_dir = resolve_cases_dir(settings)
     try:
-        test_run = create_and_schedule_suite_run(db, suite, env, runs_dir=runs_dir)
+        test_run = create_and_schedule_suite_run(
+            db,
+            suite,
+            env,
+            runs_dir=runs_dir,
+            cases_dir=cases_dir,
+        )
     except SuiteRunValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

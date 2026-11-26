@@ -3,6 +3,7 @@
 from api_pilot.engine.extractor import (
     evaluate_assertions,
     extract_variables,
+    find_unresolved_placeholders,
     render_request_spec,
     render_template,
 )
@@ -18,6 +19,7 @@ __all__ = [
     "execute_run_from_files",
     "execute_single_case",
     "extract_variables",
+    "find_unresolved_placeholders",
     "render_request_spec",
     "render_template",
 ]

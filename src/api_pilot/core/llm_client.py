@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.models import LLMConfig
-from api_pilot.schemas.test_case import CaseType
+from api_pilot.schemas.test_case import CaseType, TestCaseSpec, infer_module_from_path
 
 ConfigSource = Literal["explicit", "db_default", "env_fallback"]
 
@@ -1193,6 +1193,28 @@ def _build_mock_flow_cases(
     return flow_cases
 
 
+def _enrich_mock_eight_elements(
+    cases: list[dict[str, Any]],
+    *,
+    tags: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Ensure every offline mock case includes complete 8 QA elements via TestCaseSpec."""
+    enriched: list[dict[str, Any]] = []
+    for idx, raw in enumerate(cases, start=1):
+        item = dict(raw)
+        raw_req = item.get("request")
+        req: dict[str, Any] = raw_req if isinstance(raw_req, dict) else {}
+        req_path = str(req.get("path", "/"))
+        if not item.get("module"):
+            item["module"] = infer_module_from_path(req_path, tags)
+        if not item.get("case_code"):
+            mod_slug = re.sub(r"[^A-Za-z0-9]+", "_", str(item["module"]).upper()).strip("_")
+            item["case_code"] = f"TC_{mod_slug[:12] or 'API'}_{idx:03d}"
+        spec = TestCaseSpec.model_validate(item)
+        enriched.append(spec.model_dump())
+    return enriched
+
+
 def generate_mock_completion(
     messages: list[dict[str, str]],
     resolved: ResolvedLLMConfig,
@@ -1208,12 +1230,18 @@ def generate_mock_completion(
         endpoints = list(mock_context.get("endpoints") or [])
         include_probes = bool(mock_context.get("include_defect_probes", False))
         flow_cases = _build_mock_flow_cases(endpoints, include_defect_probes=include_probes)
-        return json.dumps({"cases": flow_cases}, ensure_ascii=False)
+        return json.dumps(
+            {"cases": _enrich_mock_eight_elements(flow_cases)},
+            ensure_ascii=False,
+        )
 
+    endpoint_tags: Sequence[str] | None = None
     if mock_context and mock_context.get("task") == "generate_cases":
         endpoint_info = mock_context.get("endpoint") or {}
         method = str(endpoint_info.get("method", "GET")).upper()
         path = str(endpoint_info.get("path", "/"))
+        raw_tags = endpoint_info.get("tags")
+        endpoint_tags = raw_tags if isinstance(raw_tags, list) else None
         request_schema = dict(endpoint_info.get("request_schema") or {})
         response_schema = dict(endpoint_info.get("response_schema") or {})
         raw_strategies = mock_context.get("strategies") or [
@@ -1242,7 +1270,10 @@ def generate_mock_completion(
             strategies,
         )
 
-    return json.dumps({"cases": cases}, ensure_ascii=False)
+    return json.dumps(
+        {"cases": _enrich_mock_eight_elements(cases, tags=endpoint_tags)},
+        ensure_ascii=False,
+    )
 
 
 class LLMClient:
@@ -1260,6 +1291,11 @@ class LLMClient:
         self._transport = transport
         self._mock_handler = mock_handler
         self._client_factory = client_factory
+
+    @property
+    def has_custom_transport(self) -> bool:
+        """Return True when a custom in-memory transport hook is injected."""
+        return self._transport is not None
 
     async def chat_completion(
         self,

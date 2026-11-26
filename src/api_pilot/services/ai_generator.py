@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -17,7 +18,13 @@ from api_pilot.schemas.test_case import (
     DEFAULT_CASE_STRATEGIES,
     CaseType,
     TestCaseSpec,
+    validate_strict_eight_elements,
 )
+from api_pilot.services.case_storage import (
+    apply_spec_to_case,
+    save_cases_yaml_batch,
+)
+from api_pilot.services.portable_yaml import sync_project_suites_yaml
 
 _CODE_FENCE_RE = re.compile(
     r"```(?:json|JSON)?\s*\n?(.*?)\n?```",
@@ -32,8 +39,24 @@ Return ONLY a valid JSON object of the form:
 {
   "cases": [
     {
-      "name": "short descriptive test case name",
+      "case_code": "TC_MODULE_001",
+      "module": "endpoint module or primary tag",
+      "name": "short descriptive test case title",
       "case_type": "positive | boundary | negative | security",
+      "priority": "P0 | P1 | P2 | P3",
+      "preconditions": [
+        "prerequisite condition, e.g. valid {{auth_token}} available"
+      ],
+      "steps": [
+        "1. Prepare request payload",
+        "2. Send HTTP request and validate response"
+      ],
+      "test_data": {
+        "headers": {},
+        "query": {},
+        "json_body": null
+      },
+      "expected_result": "clear human-readable expected outcome summary",
       "request": {
         "method": "GET | POST | PUT | DELETE | PATCH | HEAD | OPTIONS",
         "path": "/endpoint/path",
@@ -56,14 +79,26 @@ Return ONLY a valid JSON object of the form:
 }
 
 Rules:
+- Every case MUST include all 8 QA elements: case_code, module, name, priority, preconditions,
+  steps, test_data, expected_result, plus case_type, request, extract, assertions.
 - Only use allowed case_type values: "positive", "boundary", "negative", "security".
+- Only use allowed priority values: "P0", "P1", "P2", "P3".
 - Allowed assertion types:
   "status_code", "jsonpath_eq", "jsonpath_contains", "jsonpath_exists", "response_time_lt".
 - Dynamic placeholders supported:
   "{{var_name}}", "{{$random_phone}}", "{{$random_email}}", "{{$random_str}}".
+- NEVER invent undefined {{...}} placeholders for dummy or invalid test values (e.g., use literal
+  "invalid_token", NOT "{{invalid_token}}"). Only use {{var_name}} when var_name comes from an
+  upstream extract rule, available_vars, or known environment/auth context (e.g., {{auth_token}}).
+- For positive and security cases, populate schema properties that carry explicit "example" or
+  "default" values (including non-readOnly "id" fields) so payloads satisfy server expectations,
+  unless the case specifically tests omitting an optional field.
+- Isolate concerns: in "security" cases keep path, query, and json_body completely valid; in
+  payload "negative"/"boundary" cases keep auth headers valid.
 - If Request Schema contains "security" (e.g., HTTP Bearer or apiKey header), include the required
   authentication header (such as {"Authorization": "Bearer {{auth_token}}"}) in positive, boundary,
-  and non-auth negative cases; omit or tamper it only in authentication/security negative cases.
+  and non-auth negative cases. Note that OpenAPI "security" list items [{A}, {B}] are OR
+  alternatives: to test missing/invalid auth in a security case, omit or tamper ALL auth headers.
 - Output pure JSON with no trailing prose."""
 
 
@@ -110,7 +145,11 @@ def strip_markdown_fences(raw_text: str) -> str:
     return stripped
 
 
-def parse_and_validate_cases(raw_text: str) -> list[TestCaseSpec]:
+def parse_and_validate_cases(
+    raw_text: str,
+    *,
+    require_eight_elements: bool = False,
+) -> list[TestCaseSpec]:
     """Extract JSON from LLM output and strictly validate against TestCaseSpec."""
     cleaned = strip_markdown_fences(raw_text)
     if not cleaned:
@@ -146,14 +185,25 @@ def parse_and_validate_cases(raw_text: str) -> list[TestCaseSpec]:
         if not isinstance(item, dict):
             errors.append(f"cases[{idx}]: expected JSON object, got {type(item).__name__}")
             continue
+        item_errors: list[str] = []
+        if require_eight_elements:
+            missing = validate_strict_eight_elements(item)
+            if missing:
+                item_errors.append("missing 8-element fields: " + ", ".join(missing))
         try:
-            validated.append(TestCaseSpec.model_validate(item))
+            spec = TestCaseSpec.model_validate(item)
         except ValidationError as exc:
             detail_parts = [
                 f"{'.'.join(str(loc) for loc in err['loc'])}: {err['msg']}"
                 for err in exc.errors()
             ]
-            errors.append(f"cases[{idx}]: " + "; ".join(detail_parts))
+            item_errors.extend(detail_parts)
+        else:
+            if not item_errors:
+                validated.append(spec)
+                continue
+        if item_errors:
+            errors.append(f"cases[{idx}]: " + "; ".join(item_errors))
 
     if errors:
         raise ValueError("TestCaseSpec validation failed: " + " | ".join(errors))
@@ -233,7 +283,12 @@ def build_flow_generation_messages(
         "- Whenever an upstream step creates/returns a reusable credential or ID (username, "
         "access_token/auth_token, product_id, order_id), define 'extract' rules with clear "
         "var_name values and reference those exact {{var_name}} placeholders in downstream steps.\n"
+        "- For POST creation steps in the positive chain, if the request schema defines an 'id' "
+        "field with an 'example' or 'default' (and not readOnly: true), include a valid 'id' value "
+        "in the request body while still extracting the returned ID into context.\n"
         "- Keep login credentials consistent with the preceding registration step if both exist.\n"
+        "- When adding defect probes alongside a DELETE step, place read/auth probes that rely on "
+        "an existing {{extracted_id}} BEFORE the DELETE step, or target a literal ID afterwards.\n"
         f"- {probe_instruction}\n"
         '- Return ONLY a JSON object formatted as {"cases": [<TestCaseSpec>, ...]}.'
     )
@@ -261,6 +316,7 @@ async def _run_generation_with_repair(
     llm_config_id: int | None,
     mock_context: dict[str, Any],
     max_retries: int,
+    require_eight_elements: bool | None = None,
 ) -> tuple[list[TestCaseSpec], int, LLMCompletionResult]:
     """Invoke LLMClient and retry with validation feedback up to max_retries."""
     if max_retries < 0:
@@ -278,9 +334,17 @@ async def _run_generation_with_repair(
             mock_context=mock_context,
         )
         last_completion = completion
+        strict_8 = (
+            require_eight_elements
+            if require_eight_elements is not None
+            else (not llm_client.has_custom_transport and completion.mode == "openai_compatible")
+        )
 
         try:
-            specs = parse_and_validate_cases(completion.content)
+            specs = parse_and_validate_cases(
+                completion.content,
+                require_eight_elements=strict_8,
+            )
             break
         except ValueError as exc:
             error_detail = str(exc)
@@ -328,26 +392,17 @@ def _persist_generated_cases(
     project_id: int,
     endpoint_ids: Sequence[int | None],
     specs: Sequence[TestCaseSpec],
+    *,
+    cases_dir: Path | None = None,
 ) -> list[TestCase]:
-    """Persist validated TestCaseSpec items into test_cases linked to endpoints and project."""
+    """Persist validated TestCaseSpec items into DB and YAML files on disk."""
     rows: list[TestCase] = []
     for spec, ep_id in zip(specs, endpoint_ids, strict=True):
-        row = TestCase(
-            project_id=project_id,
-            endpoint_id=ep_id,
-            name=spec.name,
-            case_type=spec.case_type,
-            request_data=spec.request.model_dump(),
-            extract_rules=[rule.model_dump() for rule in spec.extract],
-            assertions=[rule.model_dump() for rule in spec.assertions],
-            is_ai_generated=True,
-        )
+        row = TestCase(project_id=project_id, endpoint_id=ep_id)
+        apply_spec_to_case(row, spec, is_ai_generated=True)
         rows.append(row)
 
-    db.add_all(rows)
-    db.commit()
-    for row in rows:
-        db.refresh(row)
+    save_cases_yaml_batch(db, rows, cases_dir=cases_dir)
     return rows
 
 
@@ -361,6 +416,8 @@ async def generate_test_cases_for_endpoint(
     save: bool = True,
     llm_client: LLMClient | None = None,
     max_retries: int = 2,
+    cases_dir: Path | None = None,
+    require_eight_elements: bool | None = None,
 ) -> AIGenerationResult:
     """Generate, validate, self-repair (up to max_retries), and optionally persist cases."""
     active_strategies: list[CaseType] = (
@@ -395,6 +452,7 @@ async def generate_test_cases_for_endpoint(
         llm_config_id=llm_config_id,
         mock_context=mock_context,
         max_retries=max_retries,
+        require_eight_elements=require_eight_elements,
     )
 
     saved_cases: list[TestCase] = []
@@ -404,6 +462,7 @@ async def generate_test_cases_for_endpoint(
             endpoint.project_id,
             [endpoint.id] * len(specs),
             specs,
+            cases_dir=cases_dir,
         )
 
     return AIGenerationResult(
@@ -432,6 +491,8 @@ async def generate_flow_for_endpoints(
     suite_name: str | None = None,
     llm_client: LLMClient | None = None,
     max_retries: int = 2,
+    cases_dir: Path | None = None,
+    require_eight_elements: bool | None = None,
 ) -> AIFlowGenerationResult:
     """Generate an ordered variable-chained test flow across multiple endpoints."""
     if not endpoints:
@@ -470,6 +531,7 @@ async def generate_flow_for_endpoints(
         llm_config_id=llm_config_id,
         mock_context=mock_context,
         max_retries=max_retries,
+        require_eight_elements=require_eight_elements,
     )
 
     saved_cases: list[TestCase] = []
@@ -478,7 +540,13 @@ async def generate_flow_for_endpoints(
         matched_ep_ids = [
             _match_endpoint_for_spec(spec, endpoints, idx) for idx, spec in enumerate(specs)
         ]
-        saved_cases = _persist_generated_cases(db, project_id, matched_ep_ids, specs)
+        saved_cases = _persist_generated_cases(
+            db,
+            project_id,
+            matched_ep_ids,
+            specs,
+            cases_dir=cases_dir,
+        )
         if create_suite and saved_cases:
             resolved_suite_name = suite_name or (
                 f"AI Flow: {scenario[:80]}" if scenario else "AI Chained Flow Suite"
@@ -492,6 +560,7 @@ async def generate_flow_for_endpoints(
             db.commit()
             db.refresh(suite)
             suite_id = suite.id
+            sync_project_suites_yaml(db, project_id, cases_dir=cases_dir)
 
     return AIFlowGenerationResult(
         project_id=project_id,

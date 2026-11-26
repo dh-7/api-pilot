@@ -1,15 +1,41 @@
-"""REST API endpoints for managing standardized test cases."""
+"""REST API endpoints for managing standardized 8-element test cases and YAML storage."""
 
-from typing import Annotated
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import get_project_or_404
+from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.models import ApiEndpoint, TestCase
-from api_pilot.schemas import DeleteResponse, TestCaseCreate, TestCaseRead, TestCaseUpdate
+from api_pilot.schemas import (
+    DataFileRead,
+    DataFileSummary,
+    DataFileUpsert,
+    DeleteResponse,
+    TestCaseCreate,
+    TestCaseRead,
+    TestCaseUpdate,
+    TestCaseYamlImportResult,
+)
+from api_pilot.services import (
+    CaseYamlError,
+    apply_spec_to_case,
+    delete_case_yaml,
+    delete_project_data_file,
+    dump_case_yaml,
+    export_project_cases_yaml,
+    hydrate_case_from_yaml,
+    list_project_data_files,
+    parse_cases_yaml_bytes,
+    read_project_data_file,
+    resolve_cases_dir,
+    save_case_yaml,
+    save_cases_yaml_batch,
+    save_project_data_file,
+)
 
 router = APIRouter(tags=["cases"])
 
@@ -41,12 +67,13 @@ def list_cases(
     db: Annotated[Session, Depends(get_db)],
     endpoint_id: Annotated[int | None, Query(description="Filter by endpoint ID")] = None,
 ) -> list[TestCase]:
-    """List test cases belonging to a project with optional endpoint filter."""
+    """List test cases belonging to a project (synced from YAML files when present)."""
     get_project_or_404(db, pid)
     stmt = select(TestCase).where(TestCase.project_id == pid).order_by(TestCase.id)
     if endpoint_id is not None:
         stmt = stmt.where(TestCase.endpoint_id == endpoint_id)
-    return list(db.scalars(stmt).all())
+    cases = list(db.scalars(stmt).all())
+    return [hydrate_case_from_yaml(case) for case in cases]
 
 
 @router.post(
@@ -58,26 +85,84 @@ def create_case(
     pid: int,
     payload: TestCaseCreate,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> TestCase:
-    """Create a standardized test case under a project."""
+    """Create a standardized 8-element test case and persist it to YAML + DB index."""
     get_project_or_404(db, pid)
     if payload.endpoint_id is not None:
         _validate_endpoint_ownership(db, pid, payload.endpoint_id)
 
-    test_case = TestCase(
-        project_id=pid,
-        endpoint_id=payload.endpoint_id,
-        name=payload.name,
-        case_type=payload.case_type,
-        request_data=payload.request.model_dump(),
-        extract_rules=[rule.model_dump() for rule in payload.extract],
-        assertions=[rule.model_dump() for rule in payload.assertions],
-        is_ai_generated=payload.is_ai_generated,
-    )
+    test_case = TestCase(project_id=pid, endpoint_id=payload.endpoint_id)
+    apply_spec_to_case(test_case, payload, is_ai_generated=payload.is_ai_generated)
     db.add(test_case)
-    db.commit()
-    db.refresh(test_case)
+    save_case_yaml(db, test_case, cases_dir=resolve_cases_dir(settings))
     return test_case
+
+
+@router.get("/cases/{cid}/yaml")
+def get_case_yaml(
+    cid: int,
+    db: Annotated[Session, Depends(get_db)],
+) -> Response:
+    """Return the standardized 8-element YAML representation of a test case."""
+    test_case = hydrate_case_from_yaml(_get_case_or_404(db, cid))
+    return Response(
+        content=dump_case_yaml(test_case),
+        media_type="text/yaml; charset=utf-8",
+    )
+
+
+@router.get("/projects/{pid}/cases/export-yaml")
+def export_project_cases_as_yaml(
+    pid: int,
+    db: Annotated[Session, Depends(get_db)],
+) -> Response:
+    """Export all test cases of a project as a single UTF-8 YAML document."""
+    get_project_or_404(db, pid)
+    stmt = select(TestCase).where(TestCase.project_id == pid).order_by(TestCase.id)
+    cases = list(db.scalars(stmt).all())
+    return Response(
+        content=export_project_cases_yaml(pid, cases),
+        media_type="text/yaml; charset=utf-8",
+    )
+
+
+@router.post(
+    "/projects/{pid}/cases/import-yaml",
+    response_model=TestCaseYamlImportResult,
+    status_code=status.HTTP_201_CREATED,
+)
+def import_project_cases_from_yaml(
+    pid: int,
+    file: Annotated[UploadFile, File(...)],
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> TestCaseYamlImportResult:
+    """Import one or more 8-element test cases from an uploaded YAML file."""
+    get_project_or_404(db, pid)
+    raw_bytes = file.file.read()
+    try:
+        parsed_cases = parse_cases_yaml_bytes(raw_bytes)
+    except CaseYamlError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    rows: list[TestCase] = []
+    for item in parsed_cases:
+        if item.endpoint_id is not None:
+            _validate_endpoint_ownership(db, pid, item.endpoint_id)
+        row = TestCase(project_id=pid, endpoint_id=item.endpoint_id)
+        apply_spec_to_case(row, item, is_ai_generated=item.is_ai_generated)
+        rows.append(row)
+
+    save_cases_yaml_batch(db, rows, cases_dir=resolve_cases_dir(settings))
+    return TestCaseYamlImportResult(
+        project_id=pid,
+        total=len(rows),
+        cases=[TestCaseRead.model_validate(row) for row in rows],
+    )
 
 
 @router.put("/cases/{cid}", response_model=TestCaseRead)
@@ -85,9 +170,10 @@ def update_case(
     cid: int,
     payload: TestCaseUpdate,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> TestCase:
-    """Update an existing standardized test case."""
-    test_case = _get_case_or_404(db, cid)
+    """Update an existing standardized test case and sync its YAML file."""
+    test_case = hydrate_case_from_yaml(_get_case_or_404(db, cid))
     updates = payload.model_dump(exclude_unset=True)
 
     if "endpoint_id" in updates:
@@ -95,10 +181,28 @@ def update_case(
             _validate_endpoint_ownership(db, test_case.project_id, payload.endpoint_id)
         test_case.endpoint_id = payload.endpoint_id
 
+    if "case_code" in updates and payload.case_code is not None:
+        test_case.case_code = payload.case_code.strip()
+    if "module" in updates and payload.module is not None:
+        test_case.module = payload.module.strip()
     if "name" in updates and payload.name is not None:
         test_case.name = payload.name
     if "case_type" in updates and payload.case_type is not None:
         test_case.case_type = payload.case_type
+    if "priority" in updates and payload.priority is not None:
+        test_case.priority = payload.priority
+    if "preconditions" in updates and payload.preconditions is not None:
+        test_case.preconditions = list(payload.preconditions)
+    if "steps" in updates and payload.steps is not None:
+        test_case.steps = list(payload.steps)
+    if "test_data" in updates and payload.test_data is not None:
+        test_case.test_data = dict(payload.test_data)
+    if "expected_result" in updates and payload.expected_result is not None:
+        test_case.expected_result = payload.expected_result.strip()
+    if "parameters" in updates and payload.parameters is not None:
+        test_case.parameters = [dict(row) for row in payload.parameters]
+    if "data_file" in updates:
+        test_case.data_file = payload.data_file
     if "request" in updates and payload.request is not None:
         test_case.request_data = payload.request.model_dump()
     if "extract" in updates and payload.extract is not None:
@@ -108,9 +212,105 @@ def update_case(
     if "is_ai_generated" in updates and payload.is_ai_generated is not None:
         test_case.is_ai_generated = payload.is_ai_generated
 
-    db.commit()
-    db.refresh(test_case)
+    save_case_yaml(db, test_case, cases_dir=resolve_cases_dir(settings))
     return test_case
+
+
+@router.get("/projects/{pid}/data-files", response_model=list[DataFileSummary])
+def list_data_files(
+    pid: int,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> list[DataFileSummary]:
+    """List DDT YAML data files under a project's data/ directory."""
+    get_project_or_404(db, pid)
+    try:
+        items = list_project_data_files(pid, cases_dir=resolve_cases_dir(settings))
+    except CaseYamlError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return [DataFileSummary.model_validate(item) for item in items]
+
+
+@router.get("/projects/{pid}/data-files/{filename}", response_model=DataFileRead)
+def get_data_file(
+    pid: int,
+    filename: str,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> DataFileRead:
+    """Read rows of a project's DDT YAML data file."""
+    get_project_or_404(db, pid)
+    try:
+        rows = read_project_data_file(pid, filename, cases_dir=resolve_cases_dir(settings))
+    except CaseYamlError as exc:
+        code = (
+            status.HTTP_404_NOT_FOUND
+            if "not found" in str(exc).lower()
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+    return DataFileRead(
+        filename=filename,
+        data_file=f"data/{filename}",
+        row_count=len(rows),
+        rows=rows,
+    )
+
+
+@router.put("/projects/{pid}/data-files/{filename}", response_model=DataFileRead)
+def upsert_data_file(
+    pid: int,
+    filename: str,
+    payload: DataFileUpsert,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> DataFileRead:
+    """Create or replace a project's DDT YAML data file."""
+    get_project_or_404(db, pid)
+    try:
+        saved = save_project_data_file(
+            pid,
+            filename,
+            payload.rows,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except CaseYamlError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return DataFileRead.model_validate(saved)
+
+
+@router.delete("/projects/{pid}/data-files/{filename}")
+def remove_data_file(
+    pid: int,
+    filename: str,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, Any]:
+    """Delete a project's DDT YAML data file."""
+    get_project_or_404(db, pid)
+    try:
+        deleted = delete_project_data_file(
+            pid,
+            filename,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except CaseYamlError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Data file 'data/{filename}' not found in project {pid}",
+        )
+    return {"deleted": True, "filename": filename}
 
 
 @router.delete("/cases/{cid}", response_model=DeleteResponse)
@@ -118,8 +318,10 @@ def delete_case(
     cid: int,
     db: Annotated[Session, Depends(get_db)],
 ) -> DeleteResponse:
-    """Delete a test case by ID."""
+    """Delete a test case by ID along with its persisted YAML file."""
     test_case = _get_case_or_404(db, cid)
+    yaml_path = test_case.yaml_path
     db.delete(test_case)
     db.commit()
+    delete_case_yaml(yaml_path)
     return DeleteResponse(id=cid)

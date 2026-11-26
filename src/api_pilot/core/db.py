@@ -3,7 +3,7 @@
 from collections.abc import Generator
 from typing import Any
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from api_pilot.core.config import get_settings
@@ -46,11 +46,39 @@ SessionLocal = sessionmaker(
 )
 
 
+def _ensure_sqlite_test_cases_columns(target_engine: Engine) -> None:
+    """Backfill new TestCase columns on existing SQLite databases without Alembic."""
+    if target_engine.dialect.name != "sqlite":
+        return
+    inspector = inspect(target_engine)
+    if not inspector.has_table("test_cases"):
+        return
+    existing = {col["name"] for col in inspector.get_columns("test_cases")}
+    column_ddls = (
+        ("case_code", "VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("module", "VARCHAR(100) NOT NULL DEFAULT 'default'"),
+        ("priority", "VARCHAR(16) NOT NULL DEFAULT 'P1'"),
+        ("preconditions", "JSON NOT NULL DEFAULT '[]'"),
+        ("steps", "JSON NOT NULL DEFAULT '[]'"),
+        ("test_data", "JSON NOT NULL DEFAULT '{}'"),
+        ("expected_result", "TEXT NOT NULL DEFAULT ''"),
+        ("parameters", "JSON NOT NULL DEFAULT '[]'"),
+        ("data_file", "VARCHAR(500)"),
+        ("yaml_path", "VARCHAR(500)"),
+    )
+    with target_engine.begin() as conn:
+        for col_name, ddl in column_ddls:
+            if col_name not in existing:
+                conn.execute(text(f"ALTER TABLE test_cases ADD COLUMN {col_name} {ddl}"))
+
+
 def init_db(target_engine: Engine | None = None) -> None:
     """Import all ORM models and create missing database tables."""
     import api_pilot.models  # noqa: F401
 
-    Base.metadata.create_all(bind=target_engine or engine)
+    active_engine = target_engine or engine
+    Base.metadata.create_all(bind=active_engine)
+    _ensure_sqlite_test_cases_columns(active_engine)
 
 
 def get_db() -> Generator[Session, None, None]:

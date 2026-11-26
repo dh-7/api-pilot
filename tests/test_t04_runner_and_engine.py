@@ -23,7 +23,9 @@ from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.engine import (
     evaluate_assertions,
+    execute_single_case,
     extract_variables,
+    find_unresolved_placeholders,
     render_request_spec,
     render_template,
 )
@@ -67,10 +69,12 @@ async def client(
 ) -> AsyncIterator[httpx.AsyncClient]:
     """Provide an AsyncClient wired to isolated DB, isolated cwd, and tmp_path RUNS_DIR."""
     runs_dir = tmp_path / "runs"
+    cases_dir = tmp_path / "cases"
     isolated_cwd = tmp_path / "cwd"
     isolated_cwd.mkdir(parents=True, exist_ok=True)
     monkeypatch.chdir(isolated_cwd)
     monkeypatch.setenv("RUNS_DIR", str(runs_dir))
+    monkeypatch.setenv("CASES_DIR", str(cases_dir))
     get_settings.cache_clear()
 
     testing_session_local = sessionmaker(
@@ -88,7 +92,7 @@ async def client(
             db.close()
 
     def _override_get_settings() -> Settings:
-        return Settings(runs_dir=str(runs_dir))
+        return Settings(runs_dir=str(runs_dir), cases_dir=str(cases_dir))
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_settings] = _override_get_settings
@@ -871,3 +875,46 @@ def test_recover_interrupted_runs_marks_pending_and_running_as_failed(
         assert r_running.finished_at is not None
         assert r_done is not None and r_done.status == "completed"
         assert r_done.finished_at is None
+
+
+def test_find_unresolved_placeholders_and_executor_surfacing() -> None:
+    """Verify unresolved {{var}} placeholders are detected and surfaced on failure."""
+    found = find_unresolved_placeholders(
+        {
+            "path": "/pet/{{pet_id}}/owner/{{pet_id}}",
+            "headers": {"Authorization": "Bearer {{invalid_token}}"},
+            "json_body": {"nested": [{"id": "{{pet_id}}"}]},
+        }
+    )
+    assert found == ["pet_id", "invalid_token"]
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            status_code=400,
+            json={"code": 400, "message": f"Invalid id in {request.url.path}"},
+        )
+    )
+    with httpx.Client(transport=transport) as http_client:
+        result = execute_single_case(
+            client=http_client,
+            base_url="http://mock.local/api/v3",
+            case_payload={
+                "case_id": 10,
+                "name": "downstream step",
+                "request": {
+                    "method": "GET",
+                    "path": "/pet/{{pet_id}}",
+                    "headers": {},
+                    "query": {},
+                    "json_body": None,
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "target": "", "expected": 200}],
+            },
+            global_vars={},
+            context_vars={},
+        )
+
+    assert result["status"] == "failed"
+    assert result["actual_request"]["unresolved_vars"] == ["pet_id"]
+    assert "Unresolved template variable(s): pet_id" in (result["error_msg"] or "")

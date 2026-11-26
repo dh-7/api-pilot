@@ -166,6 +166,28 @@ def render_request_spec(
     }
 
 
+def _collect_unresolved(value: Any, seen: list[str]) -> None:
+    """Recursively collect distinct unresolved {{var}} placeholders."""
+    if isinstance(value, str):
+        for match in _INLINE_PLACEHOLDER_RE.finditer(value):
+            token = match.group(1)
+            if token not in seen:
+                seen.append(token)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_unresolved(item, seen)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _collect_unresolved(item, seen)
+
+
+def find_unresolved_placeholders(value: Any) -> list[str]:
+    """Return ordered unique variable names still wrapped in {{...}} after rendering."""
+    seen: list[str] = []
+    _collect_unresolved(value, seen)
+    return seen
+
+
 def extract_variables(
     response_json: Any,
     extract_rules: list[dict[str, Any]],
@@ -226,14 +248,33 @@ def evaluate_assertions(
     status_code: int,
     response_json: Any,
     duration_ms: int | float,
+    context_vars: dict[str, Any] | None = None,
+    global_vars: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Evaluate all configured assertions and return structured assertion_results."""
+    """Evaluate all configured assertions (rendering {{var}} templates) and return results."""
     results: list[dict[str, Any]] = []
+    should_render = context_vars is not None or global_vars is not None
 
     for rule in assertions:
         assertion_type = str(rule.get("type", ""))
-        target = str(rule.get("target", ""))
-        expected = rule.get("expected")
+        raw_target = str(rule.get("target", ""))
+        raw_expected = rule.get("expected")
+        if should_render:
+            target = str(
+                render_template(
+                    raw_target,
+                    context_vars=context_vars,
+                    global_vars=global_vars,
+                )
+            )
+            expected = render_template(
+                raw_expected,
+                context_vars=context_vars,
+                global_vars=global_vars,
+            )
+        else:
+            target = raw_target
+            expected = raw_expected
         actual: Any = None
         passed = False
         error: str | None = None

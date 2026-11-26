@@ -42,3 +42,15 @@
   1. 在 `pyproject.toml` 显式声明 `pyyaml>=6.0`（已在虚拟环境中存在），在 `openapi_parser` 保持 JSON 严格报错兼容的前提下支持 YAML OpenAPI 3.x 解析及非字符串状态码键归一化。
   2. 新增 `POST /api/v1/projects/{pid}/generate-flow` 与单接口可选 `available_vars` 提示，沿用 `TestCaseSpec` 校验与自修复重试闭环生成有序串联用例并可选自动创建 `TestSuite`。
   3. 在 FastAPI `lifespan` 启动阶段调用 `runner_service.recover_interrupted_runs()`，将异常中断残留的 `pending`/`running` 批次统一标记为 `failed`。
+
+## ADR-010：测试用例“八大要素”扩展与 YAML 文件主存储 + SQLite 索引模式
+- **背景**：原有 `TestCaseSpec` 仅含可执行字段（`request`/`extract`/`assertions`），缺少 QA 评审所需的完整八大要素（用例编号、模块、标题、优先级、前置条件、步骤、测试数据、预期结果），且完全存放在 SQLite JSON 列中不便于手工浏览、Git 版本控制与直接编辑。
+- **决策**：
+  1. 在 `TestCaseSpec` 中保留可执行块（`request`/`extract`/`assertions`）并补齐八大要素（`case_code`、`module`、`name`、`priority`、`preconditions`、`steps`、`test_data`、`expected_result`）；AI 生成环节强制校验全部八大要素（缺失触发自修复重试），手工创建接口对缺省要素提供智能推导默认值以兼容既有调用。
+  2. 采用 **“YAML 文件主存储 + SQLite `test_cases` 轻量索引”**：每条用例持久化为 `{CASES_DIR}/project_{pid}/{case_code}_{id}.yaml`，SQLite 保留主键与外键关联（支撑 `test_suites.case_ids`、`case_results.case_id` 及项目级联删除）；读取、编辑与测试集运行优先同步/读取磁盘 YAML，使手工修改 YAML 后直接生效。
+
+## ADR-011：YAML 数据驱动（DDT）与环境/测试集可移植 YAML 管理
+- **背景**：单用例多组边界/等价类数据若拆成多条用例会导致资产膨胀；同时跨环境迁移项目时，`test_suites` 依赖数据库自增 `case_ids`，无法直接导出导入。
+- **决策**：
+  1. 在 `TestCaseSpec` 中新增可选 `parameters`（内联参数行）与 `data_file`（严格沙箱限定于 `{CASES_DIR}/project_{pid}/data/` 内的 YAML 数据文件，禁止路径穿越），由 `runner_service` 展开写入 `input.json` 的 `dataset_rows`，在 `test_executor` 中以 `row_vars > context_vars > global_vars` 优先级逐行渲染请求与断言 `target`/`expected`。
+  2. 为环境与测试集增加项目目录 YAML 快照同步（`environments.yaml`、`suites.yaml`）以及可移植导入导出接口；测试集导出时自动将 `case_ids` 转为业务编码 `case_codes`，导入时在目标项目按 `case_code` 重新映射回数据库 `case_ids`，并提供整项目 `export-bundle` / `import-bundle` 与可选 `mask_secrets` 脱敏保护。

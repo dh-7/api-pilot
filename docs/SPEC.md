@@ -8,46 +8,69 @@
 2. **HttpRunner (步骤化 DSL 思想)**：使用声明式 JSON 用例模型描述 `request`、`extract`（JSONPath 变量提取）与 `assertions`（多维度断言），支持多接口串联时共享上下文变量 `{{var_name}}`。
 3. **TestPilotAI (生成-运行-自修复闭环)**：结合“Pydantic 结构化校验自动重试修复（生成期）”与“AI 失败根因诊断（执行期）”，提升用例可用率与定位效率。
 
-## 2. 标准化测试用例中间协议（`TestCaseSpec`）
-系统唯一真理来源（AI 生成、数据库存储、Pytest 执行均严格遵循此结构）：
+## 2. 标准化测试用例中间协议（`TestCaseSpec`）与 YAML 存储
+系统唯一真理来源（AI 生成、YAML 文件存储、数据库索引、Pytest 执行均严格遵循此结构），并在原可执行字段基础上完整包含“测试用例八大要素”（用例编号 `case_code`、所属模块 `module`、用例标题 `name`、优先级 `priority`、前置条件 `preconditions`、测试步骤 `steps`、测试数据 `test_data`、预期结果 `expected_result`）：
 
-```json
-{
-  "name": "创建订单-正常下单",
-  "case_type": "positive",
-  "request": {
-    "method": "POST",
-    "path": "/api/orders",
-    "headers": {
-      "Authorization": "Bearer {{auth_token}}"
-    },
-    "query": {},
-    "json_body": {
-      "product_id": 1,
-      "quantity": 2
-    }
-  },
-  "extract": [
-    { "var_name": "order_id", "jsonpath": "$.data.id" }
-  ],
-  "assertions": [
-    { "type": "status_code", "target": "", "expected": 200 },
-    { "type": "jsonpath_eq", "target": "$.code", "expected": 0 },
-    { "type": "jsonpath_exists", "target": "$.data.id", "expected": true },
-    { "type": "response_time_lt", "target": "", "expected": 1000 }
-  ]
-}
+```yaml
+case_code: TC_ORDER_001
+module: orders
+name: 创建订单-正常下单
+case_type: positive
+priority: P0
+preconditions:
+  - 目标环境已就绪且存在可用商品 product_id=1
+  - 已通过登录获取有效 {{auth_token}}
+steps:
+  - 构造包含 product_id=1 与 quantity=2 的下单请求体
+  - 携带 Authorization Bearer Token 发送 POST /api/orders 请求
+  - 提取 $.data.id 至 order_id 并验证业务状态码与响应时间
+test_data:
+  headers:
+    Authorization: "Bearer {{auth_token}}"
+  query: {}
+  json_body:
+    product_id: 1
+    quantity: 2
+expected_result: 接口返回 HTTP 200，$.code 为 0 且返回有效订单 $.data.id，响应耗时小于 1000ms
+request:
+  method: POST
+  path: /api/orders
+  headers:
+    Authorization: "Bearer {{auth_token}}"
+  query: {}
+  json_body:
+    product_id: 1
+    quantity: 2
+extract:
+  - var_name: order_id
+    jsonpath: $.data.id
+assertions:
+  - type: status_code
+    target: ""
+    expected: 200
+  - type: jsonpath_eq
+    target: $.code
+    expected: 0
+  - type: jsonpath_exists
+    target: $.data.id
+    expected: true
+  - type: response_time_lt
+    target: ""
+    expected: 1000
 ```
 * `case_type`: `"positive" | "boundary" | "negative" | "security"`
+* `priority`: `"P0" | "P1" | "P2" | "P3"`
 * `assertions[].type`: `"status_code" | "jsonpath_eq" | "jsonpath_contains" | "jsonpath_exists" | "response_time_lt"`
-* 动态占位符：`{{var_name}}`（上下文/环境变量）、`{{$random_phone}}`、`{{$random_email}}`、`{{$random_str}}`。
+* 动态占位符：`{{var_name}}`（上下文/环境变量/DDT 行参数）、`{{$random_phone}}`、`{{$random_email}}`、`{{$random_str}}`。
+* **参数化 / 数据驱动（DDT）**：用例支持可选 `parameters`（内联参数行列表 `list[dict]`）与 `data_file`（相对 `{CASES_DIR}/project_{project_id}/` 的 YAML 数据集路径，如 `data/orders.yaml`）；运行期按行展开执行（变量优先级：`行参数 row_vars` > `提取上下文 context_vars` > `环境 global_vars`），支持 `assertions[].expected` / `target` 使用 `{{var}}` 动态渲染。
+* **YAML 持久化路径**：单条用例以独立 `.yaml` 文件存储于 `{CASES_DIR}/project_{project_id}/{case_code}_{id}.yaml`（默认 `CASES_DIR=./cases`）；项目数据文件位于 `{CASES_DIR}/project_{project_id}/data/*.yaml`；环境与测试集快照同步至 `environments.yaml` 与 `suites.yaml`。
 
 ## 3. 数据库表设计（SQLite / SQLAlchemy 2.0）
 1. `projects`: `id`, `name`, `description`, `created_at`
 2. `environments`: `id`, `project_id`(FK), `name`, `base_url`, `global_vars`(JSON), `created_at`
 3. `llm_configs`: `id`, `name`, `provider`, `base_url`, `api_key`, `model`, `is_default`, `created_at`（支持后续前端动态配置 DeepSeek/通义/OpenAI 等云端 API；查询接口返回脱敏后的 `api_key_masked`）
 4. `api_endpoints`: `id`, `project_id`(FK), `method`, `path`, `summary`, `tags`(JSON), `request_schema`(JSON), `response_schema`(JSON), `created_at`；唯一约束 `(project_id, method, path)`
-5. `test_cases`: `id`, `project_id`(FK), `endpoint_id`(FK), `name`, `case_type`, `request_data`(JSON), `extract_rules`(JSON), `assertions`(JSON), `is_ai_generated`(bool), `updated_at`
+5. `test_cases`: `id`, `project_id`(FK), `endpoint_id`(FK), `case_code`, `module`, `name`, `case_type`, `priority`, `preconditions`(JSON), `steps`(JSON), `test_data`(JSON), `expected_result`, `parameters`(JSON), `data_file`, `yaml_path`, `request_data`(JSON), `extract_rules`(JSON), `assertions`(JSON), `is_ai_generated`(bool), `updated_at`（作为索引与外键关联表，并与磁盘 `.yaml` 文件双向同步）
 6. `test_suites`: `id`, `project_id`(FK), `name`, `case_ids`(JSON 有序列表), `created_at`
 7. `test_runs`: `id`, `suite_id`(FK), `env_id`(FK), `status`(`pending|running|completed|failed`), `total`, `passed`, `failed`, `duration_ms`, `started_at`, `finished_at`
 8. `case_results`: `id`, `run_id`(FK), `case_id`(FK), `case_name`, `status`(`passed|failed|error`), `duration_ms`, `actual_request`(JSON), `actual_response`(JSON), `assertion_results`(JSON), `error_msg`, `ai_diagnosis`
@@ -66,14 +89,15 @@
 
 ## 4. 后端 REST API 契约（前缀 `/api/v1`）
 * `GET /health`: 健康检查（根路径或 `/api/v1/health` 均保留 `/health` 根路由）
-* `GET/POST /api/v1/projects`, `GET/DELETE /api/v1/projects/{pid}`: 项目管理
-* `GET/POST /api/v1/projects/{pid}/environments`, `PUT/DELETE /api/v1/projects/{pid}/environments/{eid}`: 测试环境管理
+* `GET/POST /api/v1/projects`, `GET/DELETE /api/v1/projects/{pid}`, `GET /api/v1/projects/{pid}/export-bundle`, `POST /api/v1/projects/import-bundle`: 项目管理与整项目可移植 YAML Bundle 迁移
+* `GET/POST /api/v1/projects/{pid}/environments`, `PUT/DELETE /api/v1/projects/{pid}/environments/{eid}`, `GET /api/v1/projects/{pid}/environments/export-yaml`, `POST /api/v1/projects/{pid}/environments/import-yaml`: 测试环境管理与 YAML 导入导出
 * `GET/POST /api/v1/llm-configs`, `PUT/DELETE /api/v1/llm-configs/{cid}`, `POST /api/v1/llm-configs/{cid}/test`: 动态 LLM 云端配置管理（含连通性检查、默认项切换互斥，列表与详情响应仅返回脱敏 `api_key_masked`）
 * `POST /api/v1/projects/{pid}/openapi/import`: 通过 `multipart/form-data`（字段名 `file`）上传 `openapi.json` 解析并按 `(project_id, method, path)` upsert 入库
 * `GET /api/v1/projects/{pid}/endpoints`: 接口资产列表（支持可选 `method`、`tag`、`keyword` 查询参数）
 * `POST /api/v1/endpoints/{eid}/generate-cases`: 传入策略列表 `strategies`（默认 `["positive", "boundary", "negative", "security"]`）及可选 `llm_config_id`，AI 生成用例校验后入库
-* `GET/POST /api/v1/projects/{pid}/cases`, `PUT/DELETE /api/v1/cases/{cid}`: 用例管理（列表支持可选 `endpoint_id` 过滤）
-* `GET/POST /api/v1/projects/{pid}/suites`, `PUT/DELETE /api/v1/suites/{sid}`: 测试集编排
+* `GET/POST /api/v1/projects/{pid}/cases`, `PUT/DELETE /api/v1/cases/{cid}`, `GET /api/v1/cases/{cid}/yaml`, `GET /api/v1/projects/{pid}/cases/export-yaml`, `POST /api/v1/projects/{pid}/cases/import-yaml`: 用例管理与 YAML 读写导入导出（列表支持可选 `endpoint_id` 过滤）
+* `GET /api/v1/projects/{pid}/data-files`, `GET/PUT/DELETE /api/v1/projects/{pid}/data-files/{filename}`: 项目 DDT 参数化 YAML 数据文件管理
+* `GET/POST /api/v1/projects/{pid}/suites`, `PUT/DELETE /api/v1/suites/{sid}`, `GET /api/v1/projects/{pid}/suites/export-yaml`, `POST /api/v1/projects/{pid}/suites/import-yaml`: 测试集编排与基于 `case_code` 的 YAML 可移植导入导出
 * `POST /api/v1/suites/{sid}/run`: 传入 `env_id` 异步子进程执行 Pytest，立即返回 `run_id` 与初始 `status`
 * `GET /api/v1/runs/{rid}`, `GET /api/v1/projects/{pid}/runs`: 查询执行结果详情（含 `case_results`）与历史批次
 * `POST /api/v1/case-results/{crid}/diagnose`: 传入可选 `llm_config_id`，触发失败用例 AI 诊断并持久化 `ai_diagnosis`

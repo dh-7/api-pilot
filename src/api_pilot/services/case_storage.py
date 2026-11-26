@@ -1,0 +1,510 @@
+"""YAML file storage layer for standardized 8-element TestCaseSpec persistence."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import ValidationError
+from sqlalchemy.orm import Session
+
+from api_pilot.core.config import Settings, get_settings
+from api_pilot.models import TestCase
+from api_pilot.schemas.test_case import (
+    CasePriority,
+    TestCaseCreate,
+    TestCaseSpec,
+)
+
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class CaseYamlError(ValueError):
+    """Raised when a test case YAML document cannot be parsed or validated."""
+
+
+def resolve_cases_dir(settings: Settings | None = None) -> Path:
+    """Resolve the root directory for persisted test case YAML files."""
+    active_settings = settings or get_settings()
+    if active_settings.cases_dir != "./cases":
+        return Path(active_settings.cases_dir)
+    return Path(os.environ.get("CASES_DIR") or active_settings.cases_dir)
+
+
+def _sanitize_slug(raw: str, *, fallback: str = "CASE") -> str:
+    cleaned = _SAFE_NAME_RE.sub("_", raw.strip()).strip("_.")
+    return cleaned[:64] if cleaned else fallback
+
+
+def ensure_case_code(case: TestCase) -> str:
+    """Return existing case_code or synthesize a deterministic business code."""
+    existing = (case.case_code or "").strip()
+    if existing:
+        return existing[:64]
+    mod_slug = _sanitize_slug((case.module or "API").upper(), fallback="API")[:16]
+    return f"TC_{mod_slug}_{case.id:03d}"
+
+
+def build_yaml_payload(case: TestCase) -> dict[str, Any]:
+    """Build an ordered dictionary representing the 8-element YAML test case document."""
+    case_code = ensure_case_code(case)
+    updated_at_iso = case.updated_at.isoformat() if case.updated_at else None
+    return {
+        "id": case.id,
+        "project_id": case.project_id,
+        "endpoint_id": case.endpoint_id,
+        "case_code": case_code,
+        "module": case.module,
+        "name": case.name,
+        "case_type": case.case_type,
+        "priority": case.priority,
+        "preconditions": list(case.preconditions or []),
+        "steps": list(case.steps or []),
+        "test_data": dict(case.test_data or {}),
+        "expected_result": case.expected_result,
+        "parameters": list(case.parameters or []),
+        "data_file": case.data_file,
+        "is_ai_generated": bool(case.is_ai_generated),
+        "updated_at": updated_at_iso,
+        "request": dict(case.request_data or {}),
+        "extract": list(case.extract_rules or []),
+        "assertions": list(case.assertions or []),
+    }
+
+
+def dump_case_yaml(case: TestCase) -> str:
+    """Serialize a TestCase ORM record to human-readable UTF-8 YAML."""
+    payload = build_yaml_payload(case)
+    return str(
+        yaml.safe_dump(
+            payload,
+            allow_unicode=True,
+            sort_keys=False,
+            default_flow_style=False,
+        )
+    )
+
+
+def _write_case_yaml_file(
+    case: TestCase,
+    *,
+    root_dir: Path,
+) -> Path:
+    """Write a single TestCase's YAML file and update case_code/yaml_path without committing."""
+    case.case_code = ensure_case_code(case)
+    project_dir = root_dir / f"project_{case.project_id}"
+    project_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_code = _sanitize_slug(case.case_code, fallback=f"CASE_{case.id}")
+    target_path = project_dir / f"{safe_code}_{case.id}.yaml"
+
+    if case.yaml_path:
+        old_path = Path(case.yaml_path)
+        if old_path != target_path and old_path.is_file():
+            old_path.unlink()
+
+    case.yaml_path = target_path.as_posix()
+    target_path.write_text(dump_case_yaml(case), encoding="utf-8")
+    return target_path
+
+
+def save_case_yaml(
+    db: Session,
+    case: TestCase,
+    *,
+    cases_dir: Path | None = None,
+) -> Path:
+    """Write a TestCase to its YAML file on disk and persist case_code/yaml_path."""
+    if case.id is None:
+        db.flush()
+
+    root_dir = cases_dir or resolve_cases_dir()
+    target_path = _write_case_yaml_file(case, root_dir=root_dir)
+    db.add(case)
+    db.commit()
+    db.refresh(case)
+    return target_path
+
+
+def save_cases_yaml_batch(
+    db: Session,
+    cases: Sequence[TestCase],
+    *,
+    cases_dir: Path | None = None,
+) -> list[Path]:
+    """Persist a batch of TestCase rows and their YAML files in one transaction."""
+    if not cases:
+        return []
+    db.add_all(cases)
+    db.flush()
+    root_dir = cases_dir or resolve_cases_dir()
+    paths = [_write_case_yaml_file(case, root_dir=root_dir) for case in cases]
+    db.commit()
+    for case in cases:
+        db.refresh(case)
+    return paths
+
+
+def load_case_spec_from_yaml(yaml_path: str | Path) -> TestCaseSpec:
+    """Load and validate a TestCaseSpec from a YAML file on disk."""
+    path = Path(yaml_path)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        loaded = yaml.safe_load(raw_text)
+    except (OSError, yaml.YAMLError) as exc:
+        raise CaseYamlError(f"Failed to read YAML file '{path}': {exc}") from exc
+
+    if not isinstance(loaded, dict):
+        raise CaseYamlError(f"YAML file '{path}' must contain a mapping object")
+
+    try:
+        return TestCaseSpec.model_validate(loaded)
+    except ValidationError as exc:
+        raise CaseYamlError(f"Invalid TestCaseSpec in YAML '{path}': {exc}") from exc
+
+
+def hydrate_case_from_yaml(case: TestCase) -> TestCase:
+    """Sync in-memory TestCase fields from its YAML file when present on disk."""
+    if not case.yaml_path:
+        return case
+    path = Path(case.yaml_path)
+    if not path.is_file():
+        return case
+    try:
+        spec = load_case_spec_from_yaml(path)
+    except CaseYamlError:
+        return case
+
+    if spec.case_code:
+        case.case_code = spec.case_code
+    case.module = spec.module
+    case.name = spec.name
+    case.case_type = spec.case_type
+    if spec.priority is not None:
+        case.priority = spec.priority
+    case.preconditions = list(spec.preconditions)
+    case.steps = list(spec.steps)
+    case.test_data = dict(spec.test_data)
+    case.expected_result = spec.expected_result
+    case.parameters = [dict(row) for row in spec.parameters]
+    case.data_file = spec.data_file
+    case.request_data = spec.request.model_dump()
+    case.extract_rules = [rule.model_dump() for rule in spec.extract]
+    case.assertions = [rule.model_dump() for rule in spec.assertions]
+    return case
+
+
+def resolve_project_data_dir(
+    project_id: int,
+    *,
+    cases_dir: Path | None = None,
+) -> Path:
+    """Return the sandboxed data directory for a project's DDT YAML files."""
+    root_dir = cases_dir or resolve_cases_dir()
+    return root_dir / f"project_{project_id}" / "data"
+
+
+def resolve_project_data_file_path(
+    project_id: int,
+    filename_or_relpath: str,
+    *,
+    cases_dir: Path | None = None,
+) -> tuple[str, Path]:
+    """Validate and resolve a DDT YAML path strictly within project_{pid}/data/."""
+    raw = (filename_or_relpath or "").strip()
+    if not raw or "\\" in raw or ":" in raw or raw.startswith("/"):
+        raise CaseYamlError(f"Unsafe or invalid data_file path: {filename_or_relpath!r}")
+    normalized = raw[5:] if raw.startswith("data/") else raw
+    if not normalized or "/" in normalized or normalized in {".", ".."}:
+        raise CaseYamlError(
+            f"data_file must reference a single filename inside data/: {filename_or_relpath!r}"
+        )
+    if Path(normalized).suffix.lower() not in {".yaml", ".yml"}:
+        raise CaseYamlError(f"data_file must have .yaml or .yml extension: {filename_or_relpath!r}")
+
+    data_dir = resolve_project_data_dir(project_id, cases_dir=cases_dir)
+    resolved_dir = data_dir.resolve()
+    candidate = (data_dir / normalized).resolve()
+    if not candidate.is_relative_to(resolved_dir):
+        raise CaseYamlError(f"Path traversal rejected for data_file: {filename_or_relpath!r}")
+    return normalized, candidate
+
+
+def _parse_dataset_rows(loaded: Any, *, source_label: str) -> list[dict[str, Any]]:
+    """Normalize loaded YAML dataset content into a non-empty list of dict rows."""
+    raw_rows: Any
+    if isinstance(loaded, dict):
+        if "rows" not in loaded:
+            raise CaseYamlError(f"Dataset '{source_label}' object must contain a 'rows' list")
+        raw_rows = loaded["rows"]
+    elif isinstance(loaded, list):
+        raw_rows = loaded
+    else:
+        raise CaseYamlError(f"Dataset '{source_label}' must be a YAML list or {{'rows': [...]}}")
+
+    if not isinstance(raw_rows, list) or not raw_rows:
+        raise CaseYamlError(f"Dataset '{source_label}' must contain at least one row")
+    rows: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_rows):
+        if not isinstance(item, dict):
+            raise CaseYamlError(
+                f"Dataset '{source_label}' row[{idx}] must be a key-value mapping"
+            )
+        rows.append(dict(item))
+    return rows
+
+
+def list_project_data_files(
+    project_id: int,
+    *,
+    cases_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """List all DDT YAML data files stored under project_{pid}/data/."""
+    data_dir = resolve_project_data_dir(project_id, cases_dir=cases_dir)
+    if not data_dir.is_dir():
+        return []
+    summaries: list[dict[str, Any]] = []
+    for path in sorted(data_dir.iterdir()):
+        if not path.is_file() or path.suffix.lower() not in {".yaml", ".yml"}:
+            continue
+        rows = read_project_data_file(project_id, path.name, cases_dir=cases_dir)
+        summaries.append(
+            {
+                "filename": path.name,
+                "data_file": f"data/{path.name}",
+                "row_count": len(rows),
+            }
+        )
+    return summaries
+
+
+def read_project_data_file(
+    project_id: int,
+    filename_or_relpath: str,
+    *,
+    cases_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Load and validate rows from a project's DDT YAML file."""
+    filename, path = resolve_project_data_file_path(
+        project_id,
+        filename_or_relpath,
+        cases_dir=cases_dir,
+    )
+    if not path.is_file():
+        raise CaseYamlError(f"Data file 'data/{filename}' not found in project {project_id}")
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise CaseYamlError(f"Failed to read data file 'data/{filename}': {exc}") from exc
+    return _parse_dataset_rows(loaded, source_label=f"data/{filename}")
+
+
+def save_project_data_file(
+    project_id: int,
+    filename_or_relpath: str,
+    rows: Sequence[dict[str, Any]],
+    *,
+    cases_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Validate and save DDT rows into project_{pid}/data/{filename}."""
+    normalized_rows = _parse_dataset_rows(list(rows), source_label=filename_or_relpath)
+    filename, path = resolve_project_data_file_path(
+        project_id,
+        filename_or_relpath,
+        cases_dir=cases_dir,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    yaml_text = str(
+        yaml.safe_dump(
+            {"rows": normalized_rows},
+            allow_unicode=True,
+            sort_keys=False,
+            default_flow_style=False,
+        )
+    )
+    path.write_text(yaml_text, encoding="utf-8")
+    return {
+        "filename": filename,
+        "data_file": f"data/{filename}",
+        "row_count": len(normalized_rows),
+        "rows": normalized_rows,
+    }
+
+
+def delete_project_data_file(
+    project_id: int,
+    filename_or_relpath: str,
+    *,
+    cases_dir: Path | None = None,
+) -> bool:
+    """Delete a project DDT YAML data file if present; return True if deleted."""
+    _filename, path = resolve_project_data_file_path(
+        project_id,
+        filename_or_relpath,
+        cases_dir=cases_dir,
+    )
+    if not path.is_file():
+        return False
+    path.unlink()
+    return True
+
+
+def load_case_dataset_rows(
+    case: TestCase,
+    *,
+    cases_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Combine data_file rows (if configured) and inline parameters for DDT execution."""
+    rows: list[dict[str, Any]] = []
+    if case.data_file:
+        rows.extend(
+            read_project_data_file(
+                case.project_id,
+                case.data_file,
+                cases_dir=cases_dir,
+            )
+        )
+    if case.parameters:
+        for item in case.parameters:
+            if isinstance(item, dict):
+                rows.append(dict(item))
+    return rows
+
+
+def load_case_execution_payload(
+    case: TestCase,
+    *,
+    cases_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Load the latest executable payload for a TestCase (preferring disk YAML)."""
+    hydrated = hydrate_case_from_yaml(case)
+    dataset_rows = load_case_dataset_rows(hydrated, cases_dir=cases_dir)
+    return {
+        "case_id": hydrated.id,
+        "case_code": ensure_case_code(hydrated),
+        "module": hydrated.module,
+        "name": hydrated.name,
+        "case_type": hydrated.case_type,
+        "priority": hydrated.priority,
+        "dataset_rows": dataset_rows,
+        "request": hydrated.request_data,
+        "extract": hydrated.extract_rules,
+        "assertions": hydrated.assertions,
+    }
+
+
+def delete_case_yaml(yaml_path: str | None) -> None:
+    """Remove a single test case YAML file if it exists on disk."""
+    if not yaml_path:
+        return
+    path = Path(yaml_path)
+    if path.is_file():
+        path.unlink()
+
+
+def delete_project_cases_dir(project_id: int, *, cases_dir: Path | None = None) -> None:
+    """Remove the entire project YAML directory upon project deletion."""
+    root_dir = cases_dir or resolve_cases_dir()
+    project_dir = root_dir / f"project_{project_id}"
+    if project_dir.is_dir():
+        shutil.rmtree(project_dir, ignore_errors=True)
+
+
+def export_project_cases_yaml(project_id: int, cases: Sequence[TestCase]) -> str:
+    """Export all project test cases as a single multi-case YAML document."""
+    serialized = [build_yaml_payload(hydrate_case_from_yaml(case)) for case in cases]
+    doc = {
+        "project_id": project_id,
+        "total": len(serialized),
+        "cases": serialized,
+    }
+    return str(
+        yaml.safe_dump(
+            doc,
+            allow_unicode=True,
+            sort_keys=False,
+            default_flow_style=False,
+        )
+    )
+
+
+def parse_cases_yaml_bytes(raw_bytes: bytes) -> list[TestCaseCreate]:
+    """Parse uploaded YAML bytes into validated TestCaseCreate schemas."""
+    if not raw_bytes or not raw_bytes.strip():
+        raise CaseYamlError("Uploaded YAML file is empty")
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CaseYamlError("YAML file must be valid UTF-8 text") from exc
+
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise CaseYamlError(f"Invalid YAML syntax: {exc}") from exc
+
+    raw_items: list[Any]
+    if isinstance(parsed, dict):
+        if "cases" in parsed:
+            if not isinstance(parsed["cases"], list):
+                raise CaseYamlError("YAML field 'cases' must be a list")
+            raw_items = parsed["cases"]
+        else:
+            raw_items = [parsed]
+    elif isinstance(parsed, list):
+        raw_items = parsed
+    else:
+        raise CaseYamlError("YAML root must be a mapping or list of test cases")
+
+    if not raw_items:
+        raise CaseYamlError("YAML document contains no test cases")
+
+    validated: list[TestCaseCreate] = []
+    errors: list[str] = []
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            errors.append(f"cases[{idx}]: expected mapping, got {type(item).__name__}")
+            continue
+        try:
+            validated.append(TestCaseCreate.model_validate(item))
+        except ValidationError as exc:
+            detail = "; ".join(
+                f"{'.'.join(str(loc) for loc in err['loc'])}: {err['msg']}"
+                for err in exc.errors()
+            )
+            errors.append(f"cases[{idx}]: {detail}")
+
+    if errors:
+        raise CaseYamlError("TestCase YAML validation failed: " + " | ".join(errors))
+
+    return validated
+
+
+def apply_spec_to_case(
+    case: TestCase,
+    spec: TestCaseSpec,
+    *,
+    is_ai_generated: bool | None = None,
+) -> None:
+    """Populate ORM TestCase attributes from a validated TestCaseSpec."""
+    case.case_code = spec.case_code
+    case.module = spec.module
+    case.name = spec.name
+    case.case_type = spec.case_type
+    priority: CasePriority = spec.priority or "P1"
+    case.priority = priority
+    case.preconditions = list(spec.preconditions)
+    case.steps = list(spec.steps)
+    case.test_data = dict(spec.test_data)
+    case.expected_result = spec.expected_result
+    case.parameters = [dict(row) for row in spec.parameters]
+    case.data_file = spec.data_file
+    case.request_data = spec.request.model_dump()
+    case.extract_rules = [rule.model_dump() for rule in spec.extract]
+    case.assertions = [rule.model_dump() for rule in spec.assertions]
+    if is_ai_generated is not None:
+        case.is_ai_generated = is_ai_generated

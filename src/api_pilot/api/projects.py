@@ -2,14 +2,27 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import get_project_or_404
+from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.models import Project
-from api_pilot.schemas import DeleteResponse, ProjectCreate, ProjectRead
+from api_pilot.schemas import (
+    DeleteResponse,
+    ProjectBundleImportResult,
+    ProjectCreate,
+    ProjectRead,
+)
+from api_pilot.services import (
+    PortableYamlError,
+    delete_project_cases_dir,
+    export_project_bundle_yaml,
+    import_project_bundle_yaml,
+    resolve_cases_dir,
+)
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
@@ -33,6 +46,32 @@ def create_project(
     return project
 
 
+@router.post(
+    "/import-bundle",
+    response_model=ProjectBundleImportResult,
+    status_code=status.HTTP_201_CREATED,
+)
+def import_bundle(
+    file: Annotated[UploadFile, File(...)],
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ProjectBundleImportResult:
+    """Import a complete portable project YAML bundle into a new project."""
+    raw_bytes = file.file.read()
+    try:
+        summary = import_project_bundle_yaml(
+            db,
+            raw_bytes,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except PortableYamlError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return ProjectBundleImportResult.model_validate(summary)
+
+
 @router.get("/{pid}", response_model=ProjectRead)
 def get_project(
     pid: int,
@@ -42,13 +81,39 @@ def get_project(
     return get_project_or_404(db, pid)
 
 
+@router.get("/{pid}/export-bundle")
+def export_bundle(
+    pid: int,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    mask_secrets: Annotated[
+        bool,
+        Query(description="Mask sensitive global_vars keys in exported environments"),
+    ] = False,
+) -> Response:
+    """Export an entire project (environments, data files, cases, suites) as YAML."""
+    project = get_project_or_404(db, pid)
+    content = export_project_bundle_yaml(
+        db,
+        project,
+        cases_dir=resolve_cases_dir(settings),
+        mask_secrets=mask_secrets,
+    )
+    return Response(
+        content=content,
+        media_type="text/yaml; charset=utf-8",
+    )
+
+
 @router.delete("/{pid}", response_model=DeleteResponse)
 def delete_project(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> DeleteResponse:
-    """Delete a project and its cascade-owned resources."""
+    """Delete a project, its cascade-owned resources, and its YAML cases directory."""
     project = get_project_or_404(db, pid)
     db.delete(project)
     db.commit()
+    delete_project_cases_dir(pid, cases_dir=resolve_cases_dir(settings))
     return DeleteResponse(id=pid)

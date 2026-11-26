@@ -38,13 +38,16 @@ from target_app.main import reset_state as reset_target_state
 
 
 @pytest.fixture
-def db_engine(tmp_path: Path) -> Iterator[Engine]:
+def db_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
     """Create an isolated file-backed SQLite engine in tmp_path."""
+    monkeypatch.setenv("CASES_DIR", str(tmp_path / "cases"))
+    get_settings.cache_clear()
     db_file = tmp_path / "test_t05_api_pilot.db"
     test_engine = create_db_engine(f"sqlite:///{db_file}")
     init_db(test_engine)
     yield test_engine
     test_engine.dispose()
+    get_settings.cache_clear()
 
 
 @pytest.fixture
@@ -71,10 +74,12 @@ async def client(
 ) -> AsyncIterator[httpx.AsyncClient]:
     """Provide an AsyncClient wired to isolated DB, cwd, mock LLM, and tmp_path RUNS_DIR."""
     runs_dir = tmp_path / "runs"
+    cases_dir = tmp_path / "cases"
     isolated_cwd = tmp_path / "cwd"
     isolated_cwd.mkdir(parents=True, exist_ok=True)
     monkeypatch.chdir(isolated_cwd)
     monkeypatch.setenv("RUNS_DIR", str(runs_dir))
+    monkeypatch.setenv("CASES_DIR", str(cases_dir))
     monkeypatch.setenv("LLM_MODE", "mock")
     get_settings.cache_clear()
 
@@ -93,7 +98,7 @@ async def client(
             db.close()
 
     def _override_get_settings() -> Settings:
-        return Settings(runs_dir=str(runs_dir), llm_mode="mock")
+        return Settings(runs_dir=str(runs_dir), cases_dir=str(cases_dir), llm_mode="mock")
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_settings] = _override_get_settings
@@ -802,3 +807,66 @@ async def test_generate_flow_api_chaining_repair_and_suite_execution(
     assert detail["passed"] == 6
     assert detail["failed"] == 3
     assert (tmp_path / "runs" / str(run_id) / "result.json").is_file()
+
+
+async def test_strict_eight_elements_triggers_self_repair_and_writes_yaml(
+    db_session: Session,
+    tmp_path: Path,
+) -> None:
+    """Verify missing 8-element fields trigger self-repair when strict mode is enabled."""
+    endpoint = _seed_project_and_endpoint(db_session)
+    incomplete_case = {
+        "name": "POST /items - incomplete",
+        "case_type": "positive",
+        "request": {
+            "method": "POST",
+            "path": "/items",
+            "headers": {},
+            "query": {},
+            "json_body": {"name": "widget", "count": 2},
+        },
+        "extract": [],
+        "assertions": [{"type": "status_code", "target": "", "expected": 201}],
+    }
+    complete_case = {
+        **incomplete_case,
+        "case_code": "TC_ITEMS_001",
+        "module": "items",
+        "name": "创建商品-正常创建",
+        "priority": "P0",
+        "preconditions": ["服务已就绪"],
+        "steps": ["1. 发送 POST /items 请求", "2. 校验状态码 201"],
+        "test_data": {"json_body": {"name": "widget", "count": 2}},
+        "expected_result": "返回 HTTP 201 并创建商品成功",
+    }
+    responses = iter(
+        [
+            json.dumps({"cases": [incomplete_case]}),
+            json.dumps({"cases": [complete_case]}),
+        ]
+    )
+    histories: list[list[dict[str, str]]] = []
+
+    def _transport(messages: list[dict[str, str]], _cfg: ResolvedLLMConfig) -> str:
+        histories.append(list(messages))
+        return next(responses)
+
+    cases_dir = tmp_path / "strict_cases"
+    result = await generate_test_cases_for_endpoint(
+        db_session,
+        endpoint,
+        strategies=["positive"],
+        save=True,
+        llm_client=LLMClient(transport=_transport),
+        cases_dir=cases_dir,
+        require_eight_elements=True,
+    )
+    assert result.retries == 1
+    assert "missing 8-element fields" in histories[1][-1]["content"]
+    assert len(result.saved_cases) == 1
+    saved = result.saved_cases[0]
+    assert saved.case_code == "TC_ITEMS_001"
+    assert saved.module == "items"
+    assert saved.priority == "P0"
+    assert saved.yaml_path is not None
+    assert Path(saved.yaml_path).is_file()

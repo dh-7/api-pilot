@@ -2,19 +2,32 @@
 
 from api_pilot.schemas.common import DeleteResponse
 from api_pilot.schemas.endpoint import EndpointRead, OpenAPIImportResult
-from api_pilot.schemas.environment import EnvironmentCreate, EnvironmentRead, EnvironmentUpdate
+from api_pilot.schemas.environment import (
+    EnvironmentCreate,
+    EnvironmentRead,
+    EnvironmentUpdate,
+    EnvironmentYamlImportResult,
+)
 from api_pilot.schemas.llm_config import (
     LLMConfigCreate,
     LLMConfigRead,
     LLMConfigTestResult,
     LLMConfigUpdate,
 )
-from api_pilot.schemas.project import ProjectCreate, ProjectRead
+from api_pilot.schemas.project import (
+    ProjectBundleImportResult,
+    ProjectCreate,
+    ProjectRead,
+)
 from api_pilot.schemas.test_case import (
     DEFAULT_CASE_STRATEGIES,
     AssertionRule,
     AssertionType,
+    CasePriority,
     CaseType,
+    DataFileRead,
+    DataFileSummary,
+    DataFileUpsert,
     ExtractRule,
     GenerateCasesRequest,
     GenerateCasesResponse,
@@ -25,6 +38,7 @@ from api_pilot.schemas.test_case import (
     TestCaseRead,
     TestCaseSpec,
     TestCaseUpdate,
+    TestCaseYamlImportResult,
 )
 from api_pilot.schemas.test_suite import (
     CaseResultRead,
@@ -36,20 +50,26 @@ from api_pilot.schemas.test_suite import (
     TestSuiteRunRequest,
     TestSuiteRunResponse,
     TestSuiteUpdate,
+    TestSuiteYamlImportResult,
 )
 
 __all__ = [
     "AssertionRule",
     "AssertionType",
+    "CasePriority",
     "CaseResultRead",
     "CaseType",
     "DEFAULT_CASE_STRATEGIES",
+    "DataFileRead",
+    "DataFileSummary",
+    "DataFileUpsert",
     "DeleteResponse",
     "DiagnoseRequest",
     "EndpointRead",
     "EnvironmentCreate",
     "EnvironmentRead",
     "EnvironmentUpdate",
+    "EnvironmentYamlImportResult",
     "ExtractRule",
     "GenerateCasesRequest",
     "GenerateCasesResponse",
@@ -60,6 +80,7 @@ __all__ = [
     "LLMConfigTestResult",
     "LLMConfigUpdate",
     "OpenAPIImportResult",
+    "ProjectBundleImportResult",
     "ProjectCreate",
     "ProjectRead",
     "RequestSpec",
@@ -67,6 +88,7 @@ __all__ = [
     "TestCaseRead",
     "TestCaseSpec",
     "TestCaseUpdate",
+    "TestCaseYamlImportResult",
     "TestRunDetailRead",
     "TestRunRead",
     "TestSuiteCreate",
@@ -74,4 +96,5 @@ __all__ = [
     "TestSuiteRunRequest",
     "TestSuiteRunResponse",
     "TestSuiteUpdate",
+    "TestSuiteYamlImportResult",
 ]

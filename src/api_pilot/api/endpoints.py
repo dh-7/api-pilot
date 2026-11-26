@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import get_llm_client, get_project_or_404
+from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.llm_client import LLMClient, LLMClientError, LLMConfigNotFoundError
 from api_pilot.models import ApiEndpoint
@@ -25,6 +26,7 @@ from api_pilot.services import (
     generate_test_cases_for_endpoint,
     import_openapi_for_project,
     list_project_endpoints,
+    resolve_cases_dir,
 )
 from api_pilot.specs import OpenAPIParseError
 
@@ -87,6 +89,7 @@ async def generate_cases_for_endpoint(
     eid: int,
     db: Annotated[Session, Depends(get_db)],
     llm_client: Annotated[LLMClient, Depends(get_llm_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
     payload: Annotated[GenerateCasesRequest | None, Body()] = None,
 ) -> GenerateCasesResponse:
     """Generate TestCaseSpec test cases for an endpoint with AI self-repair and optional save."""
@@ -107,6 +110,7 @@ async def generate_cases_for_endpoint(
             llm_config_id=req.llm_config_id,
             save=req.save,
             llm_client=llm_client,
+            cases_dir=resolve_cases_dir(settings),
         )
     except LLMConfigNotFoundError as exc:
         raise HTTPException(
@@ -143,6 +147,7 @@ async def generate_flow_for_project(
     payload: GenerateFlowRequest,
     db: Annotated[Session, Depends(get_db)],
     llm_client: Annotated[LLMClient, Depends(get_llm_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> GenerateFlowResponse:
     """Generate an ordered, variable-chained multi-endpoint test flow and optional suite."""
     get_project_or_404(db, pid)
@@ -174,6 +179,7 @@ async def generate_flow_for_project(
             create_suite=payload.create_suite,
             suite_name=payload.suite_name,
             llm_client=llm_client,
+            cases_dir=resolve_cases_dir(settings),
         )
     except LLMConfigNotFoundError as exc:
         raise HTTPException(

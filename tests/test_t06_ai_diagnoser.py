@@ -77,7 +77,9 @@ async def client(
 ) -> AsyncIterator[httpx.AsyncClient]:
     """Provide an AsyncClient wired to isolated DB and mock LLM mode."""
     runs_dir = tmp_path / "runs"
+    cases_dir = tmp_path / "cases"
     monkeypatch.setenv("RUNS_DIR", str(runs_dir))
+    monkeypatch.setenv("CASES_DIR", str(cases_dir))
     monkeypatch.setenv("LLM_MODE", "mock")
     get_settings.cache_clear()
 
@@ -96,7 +98,7 @@ async def client(
             db.close()
 
     def _override_get_settings() -> Settings:
-        return Settings(runs_dir=str(runs_dir), llm_mode="mock")
+        return Settings(runs_dir=str(runs_dir), cases_dir=str(cases_dir), llm_mode="mock")
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_settings] = _override_get_settings
@@ -705,3 +707,43 @@ async def test_diagnose_api_integration_and_error_status_codes(
         assert "timeout" in resp_502.json()["detail"].lower()
     finally:
         app.dependency_overrides.pop(get_llm_client, None)
+
+
+def test_build_diagnosis_messages_surfaces_unresolved_template_vars(db_session: Session) -> None:
+    """Verify build_diagnosis_messages warns when actual_request still contains {{var}}."""
+    seeded = _seed_run_with_cases(db_session)
+    unresolved_cr = CaseResult(
+        run_id=seeded["run"].id,
+        case_id=seeded["cr_failed_qty"].case_id,
+        case_name="GET /pet/{{pet_id}}",
+        status="failed",
+        duration_ms=15,
+        actual_request={
+            "method": "GET",
+            "url": "https://example.com/pet/{{pet_id}}",
+            "path": "/pet/{{pet_id}}",
+            "headers": {"Authorization": "Bearer {{invalid_token}}"},
+        },
+        actual_response={"status_code": 400, "json": {"message": "bad id"}},
+        assertion_results=[
+            {
+                "type": "status_code",
+                "target": "",
+                "expected": 200,
+                "actual": 400,
+                "passed": False,
+                "error": "Expected status_code 200, got 400",
+            }
+        ],
+        error_msg=(
+            "Expected status_code 200, got 400; "
+            "Unresolved template variable(s): pet_id, invalid_token"
+        ),
+    )
+    db_session.add(unresolved_cr)
+    db_session.commit()
+    db_session.refresh(unresolved_cr)
+
+    ctx = build_diagnosis_context(db_session, unresolved_cr)
+    messages = build_diagnosis_messages(ctx)
+    assert "Unresolved Template Variables Detected: pet_id, invalid_token" in messages[1]["content"]

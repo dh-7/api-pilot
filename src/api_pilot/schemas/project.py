@@ -21,3 +21,14 @@ class ProjectRead(BaseModel):
     name: str
     description: str | None
     created_at: datetime
+
+
+class ProjectBundleImportResult(BaseModel):
+    """Summary returned after importing a portable project YAML bundle."""
+
+    project_id: int
+    project_name: str
+    environments_imported: int
+    data_files_imported: int
+    cases_imported: int
+    suites_imported: int

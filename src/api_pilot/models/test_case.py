@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api_pilot.core.db import Base
@@ -31,8 +31,18 @@ class TestCase(Base):
         nullable=True,
         index=True,
     )
+    case_code: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    module: Mapped[str] = mapped_column(String(100), default="default", nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     case_type: Mapped[str] = mapped_column(String(32), default="positive", nullable=False)
+    priority: Mapped[str] = mapped_column(String(16), default="P1", nullable=False)
+    preconditions: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    steps: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    test_data: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    expected_result: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    parameters: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    data_file: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    yaml_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     request_data: Mapped[dict[str, Any]] = mapped_column(
         JSON,
         default=dict,

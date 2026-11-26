@@ -43,10 +43,12 @@ async def e2e_client(
 ) -> AsyncIterator[httpx.AsyncClient]:
     """Provide an AsyncClient wired to isolated DB, cwd, tmp_path RUNS_DIR, and mock LLM."""
     runs_dir = tmp_path / "runs"
+    cases_dir = tmp_path / "cases"
     isolated_cwd = tmp_path / "cwd"
     isolated_cwd.mkdir(parents=True, exist_ok=True)
     monkeypatch.chdir(isolated_cwd)
     monkeypatch.setenv("RUNS_DIR", str(runs_dir))
+    monkeypatch.setenv("CASES_DIR", str(cases_dir))
     monkeypatch.setenv("LLM_MODE", "mock")
     get_settings.cache_clear()
 
@@ -65,7 +67,7 @@ async def e2e_client(
             db.close()
 
     def _override_get_settings() -> Settings:
-        return Settings(runs_dir=str(runs_dir), llm_mode="mock")
+        return Settings(runs_dir=str(runs_dir), cases_dir=str(cases_dir), llm_mode="mock")
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_settings] = _override_get_settings

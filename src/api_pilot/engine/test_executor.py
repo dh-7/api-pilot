@@ -19,6 +19,7 @@ if str(_SRC_ROOT) not in sys.path:
 from api_pilot.engine.extractor import (  # noqa: E402
     evaluate_assertions,
     extract_variables,
+    find_unresolved_placeholders,
     render_request_spec,
 )
 
@@ -40,20 +41,25 @@ def execute_single_case(
     case_payload: dict[str, Any],
     global_vars: dict[str, Any],
     context_vars: dict[str, Any],
+    *,
+    row_vars: dict[str, Any] | None = None,
+    case_name_override: str | None = None,
 ) -> dict[str, Any]:
     """Execute one standardized test case, update context_vars, and evaluate assertions."""
     case_id = case_payload.get("case_id")
-    case_name = str(case_payload.get("name", ""))
+    case_name = case_name_override or str(case_payload.get("name", ""))
     raw_request = dict(case_payload.get("request") or {})
     extract_rules = list(case_payload.get("extract") or [])
     assertions = list(case_payload.get("assertions") or [])
+    effective_context = {**context_vars, **(row_vars or {})}
 
     rendered_request = render_request_spec(
         raw_request,
-        context_vars=context_vars,
+        context_vars=effective_context,
         global_vars=global_vars,
     )
     target_url = _build_target_url(base_url, rendered_request["path"])
+    unresolved_vars = find_unresolved_placeholders(rendered_request)
     actual_request: dict[str, Any] = {
         "method": rendered_request["method"],
         "url": target_url,
@@ -62,6 +68,8 @@ def execute_single_case(
         "query": rendered_request["query"],
         "json_body": rendered_request["json_body"],
     }
+    if unresolved_vars:
+        actual_request["unresolved_vars"] = unresolved_vars
 
     started = time.perf_counter()
     try:
@@ -108,6 +116,8 @@ def execute_single_case(
         status_code=response.status_code,
         response_json=response_json,
         duration_ms=duration_ms,
+        context_vars=effective_context,
+        global_vars=global_vars,
     )
     failed_messages = [
         str(item["error"])
@@ -115,6 +125,10 @@ def execute_single_case(
         if not item.get("passed") and item.get("error")
     ]
     all_passed = all(bool(item.get("passed")) for item in assertion_results)
+    if not all_passed and unresolved_vars:
+        failed_messages.append(
+            f"Unresolved template variable(s): {', '.join(unresolved_vars)}"
+        )
 
     return {
         "case_id": case_id,
@@ -141,14 +155,40 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
 
     with httpx.Client(timeout=30.0) as client:
         for case_payload in cases:
-            result = execute_single_case(
-                client=client,
-                base_url=base_url,
-                case_payload=case_payload,
-                global_vars=global_vars,
-                context_vars=context_vars,
+            raw_rows = case_payload.get("dataset_rows")
+            dataset_rows = (
+                [row for row in raw_rows if isinstance(row, dict)]
+                if isinstance(raw_rows, list)
+                else []
             )
-            case_results.append(result)
+            if not dataset_rows:
+                result = execute_single_case(
+                    client=client,
+                    base_url=base_url,
+                    case_payload=case_payload,
+                    global_vars=global_vars,
+                    context_vars=context_vars,
+                )
+                case_results.append(result)
+            else:
+                base_name = str(case_payload.get("name", ""))
+                for idx, row in enumerate(dataset_rows, start=1):
+                    row_label = str(
+                        row.get("row_name")
+                        or row.get("case_title")
+                        or row.get("name")
+                        or f"row#{idx}"
+                    )
+                    result = execute_single_case(
+                        client=client,
+                        base_url=base_url,
+                        case_payload=case_payload,
+                        global_vars=global_vars,
+                        context_vars=context_vars,
+                        row_vars=row,
+                        case_name_override=f"{base_name} [{row_label}]",
+                    )
+                    case_results.append(result)
 
     total_duration_ms = max(0, int(round((time.perf_counter() - suite_started) * 1000)))
     passed_count = sum(1 for item in case_results if item["status"] == "passed")

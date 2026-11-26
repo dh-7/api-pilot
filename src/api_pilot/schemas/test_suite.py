@@ -37,6 +37,18 @@ class TestSuiteRead(BaseModel):
     created_at: datetime
 
 
+class TestSuiteYamlImportResult(BaseModel):
+    """Response returned after importing test suites from YAML."""
+
+    __test__ = False
+
+    project_id: int
+    created: int
+    updated: int
+    total: int
+    suites: list[TestSuiteRead]
+
+
 class TestSuiteRunRequest(BaseModel):
     """Payload to trigger asynchronous execution of a test suite."""
 

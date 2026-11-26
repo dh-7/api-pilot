@@ -54,9 +54,12 @@ def db_session(db_engine: Engine) -> Iterator[Session]:
 @pytest.fixture
 async def client(
     db_engine: Engine,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[httpx.AsyncClient]:
     """Provide an AsyncClient wired to the isolated test database and mock LLM mode."""
+    cases_dir = tmp_path / "cases"
+    monkeypatch.setenv("CASES_DIR", str(cases_dir))
     monkeypatch.setenv("LLM_MODE", "mock")
     get_settings.cache_clear()
 
@@ -75,7 +78,7 @@ async def client(
             db.close()
 
     def _override_get_settings() -> Settings:
-        return Settings(llm_mode="mock")
+        return Settings(cases_dir=str(cases_dir), llm_mode="mock")
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_settings] = _override_get_settings

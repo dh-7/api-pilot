@@ -33,3 +33,13 @@ class EnvironmentRead(BaseModel):
     base_url: str
     global_vars: dict[str, Any]
     created_at: datetime
+
+
+class EnvironmentYamlImportResult(BaseModel):
+    """Response returned after importing environments from YAML."""
+
+    project_id: int
+    created: int
+    updated: int
+    total: int
+    environments: list[EnvironmentRead]

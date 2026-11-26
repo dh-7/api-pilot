@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.models import CaseResult, Environment, TestCase, TestRun, TestSuite
 from api_pilot.models.base import utc_now
+from api_pilot.services.case_storage import CaseYamlError, load_case_execution_payload
 
 EXECUTOR_PATH = Path(__file__).resolve().parent.parent / "engine" / "test_executor.py"
 SRC_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -257,6 +258,7 @@ def create_and_schedule_suite_run(
     env: Environment,
     *,
     runs_dir: Path,
+    cases_dir: Path | None = None,
 ) -> TestRun:
     """Create a pending TestRun, write input.json, and schedule async Pytest subprocess."""
     if not suite.case_ids:
@@ -278,12 +280,22 @@ def create_and_schedule_suite_run(
         )
 
     ordered_cases = [cases_by_id[cid] for cid in suite.case_ids]
+    try:
+        execution_cases = [
+            load_case_execution_payload(tc, cases_dir=cases_dir) for tc in ordered_cases
+        ]
+    except CaseYamlError as exc:
+        raise SuiteRunValidationError(str(exc)) from exc
+
+    expanded_total = sum(
+        max(1, len(item.get("dataset_rows") or [])) for item in execution_cases
+    )
 
     test_run = TestRun(
         suite_id=suite.id,
         env_id=env.id,
         status="pending",
-        total=len(ordered_cases),
+        total=expanded_total,
         passed=0,
         failed=0,
         duration_ms=0,
@@ -303,17 +315,7 @@ def create_and_schedule_suite_run(
         "env_id": env.id,
         "base_url": env.base_url,
         "global_vars": env.global_vars,
-        "cases": [
-            {
-                "case_id": tc.id,
-                "name": tc.name,
-                "case_type": tc.case_type,
-                "request": tc.request_data,
-                "extract": tc.extract_rules,
-                "assertions": tc.assertions,
-            }
-            for tc in ordered_cases
-        ],
+        "cases": execution_cases,
     }
     input_path.write_text(
         json.dumps(input_payload, ensure_ascii=False, indent=2),
