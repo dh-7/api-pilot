@@ -89,15 +89,15 @@ assertions:
 
 ## 4. 后端 REST API 契约（前缀 `/api/v1`）
 * `GET /health`: 健康检查（根路径或 `/api/v1/health` 均保留 `/health` 根路由）
-* `GET/POST /api/v1/projects`, `GET/DELETE /api/v1/projects/{pid}`, `GET /api/v1/projects/{pid}/export-bundle`, `POST /api/v1/projects/import-bundle`: 项目管理与整项目可移植 YAML Bundle 迁移
+* `GET/POST /api/v1/projects`, `GET/PUT/DELETE /api/v1/projects/{pid}`, `GET /api/v1/projects/{pid}/export-bundle`, `POST /api/v1/projects/import-bundle`: 项目管理与整项目可移植 YAML Bundle 迁移
 * `GET/POST /api/v1/projects/{pid}/environments`, `PUT/DELETE /api/v1/projects/{pid}/environments/{eid}`, `GET /api/v1/projects/{pid}/environments/export-yaml`, `POST /api/v1/projects/{pid}/environments/import-yaml`: 测试环境管理与 YAML 导入导出
 * `GET/POST /api/v1/llm-configs`, `PUT/DELETE /api/v1/llm-configs/{cid}`, `POST /api/v1/llm-configs/{cid}/test`: 动态 LLM 云端配置管理（含连通性检查、默认项切换互斥，列表与详情响应仅返回脱敏 `api_key_masked`）
 * `POST /api/v1/projects/{pid}/openapi/import`: 通过 `multipart/form-data`（字段名 `file`）上传 `openapi.json` 解析并按 `(project_id, method, path)` upsert 入库
 * `GET /api/v1/projects/{pid}/endpoints`: 接口资产列表（支持可选 `method`、`tag`、`keyword` 查询参数）
 * `POST /api/v1/endpoints/{eid}/generate-cases`: 传入策略列表 `strategies`（默认 `["positive", "boundary", "negative", "security"]`）及可选 `llm_config_id`，AI 生成用例校验后入库
-* `GET/POST /api/v1/projects/{pid}/cases`, `PUT/DELETE /api/v1/cases/{cid}`, `GET /api/v1/cases/{cid}/yaml`, `GET /api/v1/projects/{pid}/cases/export-yaml`, `POST /api/v1/projects/{pid}/cases/import-yaml`: 用例管理与 YAML 读写导入导出（列表支持可选 `endpoint_id` 过滤）
+* `GET/POST /api/v1/projects/{pid}/cases`, `GET/PUT/DELETE /api/v1/cases/{cid}`, `GET /api/v1/cases/{cid}/yaml`, `GET /api/v1/projects/{pid}/cases/export-yaml`, `POST /api/v1/projects/{pid}/cases/import-yaml`: 用例管理与 YAML 读写导入导出（列表支持可选 `endpoint_id` 过滤）
 * `GET /api/v1/projects/{pid}/data-files`, `GET/PUT/DELETE /api/v1/projects/{pid}/data-files/{filename}`: 项目 DDT 参数化 YAML 数据文件管理
-* `GET/POST /api/v1/projects/{pid}/suites`, `PUT/DELETE /api/v1/suites/{sid}`, `GET /api/v1/projects/{pid}/suites/export-yaml`, `POST /api/v1/projects/{pid}/suites/import-yaml`: 测试集编排与基于 `case_code` 的 YAML 可移植导入导出
+* `GET/POST /api/v1/projects/{pid}/suites`, `GET/PUT/DELETE /api/v1/suites/{sid}`, `GET /api/v1/projects/{pid}/suites/export-yaml`, `POST /api/v1/projects/{pid}/suites/import-yaml`: 测试集编排与基于 `case_code` 的 YAML 可移植导入导出
 * `POST /api/v1/suites/{sid}/run`: 传入 `env_id` 异步子进程执行 Pytest，立即返回 `run_id` 与初始 `status`
 * `GET /api/v1/runs/{rid}`, `GET /api/v1/projects/{pid}/runs`: 查询执行结果详情（含 `case_results`）与历史批次
 * `POST /api/v1/case-results/{crid}/diagnose`: 传入可选 `llm_config_id`，触发失败用例 AI 诊断并持久化 `ai_diagnosis`

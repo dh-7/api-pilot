@@ -1,0 +1,367 @@
+<script setup lang="ts">
+import { computed, h, onMounted, reactive, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import {
+  NButton,
+  NCard,
+  NDataTable,
+  NForm,
+  NFormItem,
+  NInput,
+  NModal,
+  NPopconfirm,
+  NSelect,
+  NSpace,
+  NTag,
+  NUpload,
+  useMessage,
+  type DataTableColumns,
+  type SelectOption,
+  type UploadCustomRequestOptions,
+} from 'naive-ui';
+import { Download, Play, Plus, RefreshCw, Upload } from 'lucide-vue-next';
+import { listCases } from '@/api/cases';
+import { extractApiErrorMessage } from '@/api/client';
+import { listEnvironments } from '@/api/environments';
+import {
+  createSuite,
+  deleteSuite,
+  exportSuitesYaml,
+  importSuitesYaml,
+  listSuites,
+  runSuite,
+  updateSuite,
+} from '@/api/suites';
+import type { EnvironmentRead, TestCaseRead, TestSuiteRead } from '@/api/types';
+import SuiteCaseSorter from '@/components/suites/SuiteCaseSorter.vue';
+import { downloadTextFile, formatDateTime } from '@/utils/format';
+
+const route = useRoute();
+const router = useRouter();
+const message = useMessage();
+
+const pid = computed(() => Number(route.params.pid));
+const loading = ref(false);
+const suites = ref<TestSuiteRead[]>([]);
+const cases = ref<TestCaseRead[]>([]);
+const environments = ref<EnvironmentRead[]>([]);
+
+const modalVisible = ref(false);
+const saving = ref(false);
+const editingSuiteId = ref<number | null>(null);
+const suiteForm = reactive({
+  name: '',
+  case_ids: [] as number[],
+});
+
+const runModalVisible = ref(false);
+const runningSuite = ref(false);
+const targetRunSuite = ref<TestSuiteRead | null>(null);
+const selectedEnvId = ref<number | null>(null);
+
+const isEditMode = computed(() => editingSuiteId.value !== null);
+
+const casesById = computed<Record<number, TestCaseRead>>(() => {
+  const map: Record<number, TestCaseRead> = {};
+  for (const item of cases.value) {
+    map[item.id] = item;
+  }
+  return map;
+});
+
+const envOptions = computed<SelectOption[]>(() =>
+  environments.value.map((env) => ({
+    label: `${env.name} (${env.base_url})`,
+    value: env.id,
+  })),
+);
+
+async function loadAll(): Promise<void> {
+  if (!Number.isInteger(pid.value) || pid.value <= 0) {
+    return;
+  }
+  loading.value = true;
+  try {
+    const [suiteRes, caseRes, envRes] = await Promise.all([
+      listSuites(pid.value),
+      listCases(pid.value),
+      listEnvironments(pid.value),
+    ]);
+    suites.value = suiteRes;
+    cases.value = caseRes;
+    environments.value = envRes;
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    loading.value = false;
+  }
+}
+
+function openCreateModal(): void {
+  editingSuiteId.value = null;
+  suiteForm.name = '';
+  suiteForm.case_ids = [];
+  modalVisible.value = true;
+}
+
+function openEditModal(row: TestSuiteRead): void {
+  editingSuiteId.value = row.id;
+  suiteForm.name = row.name;
+  suiteForm.case_ids = [...row.case_ids];
+  modalVisible.value = true;
+}
+
+async function handleSaveSuite(): Promise<void> {
+  if (!suiteForm.name.trim()) {
+    message.warning('请输入测试集名称');
+    return;
+  }
+  saving.value = true;
+  try {
+    if (isEditMode.value && editingSuiteId.value !== null) {
+      await updateSuite(editingSuiteId.value, {
+        name: suiteForm.name.trim(),
+        case_ids: suiteForm.case_ids,
+      });
+      message.success('测试集已更新');
+    } else {
+      await createSuite(pid.value, {
+        name: suiteForm.name.trim(),
+        case_ids: suiteForm.case_ids,
+      });
+      message.success('测试集已创建');
+    }
+    modalVisible.value = false;
+    await loadAll();
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function handleDeleteSuite(row: TestSuiteRead): Promise<void> {
+  try {
+    await deleteSuite(row.id);
+    message.success(`已删除测试集「${row.name}」`);
+    await loadAll();
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  }
+}
+
+function openRunModal(row: TestSuiteRead): void {
+  targetRunSuite.value = row;
+  selectedEnvId.value = environments.value[0]?.id ?? null;
+  runModalVisible.value = true;
+}
+
+async function handleTriggerRun(): Promise<void> {
+  if (!targetRunSuite.value || !selectedEnvId.value) {
+    message.warning('请选择目标执行环境');
+    return;
+  }
+  runningSuite.value = true;
+  try {
+    const res = await runSuite(targetRunSuite.value.id, { env_id: selectedEnvId.value });
+    message.success(`已提交执行批次 #${res.run_id}`);
+    runModalVisible.value = false;
+    void router.push(`/projects/${pid.value}/runs/${res.run_id}`);
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    runningSuite.value = false;
+  }
+}
+
+async function handleExportSuitesYaml(): Promise<void> {
+  try {
+    const yamlText = await exportSuitesYaml(pid.value);
+    downloadTextFile(`project_${pid.value}_suites.yaml`, yamlText);
+    message.success('已导出 suites.yaml');
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  }
+}
+
+async function handleImportSuitesYaml(options: UploadCustomRequestOptions): Promise<void> {
+  const file = options.file.file;
+  if (!file) {
+    options.onError();
+    return;
+  }
+  try {
+    const res = await importSuitesYaml(pid.value, file);
+    message.success(`测试集导入完成：新增 ${res.created}、更新 ${res.updated}`);
+    await loadAll();
+    options.onFinish();
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+    options.onError();
+  }
+}
+
+const columns = computed<DataTableColumns<TestSuiteRead>>(() => [
+  { title: 'ID', key: 'id', width: 64 },
+  {
+    title: '测试集名称',
+    key: 'name',
+    width: 220,
+    render: (row) => h('span', { style: { fontWeight: '600' } }, row.name),
+  },
+  {
+    title: '有序用例链路',
+    key: 'case_ids',
+    render: (row) => {
+      if (row.case_ids.length === 0) {
+        return h('span', { style: { opacity: '0.5' } }, '空测试集');
+      }
+      return h(
+        NSpace,
+        { size: 4, wrap: true },
+        () =>
+          row.case_ids.map((cid, idx) => {
+            const c = casesById.value[cid];
+            const label = c ? `${idx + 1}. ${c.case_code || c.name}` : `${idx + 1}. #${cid}`;
+            return h(NTag, { size: 'tiny', class: 'mono-text' }, () => label);
+          }),
+      );
+    },
+  },
+  {
+    title: '创建时间',
+    key: 'created_at',
+    width: 170,
+    render: (row) => formatDateTime(row.created_at),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 210,
+    fixed: 'right',
+    render: (row) =>
+      h(NSpace, { size: 6 }, () => [
+        h(
+          NButton,
+          {
+            size: 'tiny',
+            type: 'primary',
+            onClick: () => openRunModal(row),
+          },
+          () => '运行',
+        ),
+        h(NButton, { size: 'tiny', onClick: () => openEditModal(row) }, () => '编排'),
+        h(
+          NPopconfirm,
+          { onPositiveClick: () => handleDeleteSuite(row) },
+          {
+            trigger: () => h(NButton, { size: 'tiny', type: 'error', quaternary: true }, () => '删除'),
+            default: () => `确定删除测试集「${row.name}」吗？`,
+          },
+        ),
+      ]),
+  },
+]);
+
+watch(pid, () => {
+  void loadAll();
+});
+
+onMounted(() => {
+  void loadAll();
+});
+</script>
+
+<template>
+  <NSpace vertical :size="16">
+    <NCard title="测试集编排与运行">
+      <template #header-extra>
+        <NSpace :size="8">
+          <NButton size="small" @click="handleExportSuitesYaml">
+            <template #icon><Download :size="14" /></template>
+            导出 YAML
+          </NButton>
+          <NUpload accept=".yaml,.yml" :show-file-list="false" :custom-request="handleImportSuitesYaml">
+            <NButton size="small">
+              <template #icon><Upload :size="14" /></template>
+              导入 YAML
+            </NButton>
+          </NUpload>
+          <NButton size="small" :loading="loading" @click="loadAll">
+            <template #icon><RefreshCw :size="14" /></template>
+            刷新
+          </NButton>
+          <NButton size="small" type="primary" @click="openCreateModal">
+            <template #icon><Plus :size="14" /></template>
+            新建测试集
+          </NButton>
+        </NSpace>
+      </template>
+
+      <NDataTable
+        :columns="columns"
+        :data="suites"
+        :loading="loading"
+        :row-key="(row: TestSuiteRead) => row.id"
+        :scroll-x="960"
+      />
+    </NCard>
+
+    <NModal
+      v-model:show="modalVisible"
+      preset="card"
+      :title="isEditMode ? '拖拽编排测试集' : '新建测试集'"
+      style="width: 920px; max-width: 96vw"
+    >
+      <NForm label-placement="top" size="small">
+        <NFormItem label="测试集名称" required>
+          <NInput v-model:value="suiteForm.name" placeholder="例如：电商下单回归套件" />
+        </NFormItem>
+        <NFormItem label="用例顺序与变量依赖校验">
+          <SuiteCaseSorter
+            v-model="suiteForm.case_ids"
+            :cases="cases"
+            :environments="environments"
+          />
+        </NFormItem>
+      </NForm>
+      <template #footer>
+        <NSpace justify="end">
+          <NButton @click="modalVisible = false">取消</NButton>
+          <NButton type="primary" :loading="saving" @click="handleSaveSuite">保存测试集</NButton>
+        </NSpace>
+      </template>
+    </NModal>
+
+    <NModal
+      v-model:show="runModalVisible"
+      preset="card"
+      :title="`运行测试集 · ${targetRunSuite?.name ?? ''}`"
+      style="width: 460px; max-width: 95vw"
+    >
+      <NForm label-placement="top">
+        <NFormItem label="选择目标执行环境" required>
+          <NSelect
+            v-model:value="selectedEnvId"
+            :options="envOptions"
+            placeholder="请先在环境配置中创建环境"
+          />
+        </NFormItem>
+      </NForm>
+      <template #footer>
+        <NSpace justify="end">
+          <NButton @click="runModalVisible = false">取消</NButton>
+          <NButton
+            type="primary"
+            :loading="runningSuite"
+            :disabled="!selectedEnvId"
+            @click="handleTriggerRun"
+          >
+            <template #icon><Play :size="14" /></template>
+            立即触发执行
+          </NButton>
+        </NSpace>
+      </template>
+    </NModal>
+  </NSpace>
+</template>

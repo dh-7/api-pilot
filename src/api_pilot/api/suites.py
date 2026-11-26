@@ -160,6 +160,15 @@ def import_project_suites_yaml(
     )
 
 
+@router.get("/suites/{sid}", response_model=TestSuiteRead)
+def get_suite(
+    sid: int,
+    db: Annotated[Session, Depends(get_db)],
+) -> TestSuite:
+    """Get a single test suite by ID."""
+    return _get_suite_or_404(db, sid)
+
+
 @router.put("/suites/{sid}", response_model=TestSuiteRead)
 def update_suite(
     sid: int,

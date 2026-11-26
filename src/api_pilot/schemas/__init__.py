@@ -18,6 +18,7 @@ from api_pilot.schemas.project import (
     ProjectBundleImportResult,
     ProjectCreate,
     ProjectRead,
+    ProjectUpdate,
 )
 from api_pilot.schemas.test_case import (
     DEFAULT_CASE_STRATEGIES,
@@ -83,6 +84,7 @@ __all__ = [
     "ProjectBundleImportResult",
     "ProjectCreate",
     "ProjectRead",
+    "ProjectUpdate",
     "RequestSpec",
     "TestCaseCreate",
     "TestCaseRead",

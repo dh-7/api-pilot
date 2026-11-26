@@ -1,0 +1,442 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue';
+import { useRouter } from 'vue-router';
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NCheckbox,
+  NEmpty,
+  NForm,
+  NFormItem,
+  NInput,
+  NList,
+  NListItem,
+  NModal,
+  NSelect,
+  NSpace,
+  NStep,
+  NSteps,
+  NSwitch,
+  NTag,
+  useMessage,
+  type SelectOption,
+} from 'naive-ui';
+import { ArrowDown, ArrowRight, ArrowUp, Plus, Sparkles, Trash2 } from 'lucide-vue-next';
+import { createCase } from '@/api/cases';
+import { extractApiErrorMessage } from '@/api/client';
+import { generateFlowForProject } from '@/api/endpoints';
+import type {
+  EndpointRead,
+  LLMConfigRead,
+  TestCaseRead,
+  TestCaseSpec,
+} from '@/api/types';
+import { getHttpMethodTagType } from '@/utils/format';
+import { analyzeSuiteDependencies } from '@/utils/templateVars';
+
+interface Props {
+  show: boolean;
+  projectId: number;
+  endpoints: EndpointRead[];
+  llmConfigs: LLMConfigRead[];
+}
+
+const props = defineProps<Props>();
+const emit = defineEmits<{
+  'update:show': [value: boolean];
+  completed: [];
+}>();
+
+const router = useRouter();
+const message = useMessage();
+
+const currentStep = ref(1);
+const searchKeyword = ref('');
+const generating = ref(false);
+const savingPreview = ref(false);
+
+const form = reactive({
+  endpoint_ids: [] as number[],
+  scenario: '',
+  include_defect_probes: false,
+  llm_config_id: null as number | null,
+  save: true,
+  create_suite: true,
+  suite_name: '',
+});
+
+const resultMeta = ref('');
+const resultSuiteId = ref<number | null>(null);
+const resultSaved = ref(false);
+const resultCases = ref<Array<TestCaseRead | TestCaseSpec>>([]);
+
+const endpointMap = computed<Record<number, EndpointRead>>(() => {
+  const map: Record<number, EndpointRead> = {};
+  for (const ep of props.endpoints) {
+    map[ep.id] = ep;
+  }
+  return map;
+});
+
+const availableEndpoints = computed(() => {
+  const kw = searchKeyword.value.trim().toLowerCase();
+  return props.endpoints.filter((ep) => {
+    if (!kw) return true;
+    return `${ep.method} ${ep.path} ${ep.summary ?? ''}`.toLowerCase().includes(kw);
+  });
+});
+
+const llmOptions = computed<SelectOption[]>(() =>
+  props.llmConfigs.map((cfg) => ({
+    label: `${cfg.name} (${cfg.model})${cfg.is_default ? ' [默认]' : ''}`,
+    value: cfg.id,
+  })),
+);
+
+const flowDepInfos = computed(() => analyzeSuiteDependencies(resultCases.value));
+
+watch(
+  () => props.show,
+  (visible) => {
+    if (!visible) return;
+    currentStep.value = 1;
+    searchKeyword.value = '';
+    form.endpoint_ids = [];
+    form.scenario = '';
+    form.include_defect_probes = false;
+    form.llm_config_id = null;
+    form.save = true;
+    form.create_suite = true;
+    form.suite_name = '';
+    resultMeta.value = '';
+    resultSuiteId.value = null;
+    resultSaved.value = false;
+    resultCases.value = [];
+  },
+);
+
+function addEndpoint(eid: number): void {
+  form.endpoint_ids.push(eid);
+}
+
+function moveEndpoint(idx: number, delta: -1 | 1): void {
+  const next = idx + delta;
+  if (next < 0 || next >= form.endpoint_ids.length) return;
+  const copy = [...form.endpoint_ids];
+  const [item] = copy.splice(idx, 1);
+  copy.splice(next, 0, item);
+  form.endpoint_ids = copy;
+}
+
+function removeEndpoint(idx: number): void {
+  form.endpoint_ids.splice(idx, 1);
+}
+
+async function handleGenerate(): Promise<void> {
+  if (form.endpoint_ids.length === 0) {
+    message.warning('请先在第一步选择至少一个接口');
+    return;
+  }
+  generating.value = true;
+  try {
+    const res = await generateFlowForProject(props.projectId, {
+      endpoint_ids: form.endpoint_ids,
+      scenario: form.scenario.trim() || null,
+      include_defect_probes: form.include_defect_probes,
+      llm_config_id: form.llm_config_id,
+      save: form.save,
+      create_suite: form.save ? form.create_suite : false,
+      suite_name: form.suite_name.trim() || null,
+    });
+    resultCases.value = res.cases;
+    resultSuiteId.value = res.suite_id;
+    resultSaved.value = res.saved;
+    resultMeta.value = `模式: ${res.llm_mode} | 模型: ${res.llm_model} | 自修复重试: ${res.retries} 次 | 生成用例: ${res.total} 条`;
+    currentStep.value = 3;
+    if (res.saved) {
+      emit('completed');
+    }
+    message.success('多接口串联用例生成成功');
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    generating.value = false;
+  }
+}
+
+async function handleSavePreview(): Promise<void> {
+  if (resultCases.value.length === 0 || resultSaved.value) return;
+  savingPreview.value = true;
+  try {
+    for (const item of resultCases.value) {
+      await createCase(props.projectId, {
+        ...(item as TestCaseSpec),
+        is_ai_generated: true,
+      });
+    }
+    resultSaved.value = true;
+    emit('completed');
+    message.success(`已保存 ${resultCases.value.length} 条串联用例到用例库`);
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    savingPreview.value = false;
+  }
+}
+</script>
+
+<template>
+  <NModal
+    :show="show"
+    preset="card"
+    title="AI 多接口场景串联生成向导"
+    style="width: 860px; max-width: 96vw"
+    @update:show="(val: boolean) => emit('update:show', val)"
+  >
+    <NSteps :current="currentStep" size="small" style="margin-bottom: 20px">
+      <NStep title="选择与排序接口" description="决定调用顺序" />
+      <NStep title="配置场景与模型" description="定义链路与选项" />
+      <NStep title="变量链路预览" description="校验传递关系" />
+    </NSteps>
+
+    <div v-if="currentStep === 1" class="step-grid">
+      <NCard size="small" title="项目接口池（点击加入）">
+        <NInput
+          v-model:value="searchKeyword"
+          size="small"
+          clearable
+          placeholder="搜索 Method / 路径 / 摘要"
+          style="margin-bottom: 10px"
+        />
+        <NList bordered size="small" style="max-height: 300px; overflow-y: auto">
+          <NListItem v-for="ep in availableEndpoints" :key="ep.id">
+            <div class="ep-row">
+              <div class="ep-info">
+                <NTag :type="getHttpMethodTagType(ep.method)" size="tiny">{{ ep.method }}</NTag>
+                <span class="mono-text">{{ ep.path }}</span>
+              </div>
+              <NButton size="tiny" secondary type="primary" @click="addEndpoint(ep.id)">
+                <template #icon><Plus :size="12" /></template>
+                加入
+              </NButton>
+            </div>
+          </NListItem>
+        </NList>
+      </NCard>
+
+      <NCard size="small" :title="`已选调用链 (${form.endpoint_ids.length} 步)`">
+        <NEmpty
+          v-if="form.endpoint_ids.length === 0"
+          description="从左侧依次加入接口（支持同一接口出现多次）"
+          style="padding: 40px 0"
+        />
+        <NList v-else bordered size="small" style="max-height: 340px; overflow-y: auto">
+          <NListItem v-for="(eid, idx) in form.endpoint_ids" :key="`${eid}-${idx}`">
+            <div class="ep-row">
+              <div class="ep-info">
+                <NTag size="tiny" type="info" class="mono-text">#{{ idx + 1 }}</NTag>
+                <NTag :type="getHttpMethodTagType(endpointMap[eid]?.method ?? 'GET')" size="tiny">
+                  {{ endpointMap[eid]?.method }}
+                </NTag>
+                <span class="mono-text">{{ endpointMap[eid]?.path }}</span>
+              </div>
+              <NSpace :size="4">
+                <NButton size="tiny" quaternary :disabled="idx === 0" @click="moveEndpoint(idx, -1)">
+                  <template #icon><ArrowUp :size="12" /></template>
+                </NButton>
+                <NButton
+                  size="tiny"
+                  quaternary
+                  :disabled="idx === form.endpoint_ids.length - 1"
+                  @click="moveEndpoint(idx, 1)"
+                >
+                  <template #icon><ArrowDown :size="12" /></template>
+                </NButton>
+                <NButton size="tiny" type="error" quaternary @click="removeEndpoint(idx)">
+                  <template #icon><Trash2 :size="12" /></template>
+                </NButton>
+              </NSpace>
+            </div>
+          </NListItem>
+        </NList>
+      </NCard>
+    </div>
+
+    <div v-else-if="currentStep === 2">
+      <NForm label-placement="top" size="small">
+        <NFormItem label="业务串联场景描述 (scenario)">
+          <NInput
+            v-model:value="form.scenario"
+            type="textarea"
+            :rows="3"
+            placeholder="例如：用户注册并登录获取 auth_token，查询商品列表并创建订单"
+          />
+        </NFormItem>
+        <div class="grid-2">
+          <NFormItem label="指定 LLM 配置（可选，默认使用全局默认配置）">
+            <NSelect v-model:value="form.llm_config_id" :options="llmOptions" clearable />
+          </NFormItem>
+          <NFormItem label="自动创建测试集名称（可选）">
+            <NInput
+              v-model:value="form.suite_name"
+              :disabled="!form.save || !form.create_suite"
+              placeholder="留空自动生成名称"
+            />
+          </NFormItem>
+        </div>
+        <NSpace :size="24">
+          <NCheckbox v-model:checked="form.include_defect_probes">
+            追加异常/边界缺陷探测用例
+          </NCheckbox>
+          <NSwitch v-model:value="form.save">
+            <template #checked>生成后直接入库</template>
+            <template #unchecked>仅预览暂不入库</template>
+          </NSwitch>
+          <NCheckbox v-model:checked="form.create_suite" :disabled="!form.save">
+            自动创建有序测试集 (TestSuite)
+          </NCheckbox>
+        </NSpace>
+      </NForm>
+    </div>
+
+    <div v-else>
+      <NAlert type="success" style="margin-bottom: 12px">
+        {{ resultMeta }}
+        <span v-if="resultSuiteId"> | 已创建测试集 #{{ resultSuiteId }}</span>
+      </NAlert>
+
+      <NList bordered size="small" style="max-height: 360px; overflow-y: auto">
+        <NListItem v-for="(item, idx) in resultCases" :key="idx">
+          <div class="chain-item">
+            <div class="chain-header">
+              <NSpace align="center" :size="6">
+                <NTag size="tiny" type="info" class="mono-text">Step {{ idx + 1 }}</NTag>
+                <NTag :type="getHttpMethodTagType(item.request.method)" size="tiny">
+                  {{ item.request.method }}
+                </NTag>
+                <span class="mono-text">{{ item.request.path }}</span>
+                <strong>{{ item.name }}</strong>
+              </NSpace>
+              <NTag size="tiny" :bordered="false">{{ item.case_type }}</NTag>
+            </div>
+            <div class="chain-vars">
+              <NSpace :size="6" wrap>
+                <NTag
+                  v-for="reqVar in flowDepInfos[idx]?.requiredVars ?? []"
+                  :key="`in-${reqVar}`"
+                  size="tiny"
+                  :type="(flowDepInfos[idx]?.missingVars ?? []).includes(reqVar) ? 'warning' : 'default'"
+                >
+                  引用 {{ '{' }}{{ '{' }}{{ reqVar }}{{ '}' }}{{ '}' }}
+                </NTag>
+                <NTag
+                  v-for="prodVar in flowDepInfos[idx]?.producedVars ?? []"
+                  :key="`out-${prodVar}`"
+                  size="tiny"
+                  type="success"
+                >
+                  提取 -> {{ prodVar }}
+                </NTag>
+              </NSpace>
+            </div>
+          </div>
+        </NListItem>
+      </NList>
+    </div>
+
+    <template #footer>
+      <NSpace justify="space-between">
+        <NButton v-if="currentStep === 2" @click="currentStep = 1">上一步</NButton>
+        <NButton v-else-if="currentStep === 3" @click="currentStep = 2">调整参数重新生成</NButton>
+        <div v-else />
+
+        <NSpace>
+          <NButton @click="emit('update:show', false)">关闭</NButton>
+          <NButton
+            v-if="currentStep === 1"
+            type="primary"
+            :disabled="form.endpoint_ids.length === 0"
+            @click="currentStep = 2"
+          >
+            下一步
+            <template #icon><ArrowRight :size="14" /></template>
+          </NButton>
+          <NButton
+            v-else-if="currentStep === 2"
+            type="primary"
+            :loading="generating"
+            @click="handleGenerate"
+          >
+            <template #icon><Sparkles :size="14" /></template>
+            开始串联生成
+          </NButton>
+          <NButton
+            v-else-if="currentStep === 3 && !resultSaved"
+            type="success"
+            :loading="savingPreview"
+            @click="handleSavePreview"
+          >
+            保存 {{ resultCases.length }} 条预览用例
+          </NButton>
+          <NButton
+            v-if="currentStep === 3 && resultSuiteId"
+            type="primary"
+            @click="router.push(`/projects/${projectId}/suites`)"
+          >
+            前往测试集运行
+          </NButton>
+        </NSpace>
+      </NSpace>
+    </template>
+  </NModal>
+</template>
+
+<style scoped>
+.step-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.ep-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ep-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.chain-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chain-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+@media (max-width: 768px) {
+  .step-grid,
+  .grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

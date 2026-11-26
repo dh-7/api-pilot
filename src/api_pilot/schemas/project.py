@@ -12,6 +12,13 @@ class ProjectCreate(BaseModel):
     description: str | None = None
 
 
+class ProjectUpdate(BaseModel):
+    """Payload to update an existing project."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = None
+
+
 class ProjectRead(BaseModel):
     """Serialized project representation."""
 

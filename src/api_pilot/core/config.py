@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./api_pilot.db"
     runs_dir: str = "./runs"
     cases_dir: str = "./cases"
+    frontend_dist_dir: str = "./frontend/dist"
 
     llm_mode: Literal["mock", "openai_compatible"] = "mock"
     llm_provider: str = "deepseek"

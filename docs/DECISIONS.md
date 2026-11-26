@@ -54,3 +54,10 @@
 - **决策**：
   1. 在 `TestCaseSpec` 中新增可选 `parameters`（内联参数行）与 `data_file`（严格沙箱限定于 `{CASES_DIR}/project_{pid}/data/` 内的 YAML 数据文件，禁止路径穿越），由 `runner_service` 展开写入 `input.json` 的 `dataset_rows`，在 `test_executor` 中以 `row_vars > context_vars > global_vars` 优先级逐行渲染请求与断言 `target`/`expected`。
   2. 为环境与测试集增加项目目录 YAML 快照同步（`environments.yaml`、`suites.yaml`）以及可移植导入导出接口；测试集导出时自动将 `case_ids` 转为业务编码 `case_codes`，导入时在目标项目按 `case_code` 重新映射回数据库 `case_ids`，并提供整项目 `export-bundle` / `import-bundle` 与可选 `mask_secrets` 脱敏保护。
+
+## ADR-012：Phase 2 前端工程架构（Vue 3 + Naive UI + FastAPI SPA 静态托管）
+- **背景**：后端 MVP 及 YAML/DDT 能力完成后，需要引入可视化前端工作台；用户确认采用 Naive UI 与 FastAPI 单进程静态文件托管，并授权按前端需要补充缺失的只读/更新路由。
+- **决策**：
+  1. 在仓库根目录 `frontend/` 建立独立的 Vue 3 + TypeScript + Vite + Naive UI + Pinia + Vue Query 前端工程；开发期通过 Vite `server.proxy` 转发 `/api` 与 `/health` 至 `http://127.0.0.1:8000`。
+  2. 在 `src/api_pilot/main.py` 中增加 `serve_spa_frontend` 兜底路由，托管 `frontend/dist` 静态资源与 SPA 客户端路由回退，同时显式隔离 `/api/*` 与 `/health` 确保未匹配 API 仍返回 JSON 404。
+  3. 补充 `PUT /api/v1/projects/{pid}`、`GET /api/v1/cases/{cid}` 与 `GET /api/v1/suites/{sid}` 三个前端详情/编辑接口。

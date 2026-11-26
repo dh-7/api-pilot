@@ -99,6 +99,15 @@ def create_case(
     return test_case
 
 
+@router.get("/cases/{cid}", response_model=TestCaseRead)
+def get_case(
+    cid: int,
+    db: Annotated[Session, Depends(get_db)],
+) -> TestCase:
+    """Get a single standardized test case by ID (synced from YAML when present)."""
+    return hydrate_case_from_yaml(_get_case_or_404(db, cid))
+
+
 @router.get("/cases/{cid}/yaml")
 def get_case_yaml(
     cid: int,

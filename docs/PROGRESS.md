@@ -1,9 +1,9 @@
 # PROGRESS.md — 项目进度与跨会话接力状态
 
 ## 当前状态
-- **Current Phase**: MVP Phase 1（纯后端 0 → 1 引擎构建，T00~T07 全部完成）
-- **Last Completed**: `T07` 端到端全链路冒烟测试（E2E Smoke Test）与开发收尾
-- **Next Task**: 无（MVP Phase 1 已全部完成，可进入 Phase 2 规划）
+- **Current Phase**: Phase 2 前端平台建设（Stage 1~4 全部完成）
+- **Last Completed**: 前端第四阶段（设计令牌与亮/暗主题定制、多端响应式抽屉与自适应布局、Vite `manualChunks` 分包优化、端到端托管与构建验收）
+- **Next Task**: 无（Phase 2 前端四阶段建设全部收官）
 - **Blocked**: 无
 
 ## 已完成里程碑记录
@@ -27,6 +27,28 @@
   1. 扩展 `TestCaseSpec`、`test_cases` ORM 与 [ai_generator.py](file:///d:/Projects/api-pilot/src/api_pilot/services/ai_generator.py) 校验补齐“八大要素”（`case_code`、`module`、`name`、`priority`、`preconditions`、`steps`、`test_data`、`expected_result`），新增 [case_storage.py](file:///d:/Projects/api-pilot/src/api_pilot/services/case_storage.py) 实现 `{CASES_DIR}/project_{pid}/{case_code}_{id}.yaml` 主存储与 SQLite 轻量索引同步（含旧库自动迁移）；
   2. 在 [test_case.py](file:///d:/Projects/api-pilot/src/api_pilot/schemas/test_case.py)、[extractor.py](file:///d:/Projects/api-pilot/src/api_pilot/engine/extractor.py)、[test_executor.py](file:///d:/Projects/api-pilot/src/api_pilot/engine/test_executor.py) 与 [runner_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/runner_service.py) 中实现内联 `parameters` 与 `data_file` 沙箱 YAML 数据驱动（DDT）及基于 `case_code` 的环境变量替换；
   3. 新增 [portable_yaml.py](file:///d:/Projects/api-pilot/src/api_pilot/services/portable_yaml.py) 与项目/环境/用例/数据文件/测试集 YAML 导入导出及整项目 `export-bundle` / `import-bundle` 接口，补充 [test_case_yaml_storage.py](file:///d:/Projects/api-pilot/tests/test_case_yaml_storage.py) 与 [test_ddt_and_portable_yaml.py](file:///d:/Projects/api-pilot/tests/test_ddt_and_portable_yaml.py)；`scripts/verify.ps1` 全绿通过（49 passed）。
+- **[Phase 2 Stage 1（前端骨架 + 路由 + 布局 & 后端衔接接口）]**：
+  1. 确定并落地 [FRONTEND_PLAN.md](file:///d:/Projects/api-pilot/docs/FRONTEND_PLAN.md) 与 `ADR-012`：采用 Vue 3 + TypeScript + Vite + Naive UI + Pinia + Vue Query；
+  2. 补充后端 3 个前端辅助接口（`PUT /api/v1/projects/{pid}`、`GET /api/v1/cases/{cid}`、`GET /api/v1/suites/{sid}`）并在 [main.py](file:///d:/Projects/api-pilot/src/api_pilot/main.py) 实现 `frontend/dist` SPA 静态文件托管与 `/api/*` 404 隔离，新增 [test_frontend_hosting_and_extra_apis.py](file:///d:/Projects/api-pilot/tests/test_frontend_hosting_and_extra_apis.py) 验证；
+  3. 建成 `frontend/` 完整骨架：Vite `/api` & `/health` 代理、Axios + FastAPI `detail` 错误解析与全量 TS Schema（[types.ts](file:///d:/Projects/api-pilot/frontend/src/api/types.ts)）、11 条业务路由（[router/index.ts](file:///d:/Projects/api-pilot/frontend/src/router/index.ts)）、`AppShell`（顶栏项目切换、`/health` 状态灯、亮/暗主题切换与项目侧边栏）及占位视图；`vue-tsc --noEmit && vite build` 成功产出 `frontend/dist`。
+- **[Phase 2 Stage 2（前端核心页面：列表页、详情页、表单页）]**：
+  1. 补全 `frontend/src/api/` 全量模块化客户端（`environments.ts`、`llmConfigs.ts`、`endpoints.ts`、`cases.ts`、`dataFiles.ts`、`suites.ts`、`runs.ts`）与 [format.ts](file:///d:/Projects/api-pilot/frontend/src/utils/format.ts)；
+  2. 完成 10 个核心业务视图及 [CaseFormDrawer.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/CaseFormDrawer.vue)：项目管理（CRUD + Bundle 导入导出）、项目概览 KPI、全局 LLM 配置与连通性测试、环境管理与 YAML 导入导出、OpenAPI 导入与 AI 单接口/串联生成、八大要素用例与 YAML 详情/编辑、DDT 数据文件编辑、测试集有序编排与触发运行、执行报告自动轮询（1.5s）与 AI 根因诊断；
+  3. `cd frontend; npm run build`（`vue-tsc --noEmit && vite build`）全量类型检查与生产构建通过。
+- **[Phase 2 Stage 3（组件细化 + 交互优化）]**：
+  1. 集成 CodeMirror 6 + `js-yaml` + SortableJS，封装 [CodeEditor.vue](file:///d:/Projects/api-pilot/frontend/src/components/common/CodeEditor.vue)（支持亮/暗主题同步、YAML/JSON 格式化与复制）、[KeyValueEditor.vue](file:///d:/Projects/api-pilot/frontend/src/components/common/KeyValueEditor.vue)（含敏感键标记）与 [DdtGridEditor.vue](file:///d:/Projects/api-pilot/frontend/src/components/common/DdtGridEditor.vue)（类表格增删行列 + YAML 双向切换）；
+  2. 升级 [CaseFormDrawer.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/CaseFormDrawer.vue) 支持「结构化表单 ↔ YAML 源码」双视图双向同步，并在 [CasesView.vue](file:///d:/Projects/api-pilot/frontend/src/views/CasesView.vue)、[EndpointsView.vue](file:///d:/Projects/api-pilot/frontend/src/views/EndpointsView.vue)、[DataFilesView.vue](file:///d:/Projects/api-pilot/frontend/src/views/DataFilesView.vue)、[EnvironmentsView.vue](file:///d:/Projects/api-pilot/frontend/src/views/EnvironmentsView.vue) 全面接入上述专业编辑器；
+  3. 新增 3 步 [GenerateFlowWizard.vue](file:///d:/Projects/api-pilot/frontend/src/components/endpoints/GenerateFlowWizard.vue)（端点编排、场景配置、变量传递链预览）与 [SuiteCaseSorter.vue](file:///d:/Projects/api-pilot/frontend/src/components/suites/SuiteCaseSorter.vue)（拖拽排序 + [templateVars.ts](file:///d:/Projects/api-pilot/frontend/src/utils/templateVars.ts) 上下文变量缺失预警）；
+  4. 抽离 [useRunPolling.ts](file:///d:/Projects/api-pilot/frontend/src/composables/useRunPolling.ts)（Vue Query 自动轮询）与 [useDiagnosisParser.ts](file:///d:/Projects/api-pilot/frontend/src/composables/useDiagnosisParser.ts) + [DiagnosisCard.vue](file:///d:/Projects/api-pilot/frontend/src/components/runs/DiagnosisCard.vue)，升级 [RunDetailView.vue](file:///d:/Projects/api-pilot/frontend/src/views/RunDetailView.vue) 支持状态筛选与三段式结构化诊断展示。
+- **[Phase 2 Stage 4（样式打磨 + 响应式 + 分包验收）]**：
+  1. 新增 [theme.ts](file:///d:/Projects/api-pilot/frontend/src/styles/theme.ts) 定制 Naive UI `lightThemeOverrides` / `darkThemeOverrides`，配合 [App.vue](file:///d:/Projects/api-pilot/frontend/src/App.vue) 与 [main.css](file:///d:/Projects/api-pilot/frontend/src/styles/main.css) 同步 `data-theme`、设计令牌、滚动条与卡片标题自适应换行；
+  2. 完善 [AppShell.vue](file:///d:/Projects/api-pilot/frontend/src/components/layout/AppShell.vue) 多端响应式（`>=1024px` 桌面全量侧栏、`768px~1023px` 自动收起图标栏、`<768px` 移动端汉堡按钮 + `NDrawer` 抽屉导航、`<640px` 紧凑顶栏），优化 [RunDetailView.vue](file:///d:/Projects/api-pilot/frontend/src/views/RunDetailView.vue) 通过率进度条与请求/响应双栏响应式对比及各视图移动端堆叠样式；
+  3. 在 [vite.config.ts](file:///d:/Projects/api-pilot/frontend/vite.config.ts) 配置 `manualChunks` 拆分 `vue-vendor` / `naive-ui` / `codemirror` 构建包体，`vue-tsc --noEmit && vite build` 与 `scripts/verify.ps1` 全绿通过。
+- **[Phase 2 近期工程收口与联调验收]**：
+  1. 补齐前端工程质量门禁：新增 [eslint.config.js](file:///d:/Projects/api-pilot/frontend/eslint.config.js)（修复 [RunsView.vue](file:///d:/Projects/api-pilot/frontend/src/views/RunsView.vue) 未使用导入）、[vitest.config.ts](file:///d:/Projects/api-pilot/frontend/vitest.config.ts) 与 [frontendUtils.test.ts](file:///d:/Projects/api-pilot/frontend/src/__tests__/frontendUtils.test.ts)（7 项单测全绿），并在 [verify.ps1](file:///d:/Projects/api-pilot/scripts/verify.ps1) 中接入 `[4/4]` 前端 `lint`/`test`/`build` 联动验收；
+  2. 优化 [vite.config.ts](file:///d:/Projects/api-pilot/frontend/vite.config.ts) `manualChunks`（增拆 `utils-vendor`）消除构建告警，并为 7 个核心业务表格的操作列补充 `fixed: 'right'` 修复 `1280x800` 下横向溢出裁切问题；
+  3. 更新 [README.md](file:///d:/Projects/api-pilot/README.md) 补充单端口静态托管、前后端分离开发、内置靶场 `target_app` 联调与前后端验收指令；
+  4. 启动 `api_pilot`（独立临时库）与 `target_app` 完成真实浏览器全链路 E2E 验证（OpenAPI 导入 → 含缺陷探测的串联流生成 → 异步执行轮询 → 失败用例 `AI 诊断` 与 `DiagnosisCard` 三段式展示），0 控制台/网络报错通过后完成 Phase 2 Git 提交。
 
 ## 跨会话接力说明（给下一个 Codex 会话）
 1. MVP Phase 1（`T00`~`T07`）全部后端核心引擎与 REST API 已完成并通过 `scripts/verify.ps1` 验收。

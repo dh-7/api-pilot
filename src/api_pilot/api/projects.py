@@ -15,6 +15,7 @@ from api_pilot.schemas import (
     ProjectBundleImportResult,
     ProjectCreate,
     ProjectRead,
+    ProjectUpdate,
 )
 from api_pilot.services import (
     PortableYamlError,
@@ -79,6 +80,24 @@ def get_project(
 ) -> Project:
     """Get a single project by ID."""
     return get_project_or_404(db, pid)
+
+
+@router.put("/{pid}", response_model=ProjectRead)
+def update_project(
+    pid: int,
+    payload: ProjectUpdate,
+    db: Annotated[Session, Depends(get_db)],
+) -> Project:
+    """Update an existing project's name or description."""
+    project = get_project_or_404(db, pid)
+    updates = payload.model_dump(exclude_unset=True)
+    if "name" in updates and payload.name is not None:
+        project.name = payload.name
+    if "description" in updates:
+        project.description = payload.description
+    db.commit()
+    db.refresh(project)
+    return project
 
 
 @router.get("/{pid}/export-bundle")

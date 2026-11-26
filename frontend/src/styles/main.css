@@ -1,0 +1,63 @@
+:root {
+  --ap-surface-subtle: rgba(15, 23, 42, 0.04);
+  --ap-border-subtle: rgba(15, 23, 42, 0.1);
+  --ap-shadow-hover: 0 8px 24px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme='dark'] {
+  --ap-surface-subtle: rgba(148, 163, 184, 0.08);
+  --ap-border-subtle: rgba(148, 163, 184, 0.18);
+  --ap-shadow-hover: 0 8px 24px rgba(0, 0, 0, 0.36);
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family:
+    'Inter',
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    Roboto,
+    'PingFang SC',
+    'Microsoft YaHei',
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.mono-text {
+  font-family:
+    'JetBrains Mono',
+    'Fira Code',
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Allow Naive UI card header actions to wrap cleanly on narrow viewports */
+.n-card-header {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Subtle scrollbar polish */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.3);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 128, 128, 0.5);
+}

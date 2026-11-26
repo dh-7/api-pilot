@@ -1,0 +1,426 @@
+<script setup lang="ts">
+import { computed, h, onBeforeUnmount, onMounted, ref, type Component } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import {
+  NBreadcrumb,
+  NBreadcrumbItem,
+  NButton,
+  NDrawer,
+  NDrawerContent,
+  NIcon,
+  NLayout,
+  NLayoutContent,
+  NLayoutHeader,
+  NLayoutSider,
+  NMenu,
+  NSelect,
+  NSpace,
+  NTag,
+  NTooltip,
+  type MenuOption,
+  type SelectOption,
+} from 'naive-ui';
+import {
+  Activity,
+  Bot,
+  Boxes,
+  FileCode2,
+  FolderKanban,
+  Globe,
+  LayoutDashboard,
+  ListChecks,
+  Menu,
+  Moon,
+  RefreshCw,
+  Rocket,
+  Sun,
+  Table2,
+} from 'lucide-vue-next';
+import { useAppStore } from '@/stores/app';
+import { useProjectStore } from '@/stores/project';
+
+const route = useRoute();
+const router = useRouter();
+const appStore = useAppStore();
+const projectStore = useProjectStore();
+
+const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280);
+const mobileMenuOpen = ref(false);
+
+function onResize(): void {
+  windowWidth.value = window.innerWidth;
+  if (windowWidth.value >= 768) {
+    mobileMenuOpen.value = false;
+  }
+}
+
+const isMobile = computed(() => windowWidth.value < 768);
+const isCompactHeader = computed(() => windowWidth.value < 640);
+const effectiveSiderCollapsed = computed(() =>
+  windowWidth.value < 1024 ? true : appStore.sidebarCollapsed,
+);
+
+function renderIcon(icon: Component) {
+  return () => h(NIcon, null, { default: () => h(icon) });
+}
+
+const isProjectWorkspace = computed(() => Boolean(route.meta.requiresProject));
+
+const currentPid = computed<number | null>(() => {
+  const raw = Number(route.params.pid);
+  if (Number.isInteger(raw) && raw > 0) {
+    return raw;
+  }
+  return projectStore.activeProjectId;
+});
+
+const projectOptions = computed<SelectOption[]>(() =>
+  projectStore.projects.map((proj) => ({
+    label: `${proj.name} (#${proj.id})`,
+    value: proj.id,
+  })),
+);
+
+const menuOptions = computed<MenuOption[]>(() => {
+  const pid = currentPid.value;
+  if (!pid) {
+    return [];
+  }
+  return [
+    {
+      label: '项目概览',
+      key: 'overview',
+      icon: renderIcon(LayoutDashboard),
+    },
+    {
+      label: '接口资产 & AI',
+      key: 'endpoints',
+      icon: renderIcon(Boxes),
+    },
+    {
+      label: '测试用例库',
+      key: 'cases',
+      icon: renderIcon(FileCode2),
+    },
+    {
+      label: 'DDT 数据文件',
+      key: 'data-files',
+      icon: renderIcon(Table2),
+    },
+    {
+      label: '测试集编排',
+      key: 'suites',
+      icon: renderIcon(ListChecks),
+    },
+    {
+      label: '运行历史与诊断',
+      key: 'runs',
+      icon: renderIcon(Activity),
+    },
+    {
+      label: '环境配置',
+      key: 'environments',
+      icon: renderIcon(Globe),
+    },
+  ];
+});
+
+const activeNavKey = computed<string>(() => {
+  return typeof route.meta.navKey === 'string' ? route.meta.navKey : 'overview';
+});
+
+const healthTagType = computed<'success' | 'error' | 'warning'>(() => {
+  if (!appStore.health) {
+    return appStore.healthError ? 'error' : 'warning';
+  }
+  return appStore.health.status === 'ok' ? 'success' : 'warning';
+});
+
+const healthLabel = computed<string>(() => {
+  if (appStore.healthLoading && !appStore.health) {
+    return isCompactHeader.value ? '连接中' : '连接检查中...';
+  }
+  if (!appStore.health) {
+    return isCompactHeader.value ? '离线' : '后端未连接';
+  }
+  return isCompactHeader.value ? appStore.health.llm_mode : `在线 · ${appStore.health.llm_mode}`;
+});
+
+function handleMenuSelect(key: string): void {
+  const pid = currentPid.value;
+  mobileMenuOpen.value = false;
+  if (!pid) {
+    return;
+  }
+  void router.push(`/projects/${pid}/${key}`);
+}
+
+function handleProjectSwitch(pid: number): void {
+  projectStore.setActiveProjectId(pid);
+  if (isProjectWorkspace.value && typeof route.meta.navKey === 'string') {
+    void router.push(`/projects/${pid}/${route.meta.navKey}`);
+    return;
+  }
+  void router.push(`/projects/${pid}/overview`);
+}
+
+onMounted(() => {
+  window.addEventListener('resize', onResize);
+  void appStore.refreshHealth();
+  void projectStore.loadProjects();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', onResize);
+});
+</script>
+
+<template>
+  <NLayout style="min-height: 100vh">
+    <NLayoutHeader bordered class="app-header">
+      <div class="header-left">
+        <NButton
+          v-if="isMobile && isProjectWorkspace"
+          size="small"
+          quaternary
+          circle
+          aria-label="打开导航菜单"
+          @click="mobileMenuOpen = true"
+        >
+          <template #icon><Menu :size="18" /></template>
+        </NButton>
+
+        <div class="brand" role="button" tabindex="0" @click="router.push('/projects')">
+          <Rocket :size="20" class="brand-icon" />
+          <span class="brand-name">ApiPilot</span>
+          <NTag v-if="!isCompactHeader" size="tiny" :bordered="false" type="success">v0.1</NTag>
+        </div>
+
+        <NSelect
+          class="project-switcher"
+          :value="currentPid"
+          :options="projectOptions"
+          :loading="projectStore.loading"
+          placeholder="切换或选择项目"
+          clearable
+          filterable
+          size="small"
+          @update:value="(val: number | null) => val && handleProjectSwitch(val)"
+        />
+      </div>
+
+      <NSpace align="center" :size="isCompactHeader ? 4 : 10" :wrap="false">
+        <NTooltip trigger="hover">
+          <template #trigger>
+            <NTag
+              :type="healthTagType"
+              size="small"
+              round
+              class="clickable-tag"
+              @click="appStore.refreshHealth()"
+            >
+              <template #icon>
+                <RefreshCw :size="12" :class="{ spin: appStore.healthLoading }" />
+              </template>
+              {{ healthLabel }}
+            </NTag>
+          </template>
+          <span v-if="appStore.health">
+            服务: {{ appStore.health.app }} ({{ appStore.health.env }}) | 模式: {{ appStore.health.llm_mode }}，点击刷新
+          </span>
+          <span v-else>{{ appStore.healthError ?? '点击重试 /health 检查' }}</span>
+        </NTooltip>
+
+        <NButton
+          size="small"
+          quaternary
+          :circle="isCompactHeader"
+          :type="route.name === 'projects' ? 'primary' : 'default'"
+          aria-label="项目广场"
+          @click="router.push('/projects')"
+        >
+          <template #icon>
+            <FolderKanban :size="16" />
+          </template>
+          <span v-if="!isCompactHeader">项目广场</span>
+        </NButton>
+
+        <NButton
+          size="small"
+          quaternary
+          :circle="isCompactHeader"
+          :type="route.name === 'llm-settings' ? 'primary' : 'default'"
+          aria-label="LLM 配置"
+          @click="router.push('/settings/llm')"
+        >
+          <template #icon>
+            <Bot :size="16" />
+          </template>
+          <span v-if="!isCompactHeader">LLM 配置</span>
+        </NButton>
+
+        <NButton size="small" quaternary circle aria-label="切换主题" @click="appStore.toggleTheme()">
+          <template #icon>
+            <Sun v-if="appStore.isDark" :size="16" />
+            <Moon v-else :size="16" />
+          </template>
+        </NButton>
+      </NSpace>
+    </NLayoutHeader>
+
+    <NLayout :has-sider="isProjectWorkspace && !isMobile" style="min-height: calc(100vh - 56px)">
+      <NLayoutSider
+        v-if="isProjectWorkspace && !isMobile"
+        bordered
+        collapse-mode="width"
+        :collapsed-width="64"
+        :width="228"
+        show-trigger
+        :collapsed="effectiveSiderCollapsed"
+        @update:collapsed="appStore.setSidebarCollapsed"
+      >
+        <div class="sider-project-banner" v-if="!effectiveSiderCollapsed">
+          <div class="sider-project-label">当前工作区</div>
+          <div class="sider-project-title">
+            {{ projectStore.activeProject?.name ?? `项目 #${currentPid}` }}
+          </div>
+        </div>
+        <NMenu
+          :collapsed="effectiveSiderCollapsed"
+          :collapsed-width="64"
+          :collapsed-icon-size="18"
+          :value="activeNavKey"
+          :options="menuOptions"
+          @update:value="handleMenuSelect"
+        />
+      </NLayoutSider>
+
+      <NLayoutContent class="app-content">
+        <div class="breadcrumb-bar">
+          <NBreadcrumb>
+            <NBreadcrumbItem @click="router.push('/projects')">ApiPilot</NBreadcrumbItem>
+            <NBreadcrumbItem
+              v-if="isProjectWorkspace && currentPid"
+              @click="router.push(`/projects/${currentPid}/overview`)"
+            >
+              {{ projectStore.activeProject?.name ?? `项目 #${currentPid}` }}
+            </NBreadcrumbItem>
+            <NBreadcrumbItem>{{ route.meta.title ?? '工作台' }}</NBreadcrumbItem>
+          </NBreadcrumb>
+        </div>
+
+        <slot />
+      </NLayoutContent>
+    </NLayout>
+
+    <NDrawer v-model:show="mobileMenuOpen" placement="left" width="260">
+      <NDrawerContent :title="projectStore.activeProject?.name ?? `项目 #${currentPid}`">
+        <NMenu
+          :value="activeNavKey"
+          :options="menuOptions"
+          @update:value="handleMenuSelect"
+        />
+      </NDrawerContent>
+    </NDrawer>
+  </NLayout>
+</template>
+
+<style scoped>
+.app-header {
+  height: 56px;
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.brand-icon {
+  color: #10b981;
+}
+
+.brand-name {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.project-switcher {
+  width: 240px;
+}
+
+.clickable-tag {
+  cursor: pointer;
+}
+
+.sider-project-banner {
+  padding: 14px 18px 10px;
+  border-bottom: 1px solid var(--ap-border-subtle);
+  margin-bottom: 6px;
+}
+
+.sider-project-label {
+  font-size: 11px;
+  opacity: 0.65;
+  margin-bottom: 2px;
+}
+
+.sider-project-title {
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-content :deep(.n-layout-scroll-container) {
+  padding: 20px 24px;
+}
+
+.breadcrumb-bar {
+  margin-bottom: 16px;
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 767px) {
+  .app-header {
+    padding: 0 12px;
+  }
+
+  .project-switcher {
+    width: 135px;
+  }
+
+  .app-content :deep(.n-layout-scroll-container) {
+    padding: 14px 12px;
+  }
+}
+</style>
