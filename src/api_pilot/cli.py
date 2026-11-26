@@ -345,20 +345,22 @@ def _cmd_run_yaml(args: argparse.Namespace) -> int:
                 dataset_rows.extend(_load_dataset_from_project_dir(project_dir, spec.data_file))
             if spec.parameters:
                 dataset_rows.extend(dict(r) for r in spec.parameters)
-            execution_cases.append(
-                {
-                    "case_id": idx,
-                    "case_code": spec.case_code or f"YAML_{idx:03d}",
-                    "module": spec.module,
-                    "name": spec.name,
-                    "case_type": spec.case_type,
-                    "priority": spec.priority or "P1",
-                    "dataset_rows": dataset_rows,
-                    "request": dump_request_spec(spec.request),
-                    "extract": [r.model_dump() for r in spec.extract],
-                    "assertions": [r.model_dump() for r in spec.assertions],
-                }
-            )
+            case_item: dict[str, Any] = {
+                "case_id": idx,
+                "case_code": spec.case_code or f"YAML_{idx:03d}",
+                "module": spec.module,
+                "name": spec.name,
+                "case_type": spec.case_type,
+                "priority": spec.priority or "P1",
+                "phase": spec.phase,
+                "dataset_rows": dataset_rows,
+                "request": dump_request_spec(spec.request),
+                "extract": [r.model_dump() for r in spec.extract],
+                "assertions": [r.model_dump() for r in spec.assertions],
+            }
+            if spec.load_profile is not None:
+                case_item["load_profile"] = spec.load_profile.model_dump()
+            execution_cases.append(case_item)
 
         started_iso = utc_now().isoformat()
         result_payload = execute_run(

@@ -426,16 +426,24 @@ async def wait_for_run_completion(
 
 
 def _compute_subprocess_timeout(execution_cases: list[dict[str, Any]]) -> float:
-    """Compute a generous subprocess timeout considering per-case timeout_ms and DDT rows."""
+    """Compute a generous subprocess timeout considering repeat, load_profile, and DDT rows."""
     total_case_timeout_s = 0.0
     for item in execution_cases:
         req = item.get("request")
         timeout_ms = req.get("timeout_ms") if isinstance(req, dict) else None
+        repeat = (
+            max(1, int(req.get("repeat", 1)))
+            if isinstance(req, dict) and isinstance(req.get("repeat"), int)
+            else 1
+        )
         per_exec_s = (
             float(timeout_ms) / 1000.0
             if isinstance(timeout_ms, (int, float)) and timeout_ms > 0
             else 30.0
-        )
+        ) * repeat
+        load_profile = item.get("load_profile")
+        if isinstance(load_profile, dict) and load_profile:
+            per_exec_s = max(per_exec_s, float(load_profile.get("timeout_seconds", 30.0)) + 15.0)
         row_count = max(1, len(item.get("dataset_rows") or []))
         total_case_timeout_s += per_exec_s * row_count
     return max(_SUBPROCESS_TIMEOUT_SECONDS, min(total_case_timeout_s + 30.0, 1800.0))

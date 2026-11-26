@@ -90,6 +90,13 @@ const unresolvedVars = computed<string[]>(() => {
   return Array.isArray(raw) ? raw.map(String) : [];
 });
 
+const loadMetrics = computed<Record<string, unknown> | null>(() => {
+  const raw = selectedResult.value?.actual_response?.load_metrics;
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : null;
+});
+
 const llmOptions = computed<SelectOption[]>(() =>
   llmConfigs.value.map((cfg) => ({
     label: `${cfg.name} (${cfg.model})${cfg.is_default ? ' [默认]' : ''}`,
@@ -446,6 +453,18 @@ onMounted(async () => {
             :loading="diagnosingId === selectedResult.id"
             @trigger="handleDiagnose(selectedResult)"
           />
+
+          <NCard v-if="loadMetrics" size="small" title="并发压测统计 (load_metrics)">
+            <NSpace :size="12" wrap>
+              <NTag type="info" size="small">并发数: {{ loadMetrics.concurrency }}</NTag>
+              <NTag type="info" size="small">总请求: {{ loadMetrics.total_requests }}</NTag>
+              <NTag type="success" size="small">成功数: {{ loadMetrics.success_count }}</NTag>
+              <NTag type="warning" size="small">错误率: {{ loadMetrics.error_rate }}</NTag>
+              <NTag type="info" size="small">RPS: {{ loadMetrics.rps }}</NTag>
+              <NTag type="info" size="small">P95: {{ loadMetrics.p95_ms }} ms</NTag>
+              <NTag type="info" size="small">P99: {{ loadMetrics.p99_ms }} ms</NTag>
+            </NSpace>
+          </NCard>
 
           <NCard size="small" title="断言明细">
             <NDataTable

@@ -38,6 +38,13 @@ from api_pilot.services.case_storage import (
     save_cases_yaml_batch,
     save_project_data_file,
 )
+from api_pilot.services.coverage_planner import (
+    evaluate_endpoint_coverage,
+    evaluate_project_coverage,
+    plan_endpoint_coverage,
+    recommend_flow_order,
+    synthesize_ddt_matrices,
+)
 from api_pilot.services.import_service import (
     CurlImportResult,
     PostmanImportResult,
@@ -114,6 +121,8 @@ __all__ = [
     "diff_openapi_url_for_project",
     "diff_parsed_endpoints",
     "dump_case_yaml",
+    "evaluate_endpoint_coverage",
+    "evaluate_project_coverage",
     "export_environments_yaml",
     "export_project_bundle_yaml",
     "export_project_cases_yaml",
@@ -136,7 +145,9 @@ __all__ = [
     "load_case_spec_from_yaml",
     "parse_and_validate_cases",
     "parse_cases_yaml_bytes",
+    "plan_endpoint_coverage",
     "read_project_data_file",
+    "recommend_flow_order",
     "recover_interrupted_runs",
     "resolve_cases_dir",
     "save_case_yaml",
@@ -144,6 +155,7 @@ __all__ = [
     "save_project_data_file",
     "sync_project_environments_yaml",
     "sync_project_suites_yaml",
+    "synthesize_ddt_matrices",
     "upsert_parsed_endpoints",
     "wait_for_run_completion",
 ]

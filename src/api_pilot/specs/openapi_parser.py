@@ -274,6 +274,8 @@ class OpenAPIParser:
                 ):
                     if isinstance(scheme_dict.get(src_key), str):
                         entry[dst_key] = scheme_dict[src_key]
+                if isinstance(scheme_dict.get("flows"), dict):
+                    entry["flows"] = scheme_dict["flows"]
                 extracted.append(entry)
 
         return extracted
@@ -291,9 +293,9 @@ class OpenAPIParser:
         selected_codes = (
             sorted(two_xx_codes) if two_xx_codes else self._fallback_codes(responses_by_code)
         )
+        selected_set = set(selected_codes)
 
-        normalized_responses: dict[str, Any] = {}
-        for code in selected_codes:
+        def _normalize_resp_entry(code: str) -> dict[str, Any]:
             resolved_resp = self.resolve_node(responses_by_code[code])
             if not isinstance(resolved_resp, dict):
                 raise OpenAPIParseError(f"Response {code!r} must resolve to a JSON object")
@@ -310,16 +312,39 @@ class OpenAPIParser:
             }
             if isinstance(resolved_resp.get("description"), str):
                 resp_entry["description"] = resolved_resp["description"]
-            normalized_responses[code] = resp_entry
+            return resp_entry
+
+        normalized_responses: dict[str, Any] = {
+            code: _normalize_resp_entry(code) for code in selected_codes
+        }
+        error_responses: dict[str, Any] = {}
+        error_codes: list[str] = []
+        for code in sorted(responses_by_code.keys()):
+            if _is_2xx_status(code):
+                continue
+            if code in selected_set and not two_xx_codes and code == "default":
+                continue
+            error_responses[code] = (
+                normalized_responses[code]
+                if code in normalized_responses
+                else _normalize_resp_entry(code)
+            )
+            if code != "default":
+                error_codes.append(code)
 
         primary_code = selected_codes[0]
         primary_resp = normalized_responses[primary_code]
-        return {
+        result: dict[str, Any] = {
             "status_code": primary_code,
             "content_type": primary_resp["content_type"],
             "schema": primary_resp["schema"],
             "responses": normalized_responses,
         }
+        if error_responses:
+            result["error_responses"] = error_responses
+        if error_codes:
+            result["error_codes"] = error_codes
+        return result
 
     def _pick_media_schema(self, content: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
         """Select application/json (or +json / first available) media object and its schema."""

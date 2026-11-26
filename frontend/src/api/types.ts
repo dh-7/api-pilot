@@ -1,6 +1,9 @@
 export type LLMMode = 'mock' | 'openai_compatible';
 export type CaseType = 'positive' | 'boundary' | 'negative' | 'security';
 export type CasePriority = 'P0' | 'P1' | 'P2' | 'P3';
+export type CasePhase = 'setup' | 'main' | 'teardown';
+export type CoverageLevel = 'standard' | 'exhaustive';
+export type FlowMode = 'functional' | 'security_idor' | 'resilience';
 export type AssertionType =
   | 'status_code'
   | 'jsonpath_eq'
@@ -12,7 +15,12 @@ export type AssertionType =
   | 'jsonpath_gt'
   | 'jsonpath_gte'
   | 'jsonpath_lt'
-  | 'jsonpath_lte';
+  | 'jsonpath_lte'
+  | 'p95_latency_lt'
+  | 'p99_latency_lt'
+  | 'error_rate_lt'
+  | 'rps_gt'
+  | 'success_count_lte';
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS';
 export type TestRunStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
 export type CaseResultStatus = 'passed' | 'failed' | 'error';
@@ -200,6 +208,12 @@ export interface PostmanImportResponse {
   cases: TestCaseRead[];
 }
 
+export interface LoadProfile {
+  concurrency: number;
+  total_requests: number;
+  timeout_seconds?: number;
+}
+
 export interface RequestSpec {
   method: HttpMethod | string;
   path: string;
@@ -209,6 +223,8 @@ export interface RequestSpec {
   form_body?: Record<string, unknown> | null;
   multipart_body?: Record<string, unknown> | null;
   timeout_ms?: number | null;
+  repeat?: number;
+  delay_before_ms?: number | null;
 }
 
 export interface ExtractRule {
@@ -228,12 +244,14 @@ export interface TestCaseSpec {
   name: string;
   case_type: CaseType;
   priority: CasePriority | null;
+  phase?: CasePhase;
   preconditions: string[];
   steps: string[];
   test_data: Record<string, unknown>;
   expected_result: string;
   parameters: Array<Record<string, unknown>>;
   data_file: string | null;
+  load_profile?: LoadProfile | null;
   request: RequestSpec;
   extract: ExtractRule[];
   assertions: AssertionRule[];
@@ -262,12 +280,14 @@ export interface TestCaseUpdate {
   name?: string | null;
   case_type?: CaseType | null;
   priority?: CasePriority | null;
+  phase?: CasePhase | null;
   preconditions?: string[] | null;
   steps?: string[] | null;
   test_data?: Record<string, unknown> | null;
   expected_result?: string | null;
   parameters?: Array<Record<string, unknown>> | null;
   data_file?: string | null;
+  load_profile?: LoadProfile | null;
   request?: RequestSpec | null;
   extract?: ExtractRule[] | null;
   assertions?: AssertionRule[] | null;
@@ -283,12 +303,14 @@ export interface TestCaseRead {
   name: string;
   case_type: CaseType;
   priority: CasePriority;
+  phase?: CasePhase;
   preconditions: string[];
   steps: string[];
   test_data: Record<string, unknown>;
   expected_result: string;
   parameters: Array<Record<string, unknown>>;
   data_file: string | null;
+  load_profile?: LoadProfile | null;
   yaml_path: string | null;
   request: RequestSpec;
   extract: ExtractRule[];
@@ -320,8 +342,51 @@ export interface DataFileRead extends DataFileSummary {
 export interface GenerateCasesRequest {
   strategies?: CaseType[];
   available_vars?: string[];
+  coverage_level?: CoverageLevel;
+  use_ddt_matrix?: boolean;
   llm_config_id?: number | null;
   save?: boolean;
+}
+
+export interface CategoryCoverageRead {
+  category: string;
+  total: number;
+  covered: number;
+  rate: number;
+}
+
+export interface CoveragePointRead {
+  key: string;
+  category: string;
+  title: string;
+  description: string;
+  expected_statuses: number[];
+  covered: boolean;
+  matched_cases: string[];
+}
+
+export interface EndpointCoverageReport {
+  endpoint_id: number;
+  method: string;
+  path: string;
+  total_points: number;
+  covered_points: number;
+  coverage_rate: number;
+  linked_case_count: number;
+  categories: CategoryCoverageRead[];
+  points: CoveragePointRead[];
+  missing_points: CoveragePointRead[];
+}
+
+export interface ProjectCoverageReport {
+  project_id: number;
+  endpoint_count: number;
+  total_cases: number;
+  total_points: number;
+  covered_points: number;
+  coverage_rate: number;
+  categories: CategoryCoverageRead[];
+  endpoints: EndpointCoverageReport[];
 }
 
 export interface GenerateCasesResponse {
@@ -333,12 +398,21 @@ export interface GenerateCasesResponse {
   llm_mode: string;
   llm_provider: string;
   llm_model: string;
+  data_files_created?: string[];
+  coverage_summary?: {
+    total_points: number;
+    covered_points: number;
+    coverage_rate: number;
+    categories: CategoryCoverageRead[];
+  } | null;
   cases: Array<TestCaseRead | TestCaseSpec>;
 }
 
 export interface GenerateFlowRequest {
   endpoint_ids: number[];
   scenario?: string | null;
+  flow_mode?: FlowMode;
+  auto_order?: boolean;
   include_defect_probes?: boolean;
   llm_config_id?: number | null;
   save?: boolean;
@@ -355,6 +429,7 @@ export interface GenerateFlowResponse {
   llm_mode: string;
   llm_provider: string;
   llm_model: string;
+  ordered_endpoint_ids?: number[];
   cases: Array<TestCaseRead | TestCaseSpec>;
 }
 

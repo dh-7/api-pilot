@@ -28,6 +28,7 @@ import { extractApiErrorMessage } from '@/api/client';
 import { generateFlowForProject } from '@/api/endpoints';
 import type {
   EndpointRead,
+  FlowMode,
   LLMConfigRead,
   TestCaseRead,
   TestCaseSpec,
@@ -64,6 +65,8 @@ const savingPreview = ref(false);
 const form = reactive({
   endpoint_ids: [] as number[],
   scenario: '',
+  flow_mode: 'functional' as FlowMode,
+  auto_order: true,
   include_defect_probes: false,
   llm_config_id: null as number | null,
   save: true,
@@ -109,6 +112,8 @@ watch(
     searchKeyword.value = '';
     form.endpoint_ids = [];
     form.scenario = '';
+    form.flow_mode = 'functional';
+    form.auto_order = true;
     form.include_defect_probes = false;
     form.llm_config_id = null;
     form.save = true;
@@ -148,6 +153,8 @@ async function handleGenerate(): Promise<void> {
     const res = await generateFlowForProject(props.projectId, {
       endpoint_ids: form.endpoint_ids,
       scenario: form.scenario.trim() || null,
+      flow_mode: form.flow_mode,
+      auto_order: form.auto_order,
       include_defect_probes: form.include_defect_probes,
       llm_config_id: form.llm_config_id,
       save: form.save,
@@ -281,6 +288,21 @@ async function handleSavePreview(): Promise<void> {
             placeholder="例如：用户注册并登录获取 auth_token，查询商品列表并创建订单"
           />
         </NFormItem>
+        <div class="grid-2">
+          <NFormItem label="串联场景模式 (flow_mode)">
+            <NSelect
+              v-model:value="form.flow_mode"
+              :options="[
+                { label: '正向业务全链路 (functional)', value: 'functional' },
+                { label: '跨账号/角色越权探测 (security_idor)', value: 'security_idor' },
+                { label: '异常容错与清理流 (resilience)', value: 'resilience' },
+              ]"
+            />
+          </NFormItem>
+          <NFormItem label="自动推荐接口依赖顺序 (auto_order)">
+            <NSwitch v-model:value="form.auto_order" />
+          </NFormItem>
+        </div>
         <div class="grid-2">
           <NFormItem label="指定 LLM 配置（可选，默认使用全局默认配置）">
             <NSelect v-model:value="form.llm_config_id" :options="llmOptions" clearable />

@@ -1,9 +1,9 @@
 # PROGRESS.md — 项目进度与跨会话接力状态
 
 ## 当前状态
-- **Current Phase**: Phase 3 平台能力全面扩展（Stage 1~3 全部完成）
-- **Last Completed**: Phase 3 Stage 3（CI/CD 集成：JUnit XML & 独立 HTML 测试报告、Webhook 触发与异步回调、无头 CLI `run` / `run-yaml` / `trigger`、`docs/CI_CD.md` 与前端报告导出）
-- **Next Task**: 无（Phase 3 三阶段全部完成并验收通过）
+- **Current Phase**: Phase 4 测试用例覆盖率全维度增强（已完成并验收通过）
+- **Last Completed**: 覆盖率全维度增强（`ADR-016`：OpenAPI 非 `2xx` 错误码解析、确定性测试点矩阵 + DDT 参数化收敛、多角色 `security_idor` / `resilience` 串联与 `auto_order`、`teardown` 清理保障与轻量并发压测 `load_profile`、多维度覆盖率评估 API 与前端 UI）
+- **Next Task**: 无（全部既定任务与覆盖率增强均已验收通过）
 - **Blocked**: 无
 
 ## 已完成里程碑记录
@@ -65,6 +65,12 @@
   1. 同步更新 [README.md](file:///d:/Projects/api-pilot/README.md) 补充 Phase 3 多源导入与差量同步、11 种断言、运行中止与批量诊断、CLI/Webhook/报告导出及 [CI_CD.md](file:///d:/Projects/api-pilot/docs/CI_CD.md) 入口；
   2. 启动隔离 `api_pilot`（`18000`）与 `target_app`（`18001`）完成真实浏览器全链路联调：OpenAPI URL 差量预览与导入 → cURL/Postman 导入 → 含缺陷探测的串联向导 → 扩展断言与 `timeout_ms` 表单检查 → 批量并发诊断（`diagnose-failed`）与 `DiagnosisCard` 展示 → `JUnit XML`/`HTML` 报告导出（HTTP 200），0 控制台/HTTP 报错通过；
   3. 执行 `scripts/verify.ps1` 全绿通过并完成 Phase 3 Git 提交。
+- **[Phase 4 覆盖率全维度增强（`ADR-016`）]**：
+  1. 扩展 [openapi_parser.py](file:///d:/Projects/api-pilot/src/api_pilot/specs/openapi_parser.py) 保留非 `2xx` 错误响应至 `error_responses` 与 `error_codes`（同时保持 `responses` 主 `2xx` 向后兼容），并在 [extractor.py](file:///d:/Projects/api-pilot/src/api_pilot/engine/extractor.py) 支持按 `error_responses` 匹配 `json_schema` 契约、`__APIPILOT_OMIT__` 缺失键裁剪及嵌套字典占位符渲染；
+  2. 新增 [coverage_planner.py](file:///d:/Projects/api-pilot/src/api_pilot/services/coverage_planner.py) 推导 8 大维度测试点检查清单，支持 `coverage_level="exhaustive"` 与 `use_ddt_matrix=True` 自动合成参数校验/边界值 DDT 矩阵（`data/*.yaml`），并新增 `GET /api/v1/projects/{pid}/coverage` 与 `GET /api/v1/endpoints/{eid}/coverage-preview`；
+  3. 扩展 [ai_generator.py](file:///d:/Projects/api-pilot/src/api_pilot/services/ai_generator.py) 与 [llm_client.py](file:///d:/Projects/api-pilot/src/api_pilot/core/llm_client.py) 支持 `flow_mode`（`functional` / `security_idor` / `resilience`）与 `auto_order` 生命周期推荐排序；
+  4. 扩展 `TestCaseSpec`、`test_cases`（[db.py](file:///d:/Projects/api-pilot/src/api_pilot/core/db.py) 自动迁移补列）、[case_storage.py](file:///d:/Projects/api-pilot/src/api_pilot/services/case_storage.py)、[test_executor.py](file:///d:/Projects/api-pilot/src/api_pilot/engine/test_executor.py) 与 [cli.py](file:///d:/Projects/api-pilot/src/api_pilot/cli.py) 支持 `phase`（`setup`/`main`/`teardown` 失败仍清理）、`repeat` 幂等重放、`delay_before_ms` 及轻量并发压测 `load_profile`（含 `p95_latency_lt`/`p99_latency_lt`/`error_rate_lt`/`rps_gt`/`success_count_lte` 断言），同步完成前端类型与交互界面升级并新增 [test_coverage_planner_and_flows.py](file:///d:/Projects/api-pilot/tests/test_coverage_planner_and_flows.py) 与 [test_engine_load_and_teardown.py](file:///d:/Projects/api-pilot/tests/test_engine_load_and_teardown.py)；
+  5. 同步更新 [README.md](file:///d:/Projects/api-pilot/README.md)，通过 `scripts/verify.ps1` 全绿验收（后端 70 passed + 前端 7 passed & 构建通过）并完成 Phase 4 Git 提交收口。
 
 ## 跨会话接力说明（给下一个 Codex 会话）
 1. MVP Phase 1（`T00`~`T07`）全部后端核心引擎与 REST API 已完成并通过 `scripts/verify.ps1` 验收。

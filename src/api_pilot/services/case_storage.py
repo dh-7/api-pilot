@@ -55,7 +55,7 @@ def build_yaml_payload(case: TestCase) -> dict[str, Any]:
     """Build an ordered dictionary representing the 8-element YAML test case document."""
     case_code = ensure_case_code(case)
     updated_at_iso = case.updated_at.isoformat() if case.updated_at else None
-    return {
+    payload: dict[str, Any] = {
         "id": case.id,
         "project_id": case.project_id,
         "endpoint_id": case.endpoint_id,
@@ -64,6 +64,7 @@ def build_yaml_payload(case: TestCase) -> dict[str, Any]:
         "name": case.name,
         "case_type": case.case_type,
         "priority": case.priority,
+        "phase": case.phase or "main",
         "preconditions": list(case.preconditions or []),
         "steps": list(case.steps or []),
         "test_data": dict(case.test_data or {}),
@@ -76,6 +77,9 @@ def build_yaml_payload(case: TestCase) -> dict[str, Any]:
         "extract": list(case.extract_rules or []),
         "assertions": list(case.assertions or []),
     }
+    if case.load_profile:
+        payload["load_profile"] = dict(case.load_profile)
+    return payload
 
 
 def dump_case_yaml(case: TestCase) -> str:
@@ -188,12 +192,14 @@ def hydrate_case_from_yaml(case: TestCase) -> TestCase:
     case.case_type = spec.case_type
     if spec.priority is not None:
         case.priority = spec.priority
+    case.phase = spec.phase
     case.preconditions = list(spec.preconditions)
     case.steps = list(spec.steps)
     case.test_data = dict(spec.test_data)
     case.expected_result = spec.expected_result
     case.parameters = [dict(row) for row in spec.parameters]
     case.data_file = spec.data_file
+    case.load_profile = spec.load_profile.model_dump() if spec.load_profile else None
     case.request_data = dump_request_spec(spec.request)
     case.extract_rules = [rule.model_dump() for rule in spec.extract]
     case.assertions = [rule.model_dump() for rule in spec.assertions]
@@ -393,11 +399,14 @@ def load_case_execution_payload(
         "name": hydrated.name,
         "case_type": hydrated.case_type,
         "priority": hydrated.priority,
+        "phase": hydrated.phase or "main",
         "dataset_rows": dataset_rows,
         "request": hydrated.request_data,
         "extract": hydrated.extract_rules,
         "assertions": hydrated.assertions,
     }
+    if hydrated.load_profile:
+        payload["load_profile"] = dict(hydrated.load_profile)
     if endpoint_response_schema:
         payload["endpoint_response_schema"] = dict(endpoint_response_schema)
     return payload
@@ -502,12 +511,14 @@ def apply_spec_to_case(
     case.case_type = spec.case_type
     priority: CasePriority = spec.priority or "P1"
     case.priority = priority
+    case.phase = spec.phase
     case.preconditions = list(spec.preconditions)
     case.steps = list(spec.steps)
     case.test_data = dict(spec.test_data)
     case.expected_result = spec.expected_result
     case.parameters = [dict(row) for row in spec.parameters]
     case.data_file = spec.data_file
+    case.load_profile = spec.load_profile.model_dump() if spec.load_profile else None
     case.request_data = dump_request_spec(spec.request)
     case.extract_rules = [rule.model_dump() for rule in spec.extract]
     case.assertions = [rule.model_dump() for rule in spec.assertions]

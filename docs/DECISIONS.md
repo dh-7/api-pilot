@@ -83,3 +83,12 @@
   1. 新增 `report_exporter.py`，基于 Python 标准库 `xml.etree.ElementTree` 生成 JUnit XML，并生成零外部 CDN 依赖、严格 `html.escape` 转义的单文件交互式 HTML 报告，同时提供 `GET /api/v1/runs/{rid}/report/junit` 与 `/report/html` 接口及前端下载按钮。
   2. 新增 `POST /api/v1/webhooks/trigger`（支持可选 `WEBHOOK_SECRET` 常量时间校验、`wait` 同步等待及异步 `callback_url` 结果推送）。
   3. 在 `pyproject.toml` 启用 `[tool.uv] package = true` 并注册 `api-pilot` CLI 入口（`src/api_pilot/cli.py`），同时提供 `run`（本地 DB）、`run-yaml`（零数据库 GitOps 读取 `cases/project_{pid}`）与 `trigger`（远程服务触发与轮询）三种无头模式。
+
+
+## ADR-016：覆盖率全维度增强（非 2xx 错误码解析、确定性测试点矩阵 + DDT 收敛、多角色安全流与轻量并发压测）
+- **背景**：此前 `openapi_parser` 在存在 2xx 响应时会丢弃 4xx/5xx 错误响应定义；单接口 AI 生成缺乏逐字段参数/边界覆盖检查点；串联流缺少跨账号越权（IDOR）与 `teardown` 清理保障；执行引擎纯串行且无法探测并发竞态与分位延迟。
+- **决策**：
+  1. 在 `openapi_parser.py` 保留主 `2xx` `responses` 向后兼容的同时，新增 `error_responses` 与 `error_codes` 完整保留非 2xx 错误码与 Schema。
+  2. 新增零外部依赖的确定性覆盖率规划器 `coverage_planner.py`，基于 JSON Schema 约束与错误码自动推导测试点矩阵；在 `coverage_level="exhaustive"` 下将矩阵注入 Prompt 并可选自动收拢生成 DDT `data/*.yaml` 参数文件，避免用例库爆炸。
+  3. 扩展 `generate-flow` 支持 `flow_mode`（`functional | security_idor | resilience`）与 `auto_order` 接口依赖推荐排序；在 `TestCaseSpec` 新增 `phase`（`setup | main | teardown`）、`RequestSpec.repeat` / `delay_before_ms`。
+  4. 在隔离的 `test_executor.py` 子进程内支持可选 `load_profile`（基于 `asyncio` + `httpx.AsyncClient` 轻量并发压测）及 `p95_latency_lt`、`p99_latency_lt`、`error_rate_lt`、`rps_gt`、`success_count_lte` 统计断言，无需引入 Celery/Redis 等重型中间件。

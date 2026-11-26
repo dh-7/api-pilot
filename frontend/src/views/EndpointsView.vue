@@ -27,12 +27,14 @@ import {
   type SelectOption,
   type UploadCustomRequestOptions,
 } from 'naive-ui';
-import { GitBranch, Link2, RefreshCw, Sparkles, Upload } from 'lucide-vue-next';
+import { GitBranch, Link2, RefreshCw, ShieldCheck, Sparkles, Upload } from 'lucide-vue-next';
 import { createCase } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
 import {
   diffOpenApiUrl,
   generateCasesForEndpoint,
+  getEndpointCoveragePreview,
+  getProjectCoverage,
   importCurlCommand,
   importOpenApi,
   importOpenApiUrl,
@@ -42,9 +44,12 @@ import {
 import { listLlmConfigs } from '@/api/llmConfigs';
 import type {
   CaseType,
+  CoverageLevel,
+  EndpointCoverageReport,
   EndpointRead,
   LLMConfigRead,
   OpenAPIDiffResult,
+  ProjectCoverageReport,
   TestCaseSpec,
 } from '@/api/types';
 import CodeEditor from '@/components/common/CodeEditor.vue';
@@ -83,9 +88,16 @@ const genMeta = ref('');
 const genForm = reactive({
   strategies: ['positive', 'boundary', 'negative', 'security'] as CaseType[],
   available_vars: [] as string[],
+  coverage_level: 'exhaustive' as CoverageLevel,
+  use_ddt_matrix: true,
   llm_config_id: null as number | null,
   save: true,
 });
+
+const coverageModalVisible = ref(false);
+const coverageLoading = ref(false);
+const projectCoverage = ref<ProjectCoverageReport | null>(null);
+const endpointCoveragePreview = ref<EndpointCoverageReport | null>(null);
 
 const flowWizardVisible = ref(false);
 const importCenterVisible = ref(false);
@@ -183,11 +195,33 @@ function openGenerateModal(ep: EndpointRead): void {
   genTargetEndpoint.value = ep;
   previewSpecs.value = [];
   genMeta.value = '';
+  endpointCoveragePreview.value = null;
   genForm.strategies = ['positive', 'boundary', 'negative', 'security'];
   genForm.available_vars = [];
+  genForm.coverage_level = 'exhaustive';
+  genForm.use_ddt_matrix = true;
   genForm.llm_config_id = null;
   genForm.save = true;
   genModalVisible.value = true;
+  void getEndpointCoveragePreview(ep.id)
+    .then((rep) => {
+      endpointCoveragePreview.value = rep;
+    })
+    .catch(() => {
+      endpointCoveragePreview.value = null;
+    });
+}
+
+async function openProjectCoverageModal(): Promise<void> {
+  coverageModalVisible.value = true;
+  coverageLoading.value = true;
+  try {
+    projectCoverage.value = await getProjectCoverage(pid.value);
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    coverageLoading.value = false;
+  }
 }
 
 async function handleGenerateCases(): Promise<void> {
@@ -205,12 +239,21 @@ async function handleGenerateCases(): Promise<void> {
     const res = await generateCasesForEndpoint(genTargetEndpoint.value.id, {
       strategies: genForm.strategies,
       available_vars: genForm.available_vars,
+      coverage_level: genForm.coverage_level,
+      use_ddt_matrix: genForm.use_ddt_matrix,
       llm_config_id: genForm.llm_config_id,
       save: genForm.save,
     });
-    genMeta.value = `模式: ${res.llm_mode} | 模型: ${res.llm_model} | 自修复重试: ${res.retries} 次 | 生成: ${res.total} 条`;
+    const ddtNote =
+      res.data_files_created && res.data_files_created.length > 0
+        ? ` | DDT 矩阵: ${res.data_files_created.join(', ')}`
+        : '';
+    const covNote = res.coverage_summary
+      ? ` | 契约覆盖率: ${res.coverage_summary.coverage_rate}% (${res.coverage_summary.covered_points}/${res.coverage_summary.total_points})`
+      : '';
+    genMeta.value = `模式: ${res.llm_mode} | 模型: ${res.llm_model} | 自修复重试: ${res.retries} 次 | 生成: ${res.total} 条${ddtNote}${covNote}`;
     if (res.saved) {
-      message.success(`已生成并保存 ${res.total} 条用例`);
+      message.success(`已生成并保存 ${res.total} 条用例${covNote}`);
       genModalVisible.value = false;
     } else {
       previewSpecs.value = res.cases as TestCaseSpec[];
@@ -447,6 +490,16 @@ onMounted(() => {
             <template #icon><GitBranch :size="14" /></template>
             AI 串联生成向导
           </NButton>
+          <NButton
+            size="small"
+            type="success"
+            secondary
+            :disabled="endpoints.length === 0"
+            @click="openProjectCoverageModal"
+          >
+            <template #icon><ShieldCheck :size="14" /></template>
+            覆盖率评估
+          </NButton>
           <NButton size="small" :loading="loading" @click="loadEndpointsData">
             <template #icon><RefreshCw :size="14" /></template>
             刷新
@@ -548,6 +601,23 @@ onMounted(() => {
           <NDynamicTags v-model:value="genForm.available_vars" />
         </NFormItem>
         <div class="grid-2">
+          <NFormItem label="覆盖深度 (coverage_level)">
+            <NSelect
+              v-model:value="genForm.coverage_level"
+              :options="[
+                { label: '深度覆盖（含全部错误码 + 参数边界矩阵）', value: 'exhaustive' },
+                { label: '标准覆盖（每策略代表性用例）', value: 'standard' },
+              ]"
+            />
+          </NFormItem>
+          <NFormItem label="自动收拢参数/边界为 DDT 数据文件">
+            <NSwitch
+              v-model:value="genForm.use_ddt_matrix"
+              :disabled="genForm.coverage_level !== 'exhaustive'"
+            />
+          </NFormItem>
+        </div>
+        <div class="grid-2">
           <NFormItem label="指定 LLM 配置（可选，默认走全局默认配置）">
             <NSelect v-model:value="genForm.llm_config_id" :options="llmOptions" clearable />
           </NFormItem>
@@ -556,6 +626,16 @@ onMounted(() => {
           </NFormItem>
         </div>
       </NForm>
+
+      <NAlert
+        v-if="endpointCoveragePreview"
+        :type="endpointCoveragePreview.missing_points.length > 0 ? 'warning' : 'success'"
+        style="margin-bottom: 12px"
+      >
+        当前接口契约覆盖率：{{ endpointCoveragePreview.coverage_rate }}%
+        （{{ endpointCoveragePreview.covered_points }}/{{ endpointCoveragePreview.total_points }} 测试点），
+        待补充 {{ endpointCoveragePreview.missing_points.length }} 项
+      </NAlert>
 
       <NAlert v-if="genMeta" type="info" style="margin-bottom: 12px">{{ genMeta }}</NAlert>
 
@@ -592,6 +672,55 @@ onMounted(() => {
       :endpoints="endpoints"
       :llm-configs="llmConfigs"
     />
+
+    <NModal
+      v-model:show="coverageModalVisible"
+      preset="card"
+      title="项目多维度测试覆盖率评估"
+      style="width: 820px; max-width: 96vw"
+    >
+      <NSpace v-if="projectCoverage" vertical :size="14">
+        <NAlert :type="projectCoverage.coverage_rate >= 80 ? 'success' : 'info'">
+          综合覆盖率：<strong>{{ projectCoverage.coverage_rate }}%</strong>
+          （已覆盖 {{ projectCoverage.covered_points }} / {{ projectCoverage.total_points }} 测试点 · 共 {{ projectCoverage.endpoint_count }} 个接口 · {{ projectCoverage.total_cases }} 条用例）
+        </NAlert>
+        <NSpace :size="8" wrap>
+          <NTag
+            v-for="cat in projectCoverage.categories"
+            :key="cat.category"
+            :type="cat.rate >= 80 ? 'success' : cat.rate > 0 ? 'warning' : 'error'"
+            size="small"
+          >
+            {{ cat.category }}: {{ cat.covered }}/{{ cat.total }} ({{ cat.rate }}%)
+          </NTag>
+        </NSpace>
+        <NDataTable
+          :columns="[
+            { title: '方法', key: 'method', width: 80 },
+            { title: '路径', key: 'path' },
+            { title: '用例数', key: 'linked_case_count', width: 80 },
+            {
+              title: '覆盖点',
+              key: 'covered_points',
+              width: 110,
+              render: (r: EndpointCoverageReport) => `${r.covered_points}/${r.total_points}`,
+            },
+            {
+              title: '覆盖率',
+              key: 'coverage_rate',
+              width: 95,
+              render: (r: EndpointCoverageReport) => `${r.coverage_rate}%`,
+            },
+          ]"
+          :data="projectCoverage.endpoints"
+          :loading="coverageLoading"
+          :row-key="(r: EndpointCoverageReport) => r.endpoint_id"
+          size="small"
+          :max-height="340"
+        />
+      </NSpace>
+      <NAlert v-else-if="coverageLoading" type="info">正在分析契约与用例覆盖率...</NAlert>
+    </NModal>
 
     <NModal
       v-model:show="importCenterVisible"

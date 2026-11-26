@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -17,12 +17,22 @@ from api_pilot.models import ApiEndpoint, TestCase, TestSuite
 from api_pilot.schemas.test_case import (
     DEFAULT_CASE_STRATEGIES,
     CaseType,
+    CoverageLevel,
+    FlowMode,
     TestCaseSpec,
     validate_strict_eight_elements,
 )
 from api_pilot.services.case_storage import (
     apply_spec_to_case,
     save_cases_yaml_batch,
+    save_project_data_file,
+)
+from api_pilot.services.coverage_planner import (
+    evaluate_endpoint_coverage,
+    format_coverage_plan_for_prompt,
+    plan_endpoint_coverage,
+    recommend_flow_order,
+    synthesize_ddt_matrices,
 )
 from api_pilot.services.portable_yaml import sync_project_suites_yaml
 
@@ -90,7 +100,12 @@ Rules:
 - Only use allowed priority values: "P0", "P1", "P2", "P3".
 - Allowed assertion types:
   "status_code", "jsonpath_eq", "jsonpath_contains", "jsonpath_exists", "response_time_lt",
-  "json_schema", "header_eq", "jsonpath_gt", "jsonpath_gte", "jsonpath_lt", "jsonpath_lte".
+  "json_schema", "header_eq", "jsonpath_gt", "jsonpath_gte", "jsonpath_lt", "jsonpath_lte",
+  "p95_latency_lt", "p99_latency_lt", "error_rate_lt", "rps_gt", "success_count_lte".
+- Optional lifecycle/request fields: "phase" ("setup" | "main" | "teardown"), "repeat" (1..50),
+  "delay_before_ms" (0..60000).
+- If Response Schema contains "error_responses" or "error_codes" (4xx/5xx), generate negative or
+  security cases covering those documented error codes and response formats.
 - Request body options (use at most one of json_body, form_body, multipart_body; optional
   timeout_ms): "json_body" (JSON), "form_body" (application/x-www-form-urlencoded dict),
   "multipart_body" (dict), "timeout_ms" (integer ms, 100~300000).
@@ -128,6 +143,8 @@ class AIGenerationResult:
     llm_model: str
     specs: list[TestCaseSpec]
     saved_cases: list[TestCase]
+    data_files_created: list[str] = field(default_factory=list)
+    coverage_summary: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -143,6 +160,7 @@ class AIFlowGenerationResult:
     llm_model: str
     specs: list[TestCaseSpec]
     saved_cases: list[TestCase]
+    ordered_endpoint_ids: list[int] = field(default_factory=list)
 
 
 def strip_markdown_fences(raw_text: str) -> str:
@@ -225,6 +243,8 @@ def build_generation_messages(
     strategies: Sequence[CaseType],
     *,
     available_vars: Sequence[str] | None = None,
+    coverage_level: CoverageLevel = "standard",
+    coverage_plan_text: str | None = None,
 ) -> list[dict[str, str]]:
     """Build initial system + user chat messages containing endpoint contract and strategies."""
     strategies_text = ", ".join(strategies)
@@ -237,6 +257,13 @@ def build_generation_messages(
         if available_vars
         else ""
     )
+    checklist_section = f"\n{coverage_plan_text}\n" if coverage_plan_text else ""
+    depth_instruction = (
+        "Cover ALL requested strategies AND every applicable error code, required/typed field, "
+        "boundary constraint, and security rule from the checklist above."
+        if coverage_level == "exhaustive"
+        else "Cover each requested strategy with at least one test case"
+    )
 
     user_content = (
         "Generate API test cases for the following OpenAPI endpoint:\n"
@@ -245,10 +272,12 @@ def build_generation_messages(
         f"- Summary: {endpoint.summary or '(none)'}\n"
         f"- Tags: {tags_text}\n"
         f"- Strategies: {strategies_text}\n"
+        f"- Coverage Level: {coverage_level}\n"
         f"{vars_section}\n"
         f"Request Schema:\n{request_schema_json}\n\n"
-        f"Response Schema:\n{response_schema_json}\n\n"
-        "Cover each requested strategy with at least one test case and return ONLY "
+        f"Response Schema:\n{response_schema_json}\n"
+        f"{checklist_section}\n"
+        f"{depth_instruction} and return ONLY "
         'a JSON object formatted as {"cases": [<TestCaseSpec>, ...]}.'
     )
     return [
@@ -261,6 +290,7 @@ def build_flow_generation_messages(
     endpoints: Sequence[ApiEndpoint],
     *,
     scenario: str | None = None,
+    flow_mode: FlowMode = "functional",
     include_defect_probes: bool = False,
 ) -> list[dict[str, str]]:
     """Build chat messages instructing the LLM to generate an ordered, chained flow."""
@@ -279,8 +309,26 @@ def build_flow_generation_messages(
         "After the ordered positive end-to-end chain, ALSO append boundary/negative/security "
         "defect-probe cases for key operations (reusing extracted auth/context variables)."
         if include_defect_probes
-        else "Focus on the ordered positive end-to-end scenario chain (one positive case per step)."
+        else "Focus on the ordered end-to-end scenario chain."
     )
+    mode_rules = ""
+    if flow_mode == "security_idor":
+        mode_rules = (
+            "- FLOW MODE = security_idor (Multi-Role / Cross-Account Authorization Test):\n"
+            "  * Register/login User A (extract user_a_token) and create a private resource "
+            "(extract user_a_resource_id).\n"
+            "  * Register/login User B (extract user_b_token) with a distinct username/email.\n"
+            "  * Send User B's token to read/modify/delete User A's resource and "
+            "assert HTTP 403/404.\n"
+        )
+    elif flow_mode == "resilience":
+        mode_rules = (
+            "- FLOW MODE = resilience (Error Recovery, Idempotency & Cleanup):\n"
+            "  * Include duplicate/idempotency replay probes (e.g., repeat: 2 or duplicate submit) "
+            "or post-delete 404 verification.\n"
+            "  * Mark cleanup DELETE steps with phase='teardown' so cleanup runs "
+            "even if main steps fail.\n"
+        )
     scenario_line = f"Scenario Goal: {scenario}\n\n" if scenario else ""
 
     user_content = (
@@ -298,6 +346,7 @@ def build_flow_generation_messages(
         "- Keep login credentials consistent with the preceding registration step if both exist.\n"
         "- When adding defect probes alongside a DELETE step, place read/auth probes that rely on "
         "an existing {{extracted_id}} BEFORE the DELETE step, or target a literal ID afterwards.\n"
+        f"{mode_rules}"
         f"- {probe_instruction}\n"
         '- Return ONLY a JSON object formatted as {"cases": [<TestCaseSpec>, ...]}.'
     )
@@ -421,6 +470,8 @@ async def generate_test_cases_for_endpoint(
     *,
     strategies: Sequence[CaseType] | None = None,
     available_vars: Sequence[str] | None = None,
+    coverage_level: CoverageLevel = "standard",
+    use_ddt_matrix: bool = True,
     llm_config_id: int | None = None,
     save: bool = True,
     llm_client: LLMClient | None = None,
@@ -433,10 +484,18 @@ async def generate_test_cases_for_endpoint(
         list(dict.fromkeys(strategies)) if strategies else list(DEFAULT_CASE_STRATEGIES)
     )
     active_client = llm_client or LLMClient()
+    planned_points = plan_endpoint_coverage(endpoint)
+    coverage_plan_text = (
+        format_coverage_plan_for_prompt(planned_points)
+        if coverage_level == "exhaustive" or (endpoint.response_schema or {}).get("error_codes")
+        else None
+    )
     messages = build_generation_messages(
         endpoint,
         active_strategies,
         available_vars=available_vars,
+        coverage_level=coverage_level,
+        coverage_plan_text=coverage_plan_text,
     )
     mock_context: dict[str, Any] = {
         "task": "generate_cases",
@@ -452,6 +511,7 @@ async def generate_test_cases_for_endpoint(
         },
         "strategies": active_strategies,
         "available_vars": list(available_vars or []),
+        "coverage_level": coverage_level,
     }
 
     specs, retries_used, last_completion = await _run_generation_with_repair(
@@ -464,6 +524,23 @@ async def generate_test_cases_for_endpoint(
         require_eight_elements=require_eight_elements,
     )
 
+    data_files_created: list[str] = []
+    if coverage_level == "exhaustive" and use_ddt_matrix:
+        matrices = synthesize_ddt_matrices(endpoint, strategies=active_strategies)
+        for matrix in matrices:
+            if save:
+                save_project_data_file(
+                    endpoint.project_id,
+                    matrix.filename,
+                    matrix.rows,
+                    cases_dir=cases_dir,
+                )
+                data_files_created.append(matrix.data_file)
+            else:
+                matrix.case_spec.data_file = None
+                matrix.case_spec.parameters = matrix.rows
+            specs.append(matrix.case_spec)
+
     saved_cases: list[TestCase] = []
     if save:
         saved_cases = _persist_generated_cases(
@@ -471,6 +548,42 @@ async def generate_test_cases_for_endpoint(
             endpoint.project_id,
             [endpoint.id] * len(specs),
             specs,
+            cases_dir=cases_dir,
+        )
+        coverage_rep = evaluate_endpoint_coverage(
+            db,
+            endpoint,
+            cases_dir=cases_dir,
+        )
+    else:
+        preview_cases = [
+            TestCase(
+                id=idx,
+                project_id=endpoint.project_id,
+                endpoint_id=endpoint.id,
+                case_code=s.case_code,
+                module=s.module,
+                name=s.name,
+                case_type=s.case_type,
+                priority=s.priority or "P1",
+                phase=s.phase,
+                preconditions=s.preconditions,
+                steps=s.steps,
+                test_data=s.test_data,
+                expected_result=s.expected_result,
+                parameters=s.parameters,
+                data_file=s.data_file,
+                load_profile=s.load_profile.model_dump() if s.load_profile else None,
+                request_data=s.request.model_dump(),
+                extract_rules=[r.model_dump() for r in s.extract],
+                assertions=[r.model_dump() for r in s.assertions],
+            )
+            for idx, s in enumerate(specs, start=1)
+        ]
+        coverage_rep = evaluate_endpoint_coverage(
+            db,
+            endpoint,
+            cases=preview_cases,
             cases_dir=cases_dir,
         )
 
@@ -484,6 +597,13 @@ async def generate_test_cases_for_endpoint(
         llm_model=last_completion.config.model,
         specs=specs,
         saved_cases=saved_cases,
+        data_files_created=data_files_created,
+        coverage_summary={
+            "total_points": coverage_rep.total_points,
+            "covered_points": coverage_rep.covered_points,
+            "coverage_rate": coverage_rep.coverage_rate,
+            "categories": [c.model_dump() for c in coverage_rep.categories],
+        },
     )
 
 
@@ -493,6 +613,8 @@ async def generate_flow_for_endpoints(
     endpoints: Sequence[ApiEndpoint],
     *,
     scenario: str | None = None,
+    flow_mode: FlowMode = "functional",
+    auto_order: bool = False,
     include_defect_probes: bool = False,
     llm_config_id: int | None = None,
     save: bool = True,
@@ -507,16 +629,19 @@ async def generate_flow_for_endpoints(
     if not endpoints:
         raise ValueError("endpoints must not be empty")
 
+    ordered_eps = recommend_flow_order(endpoints) if auto_order else list(endpoints)
     active_client = llm_client or LLMClient()
     messages = build_flow_generation_messages(
-        endpoints,
+        ordered_eps,
         scenario=scenario,
+        flow_mode=flow_mode,
         include_defect_probes=include_defect_probes,
     )
     mock_context: dict[str, Any] = {
         "task": "generate_flow",
         "project_id": project_id,
         "scenario": scenario,
+        "flow_mode": flow_mode,
         "include_defect_probes": include_defect_probes,
         "endpoints": [
             {
@@ -529,7 +654,7 @@ async def generate_flow_for_endpoints(
                 "request_schema": ep.request_schema or {},
                 "response_schema": ep.response_schema or {},
             }
-            for ep in endpoints
+            for ep in ordered_eps
         ],
     }
 
@@ -547,7 +672,7 @@ async def generate_flow_for_endpoints(
     suite_id: int | None = None
     if save:
         matched_ep_ids = [
-            _match_endpoint_for_spec(spec, endpoints, idx) for idx, spec in enumerate(specs)
+            _match_endpoint_for_spec(spec, ordered_eps, idx) for idx, spec in enumerate(specs)
         ]
         saved_cases = _persist_generated_cases(
             db,
@@ -558,7 +683,9 @@ async def generate_flow_for_endpoints(
         )
         if create_suite and saved_cases:
             resolved_suite_name = suite_name or (
-                f"AI Flow: {scenario[:80]}" if scenario else "AI Chained Flow Suite"
+                f"AI Flow ({flow_mode}): {scenario[:60]}"
+                if scenario
+                else f"AI Chained Flow Suite ({flow_mode})"
             )
             suite = TestSuite(
                 project_id=project_id,
@@ -581,4 +708,5 @@ async def generate_flow_for_endpoints(
         llm_model=last_completion.config.model,
         specs=specs,
         saved_cases=saved_cases,
+        ordered_endpoint_ids=[ep.id for ep in ordered_eps],
     )

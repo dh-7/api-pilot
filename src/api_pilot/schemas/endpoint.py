@@ -106,3 +106,52 @@ class PostmanImportResponse(BaseModel):
     cases_created: int
     suite: TestSuiteRead | None = None
     cases: list[TestCaseRead]
+
+
+class CoveragePointRead(BaseModel):
+    """Single expected test point derived from an endpoint's OpenAPI contract."""
+
+    key: str
+    category: str
+    title: str
+    description: str
+    expected_statuses: list[int] = Field(default_factory=list)
+    covered: bool = False
+    matched_cases: list[str] = Field(default_factory=list)
+
+
+class CategoryCoverageRead(BaseModel):
+    """Coverage summary for one QA dimension (e.g. positive, boundary, error_code)."""
+
+    category: str
+    total: int
+    covered: int
+    rate: float
+
+
+class EndpointCoverageReport(BaseModel):
+    """Coverage evaluation report for a single API endpoint."""
+
+    endpoint_id: int
+    method: str
+    path: str
+    total_points: int
+    covered_points: int
+    coverage_rate: float
+    linked_case_count: int
+    categories: list[CategoryCoverageRead] = Field(default_factory=list)
+    points: list[CoveragePointRead] = Field(default_factory=list)
+    missing_points: list[CoveragePointRead] = Field(default_factory=list)
+
+
+class ProjectCoverageReport(BaseModel):
+    """Aggregated multi-dimensional coverage report across all endpoints in a project."""
+
+    project_id: int
+    endpoint_count: int
+    total_cases: int
+    total_points: int
+    covered_points: int
+    coverage_rate: float
+    categories: list[CategoryCoverageRead] = Field(default_factory=list)
+    endpoints: list[EndpointCoverageReport] = Field(default_factory=list)

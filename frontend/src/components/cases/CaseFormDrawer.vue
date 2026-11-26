@@ -26,12 +26,14 @@ import { extractApiErrorMessage } from '@/api/client';
 import type {
   AssertionRule,
   AssertionType,
+  CasePhase,
   CasePriority,
   CaseType,
   DataFileSummary,
   EndpointRead,
   ExtractRule,
   HttpMethod,
+  LoadProfile,
   TestCaseCreate,
   TestCaseRead,
 } from '@/api/types';
@@ -89,6 +91,17 @@ const assertionTypeOptions: SelectOption[] = [
   { label: '数值大于等于 (jsonpath_gte)', value: 'jsonpath_gte' },
   { label: '数值小于 (jsonpath_lt)', value: 'jsonpath_lt' },
   { label: '数值小于等于 (jsonpath_lte)', value: 'jsonpath_lte' },
+  { label: '并发 P95 耗时上限 (p95_latency_lt)', value: 'p95_latency_lt' },
+  { label: '并发 P99 耗时上限 (p99_latency_lt)', value: 'p99_latency_lt' },
+  { label: '并发错误率上限 (error_rate_lt)', value: 'error_rate_lt' },
+  { label: '吞吐量 RPS 下限 (rps_gt)', value: 'rps_gt' },
+  { label: '并发成功数上限 (success_count_lte)', value: 'success_count_lte' },
+];
+
+const phaseOptions: SelectOption[] = [
+  { label: '主测试 (main)', value: 'main' },
+  { label: '前置准备 (setup)', value: 'setup' },
+  { label: '后置清理 (teardown)', value: 'teardown' },
 ];
 
 const endpointOptions = computed<SelectOption[]>(() =>
@@ -118,6 +131,7 @@ const form = reactive({
   name: '',
   case_type: 'positive' as CaseType,
   priority: 'P0' as CasePriority,
+  phase: 'main' as CasePhase,
   preconditions: [] as string[],
   steps: [] as string[],
   expected_result: '',
@@ -131,6 +145,8 @@ const form = reactive({
   formBody: {} as Record<string, unknown>,
   multipartBodyRaw: '',
   timeoutMs: null as number | null,
+  repeat: 1,
+  loadProfile: null as LoadProfile | null,
   extract: [] as ExtractRule[],
   assertions: [] as AssertionDraft[],
   data_file: null as string | null,
@@ -155,7 +171,12 @@ function parseExpectedValue(raw: string, type: AssertionType): unknown {
     type === 'jsonpath_gt' ||
     type === 'jsonpath_gte' ||
     type === 'jsonpath_lt' ||
-    type === 'jsonpath_lte'
+    type === 'jsonpath_lte' ||
+    type === 'p95_latency_lt' ||
+    type === 'p99_latency_lt' ||
+    type === 'error_rate_lt' ||
+    type === 'rps_gt' ||
+    type === 'success_count_lte'
   ) {
     const num = Number(trimmed);
     if (!Number.isNaN(num) && trimmed !== '') return num;
@@ -192,6 +213,7 @@ function hydrateFormFromCase(tc: TestCaseRead | null): void {
     form.name = tc.name;
     form.case_type = tc.case_type;
     form.priority = tc.priority;
+    form.phase = tc.phase ?? 'main';
     form.preconditions = [...tc.preconditions];
     form.steps = [...tc.steps];
     form.expected_result = tc.expected_result;
@@ -201,6 +223,8 @@ function hydrateFormFromCase(tc: TestCaseRead | null): void {
     form.headers = { ...(tc.request.headers ?? {}) };
     form.query = { ...(tc.request.query ?? {}) };
     form.timeoutMs = tc.request.timeout_ms ?? null;
+    form.repeat = tc.request.repeat ?? 1;
+    form.loadProfile = tc.load_profile ? { ...tc.load_profile } : null;
     if (tc.request.multipart_body) {
       form.bodyMode = 'multipart';
       form.multipartBodyRaw = JSON.stringify(tc.request.multipart_body, null, 2);
@@ -238,6 +262,7 @@ function hydrateFormFromCase(tc: TestCaseRead | null): void {
     form.name = '';
     form.case_type = 'positive';
     form.priority = 'P0';
+    form.phase = 'main';
     form.preconditions = [];
     form.steps = [];
     form.expected_result = '';
@@ -251,6 +276,8 @@ function hydrateFormFromCase(tc: TestCaseRead | null): void {
     form.formBody = {};
     form.multipartBodyRaw = '';
     form.timeoutMs = null;
+    form.repeat = 1;
+    form.loadProfile = null;
     form.extract = [];
     form.assertions = [{ type: 'status_code', target: '', expectedRaw: '200' }];
     form.data_file = null;
@@ -309,12 +336,14 @@ function buildPayloadFromForm(): TestCaseCreate {
     name: form.name.trim(),
     case_type: form.case_type,
     priority: form.priority,
+    phase: form.phase,
     preconditions: form.preconditions,
     steps: form.steps,
     test_data: testData,
     expected_result: form.expected_result.trim(),
     parameters: form.parameters,
     data_file: form.data_file || null,
+    ...(form.loadProfile ? { load_profile: form.loadProfile } : {}),
     request: {
       method: form.method,
       path: form.path.trim(),
@@ -324,6 +353,7 @@ function buildPayloadFromForm(): TestCaseCreate {
       ...(formBody !== null ? { form_body: formBody } : {}),
       ...(multipartBody !== null ? { multipart_body: multipartBody } : {}),
       ...(form.timeoutMs !== null ? { timeout_ms: form.timeoutMs } : {}),
+      ...(form.repeat > 1 ? { repeat: form.repeat } : {}),
     },
     extract: cleanExtract,
     assertions: cleanAssertions,
@@ -351,6 +381,7 @@ function parseYamlToPayload(rawYaml: string): TestCaseCreate {
     name: obj.name.trim(),
     case_type: (obj.case_type as CaseType) || 'positive',
     priority: (obj.priority as CasePriority) || 'P1',
+    phase: (obj.phase as CasePhase) || 'main',
     preconditions: Array.isArray(obj.preconditions) ? obj.preconditions.map(String) : [],
     steps: Array.isArray(obj.steps) ? obj.steps.map(String) : [],
     test_data: (typeof obj.test_data === 'object' && obj.test_data !== null
@@ -361,6 +392,9 @@ function parseYamlToPayload(rawYaml: string): TestCaseCreate {
       ? (obj.parameters as Array<Record<string, unknown>>)
       : [],
     data_file: typeof obj.data_file === 'string' ? obj.data_file : null,
+    ...(typeof obj.load_profile === 'object' && obj.load_profile !== null
+      ? { load_profile: obj.load_profile as LoadProfile }
+      : {}),
     request: {
       method: String(req.method || 'GET').toUpperCase(),
       path: String(req.path || '/'),
@@ -380,6 +414,7 @@ function parseYamlToPayload(rawYaml: string): TestCaseCreate {
         ? { multipart_body: req.multipart_body as Record<string, unknown> }
         : {}),
       ...(typeof req.timeout_ms === 'number' ? { timeout_ms: req.timeout_ms } : {}),
+      ...(typeof req.repeat === 'number' ? { repeat: req.repeat } : {}),
     },
     extract: Array.isArray(obj.extract) ? (obj.extract as ExtractRule[]) : [],
     assertions: Array.isArray(obj.assertions) ? (obj.assertions as AssertionRule[]) : [],
@@ -409,6 +444,7 @@ function handleSwitchViewMode(nextMode: 'form' | 'yaml'): void {
     form.name = payload.name;
     form.case_type = payload.case_type;
     form.priority = payload.priority ?? 'P1';
+    form.phase = payload.phase ?? 'main';
     form.preconditions = [...(payload.preconditions ?? [])];
     form.steps = [...(payload.steps ?? [])];
     form.expected_result = payload.expected_result ?? '';
@@ -418,6 +454,8 @@ function handleSwitchViewMode(nextMode: 'form' | 'yaml'): void {
     form.headers = { ...(payload.request.headers ?? {}) };
     form.query = { ...(payload.request.query ?? {}) };
     form.timeoutMs = payload.request.timeout_ms ?? null;
+    form.repeat = payload.request.repeat ?? 1;
+    form.loadProfile = payload.load_profile ? { ...payload.load_profile } : null;
     if (payload.request.multipart_body) {
       form.bodyMode = 'multipart';
       form.multipartBodyRaw = JSON.stringify(payload.request.multipart_body, null, 2);
@@ -557,10 +595,13 @@ async function handleSubmit(): Promise<void> {
               <NFormItem label="优先级 (priority)">
                 <NSelect v-model:value="form.priority" :options="priorityOptions" />
               </NFormItem>
-              <NFormItem label="AI 生成标记">
-                <NSwitch v-model:value="form.is_ai_generated" />
+              <NFormItem label="执行阶段 (phase)">
+                <NSelect v-model:value="form.phase" :options="phaseOptions" />
               </NFormItem>
             </div>
+            <NFormItem label="AI 生成标记">
+              <NSwitch v-model:value="form.is_ai_generated" />
+            </NFormItem>
             <NFormItem label="前置条件 (preconditions)">
               <NDynamicTags v-model:value="form.preconditions" />
             </NFormItem>

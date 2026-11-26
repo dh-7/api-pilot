@@ -36,12 +36,14 @@ class TestCase(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     case_type: Mapped[str] = mapped_column(String(32), default="positive", nullable=False)
     priority: Mapped[str] = mapped_column(String(16), default="P1", nullable=False)
+    phase: Mapped[str] = mapped_column(String(16), default="main", nullable=False)
     preconditions: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     steps: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     test_data: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     expected_result: Mapped[str] = mapped_column(Text, default="", nullable=False)
     parameters: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
     data_file: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    load_profile: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     yaml_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     request_data: Mapped[dict[str, Any]] = mapped_column(
         JSON,

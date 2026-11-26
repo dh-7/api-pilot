@@ -789,6 +789,8 @@ def _build_generic_mock_cases(
     request_schema: dict[str, Any],
     response_schema: dict[str, Any],
     strategies: Sequence[CaseType],
+    *,
+    coverage_level: str = "standard",
 ) -> list[dict[str, Any]]:
     """Synthesize valid TestCaseSpec dicts from generic OpenAPI request/response schemas."""
     upper_method = method.upper()
@@ -946,6 +948,77 @@ def _build_generic_mock_cases(
                             "type": "status_code",
                             "target": "",
                             "expected": [400, 401, 403, 422, expected_ok],
+                        },
+                    ],
+                }
+            )
+            if coverage_level == "exhaustive" and request_schema.get("security"):
+                tampered_headers = dict(positive_headers)
+                if "Authorization" in tampered_headers:
+                    tampered_headers["Authorization"] = "Bearer invalid.tampered.token"
+                cases.append(
+                    {
+                        "name": f"{upper_method} {path} - 安全 - 无效Token认证拦截",
+                        "case_type": "security",
+                        "request": {
+                            "method": upper_method,
+                            "path": positive_path,
+                            "headers": tampered_headers,
+                            "query": positive_query,
+                            "json_body": positive_body,
+                        },
+                        "extract": [],
+                        "assertions": [
+                            {
+                                "type": "status_code",
+                                "target": "",
+                                "expected": [401, 403],
+                            },
+                        ],
+                    }
+                )
+
+    if coverage_level == "exhaustive" and "negative" in strategies:
+        documented_errors = [
+            int(c)
+            for c in (response_schema.get("error_codes") or [])
+            if str(c).isdigit() and int(c) >= 400
+        ]
+        covered_codes = set()
+        for c in cases:
+            for rule in c.get("assertions") or []:
+                if rule.get("type") == "status_code":
+                    exp = rule.get("expected")
+                    if isinstance(exp, int):
+                        covered_codes.add(exp)
+                    elif isinstance(exp, list):
+                        covered_codes.update(x for x in exp if isinstance(x, int))
+        for err_code in documented_errors:
+            if err_code in covered_codes:
+                continue
+            err_headers = dict(positive_headers)
+            if err_code in {401, 403}:
+                err_headers.pop("Authorization", None)
+                case_type_val: CaseType = "security"
+            else:
+                case_type_val = "negative"
+            cases.append(
+                {
+                    "name": f"{upper_method} {path} - 错误码 - 触发HTTP {err_code}",
+                    "case_type": case_type_val,
+                    "request": {
+                        "method": upper_method,
+                        "path": positive_path,
+                        "headers": err_headers,
+                        "query": positive_query,
+                        "json_body": None if err_code in {400, 422} else positive_body,
+                    },
+                    "extract": [],
+                    "assertions": [
+                        {
+                            "type": "status_code",
+                            "target": "",
+                            "expected": [err_code, 400, 401, 403, 404, 422],
                         },
                     ],
                 }
@@ -1120,9 +1193,144 @@ def _generate_mock_diagnosis(mock_context: dict[str, Any]) -> str:
 def _build_mock_flow_cases(
     endpoints: list[dict[str, Any]],
     *,
+    flow_mode: str = "functional",
     include_defect_probes: bool = False,
 ) -> list[dict[str, Any]]:
     """Build an ordered, variable-chained sequence of mock TestCaseSpec dicts."""
+    if flow_mode == "security_idor":
+        ep_keys = {
+            (str(ep.get("method", "GET")).upper(), str(ep.get("path", "/")))
+            for ep in endpoints
+        }
+        if ("POST", "/auth/register") in ep_keys and ("POST", "/auth/login") in ep_keys:
+            idor_cases: list[dict[str, Any]] = [
+                {
+                    "name": "IDOR-1: 用户A注册账号",
+                    "case_type": "positive",
+                    "phase": "setup",
+                    "request": {
+                        "method": "POST",
+                        "path": "/auth/register",
+                        "headers": {},
+                        "query": {},
+                        "json_body": {
+                            "username": "user_a_{{$random_str}}",
+                            "password": "TestPass123!",
+                            "email": "{{$random_email}}",
+                        },
+                    },
+                    "extract": [
+                        {"var_name": "user_a_name", "jsonpath": "$.data.username"},
+                    ],
+                    "assertions": [{"type": "status_code", "target": "", "expected": 201}],
+                },
+                {
+                    "name": "IDOR-2: 用户A登录获取Token",
+                    "case_type": "positive",
+                    "phase": "setup",
+                    "request": {
+                        "method": "POST",
+                        "path": "/auth/login",
+                        "headers": {},
+                        "query": {},
+                        "json_body": {
+                            "username": "{{user_a_name}}",
+                            "password": "TestPass123!",
+                        },
+                    },
+                    "extract": [
+                        {"var_name": "user_a_token", "jsonpath": "$.data.access_token"},
+                    ],
+                    "assertions": [{"type": "status_code", "target": "", "expected": 200}],
+                },
+            ]
+            if ("POST", "/orders") in ep_keys:
+                idor_cases.append(
+                    {
+                        "name": "IDOR-3: 用户A创建私有订单",
+                        "case_type": "positive",
+                        "phase": "setup",
+                        "request": {
+                            "method": "POST",
+                            "path": "/orders",
+                            "headers": {"Authorization": "Bearer {{user_a_token}}"},
+                            "query": {},
+                            "json_body": {"product_id": 1, "quantity": 1},
+                        },
+                        "extract": [
+                            {"var_name": "user_a_order_id", "jsonpath": "$.data.id"},
+                        ],
+                        "assertions": [{"type": "status_code", "target": "", "expected": 201}],
+                    }
+                )
+            idor_cases.extend(
+                [
+                    {
+                        "name": "IDOR-4: 用户B注册账号",
+                        "case_type": "positive",
+                        "phase": "setup",
+                        "request": {
+                            "method": "POST",
+                            "path": "/auth/register",
+                            "headers": {},
+                            "query": {},
+                            "json_body": {
+                                "username": "user_b_{{$random_str}}",
+                                "password": "TestPass123!",
+                                "email": "{{$random_email}}",
+                            },
+                        },
+                        "extract": [
+                            {"var_name": "user_b_name", "jsonpath": "$.data.username"},
+                        ],
+                        "assertions": [{"type": "status_code", "target": "", "expected": 201}],
+                    },
+                    {
+                        "name": "IDOR-5: 用户B登录获取Token",
+                        "case_type": "positive",
+                        "phase": "setup",
+                        "request": {
+                            "method": "POST",
+                            "path": "/auth/login",
+                            "headers": {},
+                            "query": {},
+                            "json_body": {
+                                "username": "{{user_b_name}}",
+                                "password": "TestPass123!",
+                            },
+                        },
+                        "extract": [
+                            {"var_name": "user_b_token", "jsonpath": "$.data.access_token"},
+                        ],
+                        "assertions": [{"type": "status_code", "target": "", "expected": 200}],
+                    },
+                ]
+            )
+            target_idor_path = (
+                "/orders/{{user_a_order_id}}"
+                if ("GET", "/orders/{order_id}") in ep_keys and ("POST", "/orders") in ep_keys
+                else ("/orders/1" if ("GET", "/orders/{order_id}") in ep_keys else "/orders")
+            )
+            idor_cases.append(
+                {
+                    "name": "IDOR-6: 用户B越权访问用户A订单资源应被拒绝",
+                    "case_type": "security",
+                    "phase": "main",
+                    "request": {
+                        "method": "GET",
+                        "path": target_idor_path,
+                        "headers": {"Authorization": "Bearer {{user_b_token}}"},
+                        "query": {},
+                        "json_body": None,
+                    },
+                    "extract": [],
+                    "assertions": [
+                        {"type": "status_code", "target": "", "expected": [403, 404]},
+                    ],
+                }
+            )
+            return idor_cases
+
     flow_cases: list[dict[str, Any]] = []
     extracted_vars: list[str] = []
 
@@ -1190,6 +1398,41 @@ def _build_mock_flow_cases(
                 if probes:
                     flow_cases.extend(probes)
 
+    if flow_mode == "resilience":
+        for ep in endpoints:
+            method = str(ep.get("method", "GET")).upper()
+            path = str(ep.get("path", "/"))
+            if method == "DELETE":
+                target_path = path
+                if "{" in path and extracted_vars:
+                    param_match = re.search(r"\{([^{}]+)\}", path)
+                    if param_match:
+                        target_path = path.replace(
+                            f"{{{param_match.group(1)}}}",
+                            f"{{{{{extracted_vars[-1]}}}}}",
+                        )
+                flow_cases.append(
+                    {
+                        "name": f"Teardown: {method} {path} - 清理测试资源",
+                        "case_type": "positive",
+                        "phase": "teardown",
+                        "request": {
+                            "method": "DELETE",
+                            "path": target_path,
+                            "headers": {"Authorization": "Bearer {{auth_token}}"}
+                            if (ep.get("request_schema") or {}).get("security")
+                            else {},
+                            "query": {},
+                            "json_body": None,
+                        },
+                        "extract": [],
+                        "assertions": [
+                            {"type": "status_code", "target": "", "expected": [200, 204, 404]},
+                        ],
+                    }
+                )
+                break
+
     return flow_cases
 
 
@@ -1229,13 +1472,19 @@ def generate_mock_completion(
     if mock_context and mock_context.get("task") == "generate_flow":
         endpoints = list(mock_context.get("endpoints") or [])
         include_probes = bool(mock_context.get("include_defect_probes", False))
-        flow_cases = _build_mock_flow_cases(endpoints, include_defect_probes=include_probes)
+        flow_mode = str(mock_context.get("flow_mode") or "functional")
+        flow_cases = _build_mock_flow_cases(
+            endpoints,
+            flow_mode=flow_mode,
+            include_defect_probes=include_probes,
+        )
         return json.dumps(
             {"cases": _enrich_mock_eight_elements(flow_cases)},
             ensure_ascii=False,
         )
 
     endpoint_tags: Sequence[str] | None = None
+    coverage_level = "standard"
     if mock_context and mock_context.get("task") == "generate_cases":
         endpoint_info = mock_context.get("endpoint") or {}
         method = str(endpoint_info.get("method", "GET")).upper()
@@ -1244,6 +1493,7 @@ def generate_mock_completion(
         endpoint_tags = raw_tags if isinstance(raw_tags, list) else None
         request_schema = dict(endpoint_info.get("request_schema") or {})
         response_schema = dict(endpoint_info.get("response_schema") or {})
+        coverage_level = str(mock_context.get("coverage_level") or "standard")
         raw_strategies = mock_context.get("strategies") or [
             "positive",
             "boundary",
@@ -1268,6 +1518,30 @@ def generate_mock_completion(
             request_schema,
             response_schema,
             strategies,
+            coverage_level=coverage_level,
+        )
+    elif (
+        coverage_level == "exhaustive"
+        and "security" in strategies
+        and request_schema.get("security")
+    ):
+        cases = list(cases)
+        cases.append(
+            {
+                "name": f"{method} {path} - 安全 - 篡改Invalid Token拦截",
+                "case_type": "security",
+                "request": {
+                    "method": method,
+                    "path": path.replace("{order_id}", "1"),
+                    "headers": {"Authorization": "Bearer invalid.tampered.token"},
+                    "query": {},
+                    "json_body": {"product_id": 1, "quantity": 1} if method == "POST" else None,
+                },
+                "extract": [],
+                "assertions": [
+                    {"type": "status_code", "target": "", "expected": [401, 403]},
+                ],
+            }
         )
 
     return json.dumps(

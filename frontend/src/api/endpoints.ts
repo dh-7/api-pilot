@@ -2,6 +2,7 @@ import { apiClient } from './client';
 import type {
   CurlImportRequest,
   CurlImportResponse,
+  EndpointCoverageReport,
   EndpointRead,
   GenerateCasesRequest,
   GenerateCasesResponse,
@@ -12,6 +13,7 @@ import type {
   OpenAPIUrlDiffRequest,
   OpenAPIUrlImportRequest,
   PostmanImportResponse,
+  ProjectCoverageReport,
 } from './types';
 
 export interface ListEndpointsParams {
@@ -133,6 +135,18 @@ export async function generateFlowForProject(
     `/api/v1/projects/${pid}/generate-flow`,
     payload,
     { timeout: 180000 },
+  );
+  return data;
+}
+
+export async function getProjectCoverage(pid: number): Promise<ProjectCoverageReport> {
+  const { data } = await apiClient.get<ProjectCoverageReport>(`/api/v1/projects/${pid}/coverage`);
+  return data;
+}
+
+export async function getEndpointCoveragePreview(eid: number): Promise<EndpointCoverageReport> {
+  const { data } = await apiClient.get<EndpointCoverageReport>(
+    `/api/v1/endpoints/${eid}/coverage-preview`,
   );
   return data;
 }

@@ -16,6 +16,9 @@ from pydantic import (
 
 CaseType = Literal["positive", "boundary", "negative", "security"]
 CasePriority = Literal["P0", "P1", "P2", "P3"]
+CasePhase = Literal["setup", "main", "teardown"]
+CoverageLevel = Literal["standard", "exhaustive"]
+FlowMode = Literal["functional", "security_idor", "resilience"]
 AssertionType = Literal[
     "status_code",
     "jsonpath_eq",
@@ -28,6 +31,11 @@ AssertionType = Literal[
     "jsonpath_gte",
     "jsonpath_lt",
     "jsonpath_lte",
+    "p95_latency_lt",
+    "p99_latency_lt",
+    "error_rate_lt",
+    "rps_gt",
+    "success_count_lte",
 ]
 ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
 _PRIORITY_BY_CASE_TYPE: dict[CaseType, CasePriority] = {
@@ -120,7 +128,25 @@ def build_default_expected_result(assertions: Sequence["AssertionRule"]) -> str:
             parts.append(f"{rule.target} 小于 {rule.expected!r}")
         elif rule.type == "jsonpath_lte":
             parts.append(f"{rule.target} 小于等于 {rule.expected!r}")
+        elif rule.type == "p95_latency_lt":
+            parts.append(f"并发 P95 响应耗时小于 {rule.expected}ms")
+        elif rule.type == "p99_latency_lt":
+            parts.append(f"并发 P99 响应耗时小于 {rule.expected}ms")
+        elif rule.type == "error_rate_lt":
+            parts.append(f"并发错误率小于 {rule.expected}")
+        elif rule.type == "rps_gt":
+            parts.append(f"吞吐量 RPS 大于 {rule.expected}")
+        elif rule.type == "success_count_lte":
+            parts.append(f"并发成功请求数不超过 {rule.expected}")
     return "；".join(parts)
+
+
+class LoadProfile(BaseModel):
+    """Lightweight concurrent load-testing profile executed inside isolated Pytest subprocess."""
+
+    concurrency: int = Field(default=5, ge=1, le=200)
+    total_requests: int = Field(default=10, ge=1, le=5000)
+    timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
 
 
 class RequestSpec(BaseModel):
@@ -134,6 +160,8 @@ class RequestSpec(BaseModel):
     form_body: dict[str, Any] | None = None
     multipart_body: dict[str, Any] | None = None
     timeout_ms: int | None = Field(default=None, ge=100, le=300_000)
+    repeat: int = Field(default=1, ge=1, le=50)
+    delay_before_ms: int | None = Field(default=None, ge=0, le=60_000)
 
     @field_validator("method")
     @classmethod
@@ -176,6 +204,10 @@ def dump_request_spec(request: RequestSpec) -> dict[str, Any]:
         data["multipart_body"] = dict(request.multipart_body)
     if request.timeout_ms is not None:
         data["timeout_ms"] = request.timeout_ms
+    if request.repeat != 1:
+        data["repeat"] = request.repeat
+    if request.delay_before_ms is not None:
+        data["delay_before_ms"] = request.delay_before_ms
     return data
 
 
@@ -221,12 +253,14 @@ class TestCaseSpec(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     case_type: CaseType
     priority: CasePriority | None = None
+    phase: CasePhase = "main"
     preconditions: list[str] = Field(default_factory=list)
     steps: list[str] = Field(default_factory=list)
     test_data: dict[str, Any] = Field(default_factory=dict)
     expected_result: str = Field(default="")
     parameters: list[dict[str, Any]] = Field(default_factory=list)
     data_file: str | None = Field(default=None, max_length=500)
+    load_profile: LoadProfile | None = None
     request: RequestSpec
     extract: list[ExtractRule] = Field(default_factory=list)
     assertions: list[AssertionRule] = Field(default_factory=list)
@@ -307,12 +341,14 @@ class TestCaseUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
     case_type: CaseType | None = None
     priority: CasePriority | None = None
+    phase: CasePhase | None = None
     preconditions: list[str] | None = None
     steps: list[str] | None = None
     test_data: dict[str, Any] | None = None
     expected_result: str | None = Field(default=None, min_length=1)
     parameters: list[dict[str, Any]] | None = None
     data_file: str | None = Field(default=None, max_length=500)
+    load_profile: LoadProfile | None = None
     request: RequestSpec | None = None
     extract: list[ExtractRule] | None = None
     assertions: list[AssertionRule] | None = None
@@ -338,12 +374,14 @@ class TestCaseRead(BaseModel):
     name: str
     case_type: CaseType
     priority: CasePriority
+    phase: CasePhase = "main"
     preconditions: list[str]
     steps: list[str]
     test_data: dict[str, Any]
     expected_result: str
     parameters: list[dict[str, Any]] = Field(default_factory=list)
     data_file: str | None = None
+    load_profile: LoadProfile | None = None
     yaml_path: str | None = None
     request: RequestSpec = Field(validation_alias=AliasChoices("request", "request_data"))
     extract: list[ExtractRule] = Field(validation_alias=AliasChoices("extract", "extract_rules"))
@@ -396,6 +434,8 @@ class GenerateCasesRequest(BaseModel):
         min_length=1,
     )
     available_vars: list[str] = Field(default_factory=list)
+    coverage_level: CoverageLevel = "standard"
+    use_ddt_matrix: bool = True
     llm_config_id: int | None = None
     save: bool = True
 
@@ -416,6 +456,8 @@ class GenerateCasesResponse(BaseModel):
     llm_mode: str
     llm_provider: str
     llm_model: str
+    data_files_created: list[str] = Field(default_factory=list)
+    coverage_summary: dict[str, Any] | None = None
     cases: list[TestCaseRead | TestCaseSpec]
 
 
@@ -424,6 +466,8 @@ class GenerateFlowRequest(BaseModel):
 
     endpoint_ids: list[int] = Field(min_length=1)
     scenario: str | None = Field(default=None, max_length=1000)
+    flow_mode: FlowMode = "functional"
+    auto_order: bool = False
     include_defect_probes: bool = False
     llm_config_id: int | None = None
     save: bool = True
@@ -442,4 +486,5 @@ class GenerateFlowResponse(BaseModel):
     llm_mode: str
     llm_provider: str
     llm_model: str
+    ordered_endpoint_ids: list[int] = Field(default_factory=list)
     cases: list[TestCaseRead | TestCaseSpec]

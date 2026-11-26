@@ -58,12 +58,14 @@ def _ensure_sqlite_test_cases_columns(target_engine: Engine) -> None:
         ("case_code", "VARCHAR(64) NOT NULL DEFAULT ''"),
         ("module", "VARCHAR(100) NOT NULL DEFAULT 'default'"),
         ("priority", "VARCHAR(16) NOT NULL DEFAULT 'P1'"),
+        ("phase", "VARCHAR(16) NOT NULL DEFAULT 'main'"),
         ("preconditions", "JSON NOT NULL DEFAULT '[]'"),
         ("steps", "JSON NOT NULL DEFAULT '[]'"),
         ("test_data", "JSON NOT NULL DEFAULT '{}'"),
         ("expected_result", "TEXT NOT NULL DEFAULT ''"),
         ("parameters", "JSON NOT NULL DEFAULT '[]'"),
         ("data_file", "VARCHAR(500)"),
+        ("load_profile", "JSON"),
         ("yaml_path", "VARCHAR(500)"),
     )
     with target_engine.begin() as conn:

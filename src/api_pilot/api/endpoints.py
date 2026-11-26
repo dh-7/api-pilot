@@ -14,6 +14,7 @@ from api_pilot.models import ApiEndpoint
 from api_pilot.schemas import (
     CurlImportRequest,
     CurlImportResponse,
+    EndpointCoverageReport,
     EndpointRead,
     GenerateCasesRequest,
     GenerateCasesResponse,
@@ -24,6 +25,7 @@ from api_pilot.schemas import (
     OpenAPIUrlDiffRequest,
     OpenAPIUrlImportRequest,
     PostmanImportResponse,
+    ProjectCoverageReport,
     TestCaseRead,
     TestCaseSpec,
     TestSuiteRead,
@@ -32,6 +34,8 @@ from api_pilot.services import (
     OpenAPIUrlFetchError,
     diff_openapi_for_project,
     diff_openapi_url_for_project,
+    evaluate_endpoint_coverage,
+    evaluate_project_coverage,
     generate_flow_for_endpoints,
     generate_test_cases_for_endpoint,
     import_curl_to_project,
@@ -265,6 +269,36 @@ def list_endpoints(
     )
 
 
+@router.get("/coverage", response_model=ProjectCoverageReport)
+def get_project_coverage(
+    pid: int,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ProjectCoverageReport:
+    """Analyze multi-dimensional contract coverage across all endpoints in a project."""
+    get_project_or_404(db, pid)
+    return evaluate_project_coverage(db, pid, cases_dir=resolve_cases_dir(settings))
+
+
+@endpoint_actions_router.get(
+    "/endpoints/{eid}/coverage-preview",
+    response_model=EndpointCoverageReport,
+)
+def get_endpoint_coverage_preview(
+    eid: int,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> EndpointCoverageReport:
+    """Preview derived test points and current coverage gaps for a single endpoint."""
+    endpoint = db.get(ApiEndpoint, eid)
+    if endpoint is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Endpoint {eid} not found",
+        )
+    return evaluate_endpoint_coverage(db, endpoint, cases_dir=resolve_cases_dir(settings))
+
+
 @endpoint_actions_router.post(
     "/endpoints/{eid}/generate-cases",
     response_model=GenerateCasesResponse,
@@ -291,6 +325,8 @@ async def generate_cases_for_endpoint(
             endpoint,
             strategies=req.strategies,
             available_vars=req.available_vars,
+            coverage_level=req.coverage_level,
+            use_ddt_matrix=req.use_ddt_matrix,
             llm_config_id=req.llm_config_id,
             save=req.save,
             llm_client=llm_client,
@@ -321,6 +357,8 @@ async def generate_cases_for_endpoint(
         llm_mode=result.llm_mode,
         llm_provider=result.llm_provider,
         llm_model=result.llm_model,
+        data_files_created=result.data_files_created,
+        coverage_summary=result.coverage_summary,
         cases=cases,
     )
 
@@ -357,6 +395,8 @@ async def generate_flow_for_project(
             pid,
             ordered_endpoints,
             scenario=payload.scenario,
+            flow_mode=payload.flow_mode,
+            auto_order=payload.auto_order,
             include_defect_probes=payload.include_defect_probes,
             llm_config_id=payload.llm_config_id,
             save=payload.save,
@@ -390,5 +430,6 @@ async def generate_flow_for_project(
         llm_mode=result.llm_mode,
         llm_provider=result.llm_provider,
         llm_model=result.llm_model,
+        ordered_endpoint_ids=result.ordered_endpoint_ids,
         cases=cases,
     )

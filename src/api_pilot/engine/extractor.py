@@ -16,6 +16,7 @@ _faker = Faker()
 _EXACT_PLACEHOLDER_RE = re.compile(r"^\{\{\s*([^{}]+?)\s*\}\}$")
 _INLINE_PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 _PATH_PARAM_RE = re.compile(r"(?<!\{)\{([^{}]+?)\}(?!\})")
+OMIT_SENTINEL = "__APIPILOT_OMIT__"
 
 
 def _generate_random_value(token: str) -> str | None:
@@ -34,6 +35,7 @@ def _render_string(
     merged_vars: dict[str, Any],
     *,
     replace_path_params: bool = False,
+    depth: int = 0,
 ) -> Any:
     """Render {{...}} placeholders (and optional {param} path params) in a string."""
     exact_match = _EXACT_PLACEHOLDER_RE.match(text)
@@ -43,7 +45,15 @@ def _render_string(
         if random_val is not None:
             return random_val
         if token in merged_vars:
-            return merged_vars[token]
+            resolved = merged_vars[token]
+            if depth < 2 and isinstance(resolved, (str, list, dict)):
+                return _render_value(
+                    resolved,
+                    merged_vars,
+                    replace_path_params=replace_path_params,
+                    depth=depth + 1,
+                )
+            return resolved
         return text
 
     def _replace_inline(match: re.Match[str]) -> str:
@@ -83,6 +93,7 @@ def render_template(
         value,
         merged_vars,
         replace_path_params=replace_path_params,
+        depth=0,
     )
 
 
@@ -91,23 +102,37 @@ def _render_value(
     merged_vars: dict[str, Any],
     *,
     replace_path_params: bool = False,
+    depth: int = 0,
 ) -> Any:
     if isinstance(value, str):
         return _render_string(
             value,
             merged_vars,
             replace_path_params=replace_path_params,
+            depth=depth,
         )
     if isinstance(value, list):
         return [
-            _render_value(item, merged_vars, replace_path_params=replace_path_params)
+            _render_value(
+                item,
+                merged_vars,
+                replace_path_params=replace_path_params,
+                depth=depth,
+            )
             for item in value
         ]
     if isinstance(value, dict):
-        return {
-            key: _render_value(item, merged_vars, replace_path_params=replace_path_params)
-            for key, item in value.items()
-        }
+        rendered_dict: dict[Any, Any] = {}
+        for key, item in value.items():
+            rendered_item = _render_value(
+                item,
+                merged_vars,
+                replace_path_params=replace_path_params,
+                depth=depth,
+            )
+            if rendered_item != OMIT_SENTINEL:
+                rendered_dict[key] = rendered_item
+        return rendered_dict
     return value
 
 
@@ -186,6 +211,18 @@ def render_request_spec(
 
     raw_timeout_ms = request.get("timeout_ms")
     timeout_ms = int(raw_timeout_ms) if isinstance(raw_timeout_ms, (int, float)) else None
+    raw_repeat = request.get("repeat")
+    repeat = (
+        max(1, int(raw_repeat))
+        if isinstance(raw_repeat, int) and not isinstance(raw_repeat, bool)
+        else 1
+    )
+    raw_delay_ms = request.get("delay_before_ms")
+    delay_before_ms = (
+        max(0, int(raw_delay_ms))
+        if isinstance(raw_delay_ms, (int, float)) and not isinstance(raw_delay_ms, bool)
+        else None
+    )
 
     result: dict[str, Any] = {
         "method": str(request.get("method", "GET")).strip().upper(),
@@ -200,6 +237,10 @@ def render_request_spec(
         result["multipart_body"] = rendered_multipart_body
     if timeout_ms is not None:
         result["timeout_ms"] = timeout_ms
+    if repeat != 1:
+        result["repeat"] = repeat
+    if delay_before_ms is not None:
+        result["delay_before_ms"] = delay_before_ms
     return result
 
 
@@ -348,7 +389,10 @@ def _resolve_json_schema_for_assertion(
         return None, "No response_schema available on endpoint or assertion expected"
 
     responses = endpoint_response_schema.get("responses")
-    if isinstance(responses, dict):
+    error_responses = endpoint_response_schema.get("error_responses")
+    for source_map in (responses, error_responses):
+        if not isinstance(source_map, dict):
+            continue
         for candidate_code in (
             str(status_code),
             str(endpoint_response_schema.get("status_code", "")),
@@ -356,7 +400,7 @@ def _resolve_json_schema_for_assertion(
         ):
             if not candidate_code:
                 continue
-            entry = responses.get(candidate_code)
+            entry = source_map.get(candidate_code)
             if (
                 isinstance(entry, dict)
                 and isinstance(entry.get("schema"), dict)
@@ -384,6 +428,7 @@ def evaluate_assertions(
     endpoint_response_schema: dict[str, Any] | None = None,
     context_vars: dict[str, Any] | None = None,
     global_vars: dict[str, Any] | None = None,
+    load_metrics: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate all configured assertions (rendering {{var}} templates) and return results."""
     results: list[dict[str, Any]] = []
@@ -614,6 +659,51 @@ def evaluate_assertions(
                         error = (
                             f"JSONPath '{target}' value {actual!r} was not {op_desc} "
                             f"{expected!r}"
+                        )
+
+        elif assertion_type in {
+            "p95_latency_lt",
+            "p99_latency_lt",
+            "error_rate_lt",
+            "rps_gt",
+            "success_count_lte",
+        }:
+            metrics = load_metrics if isinstance(load_metrics, dict) else {}
+            metric_key_map = {
+                "p95_latency_lt": ("p95_ms", "lt"),
+                "p99_latency_lt": ("p99_ms", "lt"),
+                "error_rate_lt": ("error_rate", "lt"),
+                "rps_gt": ("rps", "gt"),
+                "success_count_lte": ("success_count", "lte"),
+            }
+            metric_key, op = metric_key_map[assertion_type]
+            if not metrics or metric_key not in metrics:
+                actual = None
+                passed = False
+                error = f"Load metric '{metric_key}' not available (requires load_profile)"
+            else:
+                actual = metrics[metric_key]
+                actual_num = _as_finite_number(actual)
+                expected_num = _as_finite_number(expected)
+                if actual_num is None or expected_num is None:
+                    passed = False
+                    error = (
+                        f"Invalid numeric values for {assertion_type}: "
+                        f"actual={actual!r}, expected={expected!r}"
+                    )
+                elif op == "lt":
+                    passed = actual_num < expected_num
+                    if not passed:
+                        error = f"{metric_key}={actual_num} was not less than {expected_num}"
+                elif op == "gt":
+                    passed = actual_num > expected_num
+                    if not passed:
+                        error = f"{metric_key}={actual_num} was not greater than {expected_num}"
+                else:
+                    passed = actual_num <= expected_num
+                    if not passed:
+                        error = (
+                            f"{metric_key}={actual_num} exceeded maximum allowed {expected_num}"
                         )
 
         else:

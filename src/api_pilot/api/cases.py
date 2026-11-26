@@ -200,6 +200,8 @@ def update_case(
         test_case.case_type = payload.case_type
     if "priority" in updates and payload.priority is not None:
         test_case.priority = payload.priority
+    if "phase" in updates and payload.phase is not None:
+        test_case.phase = payload.phase
     if "preconditions" in updates and payload.preconditions is not None:
         test_case.preconditions = list(payload.preconditions)
     if "steps" in updates and payload.steps is not None:
@@ -212,6 +214,10 @@ def update_case(
         test_case.parameters = [dict(row) for row in payload.parameters]
     if "data_file" in updates:
         test_case.data_file = payload.data_file
+    if "load_profile" in updates:
+        test_case.load_profile = (
+            payload.load_profile.model_dump() if payload.load_profile is not None else None
+        )
     if "request" in updates and payload.request is not None:
         test_case.request_data = payload.request.model_dump()
     if "extract" in updates and payload.extract is not None:
