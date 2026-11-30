@@ -51,6 +51,13 @@ class ApiEndpoint(Base):
         default=False,
         nullable=False,
     )
+    is_spec_deprecated: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False,
+    )
+    contract_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    contract_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,

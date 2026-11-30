@@ -149,19 +149,50 @@ class LoadProfile(BaseModel):
     timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
 
 
+class RetryPolicy(BaseModel):
+    """Safe retry policy with exponential backoff and non-idempotent method protection."""
+
+    max_retries: int = Field(default=0, ge=0, le=5)
+    backoff_ms: int = Field(default=200, ge=50, le=10_000)
+    backoff_multiplier: float = Field(default=2.0, ge=1.0, le=5.0)
+    retry_on_network_error: bool = True
+    retry_on_status_codes: list[int] = Field(default_factory=lambda: [502, 503, 504])
+    allow_non_idempotent: bool = False
+
+
+class AssertionRule(BaseModel):
+    """Structured response assertion rule."""
+
+    type: AssertionType
+    target: str = ""
+    expected: Any = None
+
+
+class PollConfig(BaseModel):
+    """Async status polling configuration until condition assertions pass or timeout expires."""
+
+    interval_ms: int = Field(default=500, ge=50, le=30_000)
+    timeout_ms: int = Field(default=15_000, ge=200, le=300_000)
+    until_assertions: list[AssertionRule] = Field(min_length=1)
+
+
 class RequestSpec(BaseModel):
     """Standardized HTTP request specification within TestCaseSpec."""
 
     method: str = Field(min_length=1, max_length=16)
     path: str = Field(min_length=1, max_length=1000)
     headers: dict[str, Any] = Field(default_factory=dict)
+    cookies: dict[str, Any] = Field(default_factory=dict)
     query: dict[str, Any] = Field(default_factory=dict)
     json_body: Any = None
     form_body: dict[str, Any] | None = None
     multipart_body: dict[str, Any] | None = None
     timeout_ms: int | None = Field(default=None, ge=100, le=300_000)
     repeat: int = Field(default=1, ge=1, le=50)
+    repeat_rerender: bool = False
     delay_before_ms: int | None = Field(default=None, ge=0, le=60_000)
+    retry: RetryPolicy | None = None
+    poll_until: PollConfig | None = None
 
     @field_validator("method")
     @classmethod
@@ -172,7 +203,7 @@ class RequestSpec(BaseModel):
         return normalized
 
     @model_validator(mode="after")
-    def _validate_exclusive_body_modes(self) -> "RequestSpec":
+    def _validate_exclusive_modes(self) -> "RequestSpec":
         active_modes = [
             name
             for name, val in (
@@ -186,6 +217,8 @@ class RequestSpec(BaseModel):
             raise ValueError(
                 f"Only one request body mode may be set, got: {', '.join(active_modes)}"
             )
+        if self.poll_until is not None and self.repeat > 1:
+            raise ValueError("poll_until cannot be combined with repeat > 1")
         return self
 
 
@@ -198,6 +231,8 @@ def dump_request_spec(request: RequestSpec) -> dict[str, Any]:
         "query": dict(request.query),
         "json_body": request.json_body,
     }
+    if request.cookies:
+        data["cookies"] = dict(request.cookies)
     if request.form_body is not None:
         data["form_body"] = dict(request.form_body)
     if request.multipart_body is not None:
@@ -206,24 +241,65 @@ def dump_request_spec(request: RequestSpec) -> dict[str, Any]:
         data["timeout_ms"] = request.timeout_ms
     if request.repeat != 1:
         data["repeat"] = request.repeat
+    if request.repeat_rerender:
+        data["repeat_rerender"] = True
     if request.delay_before_ms is not None:
         data["delay_before_ms"] = request.delay_before_ms
+    if request.retry is not None:
+        data["retry"] = request.retry.model_dump()
+    if request.poll_until is not None:
+        data["poll_until"] = request.poll_until.model_dump()
     return data
 
 
+ExtractSource = Literal["json", "header", "cookie", "regex", "text"]
+
+
 class ExtractRule(BaseModel):
-    """JSONPath variable extraction rule applied to a JSON response."""
+    """Multi-source variable extraction rule (JSONPath, Header, Cookie, Regex, or Text)."""
 
     var_name: str = Field(min_length=1, max_length=100)
-    jsonpath: str = Field(min_length=1, max_length=500)
+    source: ExtractSource = "json"
+    expression: str = Field(
+        default="",
+        max_length=500,
+        validation_alias=AliasChoices("expression", "jsonpath"),
+    )
+    jsonpath: str = Field(default="", max_length=500)
+    required: bool = False
+    default: Any = None
+    sensitive: bool = False
+
+    @model_validator(mode="after")
+    def _normalize_expression_alias(self) -> "ExtractRule":
+        expr = self.expression.strip() or self.jsonpath.strip()
+        if self.source != "text" and not expr:
+            raise ValueError(f"ExtractRule '{self.var_name}' ({self.source}) requires expression")
+        self.expression = expr
+        self.jsonpath = expr if self.source == "json" else ""
+        return self
 
 
-class AssertionRule(BaseModel):
-    """Structured response assertion rule."""
-
-    type: AssertionType
-    target: str = ""
-    expected: Any = None
+def dump_extract_rule(rule: ExtractRule) -> dict[str, Any]:
+    """Serialize ExtractRule cleanly without duplicating jsonpath/expression keys."""
+    if rule.source == "json":
+        out: dict[str, Any] = {
+            "var_name": rule.var_name,
+            "jsonpath": rule.expression or rule.jsonpath,
+        }
+    else:
+        out = {
+            "var_name": rule.var_name,
+            "source": rule.source,
+            "expression": rule.expression,
+        }
+    if rule.required:
+        out["required"] = True
+    if rule.default is not None:
+        out["default"] = rule.default
+    if rule.sensitive:
+        out["sensitive"] = True
+    return out
 
 
 def validate_safe_data_file(value: str | None) -> str | None:
@@ -261,6 +337,9 @@ class TestCaseSpec(BaseModel):
     parameters: list[dict[str, Any]] = Field(default_factory=list)
     data_file: str | None = Field(default=None, max_length=500)
     load_profile: LoadProfile | None = None
+    coverage_points: list[str] = Field(default_factory=list)
+    depends_on: list[str] = Field(default_factory=list)
+    contract_key: str | None = Field(default=None, max_length=255)
     request: RequestSpec
     extract: list[ExtractRule] = Field(default_factory=list)
     assertions: list[AssertionRule] = Field(default_factory=list)
@@ -301,6 +380,13 @@ class TestCaseSpec(BaseModel):
         else:
             self.expected_result = self.expected_result.strip()
         self.case_code = self.case_code.strip()
+        if self.load_profile is not None:
+            if self.request.retry is not None:
+                raise ValueError("load_profile cannot be combined with request.retry")
+            if self.request.poll_until is not None:
+                raise ValueError("load_profile cannot be combined with request.poll_until")
+            if self.request.repeat > 1:
+                raise ValueError("load_profile cannot be combined with request.repeat > 1")
         return self
 
 
@@ -349,6 +435,8 @@ class TestCaseUpdate(BaseModel):
     parameters: list[dict[str, Any]] | None = None
     data_file: str | None = Field(default=None, max_length=500)
     load_profile: LoadProfile | None = None
+    coverage_points: list[str] | None = None
+    depends_on: list[str] | None = None
     request: RequestSpec | None = None
     extract: list[ExtractRule] | None = None
     assertions: list[AssertionRule] | None = None
@@ -382,6 +470,9 @@ class TestCaseRead(BaseModel):
     parameters: list[dict[str, Any]] = Field(default_factory=list)
     data_file: str | None = None
     load_profile: LoadProfile | None = None
+    coverage_points: list[str] = Field(default_factory=list)
+    depends_on: list[str] = Field(default_factory=list)
+    version: int = 1
     yaml_path: str | None = None
     request: RequestSpec = Field(validation_alias=AliasChoices("request", "request_data"))
     extract: list[ExtractRule] = Field(validation_alias=AliasChoices("extract", "extract_rules"))

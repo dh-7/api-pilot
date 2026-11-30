@@ -10,6 +10,7 @@ from api_pilot.api.deps import get_llm_client, get_project_or_404
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.llm_client import LLMClient, LLMClientError, LLMConfigNotFoundError
+from api_pilot.core.security import read_upload_bytes_limited
 from api_pilot.models import ApiEndpoint
 from api_pilot.schemas import (
     CurlImportRequest,
@@ -56,6 +57,7 @@ def import_openapi(
     pid: int,
     file: Annotated[UploadFile, File(...)],
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
     sync_deprecated: Annotated[
         bool, Query(description="Mark missing endpoints as deprecated")
     ] = False,
@@ -65,7 +67,7 @@ def import_openapi(
 ) -> OpenAPIImportResult:
     """Import an OpenAPI 3.x file and upsert endpoint definitions for a project."""
     get_project_or_404(db, pid)
-    raw_bytes = file.file.read()
+    raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
 
     try:
         result = import_openapi_for_project(
@@ -74,6 +76,7 @@ def import_openapi(
             raw_bytes,
             sync_deprecated=sync_deprecated,
             remove_deprecated=remove_deprecated,
+            cases_dir=resolve_cases_dir(settings),
         )
     except OpenAPIParseError as exc:
         raise HTTPException(
@@ -98,6 +101,7 @@ async def import_openapi_from_url_route(
     pid: int,
     payload: OpenAPIUrlImportRequest,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> OpenAPIImportResult:
     """Import an OpenAPI 3.x or Swagger 2.0 spec from a remote HTTP(S) URL."""
     get_project_or_404(db, pid)
@@ -110,6 +114,9 @@ async def import_openapi_from_url_route(
             timeout_seconds=payload.timeout_seconds,
             sync_deprecated=payload.sync_deprecated,
             remove_deprecated=payload.remove_deprecated,
+            allow_private_networks=settings.allow_private_network_urls,
+            max_response_bytes=settings.max_upload_bytes,
+            cases_dir=resolve_cases_dir(settings),
         )
     except (OpenAPIParseError, OpenAPIUrlFetchError) as exc:
         raise HTTPException(
@@ -134,10 +141,11 @@ def diff_openapi_file(
     pid: int,
     file: Annotated[UploadFile, File(...)],
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> OpenAPIDiffResult:
     """Preview added, changed, and deprecated endpoints against an uploaded spec file."""
     get_project_or_404(db, pid)
-    raw_bytes = file.file.read()
+    raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
         return diff_openapi_for_project(db, pid, raw_bytes)
     except OpenAPIParseError as exc:
@@ -152,6 +160,7 @@ async def diff_openapi_url(
     pid: int,
     payload: OpenAPIUrlDiffRequest,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> OpenAPIDiffResult:
     """Preview added, changed, and deprecated endpoints against a remote OpenAPI/Swagger URL."""
     get_project_or_404(db, pid)
@@ -162,6 +171,8 @@ async def diff_openapi_url(
             payload.url,
             headers=payload.headers,
             timeout_seconds=payload.timeout_seconds,
+            allow_private_networks=settings.allow_private_network_urls,
+            max_response_bytes=settings.max_upload_bytes,
         )
     except (OpenAPIParseError, OpenAPIUrlFetchError) as exc:
         raise HTTPException(
@@ -222,7 +233,7 @@ def import_postman_collection_route(
 ) -> PostmanImportResponse:
     """Import a Postman Collection v2.0/v2.1 JSON into endpoints, cases, and optional suite."""
     get_project_or_404(db, pid)
-    raw_bytes = file.file.read()
+    raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
         result = import_postman_to_project(
             db,
@@ -274,10 +285,19 @@ def get_project_coverage(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    include_spec_deprecated: Annotated[
+        bool,
+        Query(description="Include endpoints marked deprecated: true in OpenAPI"),
+    ] = False,
 ) -> ProjectCoverageReport:
     """Analyze multi-dimensional contract coverage across all endpoints in a project."""
     get_project_or_404(db, pid)
-    return evaluate_project_coverage(db, pid, cases_dir=resolve_cases_dir(settings))
+    return evaluate_project_coverage(
+        db,
+        pid,
+        cases_dir=resolve_cases_dir(settings),
+        include_spec_deprecated=include_spec_deprecated,
+    )
 
 
 @endpoint_actions_router.get(

@@ -117,6 +117,7 @@ const RUN_STATUS_LABEL_MAP: Record<string, string> = {
   passed: '通过',
   failed: '失败',
   error: '异常',
+  skipped: '已跳过',
   cancelled: '已取消',
 };
 

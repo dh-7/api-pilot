@@ -1,0 +1,341 @@
+"""Lightweight single-process Cron regression scheduler with SQLite atomic claim & SSRF guards."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import UTC, datetime
+from pathlib import Path
+
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session, sessionmaker
+
+from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.security import validate_outbound_url
+from api_pilot.models import Environment, RegressionSchedule, TestRun, TestSuite
+from api_pilot.models.base import utc_now
+from api_pilot.services.case_storage import resolve_cases_dir
+from api_pilot.services.cron_utils import next_run_time, parse_cron_expr
+from api_pilot.services.runner_service import (
+    SuiteRunValidationError,
+    create_and_schedule_suite_run,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class ScheduleNotFoundError(LookupError):
+    """Raised when a regression schedule or its target suite/env does not exist."""
+
+
+class ScheduleValidationError(ValueError):
+    """Raised when Cron expression, cross-project reference, or webhook URL is invalid."""
+
+
+def _validate_schedule_targets(
+    db: Session,
+    *,
+    project_id: int,
+    suite_id: int,
+    env_id: int,
+    cron_expr: str,
+    notify_webhook_url: str | None,
+    allow_private_networks: bool,
+) -> None:
+    try:
+        parse_cron_expr(cron_expr)
+    except ValueError as exc:
+        raise ScheduleValidationError(str(exc)) from exc
+
+    suite = db.get(TestSuite, suite_id)
+    if suite is None or suite.project_id != project_id:
+        raise ScheduleValidationError(
+            f"Test suite {suite_id} not found in project {project_id}"
+        )
+    env = db.get(Environment, env_id)
+    if env is None or env.project_id != project_id:
+        raise ScheduleValidationError(
+            f"Environment {env_id} not found in project {project_id}"
+        )
+
+    if notify_webhook_url and notify_webhook_url.strip():
+        try:
+            validate_outbound_url(
+                notify_webhook_url.strip(),
+                allow_private_networks=allow_private_networks,
+            )
+        except ValueError as exc:
+            raise ScheduleValidationError(f"Invalid notify_webhook_url: {exc}") from exc
+
+
+def create_schedule(
+    db: Session,
+    *,
+    project_id: int,
+    name: str,
+    suite_id: int,
+    env_id: int,
+    cron_expr: str,
+    enabled: bool = True,
+    notify_webhook_url: str | None = None,
+    settings: Settings | None = None,
+) -> RegressionSchedule:
+    """创建轻量级定时回归任务并计算首次 next_run_at。"""
+    active_settings = settings or get_settings()
+    _validate_schedule_targets(
+        db,
+        project_id=project_id,
+        suite_id=suite_id,
+        env_id=env_id,
+        cron_expr=cron_expr,
+        notify_webhook_url=notify_webhook_url,
+        allow_private_networks=active_settings.allow_private_network_urls,
+    )
+    clean_cron = " ".join(cron_expr.strip().split())
+    clean_hook = (
+        notify_webhook_url.strip()
+        if isinstance(notify_webhook_url, str) and notify_webhook_url.strip()
+        else None
+    )
+    sched = RegressionSchedule(
+        project_id=project_id,
+        suite_id=suite_id,
+        env_id=env_id,
+        name=name.strip(),
+        cron_expr=clean_cron,
+        enabled=enabled,
+        notify_webhook_url=clean_hook,
+        next_run_at=next_run_time(clean_cron) if enabled else None,
+    )
+    db.add(sched)
+    db.commit()
+    db.refresh(sched)
+    return sched
+
+
+def update_schedule(
+    db: Session,
+    schedule_id: int,
+    *,
+    name: str | None = None,
+    suite_id: int | None = None,
+    env_id: int | None = None,
+    cron_expr: str | None = None,
+    enabled: bool | None = None,
+    notify_webhook_url: str | None = None,
+    update_webhook: bool = False,
+    settings: Settings | None = None,
+) -> RegressionSchedule:
+    """更新定时回归配置并重新计算 next_run_at。"""
+    sched = db.get(RegressionSchedule, schedule_id)
+    if sched is None:
+        raise ScheduleNotFoundError(f"Regression schedule {schedule_id} not found")
+
+    active_settings = settings or get_settings()
+    target_suite_id = suite_id if suite_id is not None else sched.suite_id
+    target_env_id = env_id if env_id is not None else sched.env_id
+    target_cron = " ".join(cron_expr.strip().split()) if cron_expr is not None else sched.cron_expr
+    target_hook = (
+        (
+            notify_webhook_url.strip()
+            if isinstance(notify_webhook_url, str) and notify_webhook_url.strip()
+            else None
+        )
+        if update_webhook
+        else sched.notify_webhook_url
+    )
+    target_enabled = enabled if enabled is not None else sched.enabled
+
+    _validate_schedule_targets(
+        db,
+        project_id=sched.project_id,
+        suite_id=target_suite_id,
+        env_id=target_env_id,
+        cron_expr=target_cron,
+        notify_webhook_url=target_hook,
+        allow_private_networks=active_settings.allow_private_network_urls,
+    )
+
+    if name is not None:
+        sched.name = name.strip()
+    sched.suite_id = target_suite_id
+    sched.env_id = target_env_id
+    sched.cron_expr = target_cron
+    sched.enabled = target_enabled
+    sched.notify_webhook_url = target_hook
+    sched.next_run_at = next_run_time(target_cron) if target_enabled else None
+
+    db.add(sched)
+    db.commit()
+    db.refresh(sched)
+    return sched
+
+
+def trigger_schedule_now(
+    db: Session,
+    schedule_id: int,
+    *,
+    settings: Settings | None = None,
+) -> TestRun:
+    """手工立即触发一次指定的定时回归任务。"""
+    sched = db.get(RegressionSchedule, schedule_id)
+    if sched is None:
+        raise ScheduleNotFoundError(f"Regression schedule {schedule_id} not found")
+    suite = db.get(TestSuite, sched.suite_id)
+    env = db.get(Environment, sched.env_id)
+    if suite is None or env is None:
+        raise ScheduleValidationError("Schedule references missing suite or environment")
+
+    active_settings = settings or get_settings()
+    run = create_and_schedule_suite_run(
+        db,
+        suite,
+        env,
+        runs_dir=Path(active_settings.runs_dir),
+        cases_dir=resolve_cases_dir(active_settings),
+        callback_url=sched.notify_webhook_url,
+        callback_meta={
+            "trigger_source": "schedule",
+            "schedule_id": sched.id,
+            "schedule_name": sched.name,
+        },
+        max_concurrent_runs=active_settings.max_concurrent_runs,
+        mask_request_headers=active_settings.mask_request_headers,
+        allow_private_network_urls=active_settings.allow_private_network_urls,
+        trigger_source="schedule",
+        schedule_id=sched.id,
+    )
+    sched.last_run_id = run.id
+    sched.last_triggered_at = utc_now()
+    db.add(sched)
+    db.commit()
+    return run
+
+
+def dispatch_due_schedules(
+    session_factory: sessionmaker[Session],
+    *,
+    now: datetime | None = None,
+    settings: Settings | None = None,
+) -> list[int]:
+    """扫描到期调度并通过 SQLite 原子条件 UPDATE 防重入触发回归，返回本次启动的 run_id 列表。"""
+    active_settings = settings or get_settings()
+    current_time = now if now is not None else utc_now()
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=UTC)
+    else:
+        current_time = current_time.astimezone(UTC)
+    # SQLite 将 DateTime 存储为无时区字符串，统一按 UTC naive 比较确保 SQL 比较精准无偏移
+    db_now = current_time.replace(tzinfo=None)
+
+    triggered_run_ids: list[int] = []
+    with session_factory() as db:
+        candidates = list(
+            db.scalars(
+                select(RegressionSchedule)
+                .where(
+                    RegressionSchedule.enabled.is_(True),
+                    RegressionSchedule.next_run_at.is_not(None),
+                    RegressionSchedule.next_run_at <= db_now,
+                )
+                .order_by(RegressionSchedule.next_run_at, RegressionSchedule.id)
+            ).all()
+        )
+        for sched in candidates:
+            try:
+                upcoming = next_run_time(sched.cron_expr, after=current_time).replace(tzinfo=None)
+            except ValueError as exc:
+                logger.warning("Disabling schedule %s with invalid cron: %s", sched.id, exc)
+                sched.enabled = False
+                sched.next_run_at = None
+                db.commit()
+                continue
+
+            # 原子条件更新抢占本次触发槽位，禁用 ORM 内存 evaluate 避免 naive/aware 比较冲突
+            claim = db.execute(
+                update(RegressionSchedule)
+                .where(
+                    RegressionSchedule.id == sched.id,
+                    RegressionSchedule.enabled.is_(True),
+                    RegressionSchedule.next_run_at <= db_now,
+                )
+                .values(next_run_at=upcoming, last_triggered_at=db_now)
+                .execution_options(synchronize_session=False)
+            )
+            db.commit()
+            rowcount = int(getattr(claim, "rowcount", 0) or 0)
+            if rowcount != 1:
+                continue
+
+            # 若同 suite 仍有在途执行批次，跳过本次以防任务堆积
+            active_run = db.scalars(
+                select(TestRun).where(
+                    TestRun.suite_id == sched.suite_id,
+                    TestRun.status.in_(("pending", "running")),
+                )
+            ).first()
+            if active_run is not None:
+                logger.info(
+                    "Skipping schedule %s because suite %s already has active run %s",
+                    sched.id,
+                    sched.suite_id,
+                    active_run.id,
+                )
+                continue
+
+            suite = db.get(TestSuite, sched.suite_id)
+            env = db.get(Environment, sched.env_id)
+            if suite is None or env is None:
+                continue
+
+            try:
+                run = create_and_schedule_suite_run(
+                    db,
+                    suite,
+                    env,
+                    runs_dir=Path(active_settings.runs_dir),
+                    cases_dir=resolve_cases_dir(active_settings),
+                    callback_url=sched.notify_webhook_url,
+                    callback_meta={
+                        "trigger_source": "schedule",
+                        "schedule_id": sched.id,
+                        "schedule_name": sched.name,
+                    },
+                    max_concurrent_runs=active_settings.max_concurrent_runs,
+                    mask_request_headers=active_settings.mask_request_headers,
+                    allow_private_network_urls=active_settings.allow_private_network_urls,
+                    trigger_source="schedule",
+                    schedule_id=sched.id,
+                )
+                refreshed = db.get(RegressionSchedule, sched.id)
+                if refreshed is not None:
+                    refreshed.last_run_id = run.id
+                    db.commit()
+                triggered_run_ids.append(run.id)
+            except SuiteRunValidationError as exc:
+                logger.warning("Schedule %s skipped due to suite validation: %s", sched.id, exc)
+            except Exception:
+                logger.exception("Unexpected error dispatching schedule %s", sched.id)
+
+    return triggered_run_ids
+
+
+async def scheduler_loop(
+    session_factory: sessionmaker[Session],
+    *,
+    settings: Settings | None = None,
+    interval_seconds: float = 15.0,
+) -> None:
+    """后台轻量化定时调度协程，配合 FastAPI lifespan 启动与取消回收。"""
+    active_settings = settings or get_settings()
+    logger.info("ApiPilot lightweight regression scheduler started (poll=%ss)", interval_seconds)
+    try:
+        while True:
+            try:
+                dispatch_due_schedules(session_factory, settings=active_settings)
+            except Exception:
+                logger.exception("Error during scheduler tick")
+            await asyncio.sleep(max(1.0, interval_seconds))
+    except asyncio.CancelledError:
+        logger.info("ApiPilot lightweight regression scheduler stopped cleanly")
+        raise

@@ -80,13 +80,17 @@ class CaseResultRead(BaseModel):
     run_id: int
     case_id: int | None
     case_name: str
-    status: Literal["passed", "failed", "error"]
+    status: Literal["passed", "failed", "error", "skipped"]
     duration_ms: int
     actual_request: dict[str, Any]
     actual_response: dict[str, Any]
     assertion_results: list[dict[str, Any]]
+    coverage_points: list[str] = Field(default_factory=list)
+    attempts: int = 1
+    dataset_row_index: int | None = None
     error_msg: str | None
     ai_diagnosis: str | None
+    diagnosis_category: str | None = None
 
 
 class DiagnoseRequest(BaseModel):
@@ -126,7 +130,10 @@ class TestRunRead(BaseModel):
     total: int
     passed: int
     failed: int
+    skipped: int = 0
     duration_ms: int
+    trigger_source: str = "manual"
+    schedule_id: int | None = None
     started_at: datetime | None
     finished_at: datetime | None
 
@@ -162,6 +169,7 @@ class WebhookTriggerResponse(BaseModel):
     total: int = 0
     passed: int = 0
     failed: int = 0
+    skipped: int = 0
     duration_ms: int = 0
     pass_rate: float = 0.0
     trigger_source: str = "webhook"

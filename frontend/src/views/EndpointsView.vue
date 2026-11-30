@@ -681,8 +681,11 @@ onMounted(() => {
     >
       <NSpace v-if="projectCoverage" vertical :size="14">
         <NAlert :type="projectCoverage.coverage_rate >= 80 ? 'success' : 'info'">
-          综合覆盖率：<strong>{{ projectCoverage.coverage_rate }}%</strong>
-          （已覆盖 {{ projectCoverage.covered_points }} / {{ projectCoverage.total_points }} 测试点 · 共 {{ projectCoverage.endpoint_count }} 个接口 · {{ projectCoverage.total_cases }} 条用例）
+          设计覆盖率：<strong>{{ projectCoverage.design_coverage_rate ?? projectCoverage.coverage_rate }}%</strong>
+          ｜ 执行验证通过率：<strong>{{ projectCoverage.verified_pass_rate ?? 0 }}%</strong>
+          （已覆盖 {{ projectCoverage.covered_points }} / {{ projectCoverage.total_points }} 测试点 ·
+          已通过 {{ projectCoverage.passed_points ?? 0 }} · 失败 {{ projectCoverage.failed_points ?? 0 }} ·
+          无法判定 {{ projectCoverage.indeterminate_points ?? 0 }} · 共 {{ projectCoverage.endpoint_count }} 个接口 · {{ projectCoverage.total_cases }} 条用例）
         </NAlert>
         <NSpace :size="8" wrap>
           <NTag
@@ -691,25 +694,31 @@ onMounted(() => {
             :type="cat.rate >= 80 ? 'success' : cat.rate > 0 ? 'warning' : 'error'"
             size="small"
           >
-            {{ cat.category }}: {{ cat.covered }}/{{ cat.total }} ({{ cat.rate }}%)
+            {{ cat.category }}: {{ cat.covered }}/{{ cat.total }} ({{ cat.rate }}% · 验通 {{ cat.verified_pass_rate ?? 0 }}%)
           </NTag>
         </NSpace>
         <NDataTable
           :columns="[
             { title: '方法', key: 'method', width: 80 },
             { title: '路径', key: 'path' },
-            { title: '用例数', key: 'linked_case_count', width: 80 },
+            { title: '用例数', key: 'linked_case_count', width: 75 },
             {
               title: '覆盖点',
               key: 'covered_points',
-              width: 110,
+              width: 95,
               render: (r: EndpointCoverageReport) => `${r.covered_points}/${r.total_points}`,
             },
             {
-              title: '覆盖率',
+              title: '设计覆盖',
               key: 'coverage_rate',
-              width: 95,
-              render: (r: EndpointCoverageReport) => `${r.coverage_rate}%`,
+              width: 90,
+              render: (r: EndpointCoverageReport) => `${r.design_coverage_rate ?? r.coverage_rate}%`,
+            },
+            {
+              title: '验证通过',
+              key: 'verified_pass_rate',
+              width: 90,
+              render: (r: EndpointCoverageReport) => `${r.verified_pass_rate ?? 0}%`,
             },
           ]"
           :data="projectCoverage.endpoints"
@@ -798,6 +807,26 @@ onMounted(() => {
                 </NTag>
               </NSpace>
             </div>
+            <NAlert
+              v-if="diffPreview.impact_analysis && diffPreview.impact_analysis.total_changes > 0"
+              :type="diffPreview.impact_analysis.breaking_changes > 0 ? 'warning' : 'info'"
+              title="字段级契约影响分析"
+            >
+              共检测 {{ diffPreview.impact_analysis.total_changes }} 项字段/状态码变更（其中破坏性变更
+              {{ diffPreview.impact_analysis.breaking_changes }} 项），影响
+              {{ diffPreview.impact_analysis.impacted_case_count }} 条关联用例：
+              <div
+                v-for="ep in diffPreview.impact_analysis.endpoints"
+                :key="`imp-${ep.method}-${ep.path}`"
+                style="margin-top: 6px; font-size: 12px"
+              >
+                <strong>{{ ep.method }} {{ ep.path }}</strong>：
+                {{ ep.changes.map((c) => c.summary || c.field_path).join('；') }}
+                <div v-if="ep.impacted_cases.length > 0" style="opacity: 0.85">
+                  受影响用例：{{ ep.impacted_cases.map((ic) => `${ic.case_name} (${ic.impact_reasons[0] ?? ''})`).join('、') }}
+                </div>
+              </div>
+            </NAlert>
           </NSpace>
         </NTabPane>
 

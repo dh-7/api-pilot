@@ -11,6 +11,8 @@ from urllib.parse import unquote
 
 import yaml
 
+from api_pilot.specs.schema_utils import compute_contract_hash
+
 HTTP_METHODS: frozenset[str] = frozenset(
     {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 )
@@ -31,6 +33,9 @@ class ParsedEndpoint:
     tags: list[str] = field(default_factory=list)
     request_schema: dict[str, Any] = field(default_factory=dict)
     response_schema: dict[str, Any] = field(default_factory=dict)
+    is_spec_deprecated: bool = False
+    contract_version: str | None = None
+    contract_hash: str = ""
 
 
 class OpenAPIParser:
@@ -138,6 +143,14 @@ class OpenAPIParser:
             raw_security=raw_security,
         )
         response_schema = self._extract_response_schema(operation.get("responses"))
+        raw_info = self.document.get("info")
+        contract_version = (
+            str(raw_info["version"]).strip()[:64]
+            if isinstance(raw_info, dict) and raw_info.get("version") is not None
+            else None
+        )
+        is_spec_deprecated = bool(operation.get("deprecated") is True)
+        contract_hash = compute_contract_hash(request_schema, response_schema)
 
         return ParsedEndpoint(
             method=method,
@@ -146,6 +159,9 @@ class OpenAPIParser:
             tags=tags,
             request_schema=request_schema,
             response_schema=response_schema,
+            is_spec_deprecated=is_spec_deprecated,
+            contract_version=contract_version,
+            contract_hash=contract_hash,
         )
 
     def _extract_request_schema(
@@ -178,6 +194,7 @@ class OpenAPIParser:
         path_params: dict[str, Any] = {}
         query_params: dict[str, Any] = {}
         header_params: dict[str, Any] = {}
+        cookie_params: dict[str, Any] = {}
 
         for (name, location), param in merged_params.items():
             param_schema = param.get("schema")
@@ -196,6 +213,8 @@ class OpenAPIParser:
                 query_params[name] = entry
             elif location == "header":
                 header_params[name] = entry
+            elif location == "cookie":
+                cookie_params[name] = entry
 
         body_payload: dict[str, Any] = {}
         if request_body is not None:
@@ -210,6 +229,14 @@ class OpenAPIParser:
                     "content_type": content_type,
                     "schema": media_schema,
                 }
+                alt_types: dict[str, Any] = {}
+                for mt, mobj in content.items():
+                    mt_str = str(mt)
+                    if mt_str != content_type and isinstance(mobj, dict):
+                        alt_schema = mobj.get("schema")
+                        alt_types[mt_str] = alt_schema if isinstance(alt_schema, dict) else {}
+                if alt_types:
+                    body_payload["alt_content_types"] = alt_types
                 if isinstance(resolved_body.get("description"), str):
                     body_payload["description"] = resolved_body["description"]
 
@@ -221,6 +248,8 @@ class OpenAPIParser:
             "header_params": header_params,
             "body": body_payload,
         }
+        if cookie_params:
+            result["cookie_params"] = cookie_params
         if security:
             result["security"] = security
         return result

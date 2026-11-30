@@ -18,6 +18,7 @@ import {
   NSpace,
   NSpin,
   NStatistic,
+  NSwitch,
   NTag,
   useMessage,
   type DataTableColumns,
@@ -25,7 +26,17 @@ import {
 } from 'naive-ui';
 import { ArrowLeft, Download, RefreshCw, Sparkles, Square } from 'lucide-vue-next';
 import { extractApiErrorMessage } from '@/api/client';
+import { listEnvironments } from '@/api/environments';
 import { listLlmConfigs } from '@/api/llmConfigs';
+import {
+  applyRepairProposal,
+  createRepairProposal,
+  listCaseRepairProposals,
+  listCaseRevisions,
+  rejectRepairProposal,
+  rollbackCaseToVersion,
+  verifyRepairProposal,
+} from '@/api/repairs';
 import {
   cancelRun,
   diagnoseCaseResult,
@@ -36,7 +47,10 @@ import {
 import type {
   AssertionResultItem,
   CaseResultRead,
+  CaseRevisionRead,
+  EnvironmentRead,
   LLMConfigRead,
+  RepairProposalRead,
 } from '@/api/types';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import DiagnosisCard from '@/components/runs/DiagnosisCard.vue';
@@ -65,15 +79,135 @@ const diagnosingId = ref<number | null>(null);
 const cancelling = ref(false);
 const batchDiagnosing = ref(false);
 const exportingReport = ref<'junit' | 'html' | null>(null);
-const statusFilter = ref<'all' | 'failed'>('all');
+const statusFilter = ref<'all' | 'failed' | 'skipped'>('all');
 
 const drawerVisible = ref(false);
 const selectedResultId = ref<number | null>(null);
 
+const environments = ref<EnvironmentRead[]>([]);
+const repairProposals = ref<RepairProposalRead[]>([]);
+const caseRevisions = ref<CaseRevisionRead[]>([]);
+const repairLoading = ref(false);
+const verifyEnvId = ref<number | null>(null);
+const replayPrerequisites = ref(true);
+
+const envOptions = computed<SelectOption[]>(() =>
+  environments.value.map((e) => ({ label: `${e.name} (${e.base_url})`, value: e.id })),
+);
+
+const canGenerateRepair = computed<boolean>(() => {
+  const cr = selectedResult.value;
+  if (!cr || !cr.case_id) return false;
+  if (cr.status !== 'failed' && cr.status !== 'error') return false;
+  const cat = cr.diagnosis_category;
+  return cat === 'outdated_case' || cat === 'contract_change' || cat === 'invalid_test_data';
+});
+
+async function loadRepairAndRevisions(caseId: number | null): Promise<void> {
+  if (!caseId) {
+    repairProposals.value = [];
+    caseRevisions.value = [];
+    return;
+  }
+  try {
+    const [propsRes, revsRes] = await Promise.all([
+      listCaseRepairProposals(caseId),
+      listCaseRevisions(caseId),
+    ]);
+    repairProposals.value = propsRes;
+    caseRevisions.value = revsRes;
+  } catch {
+    repairProposals.value = [];
+    caseRevisions.value = [];
+  }
+}
+
+async function handleCreateRepairProposal(): Promise<void> {
+  const cr = selectedResult.value;
+  if (!cr) return;
+  repairLoading.value = true;
+  try {
+    await createRepairProposal(cr.id, { llm_config_id: selectedLlmConfigId.value });
+    message.success('已生成受控 AI 修复提案，请审核 Diff 并执行隔离验证');
+    await loadRepairAndRevisions(cr.case_id);
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    repairLoading.value = false;
+  }
+}
+
+async function handleVerifyProposal(prop: RepairProposalRead): Promise<void> {
+  const targetEnv = verifyEnvId.value ?? runDetail.value?.env_id ?? environments.value[0]?.id ?? null;
+  if (!targetEnv) {
+    message.warning('请先选择用于隔离验证的目标环境');
+    return;
+  }
+  repairLoading.value = true;
+  try {
+    const res = await verifyRepairProposal(prop.id, {
+      env_id: targetEnv,
+      replay_prerequisites: replayPrerequisites.value,
+    });
+    if (res.status === 'verified') {
+      message.success('隔离回归验证通过！现在可以人工确认应用');
+    } else {
+      message.warning('隔离验证未通过，请查看验证详情或拒绝该提案');
+    }
+    await loadRepairAndRevisions(prop.case_id);
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    repairLoading.value = false;
+  }
+}
+
+async function handleApplyProposal(prop: RepairProposalRead): Promise<void> {
+  repairLoading.value = true;
+  try {
+    await applyRepairProposal(prop.id, { operator: 'web-user', note: '已通过前端 Diff 审核并应用' });
+    message.success('修复补丁已应用，原版本已自动归档可随时回滚');
+    await loadRepairAndRevisions(prop.case_id);
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    repairLoading.value = false;
+  }
+}
+
+async function handleRejectProposal(prop: RepairProposalRead): Promise<void> {
+  repairLoading.value = true;
+  try {
+    await rejectRepairProposal(prop.id, { operator: 'web-user', reason: '人工审核拒绝' });
+    message.info('已拒绝该修复提案');
+    await loadRepairAndRevisions(prop.case_id);
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    repairLoading.value = false;
+  }
+}
+
+async function handleRollbackRevision(rev: CaseRevisionRead): Promise<void> {
+  repairLoading.value = true;
+  try {
+    const res = await rollbackCaseToVersion(rev.case_id, rev.version);
+    message.success(`已回滚至 v${res.restored_from_version}（新版本号 v${res.new_version}）`);
+    await loadRepairAndRevisions(rev.case_id);
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    repairLoading.value = false;
+  }
+}
+
 const filteredResults = computed<CaseResultRead[]>(() => {
   const list = runDetail.value?.case_results ?? [];
   if (statusFilter.value === 'failed') {
-    return list.filter((item) => item.status !== 'passed');
+    return list.filter((item) => item.status === 'failed' || item.status === 'error');
+  }
+  if (statusFilter.value === 'skipped') {
+    return list.filter((item) => item.status === 'skipped');
   }
   return list;
 });
@@ -119,7 +253,14 @@ const passRateText = computed(() => {
 });
 
 const failedCaseCount = computed<number>(
-  () => (runDetail.value?.case_results ?? []).filter((item) => item.status !== 'passed').length,
+  () =>
+    (runDetail.value?.case_results ?? []).filter(
+      (item) => item.status === 'failed' || item.status === 'error',
+    ).length,
+);
+
+const skippedCaseCount = computed<number>(
+  () => (runDetail.value?.case_results ?? []).filter((item) => item.status === 'skipped').length,
 );
 
 async function handleCancelRun(): Promise<void> {
@@ -206,6 +347,8 @@ async function handleDiagnose(cr: CaseResultRead): Promise<void> {
 function openResultDrawer(row: CaseResultRead): void {
   selectedResultId.value = row.id;
   drawerVisible.value = true;
+  verifyEnvId.value = runDetail.value?.env_id ?? environments.value[0]?.id ?? null;
+  void loadRepairAndRevisions(row.case_id);
 }
 
 const resultColumns = computed<DataTableColumns<CaseResultRead>>(() => [
@@ -252,7 +395,7 @@ const resultColumns = computed<DataTableColumns<CaseResultRead>>(() => [
     render: (row) =>
       h(NSpace, { size: 6 }, () => [
         h(NButton, { size: 'tiny', secondary: true, onClick: () => openResultDrawer(row) }, () => '快照'),
-        row.status !== 'passed'
+        row.status === 'failed' || row.status === 'error'
           ? h(
               NButton,
               {
@@ -293,9 +436,15 @@ const assertionColumns: DataTableColumns<AssertionResultItem> = [
 
 onMounted(async () => {
   try {
-    llmConfigs.value = await listLlmConfigs();
+    const [llms, envs] = await Promise.all([
+      listLlmConfigs(),
+      Number.isInteger(pid.value) && pid.value > 0 ? listEnvironments(pid.value) : Promise.resolve([]),
+    ]);
+    llmConfigs.value = llms;
+    environments.value = envs;
   } catch {
     llmConfigs.value = [];
+    environments.value = [];
   }
 });
 </script>
@@ -402,7 +551,10 @@ onMounted(async () => {
             <NRadioGroup v-model:value="statusFilter" size="small">
               <NRadioButton value="all">全部 ({{ runDetail?.case_results.length ?? 0 }})</NRadioButton>
               <NRadioButton value="failed">
-                仅失败/异常 ({{ (runDetail?.case_results ?? []).filter((r) => r.status !== 'passed').length }})
+                仅失败/异常 ({{ failedCaseCount }})
+              </NRadioButton>
+              <NRadioButton v-if="skippedCaseCount > 0" value="skipped">
+                跳过 ({{ skippedCaseCount }})
               </NRadioButton>
             </NRadioGroup>
             <NSelect
@@ -449,10 +601,115 @@ onMounted(async () => {
 
           <DiagnosisCard
             :diagnosis="selectedResult.ai_diagnosis"
+            :diagnosis-category="selectedResult.diagnosis_category"
             :status="selectedResult.status"
             :loading="diagnosingId === selectedResult.id"
             @trigger="handleDiagnose(selectedResult)"
           />
+
+          <NCard
+            v-if="selectedResult.case_id && (canGenerateRepair || repairProposals.length > 0 || caseRevisions.length > 0)"
+            size="small"
+            title="受控 AI 自愈与版本回滚"
+          >
+            <template #header-extra>
+              <NSpace align="center" :size="8">
+                <NSelect
+                  v-model:value="verifyEnvId"
+                  :options="envOptions"
+                  size="tiny"
+                  placeholder="验证环境"
+                  style="width: 170px"
+                />
+                <NSwitch v-model:value="replayPrerequisites" size="small" />
+                <span style="font-size: 12px">前置链路回放</span>
+                <NButton
+                  v-if="canGenerateRepair"
+                  size="tiny"
+                  type="primary"
+                  :loading="repairLoading"
+                  @click="handleCreateRepairProposal"
+                >
+                  生成修复提案
+                </NButton>
+              </NSpace>
+            </template>
+
+            <NSpace vertical :size="10">
+              <NCard
+                v-for="prop in repairProposals"
+                :key="prop.id"
+                size="small"
+                embedded
+                :title="`提案 #${prop.id} · ${prop.summary}`"
+              >
+                <template #header-extra>
+                  <NSpace align="center" :size="6">
+                    <NTag
+                      size="tiny"
+                      :type="
+                        prop.status === 'verified' || prop.status === 'applied'
+                          ? 'success'
+                          : prop.status === 'verification_failed' || prop.status === 'rejected'
+                            ? 'error'
+                            : 'warning'
+                      "
+                    >
+                      {{ prop.status }}
+                    </NTag>
+                    <NButton
+                      v-if="prop.status === 'draft' || prop.status === 'verification_failed'"
+                      size="tiny"
+                      type="info"
+                      secondary
+                      :loading="repairLoading"
+                      @click="handleVerifyProposal(prop)"
+                    >
+                      隔离验证
+                    </NButton>
+                    <NButton
+                      v-if="prop.status === 'verified'"
+                      size="tiny"
+                      type="success"
+                      :loading="repairLoading"
+                      @click="handleApplyProposal(prop)"
+                    >
+                      确认应用
+                    </NButton>
+                    <NButton
+                      v-if="prop.status !== 'applied' && prop.status !== 'rejected'"
+                      size="tiny"
+                      type="error"
+                      quaternary
+                      :loading="repairLoading"
+                      @click="handleRejectProposal(prop)"
+                    >
+                      拒绝
+                    </NButton>
+                  </NSpace>
+                </template>
+                <pre class="diff-block">{{ prop.unified_diff || '(无文本差异)' }}</pre>
+              </NCard>
+
+              <div v-if="caseRevisions.length > 0">
+                <div style="font-size: 12px; font-weight: 600; margin-bottom: 6px">
+                  历史版本快照 ({{ caseRevisions.length }})
+                </div>
+                <NSpace :size="6" wrap>
+                  <NButton
+                    v-for="rev in caseRevisions"
+                    :key="rev.id"
+                    size="tiny"
+                    secondary
+                    :loading="repairLoading"
+                    @click="handleRollbackRevision(rev)"
+                  >
+                    回滚至 v{{ rev.version }} ({{ rev.source }})
+                  </NButton>
+                </NSpace>
+              </div>
+            </NSpace>
+          </NCard>
 
           <NCard v-if="loadMetrics" size="small" title="并发压测统计 (load_metrics)">
             <NSpace :size="12" wrap>
@@ -516,6 +773,17 @@ onMounted(async () => {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
+}
+
+.diff-block {
+  margin: 0;
+  padding: 10px;
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.1);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  overflow-x: auto;
+  white-space: pre;
 }
 
 @media (max-width: 960px) {

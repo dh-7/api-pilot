@@ -1,9 +1,9 @@
 # PROGRESS.md — 项目进度与跨会话接力状态
 
 ## 当前状态
-- **Current Phase**: Phase 4 测试用例覆盖率全维度增强（已完成并验收通过）
-- **Last Completed**: 覆盖率全维度增强（`ADR-016`：OpenAPI 非 `2xx` 错误码解析、确定性测试点矩阵 + DDT 参数化收敛、多角色 `security_idor` / `resilience` 串联与 `auto_order`、`teardown` 清理保障与轻量并发压测 `load_profile`、多维度覆盖率评估 API 与前端 UI）
-- **Next Task**: 无（全部既定任务与覆盖率增强均已验收通过）
+- **Current Phase**: Phase 5 全面质量与能力升级（`T10`~`T26`，Phase A ~ Phase F 全部已完成并验收通过）
+- **Last Completed**: Phase 5 全面质量与能力升级（`ADR-017`：工程安全底座加固、深层 Schema 与 Pairwise 可信 7 态覆盖率、白名单动态函数/5 源提取/四态控制原语引擎、契约自包含 YAML Bundle v2.0 与统一退出码 CLI、字段级契约影响分析 + 7 类 AI 诊断 + 受控 AI 自愈与回滚闭环、轻量单机 Cron 调度器 + 趋势/Flaky 分析 + 前端工作台全量同步）
+- **Next Task**: 无（全量 94 项后端测试 + 8 项前端测试 + 静态检查与构建全部绿灯通过）
 - **Blocked**: 无
 
 ## 已完成里程碑记录
@@ -71,6 +71,13 @@
   3. 扩展 [ai_generator.py](file:///d:/Projects/api-pilot/src/api_pilot/services/ai_generator.py) 与 [llm_client.py](file:///d:/Projects/api-pilot/src/api_pilot/core/llm_client.py) 支持 `flow_mode`（`functional` / `security_idor` / `resilience`）与 `auto_order` 生命周期推荐排序；
   4. 扩展 `TestCaseSpec`、`test_cases`（[db.py](file:///d:/Projects/api-pilot/src/api_pilot/core/db.py) 自动迁移补列）、[case_storage.py](file:///d:/Projects/api-pilot/src/api_pilot/services/case_storage.py)、[test_executor.py](file:///d:/Projects/api-pilot/src/api_pilot/engine/test_executor.py) 与 [cli.py](file:///d:/Projects/api-pilot/src/api_pilot/cli.py) 支持 `phase`（`setup`/`main`/`teardown` 失败仍清理）、`repeat` 幂等重放、`delay_before_ms` 及轻量并发压测 `load_profile`（含 `p95_latency_lt`/`p99_latency_lt`/`error_rate_lt`/`rps_gt`/`success_count_lte` 断言），同步完成前端类型与交互界面升级并新增 [test_coverage_planner_and_flows.py](file:///d:/Projects/api-pilot/tests/test_coverage_planner_and_flows.py) 与 [test_engine_load_and_teardown.py](file:///d:/Projects/api-pilot/tests/test_engine_load_and_teardown.py)；
   5. 同步更新 [README.md](file:///d:/Projects/api-pilot/README.md)，通过 `scripts/verify.ps1` 全绿验收（后端 70 passed + 前端 7 passed & 构建通过）并完成 Phase 4 Git 提交收口。
+- **[Phase 5 全面质量与能力升级（`T10`~`T26`，`ADR-017`）]**：
+  1. **Phase A（T10~T12 工程与安全底座）**：抽离 [schema_utils.py](file:///d:/Projects/api-pilot/src/api_pilot/specs/schema_utils.py) 与 [mock_llm.py](file:///d:/Projects/api-pilot/src/api_pilot/core/mock_llm.py)；补全 OpenAPI `cookie_params`/备选 `alt_content_types`/`contract_hash`/`is_spec_deprecated`；全量 YAML 原子写入与 `case_code` 冲突自动消歧；新增 [security.py](file:///d:/Projects/api-pilot/src/api_pilot/core/security.py) 实现 SSRF 逐跳重定向拦截、7 处上传路由体积限流（413）、请求敏感头默认脱敏（不脱敏未解析 `{{var}}` 与响应 JSON）及 Event Loop 绑定并发信号量；
+  2. **Phase B（T13~T15 深层 Schema 与可信覆盖率）**：新增 [schema_walker.py](file:///d:/Projects/api-pilot/src/api_pilot/specs/schema_walker.py) 与纯 Python IPOG [pairwise.py](file:///d:/Projects/api-pilot/src/api_pilot/services/pairwise.py)，修复 `maxLength > 256` 截断 Bug，补齐 Header/Cookie/Form/Multipart/嵌套字段 DDT 矩阵；升级 [coverage_planner.py](file:///d:/Projects/api-pilot/src/api_pilot/services/coverage_planner.py) 实现显式 `coverage_points` 追踪、7 态覆盖模型与双指标（`design_coverage_rate`/`coverage_rate` + `verified_pass_rate`）；
+  3. **Phase C（T16~T18 自动化执行引擎升级）**：新增零 `eval/exec` 白名单动态函数引擎 [functions.py](file:///d:/Projects/api-pilot/src/api_pilot/engine/functions.py)（支持嵌套变量、安全引号/Base64 参数解析）与 5 源变量提取（`json`/`header`/`cookie`/`regex`/`text`）；全链路对齐 `skipped` 四态（`total == passed + failed + skipped`）；支持 Setup Fail-Fast + `depends_on` 跳过 + Teardown 必执行、非幂等保护指数退避 Retry 与 `poll_until` 异步轮询；
+  4. **Phase D（T19~T20 契约自包含 Bundle v2.0 与 CI/CD 加固）**：升级 [portable_yaml.py](file:///d:/Projects/api-pilot/src/api_pilot/services/portable_yaml.py) 支持 `contracts.yaml` 自动同步与 Bundle v2.0（向下兼容 v1.0）；升级 [cli.py](file:///d:/Projects/api-pilot/src/api_pilot/cli.py) 支持零库 `run-yaml`/`run-bundle` 自动注入契约执行 `json_schema` 断言、`--var` 变量覆盖、`--timeout` 隔离子进程超时与统一退出码 `0/1/2/3`，更新 [CI_CD.md](file:///d:/Projects/api-pilot/docs/CI_CD.md)；
+  5. **Phase E（T21~T23 契约影响分析与受控 AI 自愈闭环）**：新增 [contract_impact.py](file:///d:/Projects/api-pilot/src/api_pilot/services/contract_impact.py) 字段级 Diff 与用例影响分析；升级 [ai_diagnoser.py](file:///d:/Projects/api-pilot/src/api_pilot/services/ai_diagnoser.py) 输出 7 类归因并硬锁 `real_bug` 禁止自修；新增 [case_repair.py](file:///d:/Projects/api-pilot/src/api_pilot/models/case_repair.py)、[ai_repairer.py](file:///d:/Projects/api-pilot/src/api_pilot/services/ai_repairer.py) 与 [repairs.py](file:///d:/Projects/api-pilot/src/api_pilot/api/repairs.py) 实现 Unified Diff、反放宽校验、前置链路回放隔离验证、DDT 行级修复、版本快照与一键回滚；
+  6. **Phase F（T24~T26 轻量调度、趋势/Flaky 与前端同步）**：新增 [schedule.py](file:///d:/Projects/api-pilot/src/api_pilot/models/schedule.py)、[cron_utils.py](file:///d:/Projects/api-pilot/src/api_pilot/services/cron_utils.py)、[scheduler_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/scheduler_service.py)（单机原子防重入 + `lifespan` 优雅回收）、[analytics_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/analytics_service.py)（趋势聚合与 Flaky 评分）与前端 [QualityOpsView.vue](file:///d:/Projects/api-pilot/frontend/src/views/QualityOpsView.vue)、[RunDetailView.vue](file:///d:/Projects/api-pilot/frontend/src/views/RunDetailView.vue)、[EndpointsView.vue](file:///d:/Projects/api-pilot/frontend/src/views/EndpointsView.vue) 全量同步；`scripts/verify.ps1` 全绿通过（后端 94 passed + 前端 8 passed + 构建通过）。
 
 ## 跨会话接力说明（给下一个 Codex 会话）
 1. MVP Phase 1（`T00`~`T07`）全部后端核心引擎与 REST API 已完成并通过 `scripts/verify.ps1` 验收。

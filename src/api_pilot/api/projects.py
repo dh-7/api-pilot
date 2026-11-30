@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import get_project_or_404
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
+from api_pilot.core.security import read_upload_bytes_limited
 from api_pilot.models import Project
 from api_pilot.schemas import (
     DeleteResponse,
@@ -58,7 +59,7 @@ def import_bundle(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> ProjectBundleImportResult:
     """Import a complete portable project YAML bundle into a new project."""
-    raw_bytes = file.file.read()
+    raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
         summary = import_project_bundle_yaml(
             db,

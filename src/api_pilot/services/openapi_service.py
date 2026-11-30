@@ -1,14 +1,21 @@
 """Service layer for importing OpenAPI/Swagger specs, diff sync, and querying endpoint assets."""
 
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from pathlib import Path
 
 import httpx
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from api_pilot.core.security import (
+    SSRFBlockedError,
+    UploadSizeExceededError,
+    fetch_bytes_with_safe_redirects,
+)
 from api_pilot.models import ApiEndpoint, TestCase
 from api_pilot.schemas.endpoint import EndpointDiffItem, OpenAPIDiffResult
+from api_pilot.services.contract_impact import analyze_project_diff_impact
+from api_pilot.services.portable_yaml import sync_project_contracts_yaml
 from api_pilot.specs.openapi_parser import (
     ParsedEndpoint,
     parse_openapi_bytes,
@@ -36,29 +43,31 @@ async def fetch_openapi_from_url(
     *,
     headers: dict[str, str] | None = None,
     timeout_seconds: float = 15.0,
+    allow_private_networks: bool = True,
+    max_response_bytes: int = 20 * 1024 * 1024,
 ) -> bytes:
-    """Fetch a remote OpenAPI/Swagger JSON or YAML document over HTTP(S)."""
+    """Fetch a remote OpenAPI/Swagger JSON or YAML document over HTTP(S) with SSRF guards."""
     cleaned = url.strip()
-    parsed = urlsplit(cleaned)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-        raise OpenAPIUrlFetchError(f"Invalid OpenAPI URL (expected http/https): {url!r}")
-
     try:
-        async with httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=timeout_seconds,
-        ) as client:
-            response = await client.get(cleaned, headers=headers or None)
+        status_code, content = await fetch_bytes_with_safe_redirects(
+            cleaned,
+            headers=headers,
+            timeout_seconds=timeout_seconds,
+            allow_private_networks=allow_private_networks,
+            max_response_bytes=max_response_bytes,
+        )
+    except (SSRFBlockedError, UploadSizeExceededError) as exc:
+        raise OpenAPIUrlFetchError(str(exc)) from exc
     except httpx.HTTPError as exc:
         raise OpenAPIUrlFetchError(f"Failed to fetch OpenAPI URL '{cleaned}': {exc}") from exc
 
-    if response.status_code >= 400:
+    if status_code >= 400:
         raise OpenAPIUrlFetchError(
-            f"OpenAPI URL '{cleaned}' returned HTTP {response.status_code}"
+            f"OpenAPI URL '{cleaned}' returned HTTP {status_code}"
         )
-    if not response.content or not response.content.strip():
+    if not content or not content.strip():
         raise OpenAPIUrlFetchError(f"OpenAPI URL '{cleaned}' returned an empty body")
-    return bytes(response.content)
+    return content
 
 
 def import_openapi_for_project(
@@ -68,6 +77,7 @@ def import_openapi_for_project(
     *,
     sync_deprecated: bool = False,
     remove_deprecated: bool = False,
+    cases_dir: Path | None = None,
 ) -> EndpointUpsertSummary:
     """Parse an OpenAPI 3.x payload and idempotently upsert endpoints for a project."""
     parsed_endpoints = parse_openapi_bytes(raw_bytes)
@@ -77,6 +87,7 @@ def import_openapi_for_project(
         parsed_endpoints,
         sync_deprecated=sync_deprecated,
         remove_deprecated=remove_deprecated,
+        cases_dir=cases_dir,
     )
 
 
@@ -89,12 +100,17 @@ async def import_openapi_url_for_project(
     timeout_seconds: float = 15.0,
     sync_deprecated: bool = False,
     remove_deprecated: bool = False,
+    allow_private_networks: bool = True,
+    max_response_bytes: int = 20 * 1024 * 1024,
+    cases_dir: Path | None = None,
 ) -> EndpointUpsertSummary:
     """Fetch a remote OpenAPI 3.x or Swagger 2.0 URL and upsert project endpoints."""
     raw_bytes = await fetch_openapi_from_url(
         url,
         headers=headers,
         timeout_seconds=timeout_seconds,
+        allow_private_networks=allow_private_networks,
+        max_response_bytes=max_response_bytes,
     )
     parsed_endpoints = parse_swagger_or_openapi_bytes(raw_bytes)
     return upsert_parsed_endpoints(
@@ -103,6 +119,7 @@ async def import_openapi_url_for_project(
         parsed_endpoints,
         sync_deprecated=sync_deprecated,
         remove_deprecated=remove_deprecated,
+        cases_dir=cases_dir,
     )
 
 
@@ -197,6 +214,12 @@ def diff_parsed_endpoints(
                 )
             )
 
+    impact_analysis = analyze_project_diff_impact(
+        db,
+        project_id,
+        existing_by_key,
+        incoming_by_key,
+    )
     return OpenAPIDiffResult(
         project_id=project_id,
         total_incoming=len(incoming_by_key),
@@ -204,6 +227,7 @@ def diff_parsed_endpoints(
         changed=changed,
         deprecated=deprecated,
         unchanged_count=unchanged_count,
+        impact_analysis=impact_analysis,
     )
 
 
@@ -224,12 +248,16 @@ async def diff_openapi_url_for_project(
     *,
     headers: dict[str, str] | None = None,
     timeout_seconds: float = 15.0,
+    allow_private_networks: bool = True,
+    max_response_bytes: int = 20 * 1024 * 1024,
 ) -> OpenAPIDiffResult:
     """Fetch remote OpenAPI/Swagger URL and preview endpoint diff."""
     raw_bytes = await fetch_openapi_from_url(
         url,
         headers=headers,
         timeout_seconds=timeout_seconds,
+        allow_private_networks=allow_private_networks,
+        max_response_bytes=max_response_bytes,
     )
     parsed_endpoints = parse_swagger_or_openapi_bytes(raw_bytes)
     return diff_parsed_endpoints(db, project_id, parsed_endpoints)
@@ -242,6 +270,7 @@ def upsert_parsed_endpoints(
     *,
     sync_deprecated: bool = False,
     remove_deprecated: bool = False,
+    cases_dir: Path | None = None,
 ) -> EndpointUpsertSummary:
     """Idempotently upsert endpoints keyed by (project_id, method, path)."""
     existing_rows = list(
@@ -264,6 +293,9 @@ def upsert_parsed_endpoints(
             existing.request_schema = item.request_schema
             existing.response_schema = item.response_schema
             existing.is_deprecated = False
+            existing.is_spec_deprecated = item.is_spec_deprecated
+            existing.contract_hash = item.contract_hash
+            existing.contract_version = item.contract_version
             if key not in processed_by_key:
                 updated += 1
             processed_by_key[key] = existing
@@ -277,6 +309,9 @@ def upsert_parsed_endpoints(
                 request_schema=item.request_schema,
                 response_schema=item.response_schema,
                 is_deprecated=False,
+                is_spec_deprecated=item.is_spec_deprecated,
+                contract_hash=item.contract_hash,
+                contract_version=item.contract_version,
             )
             db.add(endpoint)
             existing_by_key[key] = endpoint
@@ -301,6 +336,9 @@ def upsert_parsed_endpoints(
     result_endpoints = list(processed_by_key.values())
     for endpoint in result_endpoints:
         db.refresh(endpoint)
+
+    if cases_dir is not None:
+        sync_project_contracts_yaml(db, project_id, cases_dir=cases_dir)
 
     return EndpointUpsertSummary(
         created=created,

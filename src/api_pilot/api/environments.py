@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import get_project_or_404
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
+from api_pilot.core.security import read_upload_bytes_limited
 from api_pilot.models import Environment
 from api_pilot.schemas import (
     DeleteResponse,
@@ -107,7 +108,7 @@ def import_project_environments_yaml(
 ) -> EnvironmentYamlImportResult:
     """Import environments from an uploaded YAML file (upserting by name)."""
     get_project_or_404(db, pid)
-    raw_bytes = file.file.read()
+    raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
         created, updated, envs = import_environments_yaml(
             db,

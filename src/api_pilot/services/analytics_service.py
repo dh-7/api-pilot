@@ -1,0 +1,241 @@
+"""Execution history trend aggregation and Flaky test stability analytics."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import UTC, timedelta
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from api_pilot.models import CaseResult, TestRun, TestSuite
+from api_pilot.models.base import utc_now
+from api_pilot.schemas.schedule import (
+    DailyTrendBucket,
+    FlakyCaseItem,
+    ProjectFlakyReport,
+    ProjectTrendsReport,
+    TrendPointRead,
+)
+
+
+def get_project_trends(
+    db: Session,
+    project_id: int,
+    *,
+    days: int = 30,
+    limit: int = 50,
+) -> ProjectTrendsReport:
+    """聚合项目近期测试运行趋势（按天汇总与最近 N 批次明细）。"""
+    safe_days = max(1, min(days, 365))
+    safe_limit = max(1, min(limit, 200))
+    cutoff = utc_now() - timedelta(days=safe_days)
+
+    suites = list(
+        db.scalars(select(TestSuite).where(TestSuite.project_id == project_id)).all()
+    )
+    suite_name_by_id = {s.id: s.name for s in suites}
+    if not suite_name_by_id:
+        return ProjectTrendsReport(
+            project_id=project_id,
+            days=safe_days,
+            total_runs=0,
+            overall_pass_rate=0.0,
+            avg_duration_ms=0,
+            daily=[],
+            recent_runs=[],
+        )
+
+    runs = list(
+        db.scalars(
+            select(TestRun)
+            .where(
+                TestRun.suite_id.in_(list(suite_name_by_id.keys())),
+                TestRun.status.in_(("completed", "failed", "cancelled")),
+            )
+            .order_by(TestRun.id.desc())
+            .limit(safe_limit * 3)
+        ).all()
+    )
+
+    filtered_runs: list[TestRun] = []
+    for run in runs:
+        ts = run.started_at or run.finished_at
+        if ts is not None:
+            aware_ts = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+            if aware_ts < cutoff:
+                continue
+        filtered_runs.append(run)
+
+    recent_slice = filtered_runs[:safe_limit]
+    daily_map: dict[str, list[TestRun]] = defaultdict(list)
+    total_cases = 0
+    total_passed = 0
+    total_duration = 0
+
+    for run in filtered_runs:
+        total_cases += run.total
+        total_passed += run.passed
+        total_duration += run.duration_ms
+        ts = run.started_at or run.finished_at or utc_now()
+        day_key = ts.strftime("%Y-%m-%d")
+        daily_map[day_key].append(run)
+
+    daily_buckets: list[DailyTrendBucket] = []
+    for day_key in sorted(daily_map.keys()):
+        day_runs = daily_map[day_key]
+        d_total = sum(r.total for r in day_runs)
+        d_passed = sum(r.passed for r in day_runs)
+        d_failed = sum(r.failed for r in day_runs)
+        d_skipped = sum(r.skipped for r in day_runs)
+        d_avg_dur = int(round(sum(r.duration_ms for r in day_runs) / max(1, len(day_runs))))
+        daily_buckets.append(
+            DailyTrendBucket(
+                date=day_key,
+                run_count=len(day_runs),
+                total_cases=d_total,
+                passed_cases=d_passed,
+                failed_cases=d_failed,
+                skipped_cases=d_skipped,
+                pass_rate=round((d_passed / d_total) * 100.0, 2) if d_total > 0 else 0.0,
+                avg_duration_ms=d_avg_dur,
+            )
+        )
+
+    recent_points = [
+        TrendPointRead(
+            run_id=r.id,
+            suite_id=r.suite_id,
+            suite_name=suite_name_by_id.get(r.suite_id, f"Suite #{r.suite_id}"),
+            status=r.status,
+            trigger_source=getattr(r, "trigger_source", "manual") or "manual",
+            total=r.total,
+            passed=r.passed,
+            failed=r.failed,
+            skipped=r.skipped,
+            pass_rate=round((r.passed / r.total) * 100.0, 2) if r.total > 0 else 0.0,
+            duration_ms=r.duration_ms,
+            started_at=r.started_at,
+        )
+        for r in reversed(recent_slice)
+    ]
+
+    return ProjectTrendsReport(
+        project_id=project_id,
+        days=safe_days,
+        total_runs=len(filtered_runs),
+        overall_pass_rate=round((total_passed / total_cases) * 100.0, 2)
+        if total_cases > 0
+        else 0.0,
+        avg_duration_ms=int(round(total_duration / max(1, len(filtered_runs))))
+        if filtered_runs
+        else 0,
+        daily=daily_buckets,
+        recent_runs=recent_points,
+    )
+
+
+def get_project_flaky_cases(
+    db: Session,
+    project_id: int,
+    *,
+    limit: int = 30,
+    min_runs: int = 2,
+    window_per_case: int = 20,
+) -> ProjectFlakyReport:
+    """分析项目历史结果中的 Flaky 用例（状态翻转率 + 重试恢复率综合评分）。"""
+    safe_limit = max(1, min(limit, 100))
+    safe_min_runs = max(1, min(min_runs, 20))
+
+    rows = list(
+        db.scalars(
+            select(CaseResult)
+            .join(TestRun, CaseResult.run_id == TestRun.id)
+            .join(TestSuite, TestRun.suite_id == TestSuite.id)
+            .where(TestSuite.project_id == project_id)
+            .order_by(CaseResult.id.asc())
+        ).all()
+    )
+
+    grouped: dict[tuple[int | None, str], list[CaseResult]] = defaultdict(list)
+    for row in rows:
+        key = (row.case_id, row.case_name)
+        grouped[key].append(row)
+
+    items: list[FlakyCaseItem] = []
+    for (case_id, case_name), history in grouped.items():
+        window = history[-window_per_case:]
+        if len(window) < safe_min_runs:
+            continue
+
+        # 仅对非 skipped 的实质执行计算翻转率（避免上游 Fail-Fast 干扰稳定度）
+        non_skipped = [r for r in window if r.status != "skipped"]
+        passed = sum(1 for r in window if r.status == "passed")
+        failed = sum(1 for r in window if r.status in {"failed", "error"})
+        skipped = sum(1 for r in window if r.status == "skipped")
+
+        transitions = 0
+        prev_ok: bool | None = None
+        for r in non_skipped:
+            cur_ok = r.status == "passed"
+            if prev_ok is not None and cur_ok != prev_ok:
+                transitions += 1
+            prev_ok = cur_ok
+
+        eff_count = len(non_skipped)
+        flip_rate = (
+            round(transitions / (eff_count - 1), 4) if eff_count >= 2 else 0.0
+        )
+        fail_rate = round(failed / eff_count, 4) if eff_count > 0 else 0.0
+
+        retry_recovered = sum(
+            1
+            for r in non_skipped
+            if r.status == "passed" and int(getattr(r, "attempts", 1) or 1) > 1
+        )
+        retry_recovered_rate = (
+            round(retry_recovered / eff_count, 4) if eff_count > 0 else 0.0
+        )
+
+        # 综合 Flaky 评分：状态翻转占核心权重，重试勉强恢复次之（持续全失败不算 Flaky，算稳定缺陷）
+        flaky_score = round(
+            min(100.0, (flip_rate * 70.0) + (retry_recovered_rate * 30.0)),
+            2,
+        )
+        if flaky_score >= 25.0 or (transitions >= 2):
+            stability = "flaky"
+        elif flaky_score > 0.0 or retry_recovered > 0:
+            stability = "watch"
+        else:
+            stability = "stable"
+
+        items.append(
+            FlakyCaseItem(
+                case_id=case_id,
+                case_name=case_name,
+                executions=len(window),
+                passed=passed,
+                failed=failed,
+                skipped=skipped,
+                transitions=transitions,
+                flip_rate=flip_rate,
+                fail_rate=fail_rate,
+                retry_recovered_count=retry_recovered,
+                retry_recovered_rate=retry_recovered_rate,
+                flaky_score=flaky_score,
+                stability=stability,
+                recent_statuses=[r.status for r in window[-10:]],
+            )
+        )
+
+    items.sort(key=lambda x: (x.flaky_score, x.transitions, x.fail_rate), reverse=True)
+    flaky_count = sum(1 for x in items if x.stability == "flaky")
+    watch_count = sum(1 for x in items if x.stability == "watch")
+
+    return ProjectFlakyReport(
+        project_id=project_id,
+        analyzed_cases=len(items),
+        flaky_count=flaky_count,
+        watch_count=watch_count,
+        cases=items[:safe_limit],
+    )

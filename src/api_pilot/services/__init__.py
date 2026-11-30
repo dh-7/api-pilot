@@ -64,12 +64,14 @@ from api_pilot.services.openapi_service import (
 )
 from api_pilot.services.portable_yaml import (
     PortableYamlError,
+    export_contracts_yaml,
     export_environments_yaml,
     export_project_bundle_yaml,
     export_suites_yaml,
     import_environments_yaml,
     import_project_bundle_yaml,
     import_suites_yaml,
+    sync_project_contracts_yaml,
     sync_project_environments_yaml,
     sync_project_suites_yaml,
 )
@@ -123,6 +125,7 @@ __all__ = [
     "dump_case_yaml",
     "evaluate_endpoint_coverage",
     "evaluate_project_coverage",
+    "export_contracts_yaml",
     "export_environments_yaml",
     "export_project_bundle_yaml",
     "export_project_cases_yaml",
@@ -153,6 +156,7 @@ __all__ = [
     "save_case_yaml",
     "save_cases_yaml_batch",
     "save_project_data_file",
+    "sync_project_contracts_yaml",
     "sync_project_environments_yaml",
     "sync_project_suites_yaml",
     "synthesize_ddt_matrices",

@@ -66,12 +66,58 @@ def _ensure_sqlite_test_cases_columns(target_engine: Engine) -> None:
         ("parameters", "JSON NOT NULL DEFAULT '[]'"),
         ("data_file", "VARCHAR(500)"),
         ("load_profile", "JSON"),
+        ("coverage_points", "JSON NOT NULL DEFAULT '[]'"),
+        ("depends_on", "JSON NOT NULL DEFAULT '[]'"),
+        ("version", "INTEGER NOT NULL DEFAULT 1"),
+        ("contract_fingerprint", "VARCHAR(64)"),
         ("yaml_path", "VARCHAR(500)"),
     )
     with target_engine.begin() as conn:
         for col_name, ddl in column_ddls:
             if col_name not in existing:
                 conn.execute(text(f"ALTER TABLE test_cases ADD COLUMN {col_name} {ddl}"))
+
+
+def _ensure_sqlite_test_runs_columns(target_engine: Engine) -> None:
+    """Backfill new TestRun columns on existing SQLite databases without Alembic."""
+    if target_engine.dialect.name != "sqlite":
+        return
+    inspector = inspect(target_engine)
+    if not inspector.has_table("test_runs"):
+        return
+    existing = {col["name"] for col in inspector.get_columns("test_runs")}
+    column_ddls = (
+        ("skipped", "INTEGER NOT NULL DEFAULT 0"),
+        ("trigger_source", "VARCHAR(32) NOT NULL DEFAULT 'manual'"),
+        (
+            "schedule_id",
+            "INTEGER REFERENCES regression_schedules(id) ON DELETE SET NULL",
+        ),
+    )
+    with target_engine.begin() as conn:
+        for col_name, ddl in column_ddls:
+            if col_name not in existing:
+                conn.execute(text(f"ALTER TABLE test_runs ADD COLUMN {col_name} {ddl}"))
+
+
+def _ensure_sqlite_case_results_columns(target_engine: Engine) -> None:
+    """Backfill new CaseResult columns on existing SQLite databases without Alembic."""
+    if target_engine.dialect.name != "sqlite":
+        return
+    inspector = inspect(target_engine)
+    if not inspector.has_table("case_results"):
+        return
+    existing = {col["name"] for col in inspector.get_columns("case_results")}
+    column_ddls = (
+        ("coverage_points", "JSON NOT NULL DEFAULT '[]'"),
+        ("attempts", "INTEGER NOT NULL DEFAULT 1"),
+        ("dataset_row_index", "INTEGER"),
+        ("diagnosis_category", "VARCHAR(64)"),
+    )
+    with target_engine.begin() as conn:
+        for col_name, ddl in column_ddls:
+            if col_name not in existing:
+                conn.execute(text(f"ALTER TABLE case_results ADD COLUMN {col_name} {ddl}"))
 
 
 def _ensure_sqlite_api_endpoints_columns(target_engine: Engine) -> None:
@@ -82,14 +128,16 @@ def _ensure_sqlite_api_endpoints_columns(target_engine: Engine) -> None:
     if not inspector.has_table("api_endpoints"):
         return
     existing = {col["name"] for col in inspector.get_columns("api_endpoints")}
-    if "is_deprecated" not in existing:
-        with target_engine.begin() as conn:
-            conn.execute(
-                text(
-                    "ALTER TABLE api_endpoints "
-                    "ADD COLUMN is_deprecated BOOLEAN NOT NULL DEFAULT 0"
-                )
-            )
+    column_ddls = (
+        ("is_deprecated", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("is_spec_deprecated", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("contract_hash", "VARCHAR(64)"),
+        ("contract_version", "VARCHAR(64)"),
+    )
+    with target_engine.begin() as conn:
+        for col_name, ddl in column_ddls:
+            if col_name not in existing:
+                conn.execute(text(f"ALTER TABLE api_endpoints ADD COLUMN {col_name} {ddl}"))
 
 
 def init_db(target_engine: Engine | None = None) -> None:
@@ -100,6 +148,8 @@ def init_db(target_engine: Engine | None = None) -> None:
     Base.metadata.create_all(bind=active_engine)
     _ensure_sqlite_test_cases_columns(active_engine)
     _ensure_sqlite_api_endpoints_columns(active_engine)
+    _ensure_sqlite_test_runs_columns(active_engine)
+    _ensure_sqlite_case_results_columns(active_engine)
 
 
 def get_db() -> Generator[Session, None, None]:

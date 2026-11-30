@@ -24,6 +24,12 @@ class Settings(BaseSettings):
     llm_timeout_seconds: int = 60
     webhook_secret: str = ""
 
+    max_concurrent_runs: int = 4
+    max_upload_bytes: int = 20 * 1024 * 1024
+    allow_private_network_urls: bool = True
+    mask_request_headers: bool = True
+    enable_scheduler: bool = False
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

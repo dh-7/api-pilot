@@ -12,13 +12,15 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from api_pilot.models import Environment, Project, TestCase, TestSuite
+from api_pilot.models import ApiEndpoint, Environment, Project, TestCase, TestSuite
+from api_pilot.models.base import utc_now
 from api_pilot.schemas.environment import EnvironmentCreate
 from api_pilot.schemas.project import ProjectCreate
 from api_pilot.schemas.test_case import TestCaseCreate
 from api_pilot.services.case_storage import (
     CaseYamlError,
     apply_spec_to_case,
+    atomic_write_text,
     build_yaml_payload,
     delete_project_cases_dir,
     ensure_case_code,
@@ -29,6 +31,7 @@ from api_pilot.services.case_storage import (
     save_cases_yaml_batch,
     save_project_data_file,
 )
+from api_pilot.specs.schema_utils import compute_contract_hash
 
 _SECRET_KEY_RE = re.compile(r"(token|secret|password|passwd|api_key|apikey|auth)", re.IGNORECASE)
 
@@ -126,10 +129,7 @@ def sync_project_environments_yaml(
 ) -> Path:
     """Write the latest project environments snapshot to environments.yaml."""
     target = _project_yaml_dir(project_id, cases_dir=cases_dir) / "environments.yaml"
-    target.write_text(
-        export_environments_yaml(db, project_id, mask_secrets=False),
-        encoding="utf-8",
-    )
+    atomic_write_text(target, export_environments_yaml(db, project_id, mask_secrets=False))
     return target
 
 
@@ -253,7 +253,7 @@ def sync_project_suites_yaml(
 ) -> Path:
     """Write the latest project suites snapshot to suites.yaml."""
     target = _project_yaml_dir(project_id, cases_dir=cases_dir) / "suites.yaml"
-    target.write_text(export_suites_yaml(db, project_id), encoding="utf-8")
+    atomic_write_text(target, export_suites_yaml(db, project_id))
     return target
 
 
@@ -359,6 +359,62 @@ def import_suites_yaml(
     return created, updated, suites
 
 
+def build_contracts_yaml_payload(
+    endpoints: Sequence[ApiEndpoint],
+) -> dict[str, Any]:
+    """将项目接口契约（已全量展开 $ref）序列化为可移植字典。"""
+    contracts: list[dict[str, Any]] = []
+    for ep in endpoints:
+        method = ep.method.upper()
+        key = f"{method} {ep.path}"
+        req_schema = dict(ep.request_schema or {})
+        resp_schema = dict(ep.response_schema or {})
+        contract_hash = ep.contract_hash or compute_contract_hash(
+            req_schema,
+            resp_schema,
+        )
+        contracts.append(
+            {
+                "key": key,
+                "method": method,
+                "path": ep.path,
+                "summary": ep.summary,
+                "tags": list(ep.tags or []),
+                "is_deprecated": bool(ep.is_deprecated),
+                "is_spec_deprecated": bool(ep.is_spec_deprecated),
+                "contract_version": ep.contract_version,
+                "contract_hash": contract_hash,
+                "request_schema": req_schema,
+                "response_schema": resp_schema,
+            }
+        )
+    return {"version": "2.0", "contracts": contracts}
+
+
+def export_contracts_yaml(db: Session, project_id: int) -> str:
+    """导出项目全部接口契约至 UTF-8 YAML。"""
+    endpoints = list(
+        db.scalars(
+            select(ApiEndpoint)
+            .where(ApiEndpoint.project_id == project_id)
+            .order_by(ApiEndpoint.id)
+        ).all()
+    )
+    return _dump_yaml(build_contracts_yaml_payload(endpoints))
+
+
+def sync_project_contracts_yaml(
+    db: Session,
+    project_id: int,
+    *,
+    cases_dir: Path | None = None,
+) -> Path:
+    """将项目最新接口契约原子写入 {CASES_DIR}/project_{pid}/contracts.yaml。"""
+    target = _project_yaml_dir(project_id, cases_dir=cases_dir) / "contracts.yaml"
+    atomic_write_text(target, export_contracts_yaml(db, project_id))
+    return target
+
+
 def export_project_bundle_yaml(
     db: Session,
     project: Project,
@@ -366,7 +422,17 @@ def export_project_bundle_yaml(
     cases_dir: Path | None = None,
     mask_secrets: bool = False,
 ) -> str:
-    """Export an entire project (environments, data files, cases, suites) to YAML."""
+    """导出契约自包含的完整项目 YAML Bundle v2.0（含契约、环境、DDT、用例、测试集）。"""
+    endpoints = list(
+        db.scalars(
+            select(ApiEndpoint)
+            .where(ApiEndpoint.project_id == project.id)
+            .order_by(ApiEndpoint.id)
+        ).all()
+    )
+    contract_key_by_ep_id = {
+        ep.id: f"{ep.method.upper()} {ep.path}" for ep in endpoints
+    }
     envs = list(
         db.scalars(
             select(Environment)
@@ -394,18 +460,23 @@ def export_project_bundle_yaml(
 
     portable_cases: list[dict[str, Any]] = []
     for tc in cases:
+        ep_id = tc.endpoint_id
         payload = build_yaml_payload(hydrate_case_from_yaml(tc))
         payload.pop("id", None)
         payload.pop("project_id", None)
         payload.pop("endpoint_id", None)
+        if ep_id is not None and ep_id in contract_key_by_ep_id:
+            payload["contract_key"] = contract_key_by_ep_id[ep_id]
         portable_cases.append(payload)
 
     bundle: dict[str, Any] = {
-        "version": "1.0",
+        "version": "2.0",
+        "exported_at": utc_now().isoformat(),
         "project": {
             "name": project.name,
             "description": project.description,
         },
+        "contracts": build_contracts_yaml_payload(endpoints)["contracts"],
         "environments": build_environments_yaml_payload(
             envs,
             mask_secrets=mask_secrets,
@@ -417,13 +488,79 @@ def export_project_bundle_yaml(
     return _dump_yaml(bundle)
 
 
+def _upsert_contracts_from_items(
+    db: Session,
+    project_id: int,
+    raw_items: Any,
+) -> dict[str, ApiEndpoint]:
+    """导入 Bundle v2.0 中的 contracts 列表并返回 key -> ApiEndpoint 映射。"""
+    if not isinstance(raw_items, list):
+        raise PortableYamlError("'contracts' in bundle YAML must be a list")
+
+    by_key: dict[str, ApiEndpoint] = {}
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            raise PortableYamlError(f"contracts[{idx}] must be a mapping")
+        method = str(item.get("method") or "").strip().upper()
+        path = str(item.get("path") or "").strip()
+        if not method or not path:
+            raw_key = str(item.get("key") or "").strip()
+            parts = raw_key.split(" ", 1)
+            if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+                method = parts[0].strip().upper()
+                path = parts[1].strip()
+        if not method or not path:
+            raise PortableYamlError(f"contracts[{idx}] requires 'method' and 'path'")
+        req_schema = item.get("request_schema")
+        resp_schema = item.get("response_schema")
+        req_dict = dict(req_schema) if isinstance(req_schema, dict) else {}
+        resp_dict = dict(resp_schema) if isinstance(resp_schema, dict) else {}
+        tags_raw = item.get("tags")
+        tags = [str(t) for t in tags_raw] if isinstance(tags_raw, list) else []
+        contract_hash = item.get("contract_hash") or compute_contract_hash(
+            req_dict, resp_dict
+        )
+        key = str(item.get("key") or f"{method} {path}").strip()
+        if key in by_key:
+            continue
+        ep = ApiEndpoint(
+            project_id=project_id,
+            method=method,
+            path=path,
+            summary=str(item["summary"]) if item.get("summary") is not None else None,
+            tags=tags,
+            request_schema=req_dict,
+            response_schema=resp_dict,
+            is_deprecated=bool(item.get("is_deprecated", False)),
+            is_spec_deprecated=bool(item.get("is_spec_deprecated", False)),
+            contract_version=(
+                str(item["contract_version"])
+                if item.get("contract_version") is not None
+                else None
+            ),
+            contract_hash=str(contract_hash),
+        )
+        db.add(ep)
+        by_key[key] = ep
+        by_key[f"{method} {path}"] = ep
+
+    if by_key:
+        db.commit()
+        seen_ids: set[int] = set()
+        for ep in by_key.values():
+            if id(ep) not in seen_ids:
+                db.refresh(ep)
+                seen_ids.add(id(ep))
+    return by_key
+
+
 def import_project_bundle_yaml(
     db: Session,
     raw_bytes: bytes,
     *,
     cases_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Import a complete portable project YAML bundle into a new project."""
+    """导入完整项目 YAML Bundle（兼容 v2.0 契约自包含格式与 v1.0 历史格式）。"""
     parsed = _load_yaml_mapping(raw_bytes, label="project bundle")
     raw_project = parsed.get("project")
     if not isinstance(raw_project, dict):
@@ -439,6 +576,12 @@ def import_project_bundle_yaml(
     db.refresh(project)
 
     try:
+        raw_contracts = parsed.get("contracts") or []
+        contracts_by_key = _upsert_contracts_from_items(db, project.id, raw_contracts)
+        unique_contracts = {ep.id for ep in contracts_by_key.values()}
+        if unique_contracts:
+            sync_project_contracts_yaml(db, project.id, cases_dir=cases_dir)
+
         raw_data_files = parsed.get("data_files") or []
         if not isinstance(raw_data_files, list):
             raise PortableYamlError("'data_files' in bundle YAML must be a list")
@@ -471,7 +614,18 @@ def import_project_bundle_yaml(
                 spec = TestCaseCreate.model_validate(clean_item)
             except ValidationError as exc:
                 raise PortableYamlError(f"cases[{idx}] invalid: {exc}") from exc
-            tc = TestCase(project_id=project.id, endpoint_id=None)
+
+            linked_ep: ApiEndpoint | None = None
+            if spec.contract_key and spec.contract_key in contracts_by_key:
+                linked_ep = contracts_by_key[spec.contract_key]
+            else:
+                fallback_key = f"{spec.request.method.upper()} {spec.request.path}"
+                linked_ep = contracts_by_key.get(fallback_key)
+
+            tc = TestCase(
+                project_id=project.id,
+                endpoint_id=linked_ep.id if linked_ep is not None else None,
+            )
             apply_spec_to_case(tc, spec, is_ai_generated=spec.is_ai_generated)
             case_rows.append(tc)
         save_cases_yaml_batch(db, case_rows, cases_dir=cases_dir)
@@ -495,6 +649,7 @@ def import_project_bundle_yaml(
     return {
         "project_id": project.id,
         "project_name": project.name,
+        "contracts_imported": len(unique_contracts),
         "environments_imported": len(envs),
         "data_files_imported": data_files_count,
         "cases_imported": len(case_rows),

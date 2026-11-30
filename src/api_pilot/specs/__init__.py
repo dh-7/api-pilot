@@ -22,6 +22,13 @@ from api_pilot.specs.postman_parser import (
     PostmanParseError,
     parse_postman_collection_bytes,
 )
+from api_pilot.specs.schema_utils import (
+    compute_contract_hash,
+    extract_error_statuses,
+    extract_primary_2xx_status,
+    resolve_schema_type,
+    sample_valid_value,
+)
 
 __all__ = [
     "CurlParseError",
@@ -32,6 +39,9 @@ __all__ = [
     "ParsedPostmanCollection",
     "ParsedPostmanItem",
     "PostmanParseError",
+    "compute_contract_hash",
+    "extract_error_statuses",
+    "extract_primary_2xx_status",
     "parse_curl_command",
     "parse_openapi_bytes",
     "parse_openapi_dict",
@@ -40,4 +50,6 @@ __all__ = [
     "parse_openapi_yaml",
     "parse_postman_collection_bytes",
     "parse_swagger_or_openapi_bytes",
+    "resolve_schema_type",
+    "sample_valid_value",
 ]

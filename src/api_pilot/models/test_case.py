@@ -44,6 +44,10 @@ class TestCase(Base):
     parameters: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
     data_file: Mapped[str | None] = mapped_column(String(500), nullable=True)
     load_profile: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    coverage_points: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    depends_on: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    contract_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     yaml_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     request_data: Mapped[dict[str, Any]] = mapped_column(
         JSON,

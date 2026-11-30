@@ -1,10 +1,10 @@
-"""AI root-cause diagnosis service for failed or errored test case results."""
+"""AI root-cause diagnosis service with 7-category classification and real_bug guardrails."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy import select
@@ -16,19 +16,46 @@ from api_pilot.engine.extractor import find_unresolved_placeholders
 from api_pilot.models import ApiEndpoint, CaseResult, TestCase, TestRun
 from api_pilot.services.runner_service import TestRunNotFoundError
 
+DIAGNOSIS_CATEGORIES = frozenset(
+    {
+        "real_bug",
+        "outdated_case",
+        "invalid_test_data",
+        "env_issue",
+        "network_error",
+        "contract_change",
+        "indeterminate",
+    }
+)
+REPAIRABLE_CATEGORIES = frozenset({"outdated_case", "contract_change", "invalid_test_data"})
+NON_REPAIRABLE_CATEGORIES = frozenset({"real_bug", "env_issue", "network_error", "indeterminate"})
+
 _DIAGNOSIS_SYSTEM_PROMPT = """You are a senior API backend & QA reliability engineer.
 Analyze the failed API test execution by comparing the OpenAPI endpoint contract,
-expected test assertions, actual HTTP request, actual HTTP response, and assertion errors.
+expected test assertions, actual HTTP request, actual HTTP response, historical runs,
+and assertion errors.
 
 Check carefully for confounding test-case or chaining issues before attributing a failure
 solely to server auth or business logic:
 - Unresolved {{var_name}} placeholders in actual_request indicate an upstream extraction
   failure or an invented undefined placeholder.
-- Missing schema fields with explicit "example"/"default" (e.g., an optional "id" field) or
-  partial OR-alternative security headers may explain unexpected 500 or 200 responses.
+- Missing schema fields with explicit "example"/"default" or contract drift may explain
+  unexpected 422/404/400 responses.
+- NEVER recommend weakening assertions or modifying the test case when the failure is a
+  genuine backend bug ("real_bug"), environment issue, or network error.
 
-Provide a clear, actionable root-cause diagnosis as raw JSON (without markdown code fences)
-with keys "root_cause", "evidence", and "suggestion".
+Classify the root cause into strictly ONE of these 7 categories:
+- real_bug: genuine server/business logic/validation/authorization defect
+- outdated_case: test case expectations/path/assertions are outdated
+- invalid_test_data: test data payload/DDT row or missing variable is invalid
+- env_issue: environment misconfiguration, bad base_url, expired env secret, target down
+- network_error: timeout, connection refused, DNS or transport failure
+- contract_change: OpenAPI contract drifted from the test case
+- indeterminate: insufficient evidence to determine confidently
+
+Return raw JSON (without markdown code fences) with keys:
+"category", "confidence" (0.0-1.0), "is_repairable_by_case_update" (boolean),
+"root_cause", "evidence", and "suggestion".
 Never output executable code or shell commands."""
 
 _DIAGNOSABLE_STATUSES = frozenset({"failed", "error"})
@@ -60,7 +87,7 @@ class BatchDiagnoseResult:
 
 @dataclass(slots=True, frozen=True)
 class DiagnosisContext:
-    """Aggregated endpoint contract, test case expectation, and execution snapshot."""
+    """Aggregated endpoint contract, test case expectation, history, and execution snapshot."""
 
     case_result_id: int
     run_id: int
@@ -85,6 +112,9 @@ class DiagnosisContext:
     actual_response: dict[str, Any]
     assertion_results: list[dict[str, Any]]
     error_msg: str | None
+    attempts: int = 1
+    contract_drift: bool = False
+    recent_history: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _fallback_assertions_from_results(
@@ -105,7 +135,7 @@ def _fallback_assertions_from_results(
 
 
 def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisContext:
-    """Aggregate endpoint doc, case metadata, request/response, and assertion details."""
+    """Aggregate endpoint doc, case metadata, recent history, request/response, and assertions."""
     test_case = (
         db.get(TestCase, case_result.case_id)
         if case_result.case_id is not None
@@ -165,6 +195,39 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
         expected_result = ""
         expected_assertions = _fallback_assertions_from_results(assertion_results)
 
+    contract_drift = bool(
+        test_case is not None
+        and endpoint is not None
+        and test_case.contract_fingerprint
+        and endpoint.contract_hash
+        and test_case.contract_fingerprint != endpoint.contract_hash
+    )
+
+    recent_history: list[dict[str, Any]] = []
+    if case_result.case_id is not None:
+        hist_rows = list(
+            db.scalars(
+                select(CaseResult)
+                .where(
+                    CaseResult.case_id == case_result.case_id,
+                    CaseResult.id != case_result.id,
+                )
+                .order_by(CaseResult.id.desc())
+                .limit(5)
+            ).all()
+        )
+        recent_history = [
+            {
+                "case_result_id": row.id,
+                "run_id": row.run_id,
+                "status": row.status,
+                "attempts": row.attempts,
+                "duration_ms": row.duration_ms,
+                "error_msg": (row.error_msg or "")[:200],
+            }
+            for row in hist_rows
+        ]
+
     return DiagnosisContext(
         case_result_id=case_result.id,
         run_id=case_result.run_id,
@@ -189,11 +252,14 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
         actual_response=actual_response,
         assertion_results=assertion_results,
         error_msg=case_result.error_msg,
+        attempts=int(getattr(case_result, "attempts", 1) or 1),
+        contract_drift=contract_drift,
+        recent_history=recent_history,
     )
 
 
 def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
-    """Build structured system and user messages for root-cause diagnosis."""
+    """Build structured system and user messages for 7-category root-cause diagnosis."""
     endpoint_source_note = (
         f"关联接口定义 (endpoint_id={context.endpoint_id})"
         if context.endpoint_known
@@ -215,8 +281,19 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         if unresolved_vars
         else ""
     )
+    drift_line = (
+        "- Contract Drift Detected: True (endpoint contract_hash changed since case baseline)\n"
+        if context.contract_drift
+        else ""
+    )
+    history_section = (
+        "## 6. 最近历史执行记录 (最近 5 次)\n"
+        f"{json.dumps(context.recent_history, ensure_ascii=False, indent=2)}\n\n"
+        if context.recent_history
+        else ""
+    )
     user_content = (
-        "请对以下失败的 API 测试用例执行结果进行根因诊断：\n\n"
+        "请对以下失败的 API 测试用例执行结果进行 7 类归因根因诊断：\n\n"
         f"## 1. 接口文档定义（{endpoint_source_note}）\n"
         f"- Method: {context.endpoint_method}\n"
         f"- Path: {context.endpoint_path}\n"
@@ -230,8 +307,9 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         f"- Case Type: {context.case_type}\n"
         f"- Preconditions: {json.dumps(context.preconditions, ensure_ascii=False)}\n"
         f"- Expected Result Summary: {context.expected_result or '(none)'}\n"
-        f"- Execution Status: {context.status}\n"
+        f"- Execution Status: {context.status} (attempts={context.attempts})\n"
         f"{unresolved_line}"
+        f"{drift_line}"
         f"- Expected Assertions:\n"
         f"{json.dumps(context.expected_assertions, ensure_ascii=False, indent=2)}\n\n"
         "## 3. 实际请求报文 (actual_request)\n"
@@ -242,7 +320,9 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         f"- Error Message: {context.error_msg or '(none)'}\n"
         f"- Assertion Results:\n"
         f"{json.dumps(context.assertion_results, ensure_ascii=False, indent=2)}\n\n"
-        "请指出根本原因（业务缺陷、校验缺失、鉴权越权、环境故障或用例预期偏差）、关键证据与修复建议。"
+        f"{history_section}"
+        "请严格按照 7 类归因枚举输出 JSON（category, confidence, is_repairable_by_case_update, "
+        "root_cause, evidence, suggestion）。"
     )
     return [
         {"role": "system", "content": _DIAGNOSIS_SYSTEM_PROMPT},
@@ -258,6 +338,9 @@ def _build_mock_context(context: DiagnosisContext) -> dict[str, Any]:
         "case_name": context.case_name,
         "case_type": context.case_type,
         "status": context.status,
+        "attempts": context.attempts,
+        "contract_drift": context.contract_drift,
+        "recent_history": context.recent_history,
         "endpoint": {
             "id": context.endpoint_id,
             "known": context.endpoint_known,
@@ -289,6 +372,40 @@ def _clean_diagnosis_content(raw_content: str) -> str:
     return diagnosis_text
 
 
+def _normalize_diagnosis_output(raw_content: str) -> tuple[str, str]:
+    """规范化诊断输出并强制执行 real_bug/非自修类别护栏，向下兼容旧无 category 响应。"""
+    cleaned = _clean_diagnosis_content(raw_content)
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return cleaned, "indeterminate"
+
+    if not isinstance(parsed, dict):
+        return cleaned, "indeterminate"
+
+    raw_cat = parsed.get("category")
+    if not isinstance(raw_cat, str) or raw_cat.strip() not in DIAGNOSIS_CATEGORIES:
+        # 向下兼容旧版 LLM 仅返回 root_cause/evidence/suggestion 的格式：不报错，归为 indeterminate
+        return cleaned, "indeterminate"
+
+    category = raw_cat.strip()
+    # 强制护栏：real_bug / env_issue / network_error / indeterminate 严禁自动修改用例
+    if category in NON_REPAIRABLE_CATEGORIES:
+        parsed["is_repairable_by_case_update"] = False
+    else:
+        parsed["is_repairable_by_case_update"] = bool(
+            parsed.get("is_repairable_by_case_update", True)
+        )
+
+    raw_conf = parsed.get("confidence")
+    if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
+        parsed["confidence"] = round(max(0.0, min(1.0, float(raw_conf))), 2)
+    else:
+        parsed["confidence"] = 0.7
+
+    return json.dumps(parsed, ensure_ascii=False), category
+
+
 async def diagnose_case_result(
     db: Session,
     crid: int,
@@ -296,7 +413,7 @@ async def diagnose_case_result(
     llm_config_id: int | None = None,
     llm_client: LLMClient | None = None,
 ) -> CaseResult:
-    """Diagnose a failed/error CaseResult using LLMClient and persist ai_diagnosis."""
+    """Diagnose a failed/error CaseResult using LLMClient and persist ai_diagnosis & category."""
     case_result = db.get(CaseResult, crid)
     if case_result is None:
         raise CaseResultNotFoundError(f"Case result {crid} not found")
@@ -319,8 +436,9 @@ async def diagnose_case_result(
         mock_context=mock_context,
     )
 
-    diagnosis_text = _clean_diagnosis_content(completion.content)
+    diagnosis_text, category = _normalize_diagnosis_output(completion.content)
     case_result.ai_diagnosis = diagnosis_text
+    case_result.diagnosis_category = category
     db.add(case_result)
     db.commit()
     db.refresh(case_result)
@@ -399,7 +517,7 @@ async def diagnose_run_failed_cases(
         case_result: CaseResult,
         messages: list[dict[str, str]],
         mock_context: dict[str, Any],
-    ) -> tuple[CaseResult, str | None, str | None]:
+    ) -> tuple[CaseResult, str | None, str | None, str | None]:
         async with semaphore:
             try:
                 completion = await active_client.complete_with_config(
@@ -407,9 +525,10 @@ async def diagnose_run_failed_cases(
                     messages,
                     mock_context=mock_context,
                 )
-                return case_result, _clean_diagnosis_content(completion.content), None
+                norm_text, cat = _normalize_diagnosis_output(completion.content)
+                return case_result, norm_text, cat, None
             except Exception as exc:
-                return case_result, None, str(exc)
+                return case_result, None, None, str(exc)
 
     outcomes = await asyncio.gather(
         *[_run_one(cr, msgs, mctx) for cr, msgs, mctx in targets]
@@ -417,9 +536,10 @@ async def diagnose_run_failed_cases(
 
     diagnosed_count = 0
     failed_diagnoses: list[dict[str, Any]] = []
-    for case_result, diagnosis_text, err_msg in outcomes:
+    for case_result, diagnosis_text, category, err_msg in outcomes:
         if diagnosis_text is not None:
             case_result.ai_diagnosis = diagnosis_text
+            case_result.diagnosis_category = category or "indeterminate"
             db.add(case_result)
             diagnosed_count += 1
         else:
@@ -433,7 +553,7 @@ async def diagnose_run_failed_cases(
 
     if diagnosed_count > 0:
         db.commit()
-        for cr, diagnosis_text, _err in outcomes:
+        for cr, diagnosis_text, _cat, _err in outcomes:
             if diagnosis_text is not None:
                 db.refresh(cr)
     elif failed_diagnoses:

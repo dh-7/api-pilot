@@ -54,3 +54,96 @@
   - **Acceptance Criteria**:
     - 在离线 `LLM_MODE=mock` 下完整串联：`target_app` OpenAPI 导入 → AI 生成用例 → 编排测试集 → 子进程执行 Pytest 命中预期通过与失败用例 → 触发 AI 诊断生成报告。
     - `scripts/verify.ps1` 一键通过且无残留临时垃圾文件。
+
+## Phase 5 全面质量与能力升级（T10 ~ T26）
+
+### Phase A：工程底座加固与架构整理
+- [x] **T10: 核心模块拆包去重 + OpenAPI 全量契约解析**
+  - **Scope**: `src/api_pilot/specs/schema_utils.py`、`src/api_pilot/core/mock_llm.py`、`src/api_pilot/core/llm_client.py`、`src/api_pilot/specs/openapi_parser.py`、`src/api_pilot/models/endpoint.py`、`src/api_pilot/core/db.py`、`src/api_pilot/schemas/endpoint.py`
+  - **Acceptance Criteria**:
+    - 抽出统一 `specs/schema_utils.py` 与 `core/mock_llm.py`，消除重复采样与大文件耦合；
+    - `openapi_parser` 支持 `cookie_params`、备选 `alt_content_types`、`is_spec_deprecated`、`contract_version` 与 `contract_hash`，自动迁移补列生效，`verify.ps1` 全绿。
+- [x] **T11: YAML 原子写入、序列化口径统一与 `case_code` 冲突消歧**
+  - **Scope**: `src/api_pilot/services/case_storage.py`、`src/api_pilot/services/portable_yaml.py`、`src/api_pilot/api/cases.py`、`src/api_pilot/services/ai_generator.py`
+  - **Acceptance Criteria**:
+    - 所有 YAML / DDT 文件采用同目录临时文件 + `os.replace` 原子写入；`hydrate_case_from_yaml` 解析异常输出 `logger.warning`；
+    - `update_case` 与预览路径统一走 `dump_request_spec`；同项目 `case_code` 冲突自动递增后缀消歧，`verify.ps1` 全绿。
+- [x] **T12: 安全加固（SSRF 逐跳拦截、7 处上传限流、敏感头脱敏）与 Event Loop 安全并发限流**
+  - **Scope**: `src/api_pilot/core/security.py`、`src/api_pilot/core/config.py`、`src/api_pilot/services/openapi_service.py`、`src/api_pilot/services/runner_service.py`、`src/api_pilot/engine/test_executor.py`、7 处上传路由、`tests/test_e2e_pipeline.py`、`tests/test_phase_a_hardening.py`
+  - **Acceptance Criteria**:
+    - URL 拉取与 Webhook 回调支持 SSRF 防护与逐跳重定向校验；7 处同步上传接口统一限制体积（超限 `413`）；
+    - 默认开启 `mask_request_headers=True`（严格在 `find_unresolved_placeholders` 之后执行、不脱敏未解析 `{{var}}` 与响应 JSON），按 L3-0 方案 A 同步更新 `test_e2e_pipeline.py` 3 处断言；
+    - 并发子进程信号量按运行期 Event Loop 惰性绑定且在获取信号量后才标记 `running`，排队支持取消，`verify.ps1` 全绿。
+
+### Phase B：深层 Schema 解析、全约束 DDT 与可信覆盖率体系
+- [x] **T13: 深层递归 Schema 遍历器与全字段约束规划**
+  - **Scope**: `src/api_pilot/specs/schema_walker.py`、`src/api_pilot/services/coverage_planner.py`
+  - **Acceptance Criteria**:
+    - 支持嵌套 Object、多层 Array、`allOf`/`oneOf`/`anyOf`、`additionalProperties`、循环引用保护与完整字段路径；
+    - 覆盖全部 JSON Schema 约束并修复 `maxLength > 256` 硬截断 Bug，严格区分契约确定性约束与无约束启发式探测，`verify.ps1` 全绿。
+- [x] **T14: Pairwise IPOG 多字段组合与全维度 DDT 矩阵**
+  - **Scope**: `src/api_pilot/services/pairwise.py`、`src/api_pilot/services/coverage_planner.py`
+  - **Acceptance Criteria**:
+    - 纯 Python IPOG 两两正交组合矩阵 + `dependentRequired`/条件 Schema 组合异常；
+    - DDT 矩阵补齐 `header`/`cookie`/`form_body`/`multipart_body`/嵌套字段变异，显式约束违背收紧预期状态码且不误伤无约束启发式行，`verify.ps1` 全绿。
+- [x] **T15: 可追溯 7 态覆盖率模型、双指标与 Mock 标签对齐**
+  - **Scope**: `src/api_pilot/models/test_case.py`、`src/api_pilot/models/test_run.py`、`src/api_pilot/core/db.py`、`src/api_pilot/services/coverage_planner.py`、`src/api_pilot/core/mock_llm.py`、`tests/test_phase_b_deep_coverage.py`
+  - **Acceptance Criteria**:
+    - 显式 `coverage_points` 贯穿用例、YAML、执行结果；精准呈现 7 种覆盖状态与 `design_coverage_rate`（兼 `coverage_rate`）+ `verified_pass_rate`；
+    - 消除单用例宽泛虚高匹配且既有覆盖率测试全绿，`verify.ps1` 全绿。
+
+### Phase C：自动化执行引擎升级
+- [x] **T16: 安全白名单动态函数引擎（支持嵌套变量）与 5 源变量提取**
+  - **Scope**: `src/api_pilot/engine/functions.py`、`src/api_pilot/engine/extractor.py`、`src/api_pilot/schemas/test_case.py`、`src/api_pilot/engine/test_executor.py`
+  - **Acceptance Criteria**:
+    - 平衡大括号扫描器支持嵌套函数与变量渲染（零 `eval`/`exec`），完整支持时间/UUID/随机/摘要/HMAC/Base64 白名单函数；
+    - 5 源 `ExtractRule`（`json`/`header`/`cookie`/`regex`/`text`）+ `required`/`default`/`sensitive` + 显式 `request.cookies`（保留零跨用例 Cookie 污染），`verify.ps1` 全绿。
+- [x] **T17: `skipped` 四态全链路对齐 + Setup Fail-Fast + `depends_on` 依赖跳过**
+  - **Scope**: `src/api_pilot/engine/test_executor.py`、`src/api_pilot/services/runner_service.py`、`src/api_pilot/models/test_run.py`、`src/api_pilot/schemas/test_suite.py`、`src/api_pilot/services/report_exporter.py`、`frontend/src/api/types.ts`、`frontend/src/views/RunDetailView.vue`
+  - **Acceptance Criteria**:
+    - 5 处统计与展示口径全链路对齐 `total == passed + failed + skipped`；
+    - Setup 失败触发 Main Fail-Fast 且保证 Teardown 清理；`depends_on` 依赖上游失败/跳过自动标记 `skipped`，`verify.ps1` 全绿。
+- [x] **T18: 非幂等保护 Retry（指数退避）、`poll_until` 异步轮询与 `repeat`/`load_profile` 加固**
+  - **Scope**: `src/api_pilot/schemas/test_case.py`、`src/api_pilot/engine/test_executor.py`、`src/api_pilot/services/runner_service.py`、`tests/test_phase_c_engine_upgrade.py`
+  - **Acceptance Criteria**:
+    - `RetryPolicy` 默认拦截 `POST`/`PATCH` 非幂等自动重试并记录全部 `attempts`；支持指数退避与 `poll_until` 异步轮询；
+    - 互斥校验完备、`repeat`/`load_profile` 稳定性修复，`verify.ps1` 全绿。
+
+### Phase D：契约自包含 YAML Bundle v2.0 与 CI/CD 深度加固
+- [x] **T19: Bundle v2.0 契约自包含格式与 `contracts.yaml` 目录同步**
+  - **Scope**: `src/api_pilot/services/portable_yaml.py`、`src/api_pilot/services/case_storage.py`、`src/api_pilot/services/openapi_service.py`
+  - **Acceptance Criteria**:
+    - 导出 Bundle v2.0 含完整展开的 `contracts` 与 `contract_key` 关联，并同步项目 `contracts.yaml`；导入 v2.0 自动重建端点关联且 100% 兼容 v1.0 历史 Bundle，`verify.ps1` 全绿。
+- [x] **T20: 无库 `run-yaml` / `run-bundle` 契约校验、CLI 统一退出码与 CI/CD 报告加固**
+  - **Scope**: `src/api_pilot/cli.py`、`src/api_pilot/services/report_exporter.py`、`docs/CI_CD.md`、`tests/test_phase_d_bundle_v2_cicd.py`
+  - **Acceptance Criteria**:
+    - `run-yaml` 排除 `contracts.yaml` 并自动注入契约执行 `json_schema` 断言；新增 `run-bundle`、`--var` 与 `--timeout`；统一退出码 `0/1/2/3`；
+    - JUnit XML 非法字符过滤与四态规范输出，更新 `docs/CI_CD.md`，`verify.ps1` 全绿。
+
+### Phase E：契约变更影响分析、AI 诊断分级与安全自愈闭环
+- [x] **T21: 字段级契约变更影响分析引擎**
+  - **Scope**: `src/api_pilot/services/contract_impact.py`、`src/api_pilot/services/openapi_service.py`、`src/api_pilot/schemas/endpoint.py`
+  - **Acceptance Criteria**:
+    - 识别参数/请求体/响应体/状态码/鉴权字段级 Diff 及 `breaking` 标志，精准定位受影响用例与原因，`verify.ps1` 全绿。
+- [x] **T22: 多维证据 AI 根因诊断分级（兼容旧格式降级 + `real_bug` 禁自修护栏）**
+  - **Scope**: `src/api_pilot/services/ai_diagnoser.py`、`src/api_pilot/core/mock_llm.py`、`src/api_pilot/models/test_run.py`、`src/api_pilot/schemas/test_suite.py`
+  - **Acceptance Criteria**:
+    - 聚合契约变更、历史结果与执行轨迹输出 7 类归因枚举；旧无 `category` 输出自动降级为 `indeterminate`；`real_bug` 强制禁止自动修用例，`verify.ps1` 全绿。
+- [x] **T23: 受控 AI 增量修复、隔离前置回放回归验证与版本回滚审计**
+  - **Scope**: `src/api_pilot/models/case_repair.py`、`src/api_pilot/schemas/repair.py`、`src/api_pilot/services/ai_repairer.py`、`src/api_pilot/api/repairs.py`、`src/api_pilot/core/db.py`、`tests/test_phase_e_impact_and_self_heal.py`
+  - **Acceptance Criteria**:
+    - 实现 `case_revisions` 与 `case_repair_proposals` 及完整外键级联；支持 Unified Diff、反放宽校验、带前置链路回放的隔离回归验证、DDT 行级边界、审计应用与一键回滚，`verify.ps1` 全绿。
+
+### Phase F：轻量定时回归、趋势/Flaky 分析与前端工作台全量同步
+- [x] **T24: 单机轻量定时回归调度器与失败通知**
+  - **Scope**: `src/api_pilot/models/schedule.py`、`src/api_pilot/services/cron_utils.py`、`src/api_pilot/services/scheduler_service.py`、`src/api_pilot/api/schedules.py`、`src/api_pilot/main.py`
+  - **Acceptance Criteria**:
+    - 纯 Python 5 段 Cron 调度、`lifespan` 启停与优雅回收、SQLite 条件更新防重入与 SSRF 安全失败通知，`verify.ps1` 全绿。
+- [x] **T25: 历史执行趋势与 Flaky 不稳定用例分析**
+  - **Scope**: `src/api_pilot/services/analytics_service.py`、`src/api_pilot/api/runs.py`、`tests/test_phase_f_scheduler_and_analytics.py`
+  - **Acceptance Criteria**:
+    - 提供趋势聚合与 Flaky 翻转/重试稳定性评分 API 并通过全量单测，`verify.ps1` 全绿。
+- [x] **T26: 前端工作台全量同步与全链路验收**
+  - **Scope**: `frontend/src/api/*`、`frontend/src/views/*`、`frontend/src/components/*`、`docs/SPEC.md`、`docs/PROGRESS.md`
+  - **Acceptance Criteria**:
+    - 同步 7 态覆盖率、多源提取/控制原语编辑、7 类诊断与 Patch Diff 审核/回滚、定时回归与趋势/Flaky UI；`scripts/verify.ps1` 前后端全绿。

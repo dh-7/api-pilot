@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
+import tempfile
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
@@ -19,10 +23,45 @@ from api_pilot.schemas.test_case import (
     CasePriority,
     TestCaseCreate,
     TestCaseSpec,
+    dump_extract_rule,
     dump_request_spec,
 )
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+logger = logging.getLogger(__name__)
+
+
+def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    """Atomically write UTF-8 text via a same-directory temp file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as handle:
+            handle.write(content)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        last_err: OSError | None = None
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.02 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 class CaseYamlError(ValueError):
@@ -79,6 +118,10 @@ def build_yaml_payload(case: TestCase) -> dict[str, Any]:
     }
     if case.load_profile:
         payload["load_profile"] = dict(case.load_profile)
+    if case.coverage_points:
+        payload["coverage_points"] = list(case.coverage_points)
+    if case.depends_on:
+        payload["depends_on"] = list(case.depends_on)
     return payload
 
 
@@ -93,6 +136,42 @@ def dump_case_yaml(case: TestCase) -> str:
             default_flow_style=False,
         )
     )
+
+
+def _ensure_unique_case_code(
+    db: Session,
+    case: TestCase,
+    *,
+    reserved_codes: set[str] | None = None,
+) -> str:
+    """Resolve a project-unique case_code, appending _2/_3 suffixes on collision."""
+    base_code = ensure_case_code(case)
+    if reserved_codes is None:
+        stmt = select(TestCase.case_code).where(TestCase.project_id == case.project_id)
+        if case.id is not None:
+            stmt = stmt.where(TestCase.id != case.id)
+        existing_codes = {
+            code.strip()
+            for code in db.scalars(stmt).all()
+            if isinstance(code, str) and code.strip()
+        }
+    else:
+        existing_codes = reserved_codes
+
+    if base_code not in existing_codes:
+        if reserved_codes is not None:
+            reserved_codes.add(base_code)
+        return base_code
+
+    suffix_num = 2
+    while True:
+        suffix = f"_{suffix_num}"
+        candidate = f"{base_code[: 64 - len(suffix)]}{suffix}"
+        if candidate not in existing_codes:
+            if reserved_codes is not None:
+                reserved_codes.add(candidate)
+            return candidate
+        suffix_num += 1
 
 
 def _write_case_yaml_file(
@@ -114,7 +193,7 @@ def _write_case_yaml_file(
             old_path.unlink()
 
     case.yaml_path = target_path.as_posix()
-    target_path.write_text(dump_case_yaml(case), encoding="utf-8")
+    atomic_write_text(target_path, dump_case_yaml(case))
     return target_path
 
 
@@ -128,6 +207,7 @@ def save_case_yaml(
     if case.id is None:
         db.flush()
 
+    case.case_code = _ensure_unique_case_code(db, case)
     root_dir = cases_dir or resolve_cases_dir()
     target_path = _write_case_yaml_file(case, root_dir=root_dir)
     db.add(case)
@@ -147,8 +227,28 @@ def save_cases_yaml_batch(
         return []
     db.add_all(cases)
     db.flush()
+    batch_ids = {c.id for c in cases if c.id is not None}
+    project_ids = {c.project_id for c in cases}
+    reserved_by_project: dict[int, set[str]] = {}
+    for pid in project_ids:
+        stmt = select(TestCase.case_code).where(TestCase.project_id == pid)
+        if batch_ids:
+            stmt = stmt.where(TestCase.id.not_in(batch_ids))
+        reserved_by_project[pid] = {
+            code.strip()
+            for code in db.scalars(stmt).all()
+            if isinstance(code, str) and code.strip()
+        }
+
     root_dir = cases_dir or resolve_cases_dir()
-    paths = [_write_case_yaml_file(case, root_dir=root_dir) for case in cases]
+    paths: list[Path] = []
+    for case in cases:
+        case.case_code = _ensure_unique_case_code(
+            db,
+            case,
+            reserved_codes=reserved_by_project[case.project_id],
+        )
+        paths.append(_write_case_yaml_file(case, root_dir=root_dir))
     db.commit()
     for case in cases:
         db.refresh(case)
@@ -182,7 +282,13 @@ def hydrate_case_from_yaml(case: TestCase) -> TestCase:
         return case
     try:
         spec = load_case_spec_from_yaml(path)
-    except CaseYamlError:
+    except CaseYamlError as exc:
+        logger.warning(
+            "Failed to hydrate TestCase #%s from YAML '%s'; falling back to DB index: %s",
+            case.id,
+            path,
+            exc,
+        )
         return case
 
     if spec.case_code:
@@ -200,8 +306,10 @@ def hydrate_case_from_yaml(case: TestCase) -> TestCase:
     case.parameters = [dict(row) for row in spec.parameters]
     case.data_file = spec.data_file
     case.load_profile = spec.load_profile.model_dump() if spec.load_profile else None
+    case.coverage_points = list(spec.coverage_points)
+    case.depends_on = list(spec.depends_on)
     case.request_data = dump_request_spec(spec.request)
-    case.extract_rules = [rule.model_dump() for rule in spec.extract]
+    case.extract_rules = [dump_extract_rule(rule) for rule in spec.extract]
     case.assertions = [rule.model_dump() for rule in spec.assertions]
     return case
 
@@ -325,7 +433,6 @@ def save_project_data_file(
         filename_or_relpath,
         cases_dir=cases_dir,
     )
-    path.parent.mkdir(parents=True, exist_ok=True)
     yaml_text = str(
         yaml.safe_dump(
             {"rows": normalized_rows},
@@ -334,7 +441,7 @@ def save_project_data_file(
             default_flow_style=False,
         )
     )
-    path.write_text(yaml_text, encoding="utf-8")
+    atomic_write_text(path, yaml_text)
     return {
         "filename": filename,
         "data_file": f"data/{filename}",
@@ -407,6 +514,10 @@ def load_case_execution_payload(
     }
     if hydrated.load_profile:
         payload["load_profile"] = dict(hydrated.load_profile)
+    if hydrated.coverage_points:
+        payload["coverage_points"] = list(hydrated.coverage_points)
+    if hydrated.depends_on:
+        payload["depends_on"] = list(hydrated.depends_on)
     if endpoint_response_schema:
         payload["endpoint_response_schema"] = dict(endpoint_response_schema)
     return payload
@@ -519,8 +630,10 @@ def apply_spec_to_case(
     case.parameters = [dict(row) for row in spec.parameters]
     case.data_file = spec.data_file
     case.load_profile = spec.load_profile.model_dump() if spec.load_profile else None
+    case.coverage_points = list(spec.coverage_points)
+    case.depends_on = list(spec.depends_on)
     case.request_data = dump_request_spec(spec.request)
-    case.extract_rules = [rule.model_dump() for rule in spec.extract]
+    case.extract_rules = [dump_extract_rule(rule) for rule in spec.extract]
     case.assertions = [rule.model_dump() for rule in spec.assertions]
     if is_ai_generated is not None:
         case.is_ai_generated = is_ai_generated

@@ -309,17 +309,19 @@ async def test_e2e_full_offline_pipeline(
     assert products_res["actual_response"]["status_code"] == 200
     assert products_res["actual_response"]["json"]["data"]["total"] >= 1
 
-    assert order_res["actual_request"]["headers"]["Authorization"] == f"Bearer {auth_token}"
+    expected_masked_auth = f"Bearer {auth_token[:3]}****{auth_token[-4:]}"
+    assert order_res["actual_request"]["headers"]["Authorization"] == expected_masked_auth
+    assert auth_token not in order_res["actual_request"]["headers"]["Authorization"]
     assert order_res["actual_response"]["status_code"] == 201
     created_order_id = order_res["actual_response"]["json"]["data"]["id"]
     assert isinstance(created_order_id, int)
 
     assert order_detail_res["actual_request"]["path"] == f"/orders/{created_order_id}"
-    assert order_detail_res["actual_request"]["headers"]["Authorization"] == f"Bearer {auth_token}"
+    assert order_detail_res["actual_request"]["headers"]["Authorization"] == expected_masked_auth
     assert order_detail_res["actual_response"]["status_code"] == 200
     assert order_detail_res["actual_response"]["json"]["data"]["id"] == created_order_id
 
-    assert order_list_res["actual_request"]["headers"]["Authorization"] == f"Bearer {auth_token}"
+    assert order_list_res["actual_request"]["headers"]["Authorization"] == expected_masked_auth
     assert order_list_res["actual_response"]["status_code"] == 200
     assert order_list_res["actual_response"]["json"]["data"]["total"] >= 1
 

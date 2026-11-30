@@ -8,6 +8,7 @@ import http.cookiejar
 import json
 import math
 import os
+import random
 import sys
 import time
 import urllib.request
@@ -22,6 +23,10 @@ _SRC_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
+from api_pilot.core.security import (  # noqa: E402
+    sanitize_request_snapshot,
+    sanitize_response_headers_snapshot,
+)
 from api_pilot.engine.extractor import (  # noqa: E402
     evaluate_assertions,
     extract_variables,
@@ -30,6 +35,7 @@ from api_pilot.engine.extractor import (  # noqa: E402
 )
 
 _MAX_TEXT_PREVIEW = 4000
+_NON_IDEMPOTENT_METHODS = frozenset({"POST", "PATCH"})
 
 
 class _NoStoreCookiePolicy(http.cookiejar.DefaultCookiePolicy):
@@ -108,17 +114,68 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
     return round(val, 2)
 
 
+def _finalize_case_outcome(
+    assertion_results: list[dict[str, Any]],
+    unresolved_vars: list[str],
+    extra_errors: list[str] | None = None,
+) -> tuple[bool, str | None]:
+    """Aggregate assertion results, unresolved placeholders, render/extraction errors."""
+    failed_messages = [
+        str(item["error"])
+        for item in assertion_results
+        if not item.get("passed") and item.get("error")
+    ]
+    all_passed = all(bool(item.get("passed")) for item in assertion_results)
+    if unresolved_vars:
+        all_passed = False
+        failed_messages.append(
+            f"Unresolved template variable(s): {', '.join(unresolved_vars)}"
+        )
+    for err in extra_errors or []:
+        if err:
+            all_passed = False
+            failed_messages.append(err)
+    return all_passed, "; ".join(failed_messages) if failed_messages else None
+
+
+def _parse_response_cookies(response: httpx.Response) -> dict[str, str]:
+    """Extract Set-Cookie name=value pairs from response headers without storing in client jar."""
+    cookies: dict[str, str] = {}
+    for header_val in response.headers.get_list("set-cookie"):
+        first_part = header_val.split(";", 1)[0].strip()
+        if "=" in first_part:
+            cname, cval = first_part.split("=", 1)
+            cname_s = cname.strip()
+            if cname_s:
+                cookies[cname_s] = cval.strip()
+    return cookies
+
+
 def _prepare_request_kwargs(
     base_url: str,
     rendered_request: dict[str, Any],
     unresolved_vars: list[str],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Build httpx request kwargs and sanitized actual_request snapshot."""
+    """Build httpx request kwargs and actual_request snapshot."""
     target_url = _build_target_url(base_url, rendered_request["path"])
+    headers = dict(rendered_request.get("headers") or {})
+    cookies = dict(rendered_request.get("cookies") or {})
+    if cookies:
+        # Inject explicit Cookie header directly so client cookie jar remains empty & isolated.
+        cookie_pairs = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        existing_cookie_key = next(
+            (k for k in headers if k.lower() == "cookie"),
+            None,
+        )
+        if existing_cookie_key:
+            headers[existing_cookie_key] = f"{headers[existing_cookie_key]}; {cookie_pairs}"
+        else:
+            headers["Cookie"] = cookie_pairs
+
     request_kwargs: dict[str, Any] = {
         "method": rendered_request["method"],
         "url": target_url,
-        "headers": rendered_request["headers"] or None,
+        "headers": headers or None,
         "params": rendered_request["query"] or None,
     }
 
@@ -130,10 +187,12 @@ def _prepare_request_kwargs(
         "method": rendered_request["method"],
         "url": target_url,
         "path": rendered_request["path"],
-        "headers": rendered_request["headers"],
+        "headers": headers,
         "query": rendered_request["query"],
         "json_body": rendered_request["json_body"],
     }
+    if cookies:
+        actual_request["cookies"] = cookies
     if timeout_ms is not None:
         actual_request["timeout_ms"] = timeout_ms
 
@@ -171,7 +230,7 @@ async def _run_concurrent_load(
     global_vars: dict[str, Any],
     load_profile: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any], httpx.Response | None, int]:
-    """Execute concurrent async requests inside the subprocess and aggregate load metrics."""
+    """Execute concurrent async requests inside subprocess with deterministic sample capture."""
     concurrency = max(1, min(200, int(load_profile.get("concurrency", 5))))
     total_requests = max(1, min(5000, int(load_profile.get("total_requests", 10))))
     timeout_seconds = max(1.0, min(300.0, float(load_profile.get("timeout_seconds", 30.0))))
@@ -180,14 +239,15 @@ async def _run_concurrent_load(
     latencies_ms: list[float] = []
     status_counter: Counter[int] = Counter()
     network_errors = 0
-    last_response: httpx.Response | None = None
+    first_ok_response: httpx.Response | None = None
+    first_err_response: httpx.Response | None = None
     first_actual_request: dict[str, Any] = {}
 
     async with httpx.AsyncClient(timeout=timeout_seconds) as async_client:
         _disable_cookie_persistence(async_client)
 
         async def _send_one(idx: int) -> None:
-            nonlocal network_errors, last_response, first_actual_request
+            nonlocal network_errors, first_ok_response, first_err_response, first_actual_request
             rendered = render_request_spec(
                 raw_request,
                 context_vars=effective_context,
@@ -204,7 +264,10 @@ async def _run_concurrent_load(
                     elapsed_ms = max(0.0, (time.perf_counter() - req_start) * 1000.0)
                     latencies_ms.append(elapsed_ms)
                     status_counter[resp.status_code] += 1
-                    last_response = resp
+                    if 200 <= resp.status_code < 400 and first_ok_response is None:
+                        first_ok_response = resp
+                    elif resp.status_code >= 400 and first_err_response is None:
+                        first_err_response = resp
                 except Exception:
                     elapsed_ms = max(0.0, (time.perf_counter() - req_start) * 1000.0)
                     latencies_ms.append(elapsed_ms)
@@ -221,6 +284,7 @@ async def _run_concurrent_load(
     avg_ms = round(sum(sorted_lat) / len(sorted_lat), 2) if sorted_lat else 0.0
     rps = round(total_requests / (total_wall_ms / 1000.0), 2)
 
+    sample_resp = first_ok_response if first_ok_response is not None else first_err_response
     load_metrics: dict[str, Any] = {
         "concurrency": concurrency,
         "total_requests": total_requests,
@@ -238,7 +302,107 @@ async def _run_concurrent_load(
         "dominant_status": status_counter.most_common(1)[0][0] if status_counter else 0,
         "total_duration_ms": total_wall_ms,
     }
-    return load_metrics, first_actual_request, last_response, total_wall_ms
+    return load_metrics, first_actual_request, sample_resp, total_wall_ms
+
+
+def _send_with_safe_retry(
+    client: httpx.Client,
+    request_kwargs: dict[str, Any],
+    retry_cfg: dict[str, Any] | None,
+) -> tuple[httpx.Response | None, Exception | None, int, list[dict[str, Any]], str | None]:
+    """Execute HTTP request honoring RetryPolicy with non-idempotent method protection."""
+    method = str(request_kwargs.get("method", "GET")).upper()
+    max_retries = 0
+    backoff_ms = 200
+    multiplier = 2.0
+    retry_on_network = True
+    retry_statuses: set[int] = {502, 503, 504}
+    blocked_reason: str | None = None
+
+    if isinstance(retry_cfg, dict) and int(retry_cfg.get("max_retries") or 0) > 0:
+        allow_non_idempotent = bool(retry_cfg.get("allow_non_idempotent", False))
+        if method in _NON_IDEMPOTENT_METHODS and not allow_non_idempotent:
+            blocked_reason = (
+                f"Auto-retry blocked for non-idempotent {method} request "
+                "(set retry.allow_non_idempotent=true to override)"
+            )
+            max_retries = 0
+        else:
+            max_retries = min(5, max(0, int(retry_cfg.get("max_retries", 0))))
+            backoff_ms = max(50, min(10_000, int(retry_cfg.get("backoff_ms", 200))))
+            multiplier = max(1.0, min(5.0, float(retry_cfg.get("backoff_multiplier", 2.0))))
+            retry_on_network = bool(retry_cfg.get("retry_on_network_error", True))
+            raw_codes = retry_cfg.get("retry_on_status_codes")
+            if isinstance(raw_codes, list):
+                retry_statuses = {int(c) for c in raw_codes if isinstance(c, int)}
+
+    attempt_history: list[dict[str, Any]] = []
+    last_resp: httpx.Response | None = None
+    last_exc: Exception | None = None
+
+    for attempt in range(max_retries + 1):
+        client.cookies.clear()
+        t0 = time.perf_counter()
+        try:
+            resp = client.request(**request_kwargs)
+            elapsed = max(0, int(round((time.perf_counter() - t0) * 1000)))
+            attempt_history.append(
+                {
+                    "attempt": attempt + 1,
+                    "status_code": resp.status_code,
+                    "duration_ms": elapsed,
+                }
+            )
+            last_resp = resp
+            last_exc = None
+            if attempt < max_retries and resp.status_code in retry_statuses:
+                delay_s = (backoff_ms * (multiplier**attempt)) / 1000.0
+                jitter = random.uniform(0.0, min(0.05, delay_s * 0.1))
+                time.sleep(delay_s + jitter)
+                continue
+            return resp, None, attempt + 1, attempt_history, blocked_reason
+        except Exception as exc:
+            elapsed = max(0, int(round((time.perf_counter() - t0) * 1000)))
+            attempt_history.append(
+                {
+                    "attempt": attempt + 1,
+                    "error": str(exc),
+                    "duration_ms": elapsed,
+                }
+            )
+            last_exc = exc
+            last_resp = None
+            if attempt < max_retries and retry_on_network:
+                delay_s = (backoff_ms * (multiplier**attempt)) / 1000.0
+                jitter = random.uniform(0.0, min(0.05, delay_s * 0.1))
+                time.sleep(delay_s + jitter)
+                continue
+            return None, exc, attempt + 1, attempt_history, blocked_reason
+
+    return last_resp, last_exc, len(attempt_history) or 1, attempt_history, blocked_reason
+
+
+def _make_skipped_result(
+    case_payload: dict[str, Any],
+    *,
+    reason: str,
+    case_name_override: str | None = None,
+    dataset_row_index: int | None = None,
+    coverage_points: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "case_id": case_payload.get("case_id"),
+        "case_name": case_name_override or str(case_payload.get("name", "")),
+        "status": "skipped",
+        "duration_ms": 0,
+        "actual_request": {},
+        "actual_response": {},
+        "assertion_results": [],
+        "coverage_points": list(coverage_points or case_payload.get("coverage_points") or []),
+        "attempts": 0,
+        "dataset_row_index": dataset_row_index,
+        "error_msg": reason,
+    }
 
 
 def execute_single_case(
@@ -250,6 +414,9 @@ def execute_single_case(
     *,
     row_vars: dict[str, Any] | None = None,
     case_name_override: str | None = None,
+    mask_request_headers: bool = True,
+    sensitive_values: list[str] | None = None,
+    dataset_row_index: int | None = None,
 ) -> dict[str, Any]:
     """Execute one standardized test case, update context_vars, and evaluate assertions."""
     case_id = case_payload.get("case_id")
@@ -260,9 +427,18 @@ def execute_single_case(
     endpoint_response_schema = case_payload.get("endpoint_response_schema")
     load_profile = case_payload.get("load_profile")
     effective_context = {**context_vars, **(row_vars or {})}
+    active_sensitive = sensitive_values if sensitive_values is not None else []
+
+    effective_coverage_points: list[str] = []
+    if isinstance(row_vars, dict) and isinstance(row_vars.get("probe_point"), str):
+        effective_coverage_points = [row_vars["probe_point"]]
+    elif isinstance(case_payload.get("coverage_points"), list):
+        effective_coverage_points = [
+            str(pt) for pt in case_payload["coverage_points"] if isinstance(pt, str) and pt
+        ]
 
     if isinstance(load_profile, dict) and load_profile:
-        load_metrics, actual_request, last_resp, duration_ms = asyncio.run(
+        load_metrics, actual_request, sample_resp, duration_ms = asyncio.run(
             _run_concurrent_load(
                 base_url,
                 raw_request,
@@ -274,23 +450,37 @@ def execute_single_case(
         unresolved_vars = list(actual_request.get("unresolved_vars") or [])
         response_json: Any = None
         response_headers: dict[str, str] = {}
+        response_cookies: dict[str, str] = {}
         resp_status = 0
         resp_text = ""
-        if last_resp is not None:
-            resp_status = int(load_metrics.get("dominant_status") or last_resp.status_code)
-            response_headers = dict(last_resp.headers)
-            resp_text = last_resp.text[:_MAX_TEXT_PREVIEW]
+        if sample_resp is not None:
+            resp_status = int(load_metrics.get("dominant_status") or sample_resp.status_code)
+            response_headers = dict(sample_resp.headers)
+            response_cookies = _parse_response_cookies(sample_resp)
+            resp_text = sample_resp.text[:_MAX_TEXT_PREVIEW]
             try:
-                response_json = last_resp.json()
+                response_json = sample_resp.json()
             except ValueError:
                 response_json = None
 
-        if response_json is not None:
-            extract_variables(response_json, extract_rules, context_vars)
+        extraction_errors: list[str] = []
+        extract_variables(
+            response_json,
+            extract_rules,
+            context_vars,
+            response_headers=response_headers,
+            response_cookies=response_cookies,
+            response_text=resp_text,
+            extraction_errors=extraction_errors,
+            sensitive_values=active_sensitive,
+        )
 
         actual_response: dict[str, Any] = {
             "status_code": resp_status,
-            "headers": response_headers,
+            "headers": sanitize_response_headers_snapshot(
+                response_headers,
+                mask_headers=mask_request_headers,
+            ),
             "json": response_json,
             "text": resp_text,
             "duration_ms": duration_ms,
@@ -309,31 +499,35 @@ def execute_single_case(
             global_vars=global_vars,
             load_metrics=load_metrics,
         )
-        failed_messages = [
-            str(item["error"])
-            for item in assertion_results
-            if not item.get("passed") and item.get("error")
-        ]
-        all_passed = all(bool(item.get("passed")) for item in assertion_results)
-        if not all_passed and unresolved_vars:
-            failed_messages.append(
-                f"Unresolved template variable(s): {', '.join(unresolved_vars)}"
-            )
+        all_passed, error_msg = _finalize_case_outcome(
+            assertion_results,
+            unresolved_vars,
+            extra_errors=extraction_errors,
+        )
         return {
             "case_id": case_id,
             "case_name": case_name,
             "status": "passed" if all_passed else "failed",
             "duration_ms": duration_ms,
-            "actual_request": actual_request,
+            "actual_request": sanitize_request_snapshot(
+                actual_request,
+                mask_headers=mask_request_headers,
+                sensitive_values=active_sensitive,
+            ),
             "actual_response": actual_response,
             "assertion_results": assertion_results,
-            "error_msg": "; ".join(failed_messages) if failed_messages else None,
+            "coverage_points": effective_coverage_points,
+            "attempts": 1,
+            "dataset_row_index": dataset_row_index,
+            "error_msg": error_msg,
         }
 
+    render_errors: list[str] = []
     rendered_request = render_request_spec(
         raw_request,
         context_vars=effective_context,
         global_vars=global_vars,
+        render_errors=render_errors,
     )
     unresolved_vars = find_unresolved_placeholders(rendered_request)
     request_kwargs, actual_request = _prepare_request_kwargs(
@@ -345,30 +539,122 @@ def execute_single_case(
     if isinstance(delay_before_ms, (int, float)) and delay_before_ms > 0:
         time.sleep(float(delay_before_ms) / 1000.0)
 
+    retry_cfg = rendered_request.get("retry")
+    poll_cfg = rendered_request.get("poll_until")
     repeat_count = max(1, int(rendered_request.get("repeat") or 1))
+    repeat_rerender = bool(rendered_request.get("repeat_rerender", False))
+
     repeat_statuses: list[int] = []
+    attempt_history: list[dict[str, Any]] = []
+    retry_blocked_reason: str | None = None
+    poll_timed_out = False
+    total_attempts = 0
     response: httpx.Response | None = None
-    client.cookies.clear()
+    req_exc: Exception | None = None
+
     started = time.perf_counter()
-    try:
-        for _ in range(repeat_count):
-            response = client.request(**request_kwargs)
-            repeat_statuses.append(response.status_code)
-        duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
-    except Exception as exc:
-        duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+    if isinstance(poll_cfg, dict) and poll_cfg.get("until_assertions"):
+        interval_s = max(0.05, float(poll_cfg.get("interval_ms", 500)) / 1000.0)
+        timeout_s = max(0.2, float(poll_cfg.get("timeout_ms", 15_000)) / 1000.0)
+        until_rules = list(poll_cfg.get("until_assertions") or [])
+        deadline = time.monotonic() + timeout_s
+        while True:
+            resp, exc, tries, hist, blocked = _send_with_safe_retry(
+                client,
+                request_kwargs,
+                retry_cfg,
+            )
+            total_attempts += tries
+            attempt_history.extend(hist)
+            if blocked:
+                retry_blocked_reason = blocked
+            response = resp
+            req_exc = exc
+            if resp is not None:
+                poll_json: Any = None
+                try:
+                    poll_json = resp.json()
+                except ValueError:
+                    poll_json = None
+                poll_elapsed = max(0, int(round((time.perf_counter() - started) * 1000)))
+                poll_checks = evaluate_assertions(
+                    until_rules,
+                    status_code=resp.status_code,
+                    response_json=poll_json,
+                    duration_ms=poll_elapsed,
+                    response_headers=dict(resp.headers),
+                    endpoint_response_schema=(
+                        endpoint_response_schema
+                        if isinstance(endpoint_response_schema, dict)
+                        else None
+                    ),
+                    context_vars=effective_context,
+                    global_vars=global_vars,
+                )
+                if poll_checks and all(bool(item.get("passed")) for item in poll_checks):
+                    break
+            if time.monotonic() >= deadline:
+                poll_timed_out = True
+                break
+            sleep_for = min(interval_s, max(0.0, deadline - time.monotonic()))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+    else:
+        for rep_idx in range(repeat_count):
+            if rep_idx > 0 and repeat_rerender:
+                rendered_request = render_request_spec(
+                    raw_request,
+                    context_vars=effective_context,
+                    global_vars=global_vars,
+                    render_errors=render_errors,
+                )
+                unresolved_vars = find_unresolved_placeholders(rendered_request)
+                request_kwargs, actual_request = _prepare_request_kwargs(
+                    base_url,
+                    rendered_request,
+                    unresolved_vars,
+                )
+            resp, exc, tries, hist, blocked = _send_with_safe_retry(
+                client,
+                request_kwargs,
+                retry_cfg,
+            )
+            total_attempts += tries
+            attempt_history.extend(hist)
+            if blocked:
+                retry_blocked_reason = blocked
+            response = resp
+            req_exc = exc
+            if exc is not None or resp is None:
+                break
+            repeat_statuses.append(resp.status_code)
+
+    duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+
+    if req_exc is not None or response is None:
         return {
             "case_id": case_id,
             "case_name": case_name,
             "status": "error",
             "duration_ms": duration_ms,
-            "actual_request": actual_request,
-            "actual_response": {},
+            "actual_request": sanitize_request_snapshot(
+                actual_request,
+                mask_headers=mask_request_headers,
+                sensitive_values=active_sensitive,
+            ),
+            "actual_response": {
+                "attempts": total_attempts or 1,
+                "attempt_history": attempt_history,
+            }
+            if total_attempts > 1 or retry_blocked_reason
+            else {},
             "assertion_results": [],
-            "error_msg": f"HTTP request failed: {exc}",
+            "coverage_points": effective_coverage_points,
+            "attempts": total_attempts or 1,
+            "dataset_row_index": dataset_row_index,
+            "error_msg": f"HTTP request failed: {req_exc}",
         }
 
-    assert response is not None
     response_json = None
     try:
         response_json = response.json()
@@ -376,19 +662,41 @@ def execute_single_case(
         response_json = None
 
     response_headers = dict(response.headers)
+    response_cookies = _parse_response_cookies(response)
+    resp_text_full = response.text
     actual_response = {
         "status_code": response.status_code,
-        "headers": response_headers,
+        "headers": sanitize_response_headers_snapshot(
+            response_headers,
+            mask_headers=mask_request_headers,
+        ),
         "json": response_json,
-        "text": response.text[:_MAX_TEXT_PREVIEW],
+        "text": resp_text_full[:_MAX_TEXT_PREVIEW],
         "duration_ms": duration_ms,
     }
     if repeat_count > 1:
         actual_response["repeat_count"] = repeat_count
         actual_response["repeat_statuses"] = repeat_statuses
+    if total_attempts > 1:
+        actual_response["attempts"] = total_attempts
+        actual_response["attempt_history"] = attempt_history
+    if retry_blocked_reason:
+        actual_response["retry_blocked_reason"] = retry_blocked_reason
+    if isinstance(poll_cfg, dict) and poll_cfg.get("until_assertions"):
+        actual_response["poll_attempts"] = total_attempts
+        actual_response["poll_timed_out"] = poll_timed_out
 
-    if response_json is not None:
-        extract_variables(response_json, extract_rules, context_vars)
+    extraction_errors = []
+    extract_variables(
+        response_json,
+        extract_rules,
+        context_vars,
+        response_headers=response_headers,
+        response_cookies=response_cookies,
+        response_text=resp_text_full,
+        extraction_errors=extraction_errors,
+        sensitive_values=active_sensitive,
+    )
 
     assertion_results = evaluate_assertions(
         assertions,
@@ -402,26 +710,35 @@ def execute_single_case(
         context_vars=effective_context,
         global_vars=global_vars,
     )
-    failed_messages = [
-        str(item["error"])
-        for item in assertion_results
-        if not item.get("passed") and item.get("error")
-    ]
-    all_passed = all(bool(item.get("passed")) for item in assertion_results)
-    if not all_passed and unresolved_vars:
-        failed_messages.append(
-            f"Unresolved template variable(s): {', '.join(unresolved_vars)}"
+
+    extra_errors = [*render_errors, *extraction_errors]
+    if poll_timed_out and isinstance(poll_cfg, dict):
+        extra_errors.append(
+            f"poll_until timed out after {poll_cfg.get('timeout_ms')}ms ({total_attempts} attempts)"
         )
+
+    all_passed, error_msg = _finalize_case_outcome(
+        assertion_results,
+        unresolved_vars,
+        extra_errors=extra_errors,
+    )
 
     return {
         "case_id": case_id,
         "case_name": case_name,
         "status": "passed" if all_passed else "failed",
         "duration_ms": duration_ms,
-        "actual_request": actual_request,
+        "actual_request": sanitize_request_snapshot(
+            actual_request,
+            mask_headers=mask_request_headers,
+            sensitive_values=active_sensitive,
+        ),
         "actual_response": actual_response,
         "assertion_results": assertion_results,
-        "error_msg": "; ".join(failed_messages) if failed_messages else None,
+        "coverage_points": effective_coverage_points,
+        "attempts": total_attempts or 1,
+        "dataset_row_index": dataset_row_index,
+        "error_msg": error_msg,
     }
 
 
@@ -432,8 +749,12 @@ def _execute_case_entry(
     global_vars: dict[str, Any],
     context_vars: dict[str, Any],
     case_results: list[dict[str, Any]],
-) -> None:
-    """Execute a single case or expand its DDT dataset_rows."""
+    *,
+    mask_request_headers: bool = True,
+    sensitive_values: list[str] | None = None,
+    skip_reason: str | None = None,
+) -> str:
+    """Execute or skip a single case (or expand its DDT rows) and return aggregate status."""
     raw_rows = case_payload.get("dataset_rows")
     dataset_rows = (
         [row for row in raw_rows if isinstance(row, dict)]
@@ -441,24 +762,48 @@ def _execute_case_entry(
         else []
     )
     if not dataset_rows:
+        if skip_reason is not None:
+            res = _make_skipped_result(case_payload, reason=skip_reason)
+            case_results.append(res)
+            return "skipped"
         result = execute_single_case(
             client=client,
             base_url=base_url,
             case_payload=case_payload,
             global_vars=global_vars,
             context_vars=context_vars,
+            mask_request_headers=mask_request_headers,
+            sensitive_values=sensitive_values,
         )
         case_results.append(result)
-        return
+        return str(result["status"])
 
     base_name = str(case_payload.get("name", ""))
-    for idx, row in enumerate(dataset_rows, start=1):
+    statuses: list[str] = []
+    for idx, row in enumerate(dataset_rows):
         row_label = str(
             row.get("row_name")
             or row.get("case_title")
             or row.get("name")
-            or f"row#{idx}"
+            or f"row#{idx + 1}"
         )
+        if skip_reason is not None:
+            pts = (
+                [str(row["probe_point"])]
+                if isinstance(row.get("probe_point"), str)
+                else list(case_payload.get("coverage_points") or [])
+            )
+            res = _make_skipped_result(
+                case_payload,
+                reason=skip_reason,
+                case_name_override=f"{base_name} [{row_label}]",
+                dataset_row_index=idx,
+                coverage_points=pts,
+            )
+            case_results.append(res)
+            statuses.append("skipped")
+            continue
+
         result = execute_single_case(
             client=client,
             base_url=base_url,
@@ -467,38 +812,101 @@ def _execute_case_entry(
             context_vars=context_vars,
             row_vars=row,
             case_name_override=f"{base_name} [{row_label}]",
+            mask_request_headers=mask_request_headers,
+            sensitive_values=sensitive_values,
+            dataset_row_index=idx,
         )
         case_results.append(result)
+        statuses.append(str(result["status"]))
+
+    if any(s in {"failed", "error"} for s in statuses):
+        return "failed"
+    if all(s == "skipped" for s in statuses):
+        return "skipped"
+    return "passed"
 
 
 def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
-    """Execute an ordered batch of cases (setup -> main -> guaranteed teardown)."""
+    """Execute an ordered batch of cases (setup Fail-Fast -> main depends_on -> teardown)."""
     run_id = input_payload.get("run_id")
     base_url = str(input_payload.get("base_url", ""))
     global_vars = dict(input_payload.get("global_vars") or {})
     cases = list(input_payload.get("cases") or [])
+    mask_request_headers = bool(input_payload.get("mask_request_headers", True))
 
     setup_cases = [c for c in cases if str(c.get("phase") or "main") == "setup"]
     main_cases = [c for c in cases if str(c.get("phase") or "main") not in {"setup", "teardown"}]
     teardown_cases = [c for c in cases if str(c.get("phase") or "main") == "teardown"]
 
     context_vars: dict[str, Any] = {}
+    sensitive_values: list[str] = []
     case_results: list[dict[str, Any]] = []
+    status_by_code: dict[str, str] = {}
+    setup_failed_name: str | None = None
     suite_started = time.perf_counter()
 
     with httpx.Client(timeout=30.0) as client:
         _disable_cookie_persistence(client)
         try:
-            for case_payload in setup_cases + main_cases:
-                _execute_case_entry(
+            # 1. Setup phase (if a setup step fails, fail-fast remaining setup & main cases)
+            for case_payload in setup_cases:
+                code = str(case_payload.get("case_code") or "").strip()
+                skip_reason = (
+                    f"Skipped due to setup failure: {setup_failed_name}"
+                    if setup_failed_name is not None
+                    else None
+                )
+                agg_status = _execute_case_entry(
                     client,
                     base_url,
                     case_payload,
                     global_vars,
                     context_vars,
                     case_results,
+                    mask_request_headers=mask_request_headers,
+                    sensitive_values=sensitive_values,
+                    skip_reason=skip_reason,
                 )
+                if code:
+                    status_by_code[code] = agg_status
+                if setup_failed_name is None and agg_status in {"failed", "error"}:
+                    setup_failed_name = str(case_payload.get("name") or code or "setup")
+
+            # 2. Main phase (respect setup Fail-Fast and explicit depends_on)
+            for case_payload in main_cases:
+                code = str(case_payload.get("case_code") or "").strip()
+                skip_reason = None
+                if setup_failed_name is not None:
+                    skip_reason = f"Skipped due to setup failure: {setup_failed_name}"
+                else:
+                    raw_deps = case_payload.get("depends_on") or []
+                    if isinstance(raw_deps, list):
+                        for dep in raw_deps:
+                            dep_code = str(dep).strip()
+                            if not dep_code:
+                                continue
+                            dep_status = status_by_code.get(dep_code)
+                            if dep_status in {"failed", "error", "skipped"}:
+                                skip_reason = (
+                                    f"Skipped due to dependency '{dep_code}' ({dep_status})"
+                                )
+                                break
+
+                agg_status = _execute_case_entry(
+                    client,
+                    base_url,
+                    case_payload,
+                    global_vars,
+                    context_vars,
+                    case_results,
+                    mask_request_headers=mask_request_headers,
+                    sensitive_values=sensitive_values,
+                    skip_reason=skip_reason,
+                )
+                if code:
+                    status_by_code[code] = agg_status
         finally:
+            # 3. Teardown phase ALWAYS runs regardless of setup/main failures
             for case_payload in teardown_cases:
                 try:
                     _execute_case_entry(
@@ -508,6 +916,8 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
                         global_vars,
                         context_vars,
                         case_results,
+                        mask_request_headers=mask_request_headers,
+                        sensitive_values=sensitive_values,
                     )
                 except Exception as exc:
                     case_results.append(
@@ -519,19 +929,24 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
                             "actual_request": {},
                             "actual_response": {},
                             "assertion_results": [],
+                            "coverage_points": list(case_payload.get("coverage_points") or []),
+                            "attempts": 1,
+                            "dataset_row_index": None,
                             "error_msg": f"Teardown execution failed: {exc}",
                         }
                     )
 
     total_duration_ms = max(0, int(round((time.perf_counter() - suite_started) * 1000)))
     passed_count = sum(1 for item in case_results if item["status"] == "passed")
-    failed_count = len(case_results) - passed_count
+    skipped_count = sum(1 for item in case_results if item["status"] == "skipped")
+    failed_count = sum(1 for item in case_results if item["status"] in {"failed", "error"})
 
     return {
         "run_id": run_id,
         "total": len(case_results),
         "passed": passed_count,
         "failed": failed_count,
+        "skipped": skipped_count,
         "duration_ms": total_duration_ms,
         "case_results": case_results,
     }
@@ -557,3 +972,11 @@ def test_execute_suite() -> None:
     assert output_env, "APIPILOT_RUN_OUTPUT environment variable is required"
 
     execute_run_from_files(Path(input_env), Path(output_env))
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) != 3:
+        raise SystemExit(2)
+    execute_run_from_files(Path(sys.argv[1]), Path(sys.argv[2]))

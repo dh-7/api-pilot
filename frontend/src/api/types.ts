@@ -23,7 +23,7 @@ export type AssertionType =
   | 'success_count_lte';
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS';
 export type TestRunStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
-export type CaseResultStatus = 'passed' | 'failed' | 'error';
+export type CaseResultStatus = 'passed' | 'failed' | 'error' | 'skipped';
 
 export interface HealthResponse {
   status: string;
@@ -57,6 +57,7 @@ export interface ProjectRead {
 export interface ProjectBundleImportResult {
   project_id: number;
   project_name: string;
+  contracts_imported?: number;
   environments_imported: number;
   data_files_imported: number;
   cases_imported: number;
@@ -176,6 +177,41 @@ export interface EndpointDiffItem {
   linked_case_count: number;
 }
 
+export interface ContractChangeDetail {
+  change_type: string;
+  location: string;
+  field_path: string;
+  before?: unknown;
+  after?: unknown;
+  breaking: boolean;
+  summary: string;
+}
+
+export interface ImpactedCaseItem {
+  case_id: number;
+  case_code: string;
+  case_name: string;
+  endpoint_id: number | null;
+  impact_reasons: string[];
+  breaking: boolean;
+}
+
+export interface EndpointImpactReport {
+  endpoint_id: number | null;
+  method: string;
+  path: string;
+  breaking_changes: number;
+  changes: ContractChangeDetail[];
+  impacted_cases: ImpactedCaseItem[];
+}
+
+export interface ContractImpactSummary {
+  total_changes: number;
+  breaking_changes: number;
+  impacted_case_count: number;
+  endpoints: EndpointImpactReport[];
+}
+
 export interface OpenAPIDiffResult {
   project_id: number;
   total_incoming: number;
@@ -183,6 +219,7 @@ export interface OpenAPIDiffResult {
   changed: EndpointDiffItem[];
   deprecated: EndpointDiffItem[];
   unchanged_count: number;
+  impact_analysis?: ContractImpactSummary | null;
 }
 
 export interface CurlImportRequest {
@@ -214,22 +251,48 @@ export interface LoadProfile {
   timeout_seconds?: number;
 }
 
+export interface RetryPolicy {
+  max_retries?: number;
+  backoff_ms?: number;
+  backoff_multiplier?: number;
+  retry_on_network_error?: boolean;
+  retry_on_statuses?: number[];
+  allow_non_idempotent?: boolean;
+}
+
+export interface PollConfig {
+  interval_ms?: number;
+  timeout_ms?: number;
+  until_assertions: AssertionRule[];
+}
+
 export interface RequestSpec {
   method: HttpMethod | string;
   path: string;
   headers: Record<string, unknown>;
+  cookies?: Record<string, unknown>;
   query: Record<string, unknown>;
   json_body: unknown;
   form_body?: Record<string, unknown> | null;
   multipart_body?: Record<string, unknown> | null;
   timeout_ms?: number | null;
   repeat?: number;
+  repeat_rerender?: boolean;
   delay_before_ms?: number | null;
+  retry?: RetryPolicy | null;
+  poll_until?: PollConfig | null;
 }
+
+export type ExtractSource = 'json' | 'header' | 'cookie' | 'regex' | 'text';
 
 export interface ExtractRule {
   var_name: string;
+  source?: ExtractSource;
+  expression?: string;
   jsonpath: string;
+  required?: boolean;
+  default?: unknown;
+  sensitive?: boolean;
 }
 
 export interface AssertionRule {
@@ -353,16 +416,35 @@ export interface CategoryCoverageRead {
   total: number;
   covered: number;
   rate: number;
+  executed?: number;
+  passed?: number;
+  failed?: number;
+  indeterminate?: number;
+  verified_pass_rate?: number;
 }
+
+export type CoveragePointStatus =
+  | 'planned'
+  | 'generated'
+  | 'passed'
+  | 'failed'
+  | 'uncovered'
+  | 'indeterminate';
 
 export interface CoveragePointRead {
   key: string;
   category: string;
   title: string;
   description: string;
+  source?: 'contract' | 'heuristic' | 'advisory';
   expected_statuses: number[];
   covered: boolean;
+  executed?: boolean;
+  status?: CoveragePointStatus;
   matched_cases: string[];
+  passed_cases?: string[];
+  failed_cases?: string[];
+  indeterminate_reason?: string | null;
 }
 
 export interface EndpointCoverageReport {
@@ -372,10 +454,18 @@ export interface EndpointCoverageReport {
   total_points: number;
   covered_points: number;
   coverage_rate: number;
+  design_coverage_rate?: number;
+  verified_pass_rate?: number;
+  executed_points?: number;
+  passed_points?: number;
+  failed_points?: number;
+  indeterminate_points?: number;
+  status_counts?: Record<string, number>;
   linked_case_count: number;
   categories: CategoryCoverageRead[];
   points: CoveragePointRead[];
   missing_points: CoveragePointRead[];
+  advisory_points?: CoveragePointRead[];
 }
 
 export interface ProjectCoverageReport {
@@ -385,6 +475,13 @@ export interface ProjectCoverageReport {
   total_points: number;
   covered_points: number;
   coverage_rate: number;
+  design_coverage_rate?: number;
+  verified_pass_rate?: number;
+  executed_points?: number;
+  passed_points?: number;
+  failed_points?: number;
+  indeterminate_points?: number;
+  status_counts?: Record<string, number>;
   categories: CategoryCoverageRead[];
   endpoints: EndpointCoverageReport[];
 }
@@ -489,8 +586,156 @@ export interface CaseResultRead {
   actual_request: Record<string, unknown>;
   actual_response: Record<string, unknown>;
   assertion_results: AssertionResultItem[];
+  coverage_points?: string[];
+  attempts?: number;
+  dataset_row_index?: number | null;
   error_msg: string | null;
   ai_diagnosis: string | null;
+  diagnosis_category?: string | null;
+}
+
+export type DiagnosisCategory =
+  | 'real_bug'
+  | 'outdated_case'
+  | 'invalid_test_data'
+  | 'env_issue'
+  | 'network_error'
+  | 'contract_change'
+  | 'indeterminate';
+
+export type RepairProposalStatus =
+  | 'draft'
+  | 'verified'
+  | 'verification_failed'
+  | 'applied'
+  | 'rejected';
+
+export interface RepairProposalRead {
+  id: number;
+  case_result_id: number;
+  case_id: number;
+  diagnosis_category: string;
+  status: RepairProposalStatus;
+  target_scope: 'case_spec' | 'data_file';
+  dataset_row_index: number | null;
+  summary: string;
+  patch_json: Record<string, unknown>;
+  unified_diff: string;
+  verification_result: Record<string, unknown> | null;
+  audit_log: Array<Record<string, unknown>>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CaseRevisionRead {
+  id: number;
+  case_id: number;
+  version: number;
+  snapshot_json: Record<string, unknown>;
+  change_summary: string;
+  source: string;
+  created_at: string;
+}
+
+export interface RollbackCaseResponse {
+  case_id: number;
+  restored_from_version: number;
+  new_version: number;
+  revision: CaseRevisionRead;
+}
+
+export interface ScheduleCreate {
+  name: string;
+  suite_id: number;
+  env_id: number;
+  cron_expr: string;
+  enabled?: boolean;
+  notify_webhook_url?: string | null;
+}
+
+export interface ScheduleUpdate {
+  name?: string | null;
+  suite_id?: number | null;
+  env_id?: number | null;
+  cron_expr?: string | null;
+  enabled?: boolean | null;
+  notify_webhook_url?: string | null;
+}
+
+export interface ScheduleRead {
+  id: number;
+  project_id: number;
+  suite_id: number;
+  env_id: number;
+  name: string;
+  cron_expr: string;
+  enabled: boolean;
+  notify_webhook_url: string | null;
+  last_run_id: number | null;
+  last_triggered_at: string | null;
+  next_run_at: string | null;
+  created_at: string;
+}
+
+export interface TrendPointRead {
+  run_id: number;
+  suite_id: number;
+  suite_name: string;
+  status: string;
+  trigger_source: string;
+  total: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  pass_rate: number;
+  duration_ms: number;
+  started_at: string | null;
+}
+
+export interface DailyTrendBucket {
+  date: string;
+  run_count: number;
+  total_cases: number;
+  passed_cases: number;
+  failed_cases: number;
+  skipped_cases: number;
+  pass_rate: number;
+  avg_duration_ms: number;
+}
+
+export interface ProjectTrendsReport {
+  project_id: number;
+  days: number;
+  total_runs: number;
+  overall_pass_rate: number;
+  avg_duration_ms: number;
+  daily: DailyTrendBucket[];
+  recent_runs: TrendPointRead[];
+}
+
+export interface FlakyCaseItem {
+  case_id: number | null;
+  case_name: string;
+  executions: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  transitions: number;
+  flip_rate: number;
+  fail_rate: number;
+  retry_recovered_count: number;
+  retry_recovered_rate: number;
+  flaky_score: number;
+  stability: 'stable' | 'watch' | 'flaky' | string;
+  recent_statuses: string[];
+}
+
+export interface ProjectFlakyReport {
+  project_id: number;
+  analyzed_cases: number;
+  flaky_count: number;
+  watch_count: number;
+  cases: FlakyCaseItem[];
 }
 
 export interface DiagnoseRequest {
@@ -523,6 +768,7 @@ export interface TestRunRead {
   total: number;
   passed: number;
   failed: number;
+  skipped?: number;
   duration_ms: number;
   started_at: string | null;
   finished_at: string | null;

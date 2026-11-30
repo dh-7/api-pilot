@@ -1,7 +1,8 @@
 """FastAPI application entry point."""
 
+import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated
 
@@ -10,8 +11,9 @@ from fastapi.responses import FileResponse
 
 from api_pilot.api import api_router
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import init_db
+from api_pilot.core.db import SessionLocal, init_db
 from api_pilot.services import recover_interrupted_runs
+from api_pilot.services.scheduler_service import scheduler_loop
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -28,10 +30,23 @@ def resolve_frontend_dist_dir(settings: Settings) -> Path:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize database schema and recover interrupted runs on startup."""
+    """Initialize database schema, recover interrupted runs, and run optional scheduler."""
     init_db()
     recover_interrupted_runs()
-    yield
+    settings = get_settings()
+    sched_task: asyncio.Task[None] | None = None
+    if settings.enable_scheduler:
+        sched_task = asyncio.create_task(
+            scheduler_loop(SessionLocal, settings=settings),
+            name="apipilot-regression-scheduler",
+        )
+    try:
+        yield
+    finally:
+        if sched_task is not None:
+            sched_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await sched_task
 
 
 app = FastAPI(

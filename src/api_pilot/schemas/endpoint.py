@@ -1,7 +1,7 @@
 """Pydantic schemas for OpenAPI/cURL/Postman endpoint assets, diff sync, and import responses."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -23,6 +23,9 @@ class EndpointRead(BaseModel):
     request_schema: dict[str, Any]
     response_schema: dict[str, Any]
     is_deprecated: bool = False
+    is_spec_deprecated: bool = False
+    contract_hash: str | None = None
+    contract_version: str | None = None
     created_at: datetime
 
 
@@ -68,6 +71,49 @@ class EndpointDiffItem(BaseModel):
     linked_case_count: int = 0
 
 
+class ContractChangeDetail(BaseModel):
+    """单个字段/状态码/鉴权维度的契约变更明细。"""
+
+    change_type: str
+    location: str
+    field_path: str
+    before: Any = None
+    after: Any = None
+    breaking: bool = False
+    summary: str = ""
+
+
+class ImpactedCaseItem(BaseModel):
+    """受契约变更影响的用例及其原因清单。"""
+
+    case_id: int
+    case_code: str = ""
+    case_name: str
+    endpoint_id: int | None = None
+    impact_reasons: list[str] = Field(default_factory=list)
+    breaking: bool = False
+
+
+class EndpointImpactReport(BaseModel):
+    """单接口字段级变更明细与受影响用例分析。"""
+
+    endpoint_id: int | None = None
+    method: str
+    path: str
+    breaking_changes: int = 0
+    changes: list[ContractChangeDetail] = Field(default_factory=list)
+    impacted_cases: list[ImpactedCaseItem] = Field(default_factory=list)
+
+
+class ContractImpactSummary(BaseModel):
+    """项目级 OpenAPI 变更影响分析汇总。"""
+
+    total_changes: int = 0
+    breaking_changes: int = 0
+    impacted_case_count: int = 0
+    endpoints: list[EndpointImpactReport] = Field(default_factory=list)
+
+
 class OpenAPIDiffResult(BaseModel):
     """Diff preview comparing an incoming OpenAPI/Swagger spec with stored endpoints."""
 
@@ -77,6 +123,7 @@ class OpenAPIDiffResult(BaseModel):
     changed: list[EndpointDiffItem] = Field(default_factory=list)
     deprecated: list[EndpointDiffItem] = Field(default_factory=list)
     unchanged_count: int
+    impact_analysis: ContractImpactSummary | None = None
 
 
 class CurlImportRequest(BaseModel):
@@ -108,6 +155,17 @@ class PostmanImportResponse(BaseModel):
     cases: list[TestCaseRead]
 
 
+CoveragePointSource = Literal["contract", "heuristic", "advisory"]
+CoveragePointStatus = Literal[
+    "planned",
+    "generated",
+    "passed",
+    "failed",
+    "uncovered",
+    "indeterminate",
+]
+
+
 class CoveragePointRead(BaseModel):
     """Single expected test point derived from an endpoint's OpenAPI contract."""
 
@@ -115,9 +173,15 @@ class CoveragePointRead(BaseModel):
     category: str
     title: str
     description: str
+    source: CoveragePointSource = "contract"
     expected_statuses: list[int] = Field(default_factory=list)
     covered: bool = False
+    executed: bool = False
+    status: CoveragePointStatus = "uncovered"
     matched_cases: list[str] = Field(default_factory=list)
+    passed_cases: list[str] = Field(default_factory=list)
+    failed_cases: list[str] = Field(default_factory=list)
+    indeterminate_reason: str | None = None
 
 
 class CategoryCoverageRead(BaseModel):
@@ -127,6 +191,11 @@ class CategoryCoverageRead(BaseModel):
     total: int
     covered: int
     rate: float
+    executed: int = 0
+    passed: int = 0
+    failed: int = 0
+    indeterminate: int = 0
+    verified_pass_rate: float = 0.0
 
 
 class EndpointCoverageReport(BaseModel):
@@ -138,10 +207,18 @@ class EndpointCoverageReport(BaseModel):
     total_points: int
     covered_points: int
     coverage_rate: float
+    design_coverage_rate: float = 0.0
+    verified_pass_rate: float = 0.0
+    executed_points: int = 0
+    passed_points: int = 0
+    failed_points: int = 0
+    indeterminate_points: int = 0
+    status_counts: dict[str, int] = Field(default_factory=dict)
     linked_case_count: int
     categories: list[CategoryCoverageRead] = Field(default_factory=list)
     points: list[CoveragePointRead] = Field(default_factory=list)
     missing_points: list[CoveragePointRead] = Field(default_factory=list)
+    advisory_points: list[CoveragePointRead] = Field(default_factory=list)
 
 
 class ProjectCoverageReport(BaseModel):
@@ -153,5 +230,12 @@ class ProjectCoverageReport(BaseModel):
     total_points: int
     covered_points: int
     coverage_rate: float
+    design_coverage_rate: float = 0.0
+    verified_pass_rate: float = 0.0
+    executed_points: int = 0
+    passed_points: int = 0
+    failed_points: int = 0
+    indeterminate_points: int = 0
+    status_counts: dict[str, int] = Field(default_factory=dict)
     categories: list[CategoryCoverageRead] = Field(default_factory=list)
     endpoints: list[EndpointCoverageReport] = Field(default_factory=list)

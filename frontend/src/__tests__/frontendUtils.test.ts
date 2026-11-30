@@ -102,11 +102,43 @@ describe('useDiagnosisParser', () => {
     const parsed = parseDiagnosisText('上游服务返回 500 内部错误');
     expect(parsed).toEqual({
       isStructured: false,
+      category: null,
+      confidence: null,
+      isRepairable: false,
       rootCause: '',
       evidence: '',
       suggestion: '',
       rawText: '上游服务返回 500 内部错误',
     });
+  });
+
+  it('parses 7-category diagnosis and blocks auto-repair on real_bug', () => {
+    const bugParsed = parseDiagnosisText(
+      JSON.stringify({
+        category: 'real_bug',
+        confidence: 0.96,
+        is_repairable_by_case_update: true,
+        root_cause: 'IDOR 越权缺陷',
+        evidence: 'HTTP 200',
+        suggestion: '服务端校验归属用户',
+      }),
+    );
+    expect(bugParsed?.category).toBe('real_bug');
+    expect(bugParsed?.confidence).toBe(0.96);
+    expect(bugParsed?.isRepairable).toBe(false);
+
+    const driftParsed = parseDiagnosisText(
+      JSON.stringify({
+        category: 'contract_change',
+        confidence: 0.88,
+        is_repairable_by_case_update: true,
+        root_cause: '新增必填字段 tenant_id',
+        evidence: 'HTTP 422',
+        suggestion: '同步最新契约字段',
+      }),
+    );
+    expect(driftParsed?.category).toBe('contract_change');
+    expect(driftParsed?.isRepairable).toBe(true);
   });
 
   it('returns null for empty diagnosis', () => {

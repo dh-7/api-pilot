@@ -109,6 +109,16 @@ const routes: RouteRecordRaw[] = [
     },
   },
   {
+    path: '/projects/:pid/quality-ops',
+    name: 'project-quality-ops',
+    component: () => import('@/views/QualityOpsView.vue'),
+    meta: {
+      title: '质量运营 & 定时回归',
+      requiresProject: true,
+      navKey: 'quality-ops',
+    },
+  },
+  {
     path: '/settings/llm',
     name: 'llm-settings',
     component: () => import('@/views/LlmSettingsView.vue'),

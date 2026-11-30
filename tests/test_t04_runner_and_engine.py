@@ -918,3 +918,74 @@ def test_find_unresolved_placeholders_and_executor_surfacing() -> None:
     assert result["status"] == "failed"
     assert result["actual_request"]["unresolved_vars"] == ["pet_id"]
     assert "Unresolved template variable(s): pet_id" in (result["error_msg"] or "")
+
+
+def test_unresolved_placeholders_prevent_false_pass_on_matching_status_code() -> None:
+    """验证存在未解析变量时，即使状态码碰巧命中预期（如 404），也必须判定为失败。"""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            status_code=404,
+            json={"status": "fail", "message": "Book not found!"},
+        )
+    )
+    with httpx.Client(transport=transport) as http_client:
+        result = execute_single_case(
+            client=http_client,
+            base_url="http://mock.local",
+            case_payload={
+                "case_id": 113,
+                "name": "越权读取-用户B读取用户A的图书",
+                "request": {
+                    "method": "GET",
+                    "path": "/books/v1/{{user_a_book_title}}",
+                    "headers": {"Authorization": "Bearer valid-token-b"},
+                    "query": {},
+                    "json_body": None,
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "target": "", "expected": [403, 404]}],
+            },
+            global_vars={},
+            context_vars={},
+        )
+
+    assert result["assertion_results"][0]["passed"] is True
+    assert result["status"] == "failed"
+    assert result["actual_request"]["unresolved_vars"] == ["user_a_book_title"]
+    assert "Unresolved template variable(s): user_a_book_title" in (result["error_msg"] or "")
+
+
+def test_unresolved_placeholders_fail_in_load_profile_mode(
+    live_target_base_url: str,
+) -> None:
+    """验证并发压测模式下存在未解析变量时，即使压测断言达标也必须判定为失败。"""
+    with httpx.Client() as http_client:
+        result = execute_single_case(
+            client=http_client,
+            base_url=live_target_base_url,
+            case_payload={
+                "case_id": 114,
+                "name": "并发压测-含未解析变量",
+                "load_profile": {
+                    "concurrency": 2,
+                    "total_requests": 2,
+                    "timeout_seconds": 5.0,
+                },
+                "request": {
+                    "method": "GET",
+                    "path": "/health",
+                    "headers": {"X-Trace-Id": "{{missing_trace_id}}"},
+                    "query": {},
+                    "json_body": None,
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "target": "", "expected": 200}],
+            },
+            global_vars={},
+            context_vars={},
+        )
+
+    assert result["assertion_results"][0]["passed"] is True
+    assert result["status"] == "failed"
+    assert result["actual_request"]["unresolved_vars"] == ["missing_trace_id"]
+    assert "Unresolved template variable(s): missing_trace_id" in (result["error_msg"] or "")

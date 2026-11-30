@@ -24,6 +24,7 @@ import {
   Activity,
   Bot,
   Boxes,
+  Clock,
   FileCode2,
   FolderKanban,
   Globe,
@@ -121,6 +122,11 @@ const menuOptions = computed<MenuOption[]>(() => {
       label: '环境配置',
       key: 'environments',
       icon: renderIcon(Globe),
+    },
+    {
+      label: '质量运营 & 定时',
+      key: 'quality-ops',
+      icon: renderIcon(Clock),
     },
   ];
 });

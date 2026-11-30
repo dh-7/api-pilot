@@ -7,28 +7,57 @@ import math
 import re
 from typing import Any
 
-from faker import Faker
 from jsonpath_ng.ext import parse as parse_jsonpath
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
-_faker = Faker()
+from api_pilot.engine.functions import (
+    TemplateFunctionError,
+    evaluate_dynamic_function,
+    is_dynamic_function_token,
+)
 
-_EXACT_PLACEHOLDER_RE = re.compile(r"^\{\{\s*([^{}]+?)\s*\}\}$")
+_EXACT_PLACEHOLDER_RE = re.compile(r"^\{\{\s*(.+?)\s*\}\}$", re.DOTALL)
 _INLINE_PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 _PATH_PARAM_RE = re.compile(r"(?<!\{)\{([^{}]+?)\}(?!\})")
 OMIT_SENTINEL = "__APIPILOT_OMIT__"
 
 
-def _generate_random_value(token: str) -> str | None:
-    """Generate a dynamic Faker value for supported $random_* tokens."""
-    if token == "$random_phone":
-        return _faker.phone_number()
-    if token == "$random_email":
-        return _faker.email()
-    if token == "$random_str":
-        return _faker.pystr(min_chars=8, max_chars=12)
-    return None
+def _find_innermost_placeholder(text: str) -> tuple[int, int, str] | None:
+    """Find the leftmost innermost {{...}} span containing no nested '{{' or '}}'."""
+    start = 0
+    while True:
+        open_idx = text.find("{{", start)
+        if open_idx == -1:
+            return None
+        close_idx = text.find("}}", open_idx + 2)
+        if close_idx == -1:
+            return None
+        # Check if there is a closer inner '{{' before close_idx
+        next_open = text.find("{{", open_idx + 2, close_idx)
+        if next_open != -1:
+            start = next_open
+            continue
+        return open_idx, close_idx + 2, text[open_idx + 2 : close_idx].strip()
+
+
+def _resolve_token(
+    token: str,
+    merged_vars: dict[str, Any],
+    *,
+    render_errors: list[str] | None = None,
+) -> tuple[bool, Any]:
+    """Resolve a single inner token as a dynamic $function or context/global variable."""
+    if is_dynamic_function_token(token):
+        try:
+            return True, evaluate_dynamic_function(token)
+        except TemplateFunctionError as exc:
+            if render_errors is not None:
+                render_errors.append(str(exc))
+            return False, None
+    if token in merged_vars:
+        return True, merged_vars[token]
+    return False, None
 
 
 def _render_string(
@@ -37,36 +66,51 @@ def _render_string(
     *,
     replace_path_params: bool = False,
     depth: int = 0,
+    render_errors: list[str] | None = None,
 ) -> Any:
-    """Render {{...}} placeholders (and optional {param} path params) in a string."""
-    exact_match = _EXACT_PLACEHOLDER_RE.match(text)
-    if exact_match:
-        token = exact_match.group(1)
-        random_val = _generate_random_value(token)
-        if random_val is not None:
-            return random_val
-        if token in merged_vars:
-            resolved = merged_vars[token]
+    """渲染 {{...}} 占位符（支持嵌套 $functions）及可选的 {param} 路径参数。"""
+    # Exact single non-nested placeholder preserves native Python type (int/list/dict/bool)
+    if text.startswith("{{") and text.endswith("}}") and text.count("{{") == 1:
+        token = text[2:-2].strip()
+        ok, resolved = _resolve_token(token, merged_vars, render_errors=render_errors)
+        if ok:
             if depth < 2 and isinstance(resolved, (str, list, dict)):
                 return _render_value(
                     resolved,
                     merged_vars,
                     replace_path_params=replace_path_params,
                     depth=depth + 1,
+                    render_errors=render_errors,
                 )
             return resolved
         return text
 
-    def _replace_inline(match: re.Match[str]) -> str:
-        token = match.group(1)
-        random_val = _generate_random_value(token)
-        if random_val is not None:
-            return random_val
-        if token in merged_vars:
-            return str(merged_vars[token])
-        return match.group(0)
-
-    rendered = _INLINE_PLACEHOLDER_RE.sub(_replace_inline, text)
+    # Iterative inside-out evaluation supporting nested calls like {{$hmac_sha256({{k}}, {{m}})}}
+    rendered = text
+    for _pass in range(8):
+        changed = False
+        search_from = 0
+        out_parts: list[str] = []
+        while True:
+            span = _find_innermost_placeholder(rendered[search_from:])
+            if span is None:
+                out_parts.append(rendered[search_from:])
+                break
+            rel_start, rel_end, token = span
+            abs_start = search_from + rel_start
+            abs_end = search_from + rel_end
+            out_parts.append(rendered[search_from:abs_start])
+            ok, resolved = _resolve_token(token, merged_vars, render_errors=render_errors)
+            if ok:
+                out_parts.append(str(resolved))
+                changed = True
+            else:
+                out_parts.append(rendered[abs_start:abs_end])
+            search_from = abs_end
+        new_rendered = "".join(out_parts)
+        rendered = new_rendered
+        if not changed:
+            break
 
     if replace_path_params:
 
@@ -87,6 +131,7 @@ def render_template(
     context_vars: dict[str, Any] | None = None,
     global_vars: dict[str, Any] | None = None,
     replace_path_params: bool = False,
+    render_errors: list[str] | None = None,
 ) -> Any:
     """Recursively render template placeholders with context_vars > global_vars priority."""
     merged_vars: dict[str, Any] = {**(global_vars or {}), **(context_vars or {})}
@@ -95,6 +140,7 @@ def render_template(
         merged_vars,
         replace_path_params=replace_path_params,
         depth=0,
+        render_errors=render_errors,
     )
 
 
@@ -104,6 +150,7 @@ def _render_value(
     *,
     replace_path_params: bool = False,
     depth: int = 0,
+    render_errors: list[str] | None = None,
 ) -> Any:
     if isinstance(value, str):
         return _render_string(
@@ -111,6 +158,7 @@ def _render_value(
             merged_vars,
             replace_path_params=replace_path_params,
             depth=depth,
+            render_errors=render_errors,
         )
     if isinstance(value, list):
         return [
@@ -119,6 +167,7 @@ def _render_value(
                 merged_vars,
                 replace_path_params=replace_path_params,
                 depth=depth,
+                render_errors=render_errors,
             )
             for item in value
         ]
@@ -130,6 +179,7 @@ def _render_value(
                 merged_vars,
                 replace_path_params=replace_path_params,
                 depth=depth,
+                render_errors=render_errors,
             )
             if rendered_item != OMIT_SENTINEL:
                 rendered_dict[key] = rendered_item
@@ -142,8 +192,9 @@ def render_request_spec(
     *,
     context_vars: dict[str, Any] | None = None,
     global_vars: dict[str, Any] | None = None,
+    render_errors: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Render method, path (including {param}), headers, query, and json_body."""
+    """Render method, path (including {param}), headers, cookies, query, and body."""
     raw_path = str(request.get("path", ""))
     rendered_path = str(
         render_template(
@@ -151,6 +202,7 @@ def render_request_spec(
             context_vars=context_vars,
             global_vars=global_vars,
             replace_path_params=True,
+            render_errors=render_errors,
         )
     )
 
@@ -159,6 +211,7 @@ def render_request_spec(
         raw_headers,
         context_vars=context_vars,
         global_vars=global_vars,
+        render_errors=render_errors,
     )
     rendered_headers: dict[str, str] = {}
     if isinstance(rendered_headers_raw, dict):
@@ -166,11 +219,25 @@ def render_request_spec(
             if val is not None:
                 rendered_headers[str(key)] = str(val)
 
+    raw_cookies = request.get("cookies") or {}
+    rendered_cookies_raw = render_template(
+        raw_cookies,
+        context_vars=context_vars,
+        global_vars=global_vars,
+        render_errors=render_errors,
+    )
+    rendered_cookies: dict[str, str] = {}
+    if isinstance(rendered_cookies_raw, dict):
+        for key, val in rendered_cookies_raw.items():
+            if val is not None:
+                rendered_cookies[str(key)] = str(val)
+
     raw_query = request.get("query") or {}
     rendered_query = render_template(
         raw_query,
         context_vars=context_vars,
         global_vars=global_vars,
+        render_errors=render_errors,
     )
     if not isinstance(rendered_query, dict):
         rendered_query = {}
@@ -181,6 +248,7 @@ def render_request_spec(
             raw_body,
             context_vars=context_vars,
             global_vars=global_vars,
+            render_errors=render_errors,
         )
         if raw_body is not None
         else None
@@ -193,6 +261,7 @@ def render_request_spec(
             raw_form_body,
             context_vars=context_vars,
             global_vars=global_vars,
+            render_errors=render_errors,
         )
         rendered_form_body = (
             dict(rendered_form_raw) if isinstance(rendered_form_raw, dict) else {}
@@ -205,6 +274,7 @@ def render_request_spec(
             raw_multipart_body,
             context_vars=context_vars,
             global_vars=global_vars,
+            render_errors=render_errors,
         )
         rendered_multipart_body = (
             dict(rendered_mp_raw) if isinstance(rendered_mp_raw, dict) else {}
@@ -232,6 +302,8 @@ def render_request_spec(
         "query": rendered_query,
         "json_body": rendered_body,
     }
+    if rendered_cookies:
+        result["cookies"] = rendered_cookies
     if rendered_form_body is not None:
         result["form_body"] = rendered_form_body
     if rendered_multipart_body is not None:
@@ -240,18 +312,29 @@ def render_request_spec(
         result["timeout_ms"] = timeout_ms
     if repeat != 1:
         result["repeat"] = repeat
+    if request.get("repeat_rerender"):
+        result["repeat_rerender"] = True
     if delay_before_ms is not None:
         result["delay_before_ms"] = delay_before_ms
+    if isinstance(request.get("retry"), dict):
+        result["retry"] = dict(request["retry"])
+    if isinstance(request.get("poll_until"), dict):
+        result["poll_until"] = dict(request["poll_until"])
     return result
 
 
 def _collect_unresolved(value: Any, seen: list[str]) -> None:
-    """Recursively collect distinct unresolved {{var}} placeholders."""
+    """Recursively collect distinct unresolved {{var}} or un-evaluated {{$fn}} placeholders."""
     if isinstance(value, str):
-        for match in _INLINE_PLACEHOLDER_RE.finditer(value):
-            token = match.group(1)
-            if token not in seen:
+        pos = 0
+        while True:
+            span = _find_innermost_placeholder(value[pos:])
+            if span is None:
+                break
+            _rel_s, rel_e, token = span
+            if token and token not in seen:
                 seen.append(token)
+            pos += rel_e
     elif isinstance(value, list):
         for item in value:
             _collect_unresolved(item, seen)
@@ -261,7 +344,7 @@ def _collect_unresolved(value: Any, seen: list[str]) -> None:
 
 
 def find_unresolved_placeholders(value: Any) -> list[str]:
-    """Return ordered unique variable names still wrapped in {{...}} after rendering."""
+    """Return ordered unique variable/function tokens still wrapped in {{...}} after rendering."""
     seen: list[str] = []
     _collect_unresolved(value, seen)
     return seen
@@ -271,26 +354,106 @@ def extract_variables(
     response_json: Any,
     extract_rules: list[dict[str, Any]],
     context_vars: dict[str, Any],
+    *,
+    response_headers: dict[str, str] | None = None,
+    response_cookies: dict[str, str] | None = None,
+    response_text: str | None = None,
+    extraction_errors: list[str] | None = None,
+    sensitive_values: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Extract variables from a JSON response using JSONPath and update context_vars."""
+    """Extract variables from JSON, Header, Cookie, Regex, or Plain Text into context_vars."""
     extracted: dict[str, Any] = {}
-    if response_json is None or not extract_rules:
+    if not extract_rules:
         return extracted
 
+    headers_lower = {
+        str(k).strip().lower(): str(v) for k, v in (response_headers or {}).items()
+    }
+    cookies_map = {str(k): str(v) for k, v in (response_cookies or {}).items()}
+    body_text = response_text if response_text is not None else ""
+
     for rule in extract_rules:
-        var_name = rule.get("var_name")
-        jsonpath_expr = rule.get("jsonpath")
-        if not var_name or not jsonpath_expr:
+        if not isinstance(rule, dict):
             continue
-        try:
-            expr = parse_jsonpath(str(jsonpath_expr))
-            matches = expr.find(response_json)
-        except Exception:
+        var_name = str(rule.get("var_name") or "").strip()
+        if not var_name:
             continue
-        if matches:
-            value = matches[0].value
-            context_vars[str(var_name)] = value
-            extracted[str(var_name)] = value
+        source = str(rule.get("source") or "json").strip().lower()
+        expression = str(rule.get("expression") or rule.get("jsonpath") or "").strip()
+        required = bool(rule.get("required", False))
+        has_default = "default" in rule and rule["default"] is not None
+        default_val = rule.get("default")
+        is_sensitive = bool(rule.get("sensitive", False))
+
+        found = False
+        value: Any = None
+        err_detail: str | None = None
+
+        if source == "json":
+            if response_json is None:
+                err_detail = f"Extract '{var_name}': response body is not valid JSON"
+            elif not expression:
+                err_detail = f"Extract '{var_name}': empty JSONPath expression"
+            else:
+                try:
+                    expr = parse_jsonpath(expression)
+                    matches = expr.find(response_json)
+                    if matches:
+                        found = True
+                        value = matches[0].value
+                    else:
+                        err_detail = (
+                            f"Extract '{var_name}': JSONPath '{expression}' matched nothing"
+                        )
+                except Exception as exc:
+                    err_detail = f"Extract '{var_name}': invalid JSONPath '{expression}': {exc}"
+        elif source == "header":
+            hkey = expression.lower()
+            if hkey and hkey in headers_lower:
+                found = True
+                value = headers_lower[hkey]
+            else:
+                err_detail = f"Extract '{var_name}': header '{expression}' not found"
+        elif source == "cookie":
+            if expression in cookies_map:
+                found = True
+                value = cookies_map[expression]
+            else:
+                err_detail = f"Extract '{var_name}': cookie '{expression}' not found"
+        elif source == "regex":
+            if not expression:
+                err_detail = f"Extract '{var_name}': empty regex pattern"
+            else:
+                try:
+                    m = re.search(expression, body_text)
+                    if m:
+                        found = True
+                        value = m.group(1) if m.lastindex and m.lastindex >= 1 else m.group(0)
+                    else:
+                        err_detail = f"Extract '{var_name}': regex '{expression}' matched nothing"
+                except re.error as exc:
+                    err_detail = f"Extract '{var_name}': invalid regex '{expression}': {exc}"
+        elif source == "text":
+            found = True
+            value = body_text.strip() if expression.lower() == "strip" else body_text
+        else:
+            err_detail = f"Extract '{var_name}': unsupported extract source '{source}'"
+
+        if not found and has_default:
+            found = True
+            value = default_val
+
+        if found:
+            context_vars[var_name] = value
+            extracted[var_name] = value
+            if is_sensitive and sensitive_values is not None and value is not None:
+                s_val = str(value)
+                if s_val and s_val not in sensitive_values:
+                    sensitive_values.append(s_val)
+        elif required and extraction_errors is not None:
+            extraction_errors.append(
+                err_detail or f"Required variable '{var_name}' extraction failed"
+            )
 
     return extracted
 

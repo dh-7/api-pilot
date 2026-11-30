@@ -1,12 +1,12 @@
 # ApiPilot 需求规格与架构边界（SPEC.md）
 
 ## 1. 项目定位与 GitHub 参考借鉴
-`ApiPilot` 是基于大语言模型的自动化接口测试生成、执行与故障诊断平台（MVP 阶段仅实现后端核心引擎与 REST API）。
+`ApiPilot` 是基于大语言模型的自动化接口测试生成、执行、故障诊断与受控自愈平台（包含 FastAPI 后端核心引擎、Vue 3 可视化工作台与无头 CI/CD CLI）。
 
 架构设计借鉴自以下 GitHub 开源实践：
-1. **Schemathesis (`specs/` 分层思想)**：将 OpenAPI 文档解析与 `$ref` 展开隔离在 `src/api_pilot/specs/` 层，输出统一的内部契约模型，解耦协议格式与执行引擎。
-2. **HttpRunner (步骤化 DSL 思想)**：使用声明式 JSON 用例模型描述 `request`、`extract`（JSONPath 变量提取）与 `assertions`（多维度断言），支持多接口串联时共享上下文变量 `{{var_name}}`。
-3. **TestPilotAI (生成-运行-自修复闭环)**：结合“Pydantic 结构化校验自动重试修复（生成期）”与“AI 失败根因诊断（执行期）”，提升用例可用率与定位效率。
+1. **Schemathesis (`specs/` 分层思想)**：将 OpenAPI 3.x / Swagger 2.0 解析、`$ref` 展开与深层 Schema 递归遍历隔离在 `src/api_pilot/specs/` 层，输出统一的内部契约模型与 `contract_hash`，解耦协议格式与执行引擎。
+2. **HttpRunner (步骤化 DSL 思想)**：使用声明式 YAML/JSON 用例模型描述 `request`、`extract`（5 源变量提取）、`assertions`（16 种断言）与执行控制原语（`phase`、`depends_on`、`retry`、`poll_until`），支持多接口串联时共享上下文变量 `{{var_name}}` 与安全白名单动态函数。
+3. **TestPilotAI (生成-运行-诊断-受控自愈闭环)**：结合“Pydantic 结构化校验自动重试修复（生成期）”、“7 类多维证据 AI 根因诊断 + `real_bug` 硬护栏（诊断期）”与“Unified Diff + 隔离前置回放验证 + 版本快照一键回滚（自愈期）”，提升用例可用率与维护效率。
 
 ## 2. 标准化测试用例中间协议（`TestCaseSpec`）与 YAML 存储
 系统唯一真理来源（AI 生成、YAML 文件存储、数据库索引、Pytest 执行均严格遵循此结构），并在原可执行字段基础上完整包含“测试用例八大要素”（用例编号 `case_code`、所属模块 `module`、用例标题 `name`、优先级 `priority`、前置条件 `preconditions`、测试步骤 `steps`、测试数据 `test_data`、预期结果 `expected_result`）：
@@ -60,71 +60,81 @@ assertions:
 ```
 * `case_type`: `"positive" | "boundary" | "negative" | "security"`
 * `priority`: `"P0" | "P1" | "P2" | "P3"`
-* `phase`: 可选执行阶段 `"setup" | "main" | "teardown"`（默认 `"main"`；即使 `main` 阶段用例失败，`teardown` 阶段清理用例仍保证执行）。
+* `phase`: 可选执行阶段 `"setup" | "main" | "teardown"`（默认 `"main"`；`setup` 失败触发 `main` Fail-Fast 跳过，且即使 `main` 阶段用例失败，`teardown` 阶段清理用例仍保证执行）。
+* `depends_on`: 可选上游依赖 `case_code` 列表；当任一上游依赖失败或跳过时，当前用例自动标记为 `skipped`。
+* `coverage_points`: 可选显式覆盖点标识列表（`list[str]`），贯穿用例、YAML 与执行结果，用于精准计算 7 态覆盖率与双指标（`design_coverage_rate` / `coverage_rate` 与 `verified_pass_rate`）。
 * `load_profile`: 可选并发压测配置 `{ concurrency: 1~200, total_requests: 1~5000, timeout_seconds: 1.0~300.0 }`；配置后执行引擎在隔离 Pytest 子进程内以异步协程并发施压并输出 `load_metrics`。
-* `request`: 除 `method`、`path`、`headers`、`query`、`json_body` 外，支持互斥可选体 `form_body`（表单键值）与 `multipart_body`（声明式表单与内联文件 `{filename, content|content_base64, content_type}`）、单用例 `timeout_ms`（100~300000ms）、重放次数 `repeat`（1~50，默认 1）与前置等待 `delay_before_ms`（0~60000ms）。
+* `request`: 除 `method`、`path`、`headers`、`cookies`（显式请求 Cookie，保持跨用例零 Cookie 污染）、`query`、`json_body` 外，支持互斥可选体 `form_body`（表单键值）与 `multipart_body`（声明式表单与内联文件 `{filename, content|content_base64, content_type}`）、单用例 `timeout_ms`（100~300000ms）、重放次数 `repeat`（1~50，默认 1）与 `repeat_rerender`、前置等待 `delay_before_ms`（0~60000ms）、非幂等保护指数退避重试 `retry`（`RetryPolicy`，默认拦截 `POST`/`PATCH` 自动重试并记录 `attempts`）以及异步状态轮询 `poll_until`（`PollConfig`，与 `repeat > 1` 互斥）。
+* `extract`: 支持 5 源变量提取 `source`（`"json" | "header" | "cookie" | "regex" | "text"`，默认 `"json"`，兼容 `jsonpath`/`expression` 别名）与 `required`、`default`、`sensitive` 选项。
 * `assertions[].type`: `"status_code" | "jsonpath_eq" | "jsonpath_contains" | "jsonpath_exists" | "response_time_lt" | "json_schema" | "header_eq" | "jsonpath_gt" | "jsonpath_gte" | "jsonpath_lt" | "jsonpath_lte" | "p95_latency_lt" | "p99_latency_lt" | "error_rate_lt" | "rps_gt" | "success_count_lte"`（其中 `json_schema` 缺省 `expected` 时自动复用关联 `api_endpoints.response_schema`，且支持按 `error_responses` 匹配非 2xx 错误体）。
-* 动态占位符：`{{var_name}}`（上下文/环境变量/DDT 行参数）、`{{$random_phone}}`、`{{$random_email}}`、`{{$random_str}}`。
-* **参数化 / 数据驱动（DDT）**：用例支持可选 `parameters`（内联参数行列表 `list[dict]`）与 `data_file`（相对 `{CASES_DIR}/project_{project_id}/` 的 YAML 数据集路径，如 `data/orders.yaml`）；运行期按行展开执行（变量优先级：`行参数 row_vars` > `提取上下文 context_vars` > `环境 global_vars`），支持 `assertions[].expected` / `target` 使用 `{{var}}` 动态渲染。
-* **YAML 持久化路径**：单条用例以独立 `.yaml` 文件存储于 `{CASES_DIR}/project_{project_id}/{case_code}_{id}.yaml`（默认 `CASES_DIR=./cases`）；项目数据文件位于 `{CASES_DIR}/project_{project_id}/data/*.yaml`；环境与测试集快照同步至 `environments.yaml` 与 `suites.yaml`。
+* 动态占位符与安全白名单函数（零 `eval`/`exec`，平衡大括号扫描器支持嵌套变量）：`{{var_name}}`（上下文/环境变量/DDT 行参数）、`{{$random_phone}}`、`{{$random_email}}`、`{{$random_str(length?)}}`、`{{$random_int(min?, max?)}}`、`{{$timestamp}}`、`{{$timestamp_ms}}`、`{{$uuid}}`、`{{$random_date(fmt?)}}`、`{{$date_offset(days?, hours?, fmt?)}}`、`{{$md5(...)}}`、`{{$sha256(...)}}`、`{{$hmac_sha256(key, msg)}}`、`{{$base64_encode(...)}}`、`{{$base64_decode(...)}}`。
+* **参数化 / 数据驱动（DDT）**：用例支持可选 `parameters`（内联参数行列表 `list[dict]`）与 `data_file`（相对 `{CASES_DIR}/project_{project_id}/` 的 YAML 数据集路径，如 `data/orders.yaml`）；运行期按行展开执行（变量优先级：`行参数 row_vars` > `提取上下文 context_vars` > `环境 global_vars`），支持 `assertions[].expected` / `target` 使用 `{{var}}` 动态渲染；`exhaustive` 模式可基于深层 Schema 遍历与 IPOG Pairwise 算法自动合成涵盖 Header/Cookie/Query/Body/Form/Multipart 与嵌套字段变异的 DDT 矩阵。
+* **YAML 持久化路径与原子写入**：单条用例以独立 `.yaml` 文件存储于 `{CASES_DIR}/project_{project_id}/{case_code}_{id}.yaml`（默认 `CASES_DIR=./cases`，同项目 `case_code` 冲突自动递增后缀消歧）；项目数据文件位于 `{CASES_DIR}/project_{project_id}/data/*.yaml`；环境、测试集与展开契约快照同步至 `environments.yaml`、`suites.yaml` 与 `contracts.yaml`。所有 YAML/DDT 文件采用同目录临时文件 + `os.replace` 原子写入。
 
 ## 3. 数据库表设计（SQLite / SQLAlchemy 2.0）
 1. `projects`: `id`, `name`, `description`, `created_at`
 2. `environments`: `id`, `project_id`(FK), `name`, `base_url`, `global_vars`(JSON), `created_at`
-3. `llm_configs`: `id`, `name`, `provider`, `base_url`, `api_key`, `model`, `is_default`, `created_at`（支持后续前端动态配置 DeepSeek/通义/OpenAI 等云端 API；查询接口返回脱敏后的 `api_key_masked`）
-4. `api_endpoints`: `id`, `project_id`(FK), `method`, `path`, `summary`, `tags`(JSON), `request_schema`(JSON), `response_schema`(JSON), `is_deprecated`(bool), `created_at`；唯一约束 `(project_id, method, path)`
-5. `test_cases`: `id`, `project_id`(FK), `endpoint_id`(FK), `case_code`, `module`, `name`, `case_type`, `priority`, `phase`(`setup|main|teardown`), `preconditions`(JSON), `steps`(JSON), `test_data`(JSON), `expected_result`, `parameters`(JSON), `data_file`, `load_profile`(JSON 可空), `yaml_path`, `request_data`(JSON), `extract_rules`(JSON), `assertions`(JSON), `is_ai_generated`(bool), `updated_at`（作为索引与外键关联表，并与磁盘 `.yaml` 文件双向同步）
+3. `llm_configs`: `id`, `name`, `provider`, `base_url`, `api_key`, `model`, `is_default`, `created_at`（支持动态配置 DeepSeek/通义/OpenAI 等云端 API；查询接口返回脱敏后的 `api_key_masked`）
+4. `api_endpoints`: `id`, `project_id`(FK), `method`, `path`, `summary`, `tags`(JSON), `request_schema`(JSON), `response_schema`(JSON), `is_deprecated`(bool), `is_spec_deprecated`(bool), `contract_hash`, `contract_version`, `created_at`；唯一约束 `(project_id, method, path)`
+5. `test_cases`: `id`, `project_id`(FK), `endpoint_id`(FK), `case_code`, `module`, `name`, `case_type`, `priority`, `phase`(`setup|main|teardown`), `preconditions`(JSON), `steps`(JSON), `test_data`(JSON), `expected_result`, `parameters`(JSON), `data_file`, `load_profile`(JSON 可空), `coverage_points`(JSON), `depends_on`(JSON), `version`(int), `contract_fingerprint`, `yaml_path`, `request_data`(JSON), `extract_rules`(JSON), `assertions`(JSON), `is_ai_generated`(bool), `updated_at`（作为索引与外键关联表，并与磁盘 `.yaml` 文件双向同步）
 6. `test_suites`: `id`, `project_id`(FK), `name`, `case_ids`(JSON 有序列表), `created_at`
-7. `test_runs`: `id`, `suite_id`(FK), `env_id`(FK), `status`(`pending|running|completed|failed|cancelled`), `total`, `passed`, `failed`, `duration_ms`, `started_at`, `finished_at`
-8. `case_results`: `id`, `run_id`(FK), `case_id`(FK), `case_name`, `status`(`passed|failed|error`), `duration_ms`, `actual_request`(JSON), `actual_response`(JSON), `assertion_results`(JSON), `error_msg`, `ai_diagnosis`
+7. `test_runs`: `id`, `suite_id`(FK), `env_id`(FK), `status`(`pending|running|completed|failed|cancelled`), `total`, `passed`, `failed`, `skipped`, `duration_ms`, `trigger_source`(`manual|webhook|schedule|cli`), `schedule_id`(FK 可空), `started_at`, `finished_at`（满足 `total == passed + failed + skipped` 四态对齐口径）
+8. `case_results`: `id`, `run_id`(FK), `case_id`(FK), `case_name`, `status`(`passed|failed|error|skipped`), `duration_ms`, `actual_request`(JSON), `actual_response`(JSON), `assertion_results`(JSON), `coverage_points`(JSON), `attempts`(int), `dataset_row_index`(int 可空), `error_msg`, `ai_diagnosis`, `diagnosis_category`
+9. `case_revisions`: `id`, `case_id`(FK CASCADE), `version`, `snapshot_json`(JSON), `change_summary`, `source`, `created_at`（测试用例历史版本快照，用于审计追踪与一键回滚）
+10. `case_repair_proposals`: `id`, `case_result_id`(FK CASCADE), `case_id`(FK CASCADE), `diagnosis_category`, `status`(`draft|verified|applied|rejected`), `target_scope`(`case_spec|ddt_row`), `dataset_row_index`(int 可空), `summary`, `patch_json`(JSON), `unified_diff`, `verification_result`(JSON 可空), `audit_log`(JSON), `created_at`, `updated_at`（受控 AI 自愈提案与审核验证审计记录）
+11. `regression_schedules`: `id`, `project_id`(FK CASCADE), `suite_id`(FK CASCADE), `env_id`(FK CASCADE), `name`, `cron_expr`, `enabled`(bool), `notify_webhook_url`, `last_run_id`, `last_triggered_at`, `next_run_at`, `created_at`（轻量单机 5 段 Cron 定时回归配置）
 
 ### 3.1 表字段约束与外键语义补充
-- **主键与时间戳**：8 张表统一使用自增整型 `id`；`created_at` / `updated_at` 统一存储 UTC 时间。
-- **JSON 字段默认值**：`global_vars`、`request_schema`、`response_schema`、`actual_request`、`actual_response` 默认 `{}`；`tags`、`extract_rules`、`assertions`、`case_ids`、`assertion_results` 默认 `[]`。
+- **主键与时间戳**：11 张表统一使用自增整型 `id`；`created_at` / `updated_at` 统一存储 UTC 时间。
+- **JSON 字段默认值**：`global_vars`、`request_schema`、`response_schema`、`actual_request`、`actual_response`、`snapshot_json`、`patch_json` 默认 `{}`；`tags`、`extract_rules`、`assertions`、`case_ids`、`assertion_results`、`coverage_points`、`depends_on`、`audit_log` 默认 `[]`。
 - **外键与级联策略**：
-  - 属于 `projects` 的子资源（`environments`、`api_endpoints`、`test_cases`、`test_suites`）配置 `ON DELETE CASCADE`。
-  - `test_cases.endpoint_id` 可空（`ON DELETE SET NULL`），允许存在未绑定接口资产的自定义用例。
-  - `test_runs.suite_id` 配置 `ON DELETE CASCADE`；`test_runs.env_id` 可空（`ON DELETE SET NULL`），避免删除环境破坏历史批次记录。
+  - 属于 `projects` 的子资源（`environments`、`api_endpoints`、`test_cases`、`test_suites`、`regression_schedules`）配置 `ON DELETE CASCADE`。
+  - `test_cases.endpoint_id` 可空（`ON DELETE SET NULL`），允许存在未绑定接口资产的自定义用例；`case_revisions.case_id`、`case_repair_proposals.case_id` 与 `case_repair_proposals.case_result_id` 配置 `ON DELETE CASCADE`。
+  - `test_runs.suite_id` 配置 `ON DELETE CASCADE`；`test_runs.env_id` 与 `test_runs.schedule_id` 可空（`ON DELETE SET NULL`），避免删除环境或定时任务破坏历史批次记录（`regression_schedules.last_run_id` 不设外键以避免循环 FK）。
   - `case_results.run_id` 配置 `ON DELETE CASCADE`；`case_results.case_id` 可空（`ON DELETE SET NULL`），保留 `case_name` 与请求/响应快照。
 - **默认 LLM 配置互斥与脱敏**：
   - `llm_configs.is_default` 在同一时间最多允许一条为 `true`（新增或更新为默认时，在同一事务内将其他记录置为 `false`）。
   - `api_key_masked` 规则：长度 `>= 8` 时保留前 3 位与后 4 位（如 `sk-****1234`），否则统一返回 `****`。
 
 ## 4. 后端 REST API 契约（前缀 `/api/v1`）
-* `GET /health`: 健康检查（根路径或 `/api/v1/health` 均保留 `/health` 根路由）
-* `GET/POST /api/v1/projects`, `GET/PUT/DELETE /api/v1/projects/{pid}`, `GET /api/v1/projects/{pid}/export-bundle`, `POST /api/v1/projects/import-bundle`: 项目管理与整项目可移植 YAML Bundle 迁移
+* `GET /health`: 健康检查（根路径保留 `/health` 根路由）
+* `GET/POST /api/v1/projects`, `GET/PUT/DELETE /api/v1/projects/{pid}`, `GET /api/v1/projects/{pid}/export-bundle`, `POST /api/v1/projects/import-bundle`: 项目管理与整项目契约自包含 YAML Bundle v2.0 迁移（含 `contracts` 与 `contract_key` 关联，100% 向下兼容 v1.0）
 * `GET/POST /api/v1/projects/{pid}/environments`, `PUT/DELETE /api/v1/projects/{pid}/environments/{eid}`, `GET /api/v1/projects/{pid}/environments/export-yaml`, `POST /api/v1/projects/{pid}/environments/import-yaml`: 测试环境管理与 YAML 导入导出
 * `GET/POST /api/v1/llm-configs`, `PUT/DELETE /api/v1/llm-configs/{cid}`, `POST /api/v1/llm-configs/{cid}/test`: 动态 LLM 云端配置管理（含连通性检查、默认项切换互斥，列表与详情响应仅返回脱敏 `api_key_masked`）
-* `POST /api/v1/projects/{pid}/openapi/import`, `POST /api/v1/projects/{pid}/openapi/import-url`, `POST /api/v1/projects/{pid}/openapi/diff`, `POST /api/v1/projects/{pid}/openapi/diff-url`: 支持上传或通过 HTTP(S) URL 导入 OpenAPI 3.x / Swagger 2.0，以及新增/变更/废弃接口差量对比与同步
+* `POST /api/v1/projects/{pid}/openapi/import`, `POST /api/v1/projects/{pid}/openapi/import-url`, `POST /api/v1/projects/{pid}/openapi/diff`, `POST /api/v1/projects/{pid}/openapi/diff-url`: 支持上传或通过 HTTP(S) URL 导入 OpenAPI 3.x / Swagger 2.0（含 `cookie_params`、备选 `alt_content_types`、SSRF 逐跳拦截与体积限流），以及新增/变更/废弃接口的字段级 Diff、破坏性变更标记与受影响用例影响分析
 * `POST /api/v1/projects/{pid}/import/curl`, `POST /api/v1/projects/{pid}/import/postman`: 支持 cURL 命令与 Postman Collection v2.0/v2.1 快速导入为标准化用例、接口资产与测试集
 * `GET /api/v1/projects/{pid}/endpoints`: 接口资产列表（支持可选 `method`、`tag`、`keyword` 查询参数）
-* `GET /api/v1/projects/{pid}/coverage`, `GET /api/v1/endpoints/{eid}/coverage-preview`: 基于 OpenAPI 契约与现有用例资产的多维度覆盖率分析与缺失测试点预览
-* `POST /api/v1/endpoints/{eid}/generate-cases`: 传入策略列表 `strategies`（默认 `["positive", "boundary", "negative", "security"]`）、覆盖级别 `coverage_level`（`standard | exhaustive`）、`use_ddt_matrix` 及可选 `llm_config_id`，AI 生成用例与 DDT 参数矩阵校验后入库
+* `GET /api/v1/projects/{pid}/coverage`, `GET /api/v1/endpoints/{eid}/coverage-preview`: 基于深层 OpenAPI 契约与显式 `coverage_points` 的 7 态覆盖率分析、双指标（`design_coverage_rate`/`coverage_rate` + `verified_pass_rate`）与缺失测试点预览
+* `POST /api/v1/endpoints/{eid}/generate-cases`: 传入策略列表 `strategies`（默认 `["positive", "boundary", "negative", "security"]`）、覆盖级别 `coverage_level`（`standard | exhaustive`）、`use_ddt_matrix` 及可选 `llm_config_id`，AI 生成用例与深层/Pairwise DDT 参数矩阵校验后入库
 * `POST /api/v1/projects/{pid}/generate-flow`: 支持 `flow_mode`（`functional | security_idor | resilience`）与 `auto_order` 依赖序推荐的多接口串联场景流生成
 * `GET/POST /api/v1/projects/{pid}/cases`, `GET/PUT/DELETE /api/v1/cases/{cid}`, `GET /api/v1/cases/{cid}/yaml`, `GET /api/v1/projects/{pid}/cases/export-yaml`, `POST /api/v1/projects/{pid}/cases/import-yaml`: 用例管理与 YAML 读写导入导出（列表支持可选 `endpoint_id` 过滤）
 * `GET /api/v1/projects/{pid}/data-files`, `GET/PUT/DELETE /api/v1/projects/{pid}/data-files/{filename}`: 项目 DDT 参数化 YAML 数据文件管理
 * `GET/POST /api/v1/projects/{pid}/suites`, `GET/PUT/DELETE /api/v1/suites/{sid}`, `GET /api/v1/projects/{pid}/suites/export-yaml`, `POST /api/v1/projects/{pid}/suites/import-yaml`: 测试集编排与基于 `case_code` 的 YAML 可移植导入导出
-* `POST /api/v1/suites/{sid}/run`: 传入 `env_id` 异步子进程执行 Pytest，立即返回 `run_id` 与初始 `status`
-* `GET /api/v1/runs/{rid}`, `GET /api/v1/projects/{pid}/runs`, `POST /api/v1/runs/{rid}/cancel`, `GET /api/v1/runs/{rid}/report/junit`, `GET /api/v1/runs/{rid}/report/html`: 查询执行结果详情（含 `case_results`）、历史批次、中止运行与导出 JUnit XML / 独立 HTML 报告
-* `POST /api/v1/webhooks/trigger`: CI/CD Webhook 触发测试集执行（支持 `WEBHOOK_SECRET` 鉴权、`wait` 同步等待与 `callback_url` 完成回调）
-* `POST /api/v1/case-results/{crid}/diagnose`, `POST /api/v1/runs/{rid}/diagnose-failed`: 传入可选 `llm_config_id`，触发单条失败用例或整批失败用例一键 AI 诊断并持久化 `ai_diagnosis`
+* `POST /api/v1/suites/{sid}/run`: 传入 `env_id` 异步子进程执行 Pytest（按运行期 Event Loop 并发信号量限流，支持排队取消），立即返回 `run_id` 与初始 `status`
+* `GET /api/v1/runs/{rid}`, `GET /api/v1/projects/{pid}/runs`, `POST /api/v1/runs/{rid}/cancel`, `GET /api/v1/runs/{rid}/report/junit`, `GET /api/v1/runs/{rid}/report/html`: 查询执行结果详情（含 `case_results`）、历史批次、中止运行与导出 JUnit XML（过滤非法 XML 字符并规范输出四态）/ 独立 HTML 报告
+* `GET /api/v1/projects/{pid}/analytics/trends`, `GET /api/v1/projects/{pid}/analytics/flaky`: 历史执行通过率/耗时趋势聚合与 Flaky 不稳定用例排行榜（基于状态翻转率与重试恢复率）
+* `POST /api/v1/webhooks/trigger`: CI/CD Webhook 触发测试集执行（支持 `WEBHOOK_SECRET` 鉴权、`wait` 同步等待与 SSRF 校验的 `callback_url` 完成回调）
+* `POST /api/v1/case-results/{crid}/diagnose`, `POST /api/v1/runs/{rid}/diagnose-failed`: 聚合契约变更、历史结果与执行轨迹触发单条或批量失败用例 AI 诊断，输出 7 类归因枚举（`real_bug | outdated_case | invalid_test_data | env_issue | network_error | contract_change | indeterminate`）并持久化 `ai_diagnosis` 与 `diagnosis_category`
+* `POST /api/v1/case-results/{crid}/repair-proposals`, `GET /api/v1/cases/{cid}/repair-proposals`, `GET /api/v1/repair-proposals/{pid}`, `POST /api/v1/repair-proposals/{pid}/verify`, `POST /api/v1/repair-proposals/{pid}/apply`, `POST /api/v1/repair-proposals/{pid}/reject`, `GET /api/v1/cases/{cid}/revisions`, `POST /api/v1/cases/{cid}/rollback/{version}`: 受控 AI 增量修复提案（`real_bug`/`env_issue`/`network_error`/`indeterminate` 强制禁修）、Unified Diff、反放宽校验、带前置链路回放的隔离沙箱验证、人工审核应用/拒绝、历史版本快照查询与一键回滚
+* `GET/POST /api/v1/projects/{pid}/schedules`, `PUT/DELETE /api/v1/schedules/{sid}`, `POST /api/v1/schedules/{sid}/trigger-now`: 单机轻量 5 段 Cron 定时回归调度管理与立即触发（SQLite 原子条件更新防重入 + SSRF 安全失败 Webhook 通知）
 
 ### 4.1 错误状态码与特殊接口约定
-- **统一状态码**：`200/201/202`（成功/创建/异步受理）、`400`（非法 OpenAPI 文件或无效业务状态）、`404`（资源不存在或跨项目越权引用）、`422`（请求参数/Schema 校验失败）、`502`（上游 LLM 服务调用异常或自修复耗尽）。错误响应统一沿用 FastAPI `{"detail": "..."}`。
+- **统一状态码**：`200/201/202`（成功/创建/异步受理）、`400`（非法 OpenAPI 文件、SSRF 拦截或无效业务状态）、`404`（资源不存在或跨项目越权引用）、`413`（上传文件或远程拉取体积超出 `MAX_UPLOAD_BYTES` 上限）、`422`（请求参数/Schema 校验失败）、`502`（上游 LLM 服务调用异常或自修复耗尽）。错误响应统一沿用 FastAPI `{"detail": "..."}`。
 - **更新 LLM 配置密钥策略**：`PUT /api/v1/llm-configs/{cid}` 中 `api_key` 为可选字段；未传或传空时保留原密钥不覆盖。
-- **跨项目校验**：创建/更新 `test_suites` 时校验 `case_ids` 均属于当前 `project_id`；触发 `suites/{sid}/run` 时校验 `env_id` 与 `suite` 属于同一 `project_id`。
+- **跨项目校验**：创建/更新 `test_suites` 时校验 `case_ids` 均属于当前 `project_id`；触发 `suites/{sid}/run` 或创建/更新 `regression_schedules` 时校验 `env_id` 与 `suite_id` 属于同一 `project_id`。
+- **请求头安全脱敏**：默认开启 `MASK_REQUEST_HEADERS=true`，在未解析占位符检查之后对持久化 `actual_request.headers` 中的敏感认证头进行脱敏（保留未解析 `{{var}}` 诊断线索且不破坏响应 JSON）。
 
-### 4.2 执行引擎子进程通信与占位符协议
+### 4.2 执行引擎子进程通信、CLI 与占位符协议
 - **子进程输入/输出文件（`RUNS_DIR`）**：
-  - 每次执行在 `{RUNS_DIR}/{run_id}/` 下生成 `input.json`（含 `run_id`、`base_url`、`global_vars`、按 `suite.case_ids` 排序的用例列表）并期望子进程输出 `result.json`（含统计汇总与逐条 `CaseExecutionResult`）。
+  - 每次执行在 `{RUNS_DIR}/{run_id}/` 下生成 `input.json`（含 `run_id`、`base_url`、`global_vars`、按 `suite.case_ids` 排序的用例列表及契约上下文）并期望子进程输出 `result.json`（含统计汇总与逐条 `CaseExecutionResult`）。
   - 主进程通过环境变量 `APIPILOT_RUN_INPUT` 与 `APIPILOT_RUN_OUTPUT` 传递文件路径给 `pytest` 子进程运行 `src/api_pilot/engine/test_executor.py`。
   - 自动化测试需覆盖 `RUNS_DIR` 指向 Pytest `tmp_path`，禁止在工作区残留临时目录。
+- **无头 CLI 协议**：`api-pilot` 提供 `run`、`run-yaml`（自动排除 `contracts.yaml` 并注入契约执行 `json_schema` 断言）、`run-bundle`（直接运行 Bundle v2.0/v1.0）与 `trigger`，支持 `--var key=value` 与 `--timeout` 隔离子进程超时控制，统一退出码：`0`（全通过）、`1`（用例失败/异常）、`2`（参数/配置/文件错误）、`3`（超时/中止）。
 - **变量与路径参数替换优先级**：
-  - 变量来源优先级：`当前运行提取上下文 vars` > `环境 global_vars`。
-  - 依次替换 `{{$random_phone}}`、`{{$random_email}}`、`{{$random_str}}` 与 `{{var_name}}`；针对 `request.path` 中 OpenAPI 风格的 `{var_name}` 路径参数，若上下文或环境变量存在同名键则一并替换。
+  - 变量来源优先级：`DDT 行参数 row_vars` > `当前运行提取上下文 vars` > `环境 global_vars`。
+  - 通过平衡大括号扫描器支持嵌套变量与白名单动态函数（如 `{{$hmac_sha256({{secret}}, {{payload}})}}`）；针对 `request.path` 中 OpenAPI 风格的 `{var_name}` 路径参数，若上下文或环境变量存在同名键则一并替换。
 
-## 5. Non-Goals（MVP 阶段明确不做）
-- 不包含前端 UI 代码（Vue/React 等在后端 MVP 闭环完成后的 Phase 2 再引入）。
-- 不包含用户注册/登录与 RBAC 权限体系。
-- 不包含 UI 自动化（Playwright/Selenium）与分布式任务队列（Celery/Redis）。
+## 5. Non-Goals（当前单机自托管阶段明确不做）
+- 不包含用户注册/登录、多租户与 RBAC 权限体系。
+- 不包含 UI 自动化（Playwright/Selenium）与重型分布式中间件（Celery/Redis/MySQL/PostgreSQL）。
 - 严禁让大模型直接生成 Python 代码并 `eval`/`exec`。

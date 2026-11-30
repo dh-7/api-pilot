@@ -92,3 +92,11 @@
   2. 新增零外部依赖的确定性覆盖率规划器 `coverage_planner.py`，基于 JSON Schema 约束与错误码自动推导测试点矩阵；在 `coverage_level="exhaustive"` 下将矩阵注入 Prompt 并可选自动收拢生成 DDT `data/*.yaml` 参数文件，避免用例库爆炸。
   3. 扩展 `generate-flow` 支持 `flow_mode`（`functional | security_idor | resilience`）与 `auto_order` 接口依赖推荐排序；在 `TestCaseSpec` 新增 `phase`（`setup | main | teardown`）、`RequestSpec.repeat` / `delay_before_ms`。
   4. 在隔离的 `test_executor.py` 子进程内支持可选 `load_profile`（基于 `asyncio` + `httpx.AsyncClient` 轻量并发压测）及 `p95_latency_lt`、`p99_latency_lt`、`error_rate_lt`、`rps_gt`、`success_count_lte` 统计断言，无需引入 Celery/Redis 等重型中间件。
+
+## ADR-017：Phase 5 全面质量与能力升级架构决策（T10 ~ T26，经人类 L3 审批）
+- **背景**：系统进入全面质量升级阶段，需解决深层 Schema 覆盖、覆盖率可信追溯、执行引擎动态函数与多源提取、控制原语（Fail-Fast/安全重试/异步轮询）、Bundle v2.0 契约自包含、AI 诊断分级与受控自愈、单机轻量定时回归及工程安全隐患（SSRF、上传限流、敏感头脱敏、并发限流），同时坚持不引入 Redis/Celery/MySQL 等重型中间件。
+- **决策**：
+  1. **敏感头脱敏方案 A**：默认开启 `MASK_REQUEST_HEADERS=true`，对 `actual_request` 敏感头与 `Set-Cookie` 执行掩码脱敏，严格保证在 `find_unresolved_placeholders()` 之后执行、绝不脱敏未解析 `{{var}}` 与普通响应 JSON 正文，并同步更新 `test_e2e_pipeline.py` 3 处 `Authorization` 快照断言。
+  2. **协议与四态口径向后兼容扩展**：`TestCaseSpec` 扩展多源 `ExtractRule`、`cookies`/`retry`（非幂等 `POST`/`PATCH` 默认禁止重试）/`poll_until`/`depends_on`/`coverage_points`/`contract_key`；引入 `skipped` 四态并全链路统一 `total == passed + failed + skipped`；`coverage_rate` 保持映射 `design_coverage_rate` 并新增 `verified_pass_rate`。
+  3. **零重型中间件数据库演进**：SQLite 自动迁移补列并新增 `case_revisions`、`case_repair_proposals`、`regression_schedules` 三张轻量表，全部外键显式定义 `ON DELETE CASCADE` / `SET NULL`；定时调度使用纯 Python 5 段 Cron + `lifespan` 受控协程 + SQLite 条件更新防重入。
+  4. **受控 AI 自愈红线**：7 类诊断归因枚举（旧无 `category` 输出自动降级为 `indeterminate`），`real_bug`/`env_issue`/`network_error` 强制禁止自动修改用例；修复提案必须通过隔离前置回放回归验证并写入 `case_revisions` 后方可应用，支持一键回滚。

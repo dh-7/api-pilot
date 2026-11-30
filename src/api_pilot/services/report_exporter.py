@@ -80,6 +80,7 @@ _HTML_CSS = """\
   .badge-pass { background: var(--pass-bg); color: var(--pass-fg); }
   .badge-fail { background: var(--fail-bg); color: var(--fail-fg); }
   .badge-err { background: var(--err-bg); color: var(--err-fg); }
+  .badge-skip { background: #e2e8f0; color: #475569; }
   .err-banner {
     margin-top: 12px; padding: 10px 12px; border-radius: 8px;
     background: var(--fail-bg); color: var(--fail-fg); font-size: 13px;
@@ -119,7 +120,9 @@ _HTML_SCRIPT = """\
       const text = el.getAttribute('data-search') || '';
       const statusOk =
         activeStatus === 'all' ||
-        (activeStatus === 'failed' ? st !== 'passed' : st === activeStatus);
+        (activeStatus === 'failed'
+          ? (st === 'failed' || st === 'error')
+          : st === activeStatus);
       const kwOk = !activeKeyword || text.includes(activeKeyword);
       el.style.display = (statusOk && kwOk) ? '' : 'none';
     });
@@ -154,6 +157,7 @@ def build_report_payload_from_run(
         "total": test_run.total,
         "passed": test_run.passed,
         "failed": test_run.failed,
+        "skipped": test_run.skipped,
         "duration_ms": test_run.duration_ms,
         "started_at": test_run.started_at.isoformat() if test_run.started_at else None,
         "finished_at": test_run.finished_at.isoformat() if test_run.finished_at else None,
@@ -174,6 +178,7 @@ def _serialize_case_result_for_report(item: CaseResult) -> dict[str, Any]:
         "actual_request": dict(item.actual_request or {}),
         "actual_response": dict(item.actual_response or {}),
         "assertion_results": list(item.assertion_results or []),
+        "attempts": int(getattr(item, "attempts", 1) or 1),
         "error_msg": item.error_msg,
         "ai_diagnosis": item.ai_diagnosis,
     }
@@ -212,17 +217,27 @@ def _format_failure_details(case_item: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _sanitize_xml_text(value: str) -> str:
+    """Strip XML 1.0 illegal control characters while keeping tab, LF, and CR."""
+    return "".join(
+        ch
+        for ch in value
+        if ch in {"\t", "\n", "\r"} or (0x20 <= ord(ch) <= 0xD7FF) or (0xE000 <= ord(ch) <= 0xFFFD)
+    )
+
+
 def export_run_junit_xml(
     run_summary: dict[str, Any],
     case_results: Sequence[dict[str, Any]],
 ) -> str:
-    """Render a JUnit-compatible XML test report string."""
+    """Render a JUnit-compatible XML test report string (4-state with XML 1.0 sanitization)."""
     total_count = len(case_results)
     error_count = sum(1 for item in case_results if item.get("status") == "error")
     failure_count = sum(1 for item in case_results if item.get("status") == "failed")
+    skipped_count = sum(1 for item in case_results if item.get("status") == "skipped")
     duration_s = max(0.0, float(run_summary.get("duration_ms", 0)) / 1000.0)
     default_name = f"ApiPilot Run #{run_summary.get('run_id', '')}"
-    suite_name = str(run_summary.get("suite_name") or default_name)
+    suite_name = _sanitize_xml_text(str(run_summary.get("suite_name") or default_name))
 
     root = ET.Element("testsuites")
     testsuite_attrs: dict[str, str] = {
@@ -230,34 +245,35 @@ def export_run_junit_xml(
         "tests": str(total_count),
         "failures": str(failure_count),
         "errors": str(error_count),
-        "skipped": "0",
+        "skipped": str(skipped_count),
         "time": f"{duration_s:.3f}",
     }
     started_at = run_summary.get("started_at")
     if isinstance(started_at, str) and started_at:
-        testsuite_attrs["timestamp"] = started_at
+        testsuite_attrs["timestamp"] = _sanitize_xml_text(started_at)
 
     testsuite = ET.SubElement(root, "testsuite", testsuite_attrs)
 
     for idx, item in enumerate(case_results, start=1):
-        case_name = str(item.get("case_name") or f"Case #{idx}")
+        case_name = _sanitize_xml_text(str(item.get("case_name") or f"Case #{idx}"))
         case_time = max(0.0, float(item.get("duration_ms", 0)) / 1000.0)
         actual_req = item.get("actual_request") or {}
         req_method = (
             str(actual_req.get("method", "HTTP")) if isinstance(actual_req, dict) else "HTTP"
         )
         req_path = str(actual_req.get("path", "")) if isinstance(actual_req, dict) else ""
-        classname = f"ApiPilot.{req_method} {req_path}".strip()
+        classname = _sanitize_xml_text(f"ApiPilot.{req_method} {req_path}".strip())
 
-        testcase = ET.SubElement(
-            testsuite,
-            "testcase",
-            {
-                "classname": classname,
-                "name": case_name,
-                "time": f"{case_time:.3f}",
-            },
-        )
+        tc_attrs: dict[str, str] = {
+            "classname": classname,
+            "name": case_name,
+            "time": f"{case_time:.3f}",
+        }
+        attempts = int(item.get("attempts") or 1)
+        if attempts > 1:
+            tc_attrs["attempts"] = str(attempts)
+
+        testcase = ET.SubElement(testsuite, "testcase", tc_attrs)
         status_val = str(item.get("status", "error"))
         if status_val == "failed":
             fail_el = ET.SubElement(
@@ -265,20 +281,34 @@ def export_run_junit_xml(
                 "failure",
                 {
                     "type": "AssertionFailure",
-                    "message": str(item.get("error_msg") or "Test assertion failed")[:500],
+                    "message": _sanitize_xml_text(
+                        str(item.get("error_msg") or "Test assertion failed")[:500]
+                    ),
                 },
             )
-            fail_el.text = _format_failure_details(item)
+            fail_el.text = _sanitize_xml_text(_format_failure_details(item))
         elif status_val == "error":
             err_el = ET.SubElement(
                 testcase,
                 "error",
                 {
                     "type": "ExecutionError",
-                    "message": str(item.get("error_msg") or "HTTP execution error")[:500],
+                    "message": _sanitize_xml_text(
+                        str(item.get("error_msg") or "HTTP execution error")[:500]
+                    ),
                 },
             )
-            err_el.text = _format_failure_details(item)
+            err_el.text = _sanitize_xml_text(_format_failure_details(item))
+        elif status_val == "skipped":
+            ET.SubElement(
+                testcase,
+                "skipped",
+                {
+                    "message": _sanitize_xml_text(
+                        str(item.get("error_msg") or "Skipped")[:500]
+                    ),
+                },
+            )
 
     xml_str = ET.tostring(root, encoding="unicode", xml_declaration=True)
     return xml_str + "\n"
@@ -326,7 +356,18 @@ def export_run_html_report(
             sum(1 for item in case_results if item.get("status") == "passed"),
         )
     )
-    failed = int(run_summary.get("failed", max(0, total - passed)))
+    skipped = int(
+        run_summary.get(
+            "skipped",
+            sum(1 for item in case_results if item.get("status") == "skipped"),
+        )
+    )
+    failed = int(
+        run_summary.get(
+            "failed",
+            sum(1 for item in case_results if item.get("status") in {"failed", "error"}),
+        )
+    )
     pass_rate = round((passed / total) * 100, 1) if total > 0 else 0.0
     duration_ms = int(run_summary.get("duration_ms", 0))
     suite_name = html.escape(str(run_summary.get("suite_name") or "ApiPilot Suite"))
@@ -344,7 +385,11 @@ def export_run_html_report(
         badge_cls = (
             "badge-pass"
             if status_val == "passed"
-            else ("badge-fail" if status_val == "failed" else "badge-err")
+            else (
+                "badge-fail"
+                if status_val == "failed"
+                else ("badge-skip" if status_val == "skipped" else "badge-err")
+            )
         )
         raw_name = str(item.get("case_name") or f"Case #{idx}")
         case_name = html.escape(raw_name)
@@ -430,6 +475,8 @@ def export_run_html_report(
         f'<div class="kpi-val" style="color: var(--pass-fg)">{passed}</div></div>\n'
         '        <div class="kpi"><div class="kpi-label">Failed / Error</div>'
         f'<div class="kpi-val" style="color: var(--fail-fg)">{failed}</div></div>\n'
+        '        <div class="kpi"><div class="kpi-label">Skipped</div>'
+        f'<div class="kpi-val" style="color: var(--muted)">{skipped}</div></div>\n'
         '        <div class="kpi"><div class="kpi-label">Pass Rate</div>'
         f'<div class="kpi-val">{pass_rate}%</div></div>\n'
         '        <div class="kpi"><div class="kpi-label">Duration</div>'
@@ -443,6 +490,8 @@ def export_run_html_report(
         f"All ({total})</button>\n"
         f'        <button class="btn" onclick="filterCases(\'failed\', this)">'
         f"Failed / Error ({failed})</button>\n"
+        f'        <button class="btn" onclick="filterCases(\'skipped\', this)">'
+        f"Skipped ({skipped})</button>\n"
         f'        <button class="btn" onclick="filterCases(\'passed\', this)">'
         f"Passed ({passed})</button>\n"
         "      </div>\n"

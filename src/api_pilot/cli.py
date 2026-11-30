@@ -1,4 +1,4 @@
-"""Headless CLI runner for CI/CD pipelines (DB mode, zero-DB YAML mode, and remote trigger)."""
+"""Headless CLI runner for CI/CD pipelines (DB mode, zero-DB YAML/Bundle mode, remote trigger)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,10 @@ import argparse
 import asyncio
 import json
 import os
+import re
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -21,7 +24,7 @@ from api_pilot.core.db import create_db_engine, init_db
 from api_pilot.engine.test_executor import execute_run
 from api_pilot.models import ApiEndpoint, CaseResult, Environment, TestCase, TestRun, TestSuite
 from api_pilot.models.base import utc_now
-from api_pilot.schemas.test_case import dump_request_spec
+from api_pilot.schemas.test_case import dump_extract_rule, dump_request_spec
 from api_pilot.services.ai_diagnoser import diagnose_run_failed_cases
 from api_pilot.services.case_storage import (
     CaseYamlError,
@@ -34,6 +37,81 @@ from api_pilot.services.report_exporter import (
     export_run_html_report,
     export_run_junit_xml,
 )
+
+# 统一退出码规范：0 全通过 | 1 用例失败/异常 | 2 参数/配置/文件错误 | 3 超时/中止
+EXIT_SUCCESS = 0
+EXIT_TEST_FAILED = 1
+EXIT_CONFIG_ERROR = 2
+EXIT_TIMEOUT_OR_CANCELLED = 3
+
+_NON_CASE_YAML_FILES = frozenset({"environments.yaml", "suites.yaml", "contracts.yaml"})
+_TEMPLATE_VAR_RE = re.compile(r"\{\{[^{}]+\}\}")
+_PATH_PARAM_RE = re.compile(r"\{[^{}]+\}")
+
+
+class RunTimeoutError(TimeoutError):
+    """CLI 本地执行超过 --timeout 时限。"""
+
+
+def _parse_cli_vars(raw_vars: list[str] | None) -> dict[str, Any]:
+    """解析重复的 --var key=value 参数，非法格式抛出 ValueError（退出码 2）。"""
+    overrides: dict[str, Any] = {}
+    if not raw_vars:
+        return overrides
+    for entry in raw_vars:
+        if "=" not in entry:
+            raise ValueError(f"Invalid --var entry {entry!r}; expected 'key=value'")
+        key, val = entry.split("=", 1)
+        clean_key = key.strip()
+        if not clean_key:
+            raise ValueError(f"Invalid --var entry {entry!r}; variable name cannot be empty")
+        overrides[clean_key] = val
+    return overrides
+
+
+def _execute_run_with_timeout(
+    payload: dict[str, Any],
+    *,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    """执行测试套件；当指定 --timeout 时在隔离子进程中运行并强杀超时任务。"""
+    if timeout_seconds is None:
+        return execute_run(payload)
+    if timeout_seconds <= 0:
+        raise ValueError("--timeout must be greater than 0")
+
+    with tempfile.TemporaryDirectory(prefix="apipilot_cli_run_") as tmp_dir:
+        in_path = Path(tmp_dir) / "input.json"
+        out_path = Path(tmp_dir) / "output.json"
+        in_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "api_pilot.engine.test_executor",
+                    str(in_path),
+                    str(out_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RunTimeoutError(
+                f"Execution timed out after {timeout_seconds}s"
+            ) from exc
+
+        if proc.returncode != 0 or not out_path.is_file():
+            err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            raise RuntimeError(
+                f"Executor subprocess failed (code={proc.returncode}): {err_tail}"
+            )
+        loaded = json.loads(out_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise RuntimeError("Executor subprocess produced invalid result JSON")
+        return loaded
 
 
 def _write_optional_outputs(
@@ -110,6 +188,12 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
     db_url = args.database_url or os.environ.get("DATABASE_URL") or settings.database_url
     cases_dir = Path(args.cases_dir or os.environ.get("CASES_DIR") or settings.cases_dir)
 
+    try:
+        cli_vars = _parse_cli_vars(getattr(args, "var", None))
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+
     engine = create_db_engine(db_url)
     init_db(engine)
     session_factory = sessionmaker(
@@ -124,7 +208,7 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
             suite, env = _resolve_suite_and_env_db(db, args)
             if not suite.case_ids:
                 print("Error: suite contains no test cases", file=sys.stderr)
-                return 2
+                return EXIT_CONFIG_ERROR
 
             rows = list(
                 db.scalars(
@@ -138,7 +222,7 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
             ordered_cases = [cases_by_id[cid] for cid in suite.case_ids if cid in cases_by_id]
             if len(ordered_cases) != len(suite.case_ids):
                 print("Error: suite references missing test case IDs", file=sys.stderr)
-                return 2
+                return EXIT_CONFIG_ERROR
 
             ep_ids = {tc.endpoint_id for tc in ordered_cases if tc.endpoint_id is not None}
             schemas_by_ep: dict[int, dict[str, Any]] = {}
@@ -166,6 +250,7 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
                 total=sum(max(1, len(item.get("dataset_rows") or [])) for item in execution_cases),
                 passed=0,
                 failed=0,
+                skipped=0,
                 duration_ms=0,
                 started_at=utc_now(),
             )
@@ -174,14 +259,24 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
             db.refresh(run)
 
             effective_base_url = (args.base_url or env.base_url).strip()
-            result_payload = execute_run(
-                {
-                    "run_id": run.id,
-                    "base_url": effective_base_url,
-                    "global_vars": env.global_vars,
-                    "cases": execution_cases,
-                }
-            )
+            merged_global_vars = {**dict(env.global_vars or {}), **cli_vars}
+            try:
+                result_payload = _execute_run_with_timeout(
+                    {
+                        "run_id": run.id,
+                        "base_url": effective_base_url,
+                        "global_vars": merged_global_vars,
+                        "mask_request_headers": settings.mask_request_headers,
+                        "cases": execution_cases,
+                    },
+                    timeout_seconds=getattr(args, "timeout", None),
+                )
+            except RunTimeoutError as exc:
+                run.status = "cancelled"
+                run.finished_at = utc_now()
+                db.commit()
+                print(f"Error: {exc}", file=sys.stderr)
+                return EXIT_TIMEOUT_OR_CANCELLED
 
             for item in result_payload["case_results"]:
                 db.add(
@@ -194,6 +289,9 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
                         actual_request=dict(item.get("actual_request") or {}),
                         actual_response=dict(item.get("actual_response") or {}),
                         assertion_results=list(item.get("assertion_results") or []),
+                        coverage_points=list(item.get("coverage_points") or []),
+                        attempts=int(item.get("attempts", 1)),
+                        dataset_row_index=item.get("dataset_row_index"),
                         error_msg=item.get("error_msg"),
                     )
                 )
@@ -202,6 +300,7 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
             run.total = int(result_payload["total"])
             run.passed = int(result_payload["passed"])
             run.failed = int(result_payload["failed"])
+            run.skipped = int(result_payload.get("skipped", 0))
             run.duration_ms = int(result_payload["duration_ms"])
             run.finished_at = utc_now()
             db.commit()
@@ -231,12 +330,16 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
             )
             print(
                 f"Run #{run.id} ({suite.name}): total={run.total}, "
-                f"passed={run.passed}, failed={run.failed}, duration_ms={run.duration_ms}"
+                f"passed={run.passed}, failed={run.failed}, skipped={run.skipped}, "
+                f"duration_ms={run.duration_ms}"
             )
-            return 0 if run.failed == 0 else 1
+            return EXIT_SUCCESS if run.failed == 0 else EXIT_TEST_FAILED
     except (ValueError, LookupError, CaseYamlError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_CONFIG_ERROR
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_TEST_FAILED
     finally:
         engine.dispose()
 
@@ -263,145 +366,352 @@ def _load_dataset_from_project_dir(project_dir: Path, data_file: str) -> list[di
     return _parse_dataset_rows(loaded, source_label=data_file)
 
 
+def _load_contracts_index(
+    project_dir: Path,
+) -> tuple[dict[str, dict[str, Any]], list[tuple[str, re.Pattern[str], dict[str, Any]]]]:
+    """加载 contracts.yaml，返回精确 key 索引与路径模板正则列表，供零库 json_schema 校验。"""
+    contracts_file = project_dir / "contracts.yaml"
+    if not contracts_file.is_file():
+        return {}, []
+    doc = _load_yaml_mapping(contracts_file)
+    raw_items = doc.get("contracts") or []
+    if not isinstance(raw_items, list):
+        raise ValueError(f"Invalid 'contracts' list in {contracts_file}")
+
+    exact_map: dict[str, dict[str, Any]] = {}
+    template_patterns: list[tuple[str, re.Pattern[str], dict[str, Any]]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        resp_schema = item.get("response_schema")
+        if not isinstance(resp_schema, dict) or not resp_schema:
+            continue
+        method = str(item.get("method") or "").strip().upper()
+        path = str(item.get("path") or "").strip()
+        key = str(item.get("key") or f"{method} {path}").strip()
+        if key:
+            exact_map[key] = resp_schema
+        if method and path:
+            exact_map[f"{method} {path}"] = resp_schema
+            if "{" in path:
+                # 逐段转义非参数部分，避免路径中含正则特殊字符
+                parts = re.split(r"(\{[^{}]+\})", path)
+                pattern_parts = [
+                    r"[^/]+" if (p.startswith("{") and p.endswith("}")) else re.escape(p)
+                    for p in parts
+                ]
+                regex_str = "^" + "".join(pattern_parts) + "$"
+                template_patterns.append((method, re.compile(regex_str), resp_schema))
+    return exact_map, template_patterns
+
+
+def _resolve_contract_response_schema(
+    spec: Any,
+    exact_map: dict[str, dict[str, Any]],
+    template_patterns: list[tuple[str, re.Pattern[str], dict[str, Any]]],
+) -> dict[str, Any] | None:
+    """按 contract_key -> 精确 METHOD PATH -> 路径模板顺序匹配契约 response_schema。"""
+    if spec.contract_key and spec.contract_key in exact_map:
+        return exact_map[spec.contract_key]
+    method = str(spec.request.method).upper()
+    path = str(spec.request.path)
+    exact_key = f"{method} {path}"
+    if exact_key in exact_map:
+        return exact_map[exact_key]
+    normalized_path = _TEMPLATE_VAR_RE.sub("PLACEHOLDER", path).split("?", 1)[0]
+    for tpl_method, pattern, schema in template_patterns:
+        if tpl_method == method and pattern.match(normalized_path):
+            return schema
+    return None
+
+
+def _run_project_yaml_dir(
+    project_dir: Path,
+    *,
+    suite_name: str | None,
+    env_name: str | None,
+    base_url_override: str | None,
+    cli_vars: dict[str, Any],
+    timeout_seconds: float | None,
+    junit_out: str | None,
+    html_out: str | None,
+    json_out: str | None,
+    run_label_prefix: str = "YAML Run",
+) -> int:
+    """核心零数据库目录执行引擎，供 run-yaml 与 run-bundle 共用。"""
+    if not project_dir.is_dir():
+        raise LookupError(f"Project YAML directory not found: {project_dir}")
+
+    base_url = (base_url_override or "").strip()
+    global_vars: dict[str, Any] = {}
+    env_label = env_name or "cli"
+
+    env_file = project_dir / "environments.yaml"
+    if env_name:
+        if not env_file.is_file():
+            raise LookupError(f"environments.yaml not found in {project_dir}")
+        env_doc = _load_yaml_mapping(env_file)
+        matched_env = next(
+            (
+                item
+                for item in (env_doc.get("environments") or [])
+                if isinstance(item, dict) and item.get("name") == env_name
+            ),
+            None,
+        )
+        if matched_env is None:
+            raise LookupError(f"Environment {env_name!r} not found in {env_file}")
+        if not base_url:
+            base_url = str(matched_env.get("base_url") or "").strip()
+        if isinstance(matched_env.get("global_vars"), dict):
+            global_vars = dict(matched_env["global_vars"])
+
+    global_vars.update(cli_vars)
+    if not base_url:
+        raise ValueError("Provide --base-url or --env matching environments.yaml")
+
+    contracts_exact, contracts_patterns = _load_contracts_index(project_dir)
+
+    specs_by_code: dict[str, tuple[Path, Any]] = {}
+    all_specs: list[tuple[Path, Any]] = []
+    for ypath in sorted(project_dir.iterdir()):
+        if not ypath.is_file() or ypath.suffix.lower() not in {".yaml", ".yml"}:
+            continue
+        if ypath.name in _NON_CASE_YAML_FILES:
+            continue
+        spec = load_case_spec_from_yaml(ypath)
+        all_specs.append((ypath, spec))
+        if spec.case_code:
+            specs_by_code[spec.case_code] = (ypath, spec)
+
+    if not all_specs:
+        raise LookupError(f"No test case YAML files found in {project_dir}")
+
+    suite_label = suite_name or project_dir.name
+    selected_specs: list[Any]
+    if suite_name:
+        suites_file = project_dir / "suites.yaml"
+        if not suites_file.is_file():
+            raise LookupError(f"suites.yaml not found in {project_dir}")
+        suites_doc = _load_yaml_mapping(suites_file)
+        matched_suite = next(
+            (
+                item
+                for item in (suites_doc.get("suites") or [])
+                if isinstance(item, dict) and item.get("name") == suite_name
+            ),
+            None,
+        )
+        if matched_suite is None:
+            raise LookupError(f"Suite {suite_name!r} not found in {suites_file}")
+        raw_codes = matched_suite.get("case_codes") or []
+        selected_specs = []
+        for code in raw_codes:
+            code_str = str(code)
+            if code_str not in specs_by_code:
+                raise LookupError(f"Suite references unknown case_code {code_str!r}")
+            selected_specs.append(specs_by_code[code_str][1])
+    else:
+        selected_specs = [pair[1] for pair in all_specs]
+
+    execution_cases: list[dict[str, Any]] = []
+    for idx, spec in enumerate(selected_specs, start=1):
+        dataset_rows: list[dict[str, Any]] = []
+        if spec.data_file:
+            dataset_rows.extend(_load_dataset_from_project_dir(project_dir, spec.data_file))
+        if spec.parameters:
+            dataset_rows.extend(dict(r) for r in spec.parameters)
+        case_item: dict[str, Any] = {
+            "case_id": idx,
+            "case_code": spec.case_code or f"YAML_{idx:03d}",
+            "module": spec.module,
+            "name": spec.name,
+            "case_type": spec.case_type,
+            "priority": spec.priority or "P1",
+            "phase": spec.phase,
+            "coverage_points": list(spec.coverage_points),
+            "depends_on": list(spec.depends_on),
+            "dataset_rows": dataset_rows,
+            "request": dump_request_spec(spec.request),
+            "extract": [dump_extract_rule(r) for r in spec.extract],
+            "assertions": [r.model_dump() for r in spec.assertions],
+        }
+        if spec.load_profile is not None:
+            case_item["load_profile"] = spec.load_profile.model_dump()
+        matched_resp_schema = _resolve_contract_response_schema(
+            spec,
+            contracts_exact,
+            contracts_patterns,
+        )
+        if matched_resp_schema is not None:
+            case_item["endpoint_response_schema"] = matched_resp_schema
+        execution_cases.append(case_item)
+
+    settings = get_settings()
+    started_iso = utc_now().isoformat()
+    result_payload = _execute_run_with_timeout(
+        {
+            "run_id": 0,
+            "base_url": base_url,
+            "global_vars": global_vars,
+            "mask_request_headers": settings.mask_request_headers,
+            "cases": execution_cases,
+        },
+        timeout_seconds=timeout_seconds,
+    )
+    finished_iso = utc_now().isoformat()
+    summary = {
+        "run_id": 0,
+        "suite_id": 0,
+        "suite_name": suite_label,
+        "env_id": None,
+        "env_name": env_label,
+        "status": "completed",
+        "total": result_payload["total"],
+        "passed": result_payload["passed"],
+        "failed": result_payload["failed"],
+        "skipped": result_payload.get("skipped", 0),
+        "duration_ms": result_payload["duration_ms"],
+        "started_at": started_iso,
+        "finished_at": finished_iso,
+    }
+    _write_optional_outputs(
+        summary=summary,
+        case_results=result_payload["case_results"],
+        junit_out=junit_out,
+        html_out=html_out,
+        json_out=json_out,
+    )
+    print(
+        f"{run_label_prefix} ({suite_label}): total={summary['total']}, "
+        f"passed={summary['passed']}, failed={summary['failed']}, "
+        f"skipped={summary['skipped']}, duration_ms={summary['duration_ms']}"
+    )
+    return EXIT_SUCCESS if summary["failed"] == 0 else EXIT_TEST_FAILED
+
+
 def _cmd_run_yaml(args: argparse.Namespace) -> int:
     try:
+        cli_vars = _parse_cli_vars(getattr(args, "var", None))
         project_dir = Path(args.project_dir).resolve()
-        if not project_dir.is_dir():
-            raise LookupError(f"Project YAML directory not found: {project_dir}")
-
-        base_url = (args.base_url or "").strip()
-        global_vars: dict[str, Any] = {}
-        env_label = args.env or "cli"
-
-        env_file = project_dir / "environments.yaml"
-        if args.env:
-            if not env_file.is_file():
-                raise LookupError(f"environments.yaml not found in {project_dir}")
-            env_doc = _load_yaml_mapping(env_file)
-            matched_env = next(
-                (
-                    item
-                    for item in (env_doc.get("environments") or [])
-                    if isinstance(item, dict) and item.get("name") == args.env
-                ),
-                None,
-            )
-            if matched_env is None:
-                raise LookupError(f"Environment {args.env!r} not found in {env_file}")
-            if not base_url:
-                base_url = str(matched_env.get("base_url") or "").strip()
-            if isinstance(matched_env.get("global_vars"), dict):
-                global_vars = dict(matched_env["global_vars"])
-
-        if not base_url:
-            raise ValueError("Provide --base-url or --env matching environments.yaml")
-
-        specs_by_code: dict[str, tuple[Path, Any]] = {}
-        all_specs: list[tuple[Path, Any]] = []
-        for ypath in sorted(project_dir.iterdir()):
-            if not ypath.is_file() or ypath.suffix.lower() not in {".yaml", ".yml"}:
-                continue
-            if ypath.name in {"environments.yaml", "suites.yaml"}:
-                continue
-            spec = load_case_spec_from_yaml(ypath)
-            all_specs.append((ypath, spec))
-            if spec.case_code:
-                specs_by_code[spec.case_code] = (ypath, spec)
-
-        if not all_specs:
-            raise LookupError(f"No test case YAML files found in {project_dir}")
-
-        suite_label = args.suite or project_dir.name
-        selected_specs: list[Any]
-        if args.suite:
-            suites_file = project_dir / "suites.yaml"
-            if not suites_file.is_file():
-                raise LookupError(f"suites.yaml not found in {project_dir}")
-            suites_doc = _load_yaml_mapping(suites_file)
-            matched_suite = next(
-                (
-                    item
-                    for item in (suites_doc.get("suites") or [])
-                    if isinstance(item, dict) and item.get("name") == args.suite
-                ),
-                None,
-            )
-            if matched_suite is None:
-                raise LookupError(f"Suite {args.suite!r} not found in {suites_file}")
-            raw_codes = matched_suite.get("case_codes") or []
-            selected_specs = []
-            for code in raw_codes:
-                code_str = str(code)
-                if code_str not in specs_by_code:
-                    raise LookupError(f"Suite references unknown case_code {code_str!r}")
-                selected_specs.append(specs_by_code[code_str][1])
-        else:
-            selected_specs = [pair[1] for pair in all_specs]
-
-        execution_cases: list[dict[str, Any]] = []
-        for idx, spec in enumerate(selected_specs, start=1):
-            dataset_rows: list[dict[str, Any]] = []
-            if spec.data_file:
-                dataset_rows.extend(_load_dataset_from_project_dir(project_dir, spec.data_file))
-            if spec.parameters:
-                dataset_rows.extend(dict(r) for r in spec.parameters)
-            case_item: dict[str, Any] = {
-                "case_id": idx,
-                "case_code": spec.case_code or f"YAML_{idx:03d}",
-                "module": spec.module,
-                "name": spec.name,
-                "case_type": spec.case_type,
-                "priority": spec.priority or "P1",
-                "phase": spec.phase,
-                "dataset_rows": dataset_rows,
-                "request": dump_request_spec(spec.request),
-                "extract": [r.model_dump() for r in spec.extract],
-                "assertions": [r.model_dump() for r in spec.assertions],
-            }
-            if spec.load_profile is not None:
-                case_item["load_profile"] = spec.load_profile.model_dump()
-            execution_cases.append(case_item)
-
-        started_iso = utc_now().isoformat()
-        result_payload = execute_run(
-            {
-                "run_id": 0,
-                "base_url": base_url,
-                "global_vars": global_vars,
-                "cases": execution_cases,
-            }
-        )
-        finished_iso = utc_now().isoformat()
-        summary = {
-            "run_id": 0,
-            "suite_id": 0,
-            "suite_name": suite_label,
-            "env_id": None,
-            "env_name": env_label,
-            "status": "completed",
-            "total": result_payload["total"],
-            "passed": result_payload["passed"],
-            "failed": result_payload["failed"],
-            "duration_ms": result_payload["duration_ms"],
-            "started_at": started_iso,
-            "finished_at": finished_iso,
-        }
-        _write_optional_outputs(
-            summary=summary,
-            case_results=result_payload["case_results"],
+        return _run_project_yaml_dir(
+            project_dir,
+            suite_name=args.suite,
+            env_name=args.env,
+            base_url_override=args.base_url,
+            cli_vars=cli_vars,
+            timeout_seconds=getattr(args, "timeout", None),
             junit_out=args.junit_out,
             html_out=args.html_out,
             json_out=args.json_out,
+            run_label_prefix="YAML Run",
         )
-        print(
-            f"YAML Run ({suite_label}): total={summary['total']}, "
-            f"passed={summary['passed']}, failed={summary['failed']}, "
-            f"duration_ms={summary['duration_ms']}"
-        )
-        return 0 if summary["failed"] == 0 else 1
+    except RunTimeoutError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_TIMEOUT_OR_CANCELLED
     except (ValueError, LookupError, CaseYamlError, OSError, yaml.YAMLError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_CONFIG_ERROR
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_TEST_FAILED
+
+
+def _cmd_run_bundle(args: argparse.Namespace) -> int:
+    """将单文件 YAML Bundle（v1.0/v2.0）解包至临时目录并在零数据库模式下直接执行。"""
+    try:
+        cli_vars = _parse_cli_vars(getattr(args, "var", None))
+        bundle_path = Path(args.bundle).resolve()
+        if not bundle_path.is_file():
+            raise LookupError(f"Bundle YAML file not found: {bundle_path}")
+        bundle_doc = _load_yaml_mapping(bundle_path)
+        raw_cases = bundle_doc.get("cases")
+        if not isinstance(raw_cases, list) or not raw_cases:
+            raise LookupError(f"Bundle YAML contains no test cases: {bundle_path}")
+
+        with tempfile.TemporaryDirectory(prefix="apipilot_bundle_") as tmp_dir:
+            work_dir = Path(tmp_dir)
+            if isinstance(bundle_doc.get("contracts"), list):
+                (work_dir / "contracts.yaml").write_text(
+                    yaml.safe_dump(
+                        {
+                            "version": str(bundle_doc.get("version") or "2.0"),
+                            "contracts": bundle_doc["contracts"],
+                        },
+                        allow_unicode=True,
+                        sort_keys=False,
+                    ),
+                    encoding="utf-8",
+                )
+            if isinstance(bundle_doc.get("environments"), list):
+                (work_dir / "environments.yaml").write_text(
+                    yaml.safe_dump(
+                        {"environments": bundle_doc["environments"]},
+                        allow_unicode=True,
+                        sort_keys=False,
+                    ),
+                    encoding="utf-8",
+                )
+            if isinstance(bundle_doc.get("suites"), list):
+                (work_dir / "suites.yaml").write_text(
+                    yaml.safe_dump(
+                        {"suites": bundle_doc["suites"]},
+                        allow_unicode=True,
+                        sort_keys=False,
+                    ),
+                    encoding="utf-8",
+                )
+            raw_data_files = bundle_doc.get("data_files") or []
+            if isinstance(raw_data_files, list) and raw_data_files:
+                data_dir = work_dir / "data"
+                data_dir.mkdir(parents=True, exist_ok=True)
+                for df_item in raw_data_files:
+                    if not isinstance(df_item, dict):
+                        continue
+                    fname = str(df_item.get("filename") or "").strip()
+                    rows = df_item.get("rows")
+                    if (
+                        not fname
+                        or "/" in fname
+                        or "\\" in fname
+                        or ".." in fname
+                        or not isinstance(rows, list)
+                    ):
+                        raise ValueError(f"Invalid data_file entry in bundle: {fname!r}")
+                    (data_dir / fname).write_text(
+                        yaml.safe_dump({"rows": rows}, allow_unicode=True, sort_keys=False),
+                        encoding="utf-8",
+                    )
+
+            for idx, item in enumerate(raw_cases, start=1):
+                if not isinstance(item, dict):
+                    raise ValueError(f"Bundle cases[{idx - 1}] must be a mapping")
+                (work_dir / f"case_{idx:04d}.yaml").write_text(
+                    yaml.safe_dump(item, allow_unicode=True, sort_keys=False),
+                    encoding="utf-8",
+                )
+
+            return _run_project_yaml_dir(
+                work_dir,
+                suite_name=args.suite,
+                env_name=args.env,
+                base_url_override=args.base_url,
+                cli_vars=cli_vars,
+                timeout_seconds=getattr(args, "timeout", None),
+                junit_out=args.junit_out,
+                html_out=args.html_out,
+                json_out=args.json_out,
+                run_label_prefix="Bundle Run",
+            )
+    except RunTimeoutError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_TIMEOUT_OR_CANCELLED
+    except (ValueError, LookupError, CaseYamlError, OSError, yaml.YAMLError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_TEST_FAILED
 
 
 def _cmd_trigger_remote(args: argparse.Namespace) -> int:
@@ -430,7 +740,7 @@ def _cmd_trigger_remote(args: argparse.Namespace) -> int:
             trig = client.post(f"{server}/api/v1/webhooks/trigger", json=payload, headers=headers)
             if trig.status_code >= 400:
                 print(f"Trigger failed ({trig.status_code}): {trig.text}", file=sys.stderr)
-                return 2
+                return EXIT_CONFIG_ERROR
             run_id = int(trig.json()["run_id"])
 
             deadline = time.monotonic() + float(args.timeout)
@@ -439,14 +749,14 @@ def _cmd_trigger_remote(args: argparse.Namespace) -> int:
                 resp = client.get(f"{server}/api/v1/runs/{run_id}", headers=headers)
                 if resp.status_code >= 400:
                     print(f"Poll failed ({resp.status_code}): {resp.text}", file=sys.stderr)
-                    return 2
+                    return EXIT_CONFIG_ERROR
                 detail = resp.json()
                 if detail["status"] in {"completed", "failed", "cancelled"}:
                     break
                 time.sleep(0.5)
             else:
                 print(f"Error: Run #{run_id} timed out after {args.timeout}s", file=sys.stderr)
-                return 1
+                return EXIT_TIMEOUT_OR_CANCELLED
 
             if args.junit_out:
                 j_resp = client.get(f"{server}/api/v1/runs/{run_id}/report/junit", headers=headers)
@@ -469,10 +779,16 @@ def _cmd_trigger_remote(args: argparse.Namespace) -> int:
                 f"Remote Run #{run_id}: status={detail['status']}, "
                 f"passed={detail['passed']}/{detail['total']}, failed={detail['failed']}"
             )
-            return 0 if detail["status"] == "completed" and detail["failed"] == 0 else 1
+            if detail["status"] == "cancelled":
+                return EXIT_TIMEOUT_OR_CANCELLED
+            return (
+                EXIT_SUCCESS
+                if detail["status"] == "completed" and detail["failed"] == 0
+                else EXIT_TEST_FAILED
+            )
     except httpx.HTTPError as exc:
         print(f"HTTP error: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_CONFIG_ERROR
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -492,6 +808,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--base-url", type=str, default=None)
     run_p.add_argument("--database-url", type=str, default=None)
     run_p.add_argument("--cases-dir", type=str, default=None)
+    run_p.add_argument("--var", action="append", default=[], help="Override global var (k=v)")
+    run_p.add_argument("--timeout", type=float, default=None, help="Max execution timeout (s)")
     run_p.add_argument("--junit-out", type=str, default=None)
     run_p.add_argument("--html-out", type=str, default=None)
     run_p.add_argument("--json-out", type=str, default=None)
@@ -506,9 +824,25 @@ def build_parser() -> argparse.ArgumentParser:
     yaml_p.add_argument("--suite", type=str, default=None)
     yaml_p.add_argument("--env", type=str, default=None)
     yaml_p.add_argument("--base-url", type=str, default=None)
+    yaml_p.add_argument("--var", action="append", default=[], help="Override global var (k=v)")
+    yaml_p.add_argument("--timeout", type=float, default=None, help="Max execution timeout (s)")
     yaml_p.add_argument("--junit-out", type=str, default=None)
     yaml_p.add_argument("--html-out", type=str, default=None)
     yaml_p.add_argument("--json-out", type=str, default=None)
+
+    bundle_p = sub.add_parser(
+        "run-bundle",
+        help="Run a self-contained YAML Bundle (v1.0/v2.0) directly without a database",
+    )
+    bundle_p.add_argument("--bundle", required=True, type=str)
+    bundle_p.add_argument("--suite", type=str, default=None)
+    bundle_p.add_argument("--env", type=str, default=None)
+    bundle_p.add_argument("--base-url", type=str, default=None)
+    bundle_p.add_argument("--var", action="append", default=[], help="Override global var (k=v)")
+    bundle_p.add_argument("--timeout", type=float, default=None, help="Max execution timeout (s)")
+    bundle_p.add_argument("--junit-out", type=str, default=None)
+    bundle_p.add_argument("--html-out", type=str, default=None)
+    bundle_p.add_argument("--json-out", type=str, default=None)
 
     trig_p = sub.add_parser(
         "trigger",
@@ -538,9 +872,11 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run_db(args)
     if args.command == "run-yaml":
         return _cmd_run_yaml(args)
+    if args.command == "run-bundle":
+        return _cmd_run_bundle(args)
     if args.command == "trigger":
         return _cmd_trigger_remote(args)
-    return 2
+    return EXIT_CONFIG_ERROR
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from api_pilot.api.suites import _resolve_runs_dir
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
+from api_pilot.core.security import SSRFBlockedError, validate_outbound_url
 from api_pilot.models import Environment, TestSuite
 from api_pilot.schemas import WebhookTriggerRequest, WebhookTriggerResponse
 from api_pilot.services import (
@@ -107,6 +108,18 @@ async def trigger_suite_webhook(
 ) -> Response:
     """Trigger a suite run from CI/CD webhooks with optional sync wait & callback."""
     _verify_webhook_secret(settings, x_webhook_token, authorization)
+    if payload.callback_url and payload.callback_url.strip():
+        try:
+            validate_outbound_url(
+                payload.callback_url.strip(),
+                allow_private_networks=settings.allow_private_network_urls,
+            )
+        except SSRFBlockedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
     suite, env = _resolve_suite_and_env(db, payload)
 
     runs_dir = _resolve_runs_dir(settings)
@@ -124,6 +137,9 @@ async def trigger_suite_webhook(
             cases_dir=cases_dir,
             callback_url=payload.callback_url,
             callback_meta=callback_meta,
+            max_concurrent_runs=settings.max_concurrent_runs,
+            mask_request_headers=settings.mask_request_headers,
+            allow_private_network_urls=settings.allow_private_network_urls,
         )
     except SuiteRunValidationError as exc:
         raise HTTPException(
@@ -162,6 +178,7 @@ async def trigger_suite_webhook(
         total=active_run.total,
         passed=active_run.passed,
         failed=active_run.failed,
+        skipped=active_run.skipped,
         duration_ms=active_run.duration_ms,
         pass_rate=pass_rate,
         trigger_source=payload.trigger_source,

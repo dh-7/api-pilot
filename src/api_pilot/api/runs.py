@@ -18,6 +18,7 @@ from api_pilot.schemas import (
     TestRunDetailRead,
     TestRunRead,
 )
+from api_pilot.schemas.schedule import ProjectFlakyReport, ProjectTrendsReport
 from api_pilot.services import (
     CaseResultNotFoundError,
     InvalidCaseDiagnosisStateError,
@@ -31,6 +32,7 @@ from api_pilot.services import (
     export_run_html_report,
     export_run_junit_xml,
 )
+from api_pilot.services.analytics_service import get_project_flaky_cases, get_project_trends
 
 router = APIRouter(tags=["runs"])
 
@@ -70,6 +72,30 @@ def list_project_runs(
         .order_by(TestRun.id.desc())
     )
     return list(db.scalars(stmt).all())
+
+
+@router.get("/projects/{pid}/analytics/trends", response_model=ProjectTrendsReport)
+def get_project_analytics_trends(
+    pid: int,
+    db: Annotated[Session, Depends(get_db)],
+    days: Annotated[int, Query(ge=1, le=365)] = 30,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> ProjectTrendsReport:
+    """获取项目历史执行通过率与耗时趋势分析报告。"""
+    get_project_or_404(db, pid)
+    return get_project_trends(db, pid, days=days, limit=limit)
+
+
+@router.get("/projects/{pid}/analytics/flaky", response_model=ProjectFlakyReport)
+def get_project_analytics_flaky(
+    pid: int,
+    db: Annotated[Session, Depends(get_db)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 30,
+    min_runs: Annotated[int, Query(ge=1, le=20)] = 2,
+) -> ProjectFlakyReport:
+    """获取项目 Flaky 不稳定用例排行榜（基于状态翻转率与重试恢复率）。"""
+    get_project_or_404(db, pid)
+    return get_project_flaky_cases(db, pid, limit=limit, min_runs=min_runs)
 
 
 @router.post("/runs/{rid}/cancel", response_model=TestRunRead)

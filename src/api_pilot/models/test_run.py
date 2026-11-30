@@ -33,7 +33,14 @@ class TestRun(Base):
     total: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     passed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     failed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    trigger_source: Mapped[str] = mapped_column(String(32), default="manual", nullable=False)
+    schedule_id: Mapped[int | None] = mapped_column(
+        ForeignKey("regression_schedules.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -79,7 +86,11 @@ class CaseResult(Base):
         default=list,
         nullable=False,
     )
+    coverage_points: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    dataset_row_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_msg: Mapped[str | None] = mapped_column(Text, nullable=True)
     ai_diagnosis: Mapped[str | None] = mapped_column(Text, nullable=True)
+    diagnosis_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     run: Mapped[TestRun] = relationship(back_populates="case_results")

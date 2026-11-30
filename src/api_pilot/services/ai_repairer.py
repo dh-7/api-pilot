@@ -1,0 +1,819 @@
+"""Controlled AI self-healing repair workflow: patch proposal, isolated verify, apply & rollback."""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import json
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.llm_client import LLMClient, LLMClientError
+from api_pilot.models import (
+    ApiEndpoint,
+    CaseRepairProposal,
+    CaseResult,
+    CaseRevision,
+    Environment,
+    TestCase,
+    TestRun,
+    TestSuite,
+)
+from api_pilot.models.base import utc_now
+from api_pilot.schemas.test_case import TestCaseSpec
+from api_pilot.services.ai_diagnoser import NON_REPAIRABLE_CATEGORIES, REPAIRABLE_CATEGORIES
+from api_pilot.services.case_storage import (
+    apply_spec_to_case,
+    build_yaml_payload,
+    hydrate_case_from_yaml,
+    load_case_execution_payload,
+    read_project_data_file,
+    resolve_cases_dir,
+    save_case_yaml,
+    save_project_data_file,
+)
+
+_REPAIR_SYSTEM_PROMPT = """You are a senior QA automation engineer maintaining OpenAPI test suites.
+Given a failed test case, its diagnosis (contract_change / outdated_case / invalid_test_data),
+and the latest OpenAPI endpoint contract, propose a minimal, safe JSON patch.
+
+STRICT GUARDRAILS:
+1. NEVER weaken assertions: never remove all assertions, never replace 4xx error expectations with
+   2xx success codes on negative/boundary/security cases, and never delete json_schema assertions.
+2. NEVER output executable code or shell commands.
+3. For scope='case_spec', return raw JSON: {"summary": "...", "patched_case": {...}}.
+4. For scope='data_file', return raw JSON: {"summary": "...", "dataset_row_patch": {...}}."""
+
+
+class RepairNotFoundError(LookupError):
+    """Raised when a repair proposal, case result, case, or revision does not exist."""
+
+
+class RepairNotAllowedError(ValueError):
+    """Raised when repair is forbidden (e.g. real_bug) or violates guardrails."""
+
+
+def _unwrap_json_fence(raw_text: str) -> str:
+    text = raw_text.strip()
+    if text.startswith("```") and text.endswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 3:
+            inner = "\n".join(lines[1:-1]).strip()
+            if inner:
+                return inner
+    return text
+
+
+def _extract_expected_status_codes(assertions: list[dict[str, Any]]) -> set[int]:
+    codes: set[int] = set()
+    for rule in assertions:
+        if not isinstance(rule, dict) or rule.get("type") != "status_code":
+            continue
+        exp = rule.get("expected")
+        if isinstance(exp, int):
+            codes.add(exp)
+        elif isinstance(exp, list):
+            codes.update(x for x in exp if isinstance(x, int))
+    return codes
+
+
+def validate_no_assertion_weakening(
+    original_spec: TestCaseSpec,
+    patched_spec: TestCaseSpec,
+) -> None:
+    """反放宽护栏：严禁清空断言、删除 json_schema 断言或将负向 4xx 放宽为 2xx。"""
+    orig_assertions = [r.model_dump() for r in original_spec.assertions]
+    new_assertions = [r.model_dump() for r in patched_spec.assertions]
+
+    if orig_assertions and not new_assertions:
+        raise RepairNotAllowedError(
+            "Anti-weakening guard rejected patch: cannot remove all assertions"
+        )
+
+    orig_has_schema = any(a.get("type") == "json_schema" for a in orig_assertions)
+    new_has_schema = any(a.get("type") == "json_schema" for a in new_assertions)
+    if orig_has_schema and not new_has_schema:
+        raise RepairNotAllowedError(
+            "Anti-weakening guard rejected patch: cannot delete existing json_schema assertion"
+        )
+
+    orig_codes = _extract_expected_status_codes(orig_assertions)
+    new_codes = _extract_expected_status_codes(new_assertions)
+    is_non_positive = original_spec.case_type in {"negative", "boundary", "security"}
+    orig_all_4xx = bool(orig_codes) and all(400 <= c < 500 for c in orig_codes)
+
+    if (is_non_positive or orig_all_4xx) and any(200 <= c < 300 for c in new_codes):
+        raise RepairNotAllowedError(
+            "Anti-weakening guard rejected patch: cannot widen 4xx/negative expectation to 2xx"
+        )
+
+    # 禁止把原先纯 2xx 正向用例强行改成允许 4xx/5xx 宽泛状态码掩盖失败
+    orig_all_2xx = bool(orig_codes) and all(200 <= c < 300 for c in orig_codes)
+    if original_spec.case_type == "positive" and orig_all_2xx:
+        if any(c >= 400 for c in new_codes):
+            raise RepairNotAllowedError(
+                "Anti-weakening guard rejected patch: cannot widen positive 2xx to 4xx/5xx"
+            )
+
+
+def _case_to_spec_dict(case: TestCase) -> dict[str, Any]:
+    hydrated = hydrate_case_from_yaml(case)
+    payload = build_yaml_payload(hydrated)
+    for drop_key in ("id", "project_id", "endpoint_id", "is_ai_generated", "updated_at"):
+        payload.pop(drop_key, None)
+    return payload
+
+
+def _build_unified_diff(before_obj: Any, after_obj: Any, *, label: str) -> str:
+    before_text = str(
+        yaml.safe_dump(before_obj, allow_unicode=True, sort_keys=False, default_flow_style=False)
+    )
+    after_text = str(
+        yaml.safe_dump(after_obj, allow_unicode=True, sort_keys=False, default_flow_style=False)
+    )
+    diff_lines = difflib.unified_diff(
+        before_text.splitlines(),
+        after_text.splitlines(),
+        fromfile=f"a/{label}",
+        tofile=f"b/{label}",
+        lineterm="",
+    )
+    return "\n".join(diff_lines)
+
+
+def _normalize_data_filename(data_file: str) -> str:
+    cleaned = data_file.strip()
+    return cleaned[5:] if cleaned.startswith("data/") else cleaned
+
+
+def _create_revision_snapshot(
+    db: Session,
+    case: TestCase,
+    *,
+    version: int,
+    change_summary: str,
+    source: str,
+    data_file_row: dict[str, Any] | None = None,
+    dataset_row_index: int | None = None,
+) -> CaseRevision:
+    snapshot: dict[str, Any] = {
+        "case_spec": _case_to_spec_dict(case),
+        "endpoint_id": case.endpoint_id,
+    }
+    if data_file_row is not None and dataset_row_index is not None and case.data_file:
+        snapshot["data_file"] = case.data_file
+        snapshot["dataset_row_index"] = dataset_row_index
+        snapshot["dataset_row"] = dict(data_file_row)
+
+    rev = CaseRevision(
+        case_id=case.id,
+        version=version,
+        snapshot_json=snapshot,
+        change_summary=change_summary,
+        source=source,
+    )
+    db.add(rev)
+    return rev
+
+
+async def generate_repair_proposal(
+    db: Session,
+    crid: int,
+    *,
+    llm_config_id: int | None = None,
+    llm_client: LLMClient | None = None,
+    cases_dir: Path | None = None,
+) -> CaseRepairProposal:
+    """基于诊断归因生成受控 AI 增量修复提案（严格拦截 real_bug 与断言放宽）。"""
+    case_result = db.get(CaseResult, crid)
+    if case_result is None:
+        raise RepairNotFoundError(f"Case result {crid} not found")
+    if case_result.status not in {"failed", "error"}:
+        raise RepairNotAllowedError(
+            f"Case result {crid} status is '{case_result.status}'; "
+            "only failed/error can be repaired"
+        )
+    if case_result.case_id is None:
+        raise RepairNotAllowedError(
+            f"Case result {crid} is not linked to a persisted TestCase"
+        )
+
+    category = (case_result.diagnosis_category or "").strip()
+    if not category and case_result.ai_diagnosis:
+        try:
+            parsed_diag = json.loads(case_result.ai_diagnosis)
+            if isinstance(parsed_diag, dict) and isinstance(parsed_diag.get("category"), str):
+                category = parsed_diag["category"].strip()
+        except json.JSONDecodeError:
+            category = ""
+
+    if not category:
+        raise RepairNotAllowedError(
+            f"Case result {crid} has not been diagnosed yet; run AI diagnosis first"
+        )
+    if category in NON_REPAIRABLE_CATEGORIES or category not in REPAIRABLE_CATEGORIES:
+        raise RepairNotAllowedError(
+            f"Auto-repair is forbidden for diagnosis category '{category}'. "
+            "Only outdated_case, contract_change, or invalid_test_data may generate repair patches."
+        )
+
+    test_case = db.get(TestCase, case_result.case_id)
+    if test_case is None:
+        raise RepairNotFoundError(f"Linked test case {case_result.case_id} not found")
+    hydrated_case = hydrate_case_from_yaml(test_case)
+    endpoint = (
+        db.get(ApiEndpoint, hydrated_case.endpoint_id)
+        if hydrated_case.endpoint_id is not None
+        else None
+    )
+
+    active_cases_dir = cases_dir or resolve_cases_dir()
+    orig_spec_dict = _case_to_spec_dict(hydrated_case)
+    orig_spec = TestCaseSpec.model_validate(orig_spec_dict)
+
+    # 判断是否命中 DDT 外部数据文件行级修复边界
+    target_scope = "case_spec"
+    dataset_row_index: int | None = None
+    target_data_row: dict[str, Any] | None = None
+    if hydrated_case.data_file and case_result.dataset_row_index is not None:
+        fname = _normalize_data_filename(hydrated_case.data_file)
+        rows = read_project_data_file(hydrated_case.project_id, fname, cases_dir=active_cases_dir)
+        idx = int(case_result.dataset_row_index)
+        if 0 <= idx < len(rows):
+            target_scope = "data_file"
+            dataset_row_index = idx
+            target_data_row = dict(rows[idx])
+
+    endpoint_ctx = (
+        {
+            "method": endpoint.method.upper(),
+            "path": endpoint.path,
+            "request_schema": dict(endpoint.request_schema or {}),
+            "response_schema": dict(endpoint.response_schema or {}),
+        }
+        if endpoint is not None
+        else {}
+    )
+    mock_context: dict[str, Any] = {
+        "task": "repair_case",
+        "target_scope": target_scope,
+        "diagnosis_category": category,
+        "case_spec": orig_spec_dict,
+        "dataset_row": target_data_row,
+        "dataset_row_index": dataset_row_index,
+        "endpoint": endpoint_ctx,
+        "actual_request": dict(case_result.actual_request or {}),
+        "actual_response": dict(case_result.actual_response or {}),
+        "assertion_results": list(case_result.assertion_results or []),
+        "error_msg": case_result.error_msg,
+    }
+    messages = [
+        {"role": "system", "content": _REPAIR_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"Diagnosis category: {category}\n"
+                f"Target scope: {target_scope}\n"
+                f"Endpoint contract:\n{json.dumps(endpoint_ctx, ensure_ascii=False, indent=2)}\n\n"
+                f"Original case spec:\n"
+                f"{json.dumps(orig_spec_dict, ensure_ascii=False, indent=2)}\n\n"
+                f"Target dataset row (if data_file): "
+                f"{json.dumps(target_data_row, ensure_ascii=False)}\n\n"
+                f"Actual response:\n"
+                f"{json.dumps(case_result.actual_response or {}, ensure_ascii=False, indent=2)}\n\n"
+                f"Assertion results:\n"
+                f"{json.dumps(case_result.assertion_results or [], ensure_ascii=False, indent=2)}\n"
+            ),
+        },
+    ]
+
+    active_client = llm_client or LLMClient()
+    completion = await active_client.chat_completion(
+        db,
+        messages,
+        llm_config_id=llm_config_id,
+        mock_context=mock_context,
+    )
+
+    try:
+        raw_patch = json.loads(_unwrap_json_fence(completion.content))
+    except json.JSONDecodeError as exc:
+        raise LLMClientError(f"LLM repair output is not valid JSON: {exc}") from exc
+    if not isinstance(raw_patch, dict):
+        raise LLMClientError("LLM repair output must be a JSON object")
+
+    summary = str(raw_patch.get("summary") or "AI 自动修复提案").strip()
+    if target_scope == "data_file":
+        patched_row = raw_patch.get("dataset_row_patch")
+        if not isinstance(patched_row, dict):
+            raise RepairNotAllowedError(
+                "Repair proposal for data_file scope must provide 'dataset_row_patch' object"
+            )
+        patch_json: dict[str, Any] = {
+            "data_file": hydrated_case.data_file,
+            "dataset_row_index": dataset_row_index,
+            "dataset_row_patch": patched_row,
+        }
+        unified_diff = _build_unified_diff(
+            target_data_row,
+            patched_row,
+            label=f"{hydrated_case.data_file}[row:{dataset_row_index}]",
+        )
+    else:
+        raw_patched_case = raw_patch.get("patched_case")
+        if not isinstance(raw_patched_case, dict):
+            raise RepairNotAllowedError(
+                "Repair proposal for case_spec scope must provide 'patched_case' object"
+            )
+        try:
+            patched_spec = TestCaseSpec.model_validate(raw_patched_case)
+        except ValidationError as exc:
+            raise RepairNotAllowedError(f"Patched case failed Pydantic validation: {exc}") from exc
+        validate_no_assertion_weakening(orig_spec, patched_spec)
+        normalized_patched = patched_spec.model_dump()
+        patch_json = {"patched_case": normalized_patched}
+        unified_diff = _build_unified_diff(
+            orig_spec_dict,
+            normalized_patched,
+            label=f"{hydrated_case.case_code or f'case_{hydrated_case.id}'}.yaml",
+        )
+
+    now_iso = utc_now().isoformat()
+    proposal = CaseRepairProposal(
+        case_result_id=case_result.id,
+        case_id=hydrated_case.id,
+        diagnosis_category=category,
+        status="draft",
+        target_scope=target_scope,
+        dataset_row_index=dataset_row_index,
+        summary=summary,
+        patch_json=patch_json,
+        unified_diff=unified_diff,
+        verification_result=None,
+        audit_log=[
+            {
+                "action": "created",
+                "timestamp": now_iso,
+                "category": category,
+                "target_scope": target_scope,
+                "summary": summary,
+            }
+        ],
+    )
+    db.add(proposal)
+    db.commit()
+    db.refresh(proposal)
+    return proposal
+
+
+async def _run_isolated_executor_subprocess(
+    payload: dict[str, Any],
+    *,
+    timeout_seconds: float = 60.0,
+) -> dict[str, Any]:
+    """在独立子进程中执行验证用例，严禁在主进程调用 pytest.main()。"""
+    with tempfile.TemporaryDirectory(prefix="apipilot_verify_patch_") as tmp_dir:
+        in_path = Path(tmp_dir) / "verify_input.json"
+        out_path = Path(tmp_dir) / "verify_output.json"
+        in_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+        def _invoke() -> dict[str, Any]:
+            import subprocess
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "api_pilot.engine.test_executor",
+                    str(in_path),
+                    str(out_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            if proc.returncode != 0 or not out_path.is_file():
+                err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+                raise RuntimeError(
+                    f"Isolated verify subprocess failed (code={proc.returncode}): {err_tail}"
+                )
+            loaded = json.loads(out_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise RuntimeError("Invalid isolated verify output JSON")
+            return loaded
+
+        return await asyncio.to_thread(_invoke)
+
+
+async def verify_repair_proposal(
+    db: Session,
+    proposal_id: int,
+    *,
+    env_id: int,
+    override_vars: dict[str, Any] | None = None,
+    replay_prerequisites: bool = True,
+    cases_dir: Path | None = None,
+    settings: Settings | None = None,
+) -> CaseRepairProposal:
+    """隔离回归验证修复提案（支持前置链路回放重建动态上下文，绝不修改原始用例）。"""
+    proposal = db.get(CaseRepairProposal, proposal_id)
+    if proposal is None:
+        raise RepairNotFoundError(f"Repair proposal {proposal_id} not found")
+    if proposal.status in {"applied", "rejected"}:
+        raise RepairNotAllowedError(
+            f"Repair proposal {proposal_id} is already '{proposal.status}' "
+            "and cannot be re-verified"
+        )
+
+    test_case = db.get(TestCase, proposal.case_id)
+    if test_case is None:
+        raise RepairNotFoundError(f"Linked test case {proposal.case_id} not found")
+    env = db.get(Environment, env_id)
+    if env is None or env.project_id != test_case.project_id:
+        raise RepairNotFoundError(
+            f"Environment {env_id} not found in project {test_case.project_id}"
+        )
+
+    active_cases_dir = cases_dir or resolve_cases_dir(settings)
+    active_settings = settings or get_settings()
+
+    # 收集需回放的前置依赖用例（不修改原用例）
+    prereq_cases: list[TestCase] = []
+    if replay_prerequisites:
+        cr = db.get(CaseResult, proposal.case_result_id)
+        run = db.get(TestRun, cr.run_id) if cr is not None else None
+        suite = db.get(TestSuite, run.suite_id) if run is not None else None
+        if suite is not None and suite.case_ids:
+            ordered_ids = list(suite.case_ids)
+            if test_case.id in ordered_ids:
+                idx = ordered_ids.index(test_case.id)
+                preceding_ids = ordered_ids[:idx]
+            else:
+                preceding_ids = ordered_ids
+            if preceding_ids:
+                rows = list(
+                    db.scalars(
+                        select(TestCase).where(TestCase.id.in_(set(preceding_ids)))
+                    ).all()
+                )
+                by_id = {r.id: r for r in rows}
+                for cid in preceding_ids:
+                    if cid in by_id and cid != test_case.id:
+                        prereq_cases.append(by_id[cid])
+
+    ep_ids = {
+        tc.endpoint_id
+        for tc in [*prereq_cases, test_case]
+        if tc.endpoint_id is not None
+    }
+    schemas_by_ep: dict[int, dict[str, Any]] = {}
+    if ep_ids:
+        eps = list(db.scalars(select(ApiEndpoint).where(ApiEndpoint.id.in_(ep_ids))).all())
+        schemas_by_ep = {
+            ep.id: dict(ep.response_schema or {}) for ep in eps if ep.response_schema
+        }
+
+    execution_cases: list[dict[str, Any]] = [
+        load_case_execution_payload(
+            pre_tc,
+            cases_dir=active_cases_dir,
+            endpoint_response_schema=(
+                schemas_by_ep.get(pre_tc.endpoint_id) if pre_tc.endpoint_id is not None else None
+            ),
+        )
+        for pre_tc in prereq_cases
+    ]
+
+    # 构造内存态补丁后的目标用例载荷（不碰 DB / 文件系统）
+    target_payload = load_case_execution_payload(
+        test_case,
+        cases_dir=active_cases_dir,
+        endpoint_response_schema=(
+            schemas_by_ep.get(test_case.endpoint_id)
+            if test_case.endpoint_id is not None
+            else None
+        ),
+    )
+    if proposal.target_scope == "data_file":
+        patched_row = dict(proposal.patch_json.get("dataset_row_patch") or {})
+        target_payload["dataset_rows"] = [patched_row]
+    else:
+        patched_spec = TestCaseSpec.model_validate(proposal.patch_json["patched_case"])
+        from api_pilot.schemas.test_case import dump_extract_rule, dump_request_spec
+
+        target_payload["name"] = patched_spec.name
+        target_payload["case_type"] = patched_spec.case_type
+        target_payload["phase"] = patched_spec.phase
+        target_payload["request"] = dump_request_spec(patched_spec.request)
+        target_payload["extract"] = [dump_extract_rule(r) for r in patched_spec.extract]
+        target_payload["assertions"] = [r.model_dump() for r in patched_spec.assertions]
+        target_payload["coverage_points"] = list(patched_spec.coverage_points)
+        target_payload["depends_on"] = list(patched_spec.depends_on)
+
+    execution_cases.append(target_payload)
+
+    merged_vars = {**dict(env.global_vars or {}), **dict(override_vars or {})}
+    exec_result = await _run_isolated_executor_subprocess(
+        {
+            "run_id": 0,
+            "base_url": env.base_url,
+            "global_vars": merged_vars,
+            "mask_request_headers": active_settings.mask_request_headers,
+            "cases": execution_cases,
+        }
+    )
+
+    target_results = [
+        r for r in exec_result.get("case_results") or [] if r.get("case_id") == test_case.id
+    ]
+    target_passed = bool(target_results) and all(
+        r.get("status") == "passed" for r in target_results
+    )
+
+    proposal.status = "verified" if target_passed else "verification_failed"
+    proposal.verification_result = {
+        "env_id": env_id,
+        "replay_prerequisites": replay_prerequisites,
+        "prerequisites_replayed": len(prereq_cases),
+        "target_passed": target_passed,
+        "target_results": target_results,
+        "total": exec_result.get("total", 0),
+        "passed": exec_result.get("passed", 0),
+        "failed": exec_result.get("failed", 0),
+        "duration_ms": exec_result.get("duration_ms", 0),
+    }
+    audit = list(proposal.audit_log or [])
+    audit.append(
+        {
+            "action": "verified" if target_passed else "verification_failed",
+            "timestamp": utc_now().isoformat(),
+            "env_id": env_id,
+            "prerequisites_replayed": len(prereq_cases),
+            "target_passed": target_passed,
+        }
+    )
+    proposal.audit_log = audit
+    db.add(proposal)
+    db.commit()
+    db.refresh(proposal)
+    return proposal
+
+
+def apply_repair_proposal(
+    db: Session,
+    proposal_id: int,
+    *,
+    force: bool = False,
+    operator: str = "user",
+    note: str = "",
+    cases_dir: Path | None = None,
+) -> CaseRepairProposal:
+    """人工审核后应用修复提案：存档旧版本快照、原子更新用例/DDT 并递增版本号。"""
+    proposal = db.get(CaseRepairProposal, proposal_id)
+    if proposal is None:
+        raise RepairNotFoundError(f"Repair proposal {proposal_id} not found")
+    if proposal.status == "applied":
+        raise RepairNotAllowedError(f"Repair proposal {proposal_id} has already been applied")
+    if proposal.status == "rejected":
+        raise RepairNotAllowedError(f"Repair proposal {proposal_id} was rejected")
+    if proposal.status != "verified" and not force:
+        raise RepairNotAllowedError(
+            f"Repair proposal {proposal_id} must pass isolated verification before apply "
+            "(current status: "
+            f"'{proposal.status}')"
+        )
+
+    test_case = db.get(TestCase, proposal.case_id)
+    if test_case is None:
+        raise RepairNotFoundError(f"Linked test case {proposal.case_id} not found")
+
+    active_cases_dir = cases_dir or resolve_cases_dir()
+    hydrated_case = hydrate_case_from_yaml(test_case)
+    current_version = max(1, int(hydrated_case.version or 1))
+
+    # 确保旧版本快照已存档，支持随时回滚
+    existing_rev = db.scalars(
+        select(CaseRevision).where(
+            CaseRevision.case_id == hydrated_case.id,
+            CaseRevision.version == current_version,
+        )
+    ).first()
+
+    if proposal.target_scope == "data_file":
+        if not hydrated_case.data_file or proposal.dataset_row_index is None:
+            raise RepairNotAllowedError("Invalid data_file scope metadata on proposal")
+        fname = _normalize_data_filename(hydrated_case.data_file)
+        rows = read_project_data_file(hydrated_case.project_id, fname, cases_dir=active_cases_dir)
+        idx = int(proposal.dataset_row_index)
+        if not (0 <= idx < len(rows)):
+            raise RepairNotAllowedError(
+                f"Dataset row index {idx} out of bounds for {hydrated_case.data_file}"
+            )
+        old_row = dict(rows[idx])
+        if existing_rev is None:
+            _create_revision_snapshot(
+                db,
+                hydrated_case,
+                version=current_version,
+                change_summary="Baseline snapshot before AI repair",
+                source="manual",
+                data_file_row=old_row,
+                dataset_row_index=idx,
+            )
+        new_row = dict(proposal.patch_json.get("dataset_row_patch") or {})
+        rows[idx] = new_row
+        save_project_data_file(hydrated_case.project_id, fname, rows, cases_dir=active_cases_dir)
+        hydrated_case.version = current_version + 1
+        db.add(hydrated_case)
+        _create_revision_snapshot(
+            db,
+            hydrated_case,
+            version=hydrated_case.version,
+            change_summary=f"AI repair #{proposal.id}: {proposal.summary}",
+            source="ai_repair",
+            data_file_row=new_row,
+            dataset_row_index=idx,
+        )
+    else:
+        orig_spec = TestCaseSpec.model_validate(_case_to_spec_dict(hydrated_case))
+        patched_spec = TestCaseSpec.model_validate(proposal.patch_json["patched_case"])
+        validate_no_assertion_weakening(orig_spec, patched_spec)
+        if existing_rev is None:
+            _create_revision_snapshot(
+                db,
+                hydrated_case,
+                version=current_version,
+                change_summary="Baseline snapshot before AI repair",
+                source="manual",
+            )
+        apply_spec_to_case(
+            hydrated_case,
+            patched_spec,
+            is_ai_generated=bool(hydrated_case.is_ai_generated),
+        )
+        hydrated_case.version = current_version + 1
+        if hydrated_case.endpoint_id is not None:
+            ep = db.get(ApiEndpoint, hydrated_case.endpoint_id)
+            if ep is not None and ep.contract_hash:
+                hydrated_case.contract_fingerprint = ep.contract_hash
+        save_case_yaml(db, hydrated_case, cases_dir=active_cases_dir)
+        _create_revision_snapshot(
+            db,
+            hydrated_case,
+            version=hydrated_case.version,
+            change_summary=f"AI repair #{proposal.id}: {proposal.summary}",
+            source="ai_repair",
+        )
+
+    proposal.status = "applied"
+    audit = list(proposal.audit_log or [])
+    audit.append(
+        {
+            "action": "applied",
+            "timestamp": utc_now().isoformat(),
+            "operator": operator,
+            "note": note,
+            "new_version": hydrated_case.version,
+        }
+    )
+    proposal.audit_log = audit
+    db.add(proposal)
+    db.commit()
+    db.refresh(proposal)
+    return proposal
+
+
+def reject_repair_proposal(
+    db: Session,
+    proposal_id: int,
+    *,
+    reason: str = "",
+    operator: str = "user",
+) -> CaseRepairProposal:
+    """人工拒绝修复提案并记录审计日志。"""
+    proposal = db.get(CaseRepairProposal, proposal_id)
+    if proposal is None:
+        raise RepairNotFoundError(f"Repair proposal {proposal_id} not found")
+    if proposal.status == "applied":
+        raise RepairNotAllowedError(f"Repair proposal {proposal_id} was already applied")
+    proposal.status = "rejected"
+    audit = list(proposal.audit_log or [])
+    audit.append(
+        {
+            "action": "rejected",
+            "timestamp": utc_now().isoformat(),
+            "operator": operator,
+            "reason": reason,
+        }
+    )
+    proposal.audit_log = audit
+    db.add(proposal)
+    db.commit()
+    db.refresh(proposal)
+    return proposal
+
+
+def list_case_repair_proposals(db: Session, case_id: int) -> list[CaseRepairProposal]:
+    """查询指定用例的全部历史修复提案（倒序）。"""
+    if db.get(TestCase, case_id) is None:
+        raise RepairNotFoundError(f"Test case {case_id} not found")
+    return list(
+        db.scalars(
+            select(CaseRepairProposal)
+            .where(CaseRepairProposal.case_id == case_id)
+            .order_by(CaseRepairProposal.id.desc())
+        ).all()
+    )
+
+
+def list_case_revisions(db: Session, case_id: int) -> list[CaseRevision]:
+    """查询指定用例的版本快照列表（版本号倒序）。"""
+    if db.get(TestCase, case_id) is None:
+        raise RepairNotFoundError(f"Test case {case_id} not found")
+    return list(
+        db.scalars(
+            select(CaseRevision)
+            .where(CaseRevision.case_id == case_id)
+            .order_by(CaseRevision.version.desc(), CaseRevision.id.desc())
+        ).all()
+    )
+
+
+def rollback_case_to_version(
+    db: Session,
+    case_id: int,
+    target_version: int,
+    *,
+    cases_dir: Path | None = None,
+) -> tuple[TestCase, CaseRevision]:
+    """一键回滚测试用例到指定历史版本快照并原子同步 YAML / DDT 数据文件。"""
+    test_case = db.get(TestCase, case_id)
+    if test_case is None:
+        raise RepairNotFoundError(f"Test case {case_id} not found")
+
+    target_rev = db.scalars(
+        select(CaseRevision).where(
+            CaseRevision.case_id == case_id,
+            CaseRevision.version == target_version,
+        )
+    ).first()
+    if target_rev is None:
+        raise RepairNotFoundError(
+            f"Revision v{target_version} not found for test case {case_id}"
+        )
+
+    active_cases_dir = cases_dir or resolve_cases_dir()
+    snapshot = dict(target_rev.snapshot_json or {})
+    raw_spec = snapshot.get("case_spec")
+    if not isinstance(raw_spec, dict):
+        raise RepairNotAllowedError(f"Revision v{target_version} contains invalid snapshot")
+
+    restored_spec = TestCaseSpec.model_validate(raw_spec)
+    apply_spec_to_case(
+        test_case,
+        restored_spec,
+        is_ai_generated=bool(test_case.is_ai_generated),
+    )
+
+    # 若快照记录了 DDT 行级数据，同步还原对应数据行
+    restored_row: dict[str, Any] | None = None
+    restored_idx: int | None = None
+    if (
+        isinstance(snapshot.get("data_file"), str)
+        and isinstance(snapshot.get("dataset_row_index"), int)
+        and isinstance(snapshot.get("dataset_row"), dict)
+    ):
+        fname = _normalize_data_filename(snapshot["data_file"])
+        rows = read_project_data_file(test_case.project_id, fname, cases_dir=active_cases_dir)
+        idx = int(snapshot["dataset_row_index"])
+        if 0 <= idx < len(rows):
+            rows[idx] = dict(snapshot["dataset_row"])
+            save_project_data_file(test_case.project_id, fname, rows, cases_dir=active_cases_dir)
+            restored_row = dict(snapshot["dataset_row"])
+            restored_idx = idx
+
+    test_case.version = max(1, int(test_case.version or 1)) + 1
+    save_case_yaml(db, test_case, cases_dir=active_cases_dir)
+
+    new_rev = _create_revision_snapshot(
+        db,
+        test_case,
+        version=test_case.version,
+        change_summary=f"Rollback to version v{target_version}",
+        source="rollback",
+        data_file_row=restored_row,
+        dataset_row_index=restored_idx,
+    )
+    db.commit()
+    db.refresh(test_case)
+    db.refresh(new_rev)
+    return test_case, new_rev

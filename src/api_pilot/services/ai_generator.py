@@ -20,6 +20,7 @@ from api_pilot.schemas.test_case import (
     CoverageLevel,
     FlowMode,
     TestCaseSpec,
+    dump_request_spec,
     validate_strict_eight_elements,
 )
 from api_pilot.services.case_storage import (
@@ -588,7 +589,8 @@ async def generate_test_cases_for_endpoint(
                 parameters=s.parameters,
                 data_file=s.data_file,
                 load_profile=s.load_profile.model_dump() if s.load_profile else None,
-                request_data=s.request.model_dump(),
+                coverage_points=list(s.coverage_points),
+                request_data=dump_request_spec(s.request),
                 extract_rules=[r.model_dump() for r in s.extract],
                 assertions=[r.model_dump() for r in s.assertions],
             )
@@ -616,6 +618,8 @@ async def generate_test_cases_for_endpoint(
             "total_points": coverage_rep.total_points,
             "covered_points": coverage_rep.covered_points,
             "coverage_rate": coverage_rep.coverage_rate,
+            "design_coverage_rate": coverage_rep.design_coverage_rate,
+            "verified_pass_rate": coverage_rep.verified_pass_rate,
             "categories": [c.model_dump() for c in coverage_rep.categories],
         },
     )

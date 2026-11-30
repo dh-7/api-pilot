@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import get_project_or_404
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
+from api_pilot.core.security import read_upload_bytes_limited
 from api_pilot.models import ApiEndpoint, TestCase
 from api_pilot.schemas import (
     DataFileRead,
@@ -20,6 +21,7 @@ from api_pilot.schemas import (
     TestCaseUpdate,
     TestCaseYamlImportResult,
 )
+from api_pilot.schemas.test_case import dump_extract_rule, dump_request_spec
 from api_pilot.services import (
     CaseYamlError,
     apply_spec_to_case,
@@ -149,7 +151,7 @@ def import_project_cases_from_yaml(
 ) -> TestCaseYamlImportResult:
     """Import one or more 8-element test cases from an uploaded YAML file."""
     get_project_or_404(db, pid)
-    raw_bytes = file.file.read()
+    raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
         parsed_cases = parse_cases_yaml_bytes(raw_bytes)
     except CaseYamlError as exc:
@@ -218,10 +220,14 @@ def update_case(
         test_case.load_profile = (
             payload.load_profile.model_dump() if payload.load_profile is not None else None
         )
+    if "coverage_points" in updates and payload.coverage_points is not None:
+        test_case.coverage_points = list(payload.coverage_points)
+    if "depends_on" in updates and payload.depends_on is not None:
+        test_case.depends_on = list(payload.depends_on)
     if "request" in updates and payload.request is not None:
-        test_case.request_data = payload.request.model_dump()
+        test_case.request_data = dump_request_spec(payload.request)
     if "extract" in updates and payload.extract is not None:
-        test_case.extract_rules = [rule.model_dump() for rule in payload.extract]
+        test_case.extract_rules = [dump_extract_rule(rule) for rule in payload.extract]
     if "assertions" in updates and payload.assertions is not None:
         test_case.assertions = [rule.model_dump() for rule in payload.assertions]
     if "is_ai_generated" in updates and payload.is_ai_generated is not None:

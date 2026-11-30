@@ -35,6 +35,7 @@ class ProjectBundleImportResult(BaseModel):
 
     project_id: int
     project_name: str
+    contracts_imported: int = 0
     environments_imported: int
     data_files_imported: int
     cases_imported: int

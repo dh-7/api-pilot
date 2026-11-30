@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import get_project_or_404
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
+from api_pilot.core.security import read_upload_bytes_limited
 from api_pilot.models import Environment, TestCase, TestSuite
 from api_pilot.schemas import (
     DeleteResponse,
@@ -137,7 +138,7 @@ def import_project_suites_yaml(
 ) -> TestSuiteYamlImportResult:
     """Import test suites from YAML (resolving case_codes -> case_ids)."""
     get_project_or_404(db, pid)
-    raw_bytes = file.file.read()
+    raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
         created, updated, suites = import_suites_yaml(
             db,
@@ -237,6 +238,9 @@ async def run_suite(
             env,
             runs_dir=runs_dir,
             cases_dir=cases_dir,
+            max_concurrent_runs=settings.max_concurrent_runs,
+            mask_request_headers=settings.mask_request_headers,
+            allow_private_network_urls=settings.allow_private_network_urls,
         )
     except SuiteRunValidationError as exc:
         raise HTTPException(
