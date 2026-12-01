@@ -68,12 +68,14 @@ export interface EnvironmentCreate {
   name: string;
   base_url: string;
   global_vars?: Record<string, unknown>;
+  secret_vars?: Record<string, string>;
 }
 
 export interface EnvironmentUpdate {
   name?: string | null;
   base_url?: string | null;
   global_vars?: Record<string, unknown> | null;
+  secret_vars?: Record<string, string> | null;
 }
 
 export interface EnvironmentRead {
@@ -82,6 +84,8 @@ export interface EnvironmentRead {
   name: string;
   base_url: string;
   global_vars: Record<string, unknown>;
+  secret_vars_masked?: Record<string, string>;
+  secret_keys?: string[];
   created_at: string;
 }
 
@@ -776,4 +780,140 @@ export interface TestRunRead {
 
 export interface TestRunDetailRead extends TestRunRead {
   case_results: CaseResultRead[];
+}
+
+// Phase 6: Auth, Project RBAC, CI API Tokens, Audit, LLM Usage & Admin Ops
+export type ProjectRole = 'admin' | 'maintainer' | 'viewer';
+
+export interface UserRead {
+  id: number;
+  username: string;
+  email: string | null;
+  is_superadmin: boolean;
+  is_active: boolean;
+  last_login_at: string | null;
+  created_at: string;
+}
+
+export interface AuthStatusResponse {
+  auth_enabled: boolean;
+  authenticated: boolean;
+  user: UserRead | null;
+}
+
+export interface LoginResponse {
+  access_token: string;
+  token_type: string;
+  expires_in_seconds: number;
+  user: UserRead;
+}
+
+export interface ProjectMemberRead {
+  id: number;
+  project_id: number;
+  user_id: number;
+  username: string;
+  email: string | null;
+  is_superadmin: boolean;
+  role: ProjectRole;
+  created_at: string;
+}
+
+export interface ApiTokenRead {
+  id: number;
+  project_id: number | null;
+  user_id: number;
+  name: string;
+  token_prefix: string;
+  role: ProjectRole;
+  expires_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface ApiTokenIssuedResponse extends ApiTokenRead {
+  raw_token: string;
+}
+
+export interface AuditLogRead {
+  id: number;
+  project_id: number | null;
+  actor_user_id: number | null;
+  actor_username: string;
+  action: string;
+  resource_type: string;
+  resource_id: string | null;
+  detail: Record<string, unknown>;
+  ip_address: string | null;
+  request_id: string | null;
+  created_at: string;
+}
+
+export interface LLMUsageLogRead {
+  id: number;
+  project_id: number | null;
+  user_id: number | null;
+  llm_config_id: number | null;
+  provider: string;
+  model: string;
+  operation_type: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  latency_ms: number;
+  status: string;
+  error_msg: string | null;
+  created_at: string;
+}
+
+export interface LLMUsageOperationBreakdown {
+  operation_type: string;
+  call_count: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  avg_latency_ms: number;
+}
+
+export interface ProjectLLMUsageSummary {
+  project_id: number | null;
+  total_calls: number;
+  success_calls: number;
+  error_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  today_tokens: number;
+  daily_token_quota: number;
+  quota_remaining: number | null;
+  avg_latency_ms: number;
+  by_operation: LLMUsageOperationBreakdown[];
+  recent_logs: LLMUsageLogRead[];
+}
+
+export interface BackupRecordRead {
+  filename: string;
+  size_bytes: number;
+  created_at: string;
+}
+
+export interface RetentionCleanupResponse {
+  deleted_runs: number;
+  deleted_run_dirs: number;
+  max_days: number;
+  max_runs_per_suite: number;
+}
+
+export interface MigrationStatusResponse {
+  head_version: string;
+  current_version: string | null;
+  up_to_date: boolean;
+  total_migrations: number;
+  applied_count: number;
+  applied: Array<{
+    version: string;
+    name: string;
+    checksum: string;
+    applied_at: string;
+  }>;
 }

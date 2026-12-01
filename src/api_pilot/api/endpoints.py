@@ -2,14 +2,34 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from api_pilot.api.deps import get_llm_client, get_project_or_404
+from api_pilot.api.deps import (
+    enforce_llm_rate_limit,
+    get_current_principal,
+    get_llm_client,
+    require_project_access,
+)
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
-from api_pilot.core.llm_client import LLMClient, LLMClientError, LLMConfigNotFoundError
+from api_pilot.core.llm_client import (
+    LLMClient,
+    LLMClientError,
+    LLMConfigNotFoundError,
+    LLMQuotaExceededError,
+)
 from api_pilot.core.security import read_upload_bytes_limited
 from api_pilot.models import ApiEndpoint
 from api_pilot.schemas import (
@@ -46,6 +66,7 @@ from api_pilot.services import (
     list_project_endpoints,
     resolve_cases_dir,
 )
+from api_pilot.services.auth_service import AuthPrincipal
 from api_pilot.specs import CurlParseError, OpenAPIParseError, PostmanParseError
 
 router = APIRouter(prefix="/projects/{pid}", tags=["endpoints"])
@@ -58,6 +79,7 @@ def import_openapi(
     file: Annotated[UploadFile, File(...)],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     sync_deprecated: Annotated[
         bool, Query(description="Mark missing endpoints as deprecated")
     ] = False,
@@ -66,7 +88,7 @@ def import_openapi(
     ] = False,
 ) -> OpenAPIImportResult:
     """Import an OpenAPI 3.x file and upsert endpoint definitions for a project."""
-    get_project_or_404(db, pid)
+    require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
 
     try:
@@ -102,9 +124,10 @@ async def import_openapi_from_url_route(
     payload: OpenAPIUrlImportRequest,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> OpenAPIImportResult:
     """Import an OpenAPI 3.x or Swagger 2.0 spec from a remote HTTP(S) URL."""
-    get_project_or_404(db, pid)
+    require_project_access(db, principal, pid, min_role="maintainer")
     try:
         result = await import_openapi_url_for_project(
             db,
@@ -142,9 +165,10 @@ def diff_openapi_file(
     file: Annotated[UploadFile, File(...)],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> OpenAPIDiffResult:
     """Preview added, changed, and deprecated endpoints against an uploaded spec file."""
-    get_project_or_404(db, pid)
+    require_project_access(db, principal, pid, min_role="viewer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
         return diff_openapi_for_project(db, pid, raw_bytes)
@@ -161,9 +185,10 @@ async def diff_openapi_url(
     payload: OpenAPIUrlDiffRequest,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> OpenAPIDiffResult:
     """Preview added, changed, and deprecated endpoints against a remote OpenAPI/Swagger URL."""
-    get_project_or_404(db, pid)
+    require_project_access(db, principal, pid, min_role="viewer")
     try:
         return await diff_openapi_url_for_project(
             db,
@@ -191,9 +216,10 @@ def import_curl_command_route(
     payload: CurlImportRequest,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> CurlImportResponse:
     """Parse a cURL command and save it as a standardized TestCase (and optional Endpoint)."""
-    get_project_or_404(db, pid)
+    require_project_access(db, principal, pid, min_role="maintainer")
     try:
         result = import_curl_to_project(
             db,
@@ -227,12 +253,13 @@ def import_postman_collection_route(
     file: Annotated[UploadFile, File(...)],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     create_endpoints: Annotated[bool, Query()] = True,
     create_suite: Annotated[bool, Query()] = True,
     suite_name: Annotated[str | None, Query()] = None,
 ) -> PostmanImportResponse:
     """Import a Postman Collection v2.0/v2.1 JSON into endpoints, cases, and optional suite."""
-    get_project_or_404(db, pid)
+    require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
         result = import_postman_to_project(
@@ -265,12 +292,13 @@ def import_postman_collection_route(
 def list_endpoints(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     method: Annotated[str | None, Query(description="Filter by HTTP method")] = None,
     tag: Annotated[str | None, Query(description="Filter by OpenAPI tag")] = None,
     keyword: Annotated[str | None, Query(description="Filter by path or summary keyword")] = None,
 ) -> list[ApiEndpoint]:
     """List imported OpenAPI endpoints for a project with optional filters."""
-    get_project_or_404(db, pid)
+    require_project_access(db, principal, pid, min_role="viewer")
     return list_project_endpoints(
         db,
         pid,
@@ -285,13 +313,14 @@ def get_project_coverage(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     include_spec_deprecated: Annotated[
         bool,
         Query(description="Include endpoints marked deprecated: true in OpenAPI"),
     ] = False,
 ) -> ProjectCoverageReport:
     """Analyze multi-dimensional contract coverage across all endpoints in a project."""
-    get_project_or_404(db, pid)
+    require_project_access(db, principal, pid, min_role="viewer")
     return evaluate_project_coverage(
         db,
         pid,
@@ -308,6 +337,7 @@ def get_endpoint_coverage_preview(
     eid: int,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> EndpointCoverageReport:
     """Preview derived test points and current coverage gaps for a single endpoint."""
     endpoint = db.get(ApiEndpoint, eid)
@@ -316,6 +346,7 @@ def get_endpoint_coverage_preview(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Endpoint {eid} not found",
         )
+    require_project_access(db, principal, endpoint.project_id, min_role="viewer")
     return evaluate_endpoint_coverage(db, endpoint, cases_dir=resolve_cases_dir(settings))
 
 
@@ -325,9 +356,11 @@ def get_endpoint_coverage_preview(
 )
 async def generate_cases_for_endpoint(
     eid: int,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     llm_client: Annotated[LLMClient, Depends(get_llm_client)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     payload: Annotated[GenerateCasesRequest | None, Body()] = None,
 ) -> GenerateCasesResponse:
     """Generate TestCaseSpec test cases for an endpoint with AI self-repair and optional save."""
@@ -337,6 +370,8 @@ async def generate_cases_for_endpoint(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Endpoint {eid} not found",
         )
+    require_project_access(db, principal, endpoint.project_id, min_role="maintainer")
+    enforce_llm_rate_limit(request, principal, settings)
 
     req = payload or GenerateCasesRequest()
     try:
@@ -351,7 +386,13 @@ async def generate_cases_for_endpoint(
             save=req.save,
             llm_client=llm_client,
             cases_dir=resolve_cases_dir(settings),
+            user_id=principal.user_id,
         )
+    except LLMQuotaExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
     except LLMConfigNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -387,12 +428,15 @@ async def generate_cases_for_endpoint(
 async def generate_flow_for_project(
     pid: int,
     payload: GenerateFlowRequest,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     llm_client: Annotated[LLMClient, Depends(get_llm_client)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> GenerateFlowResponse:
     """Generate an ordered, variable-chained multi-endpoint test flow and optional suite."""
-    get_project_or_404(db, pid)
+    require_project_access(db, principal, pid, min_role="maintainer")
+    enforce_llm_rate_limit(request, principal, settings)
     rows = list(
         db.scalars(
             select(ApiEndpoint).where(ApiEndpoint.id.in_(set(payload.endpoint_ids)))
@@ -424,7 +468,13 @@ async def generate_flow_for_project(
             suite_name=payload.suite_name,
             llm_client=llm_client,
             cases_dir=resolve_cases_dir(settings),
+            user_id=principal.user_id,
         )
+    except LLMQuotaExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
     except LLMConfigNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onBeforeUnmount, onMounted, ref, type Component } from 'vue';
+import { computed, h, onBeforeUnmount, onMounted, reactive, ref, type Component } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NBreadcrumb,
@@ -7,6 +7,11 @@ import {
   NButton,
   NDrawer,
   NDrawerContent,
+  NDropdown,
+  NForm,
+  NFormItem,
+  NInput,
+  NModal,
   NIcon,
   NLayout,
   NLayoutContent,
@@ -18,6 +23,8 @@ import {
   NTag,
   NTooltip,
   type MenuOption,
+  useMessage,
+  type DropdownOption,
   type SelectOption,
 } from 'naive-ui';
 import {
@@ -34,16 +41,27 @@ import {
   Moon,
   RefreshCw,
   Rocket,
+  Shield,
   Sun,
   Table2,
+  UserCircle,
+  Wrench,
 } from 'lucide-vue-next';
 import { useAppStore } from '@/stores/app';
+import { changeOwnPassword } from '@/api/auth';
+import { extractApiErrorMessage } from '@/api/client';
+import { useAuthStore } from '@/stores/auth';
 import { useProjectStore } from '@/stores/project';
 
 const route = useRoute();
 const router = useRouter();
 const appStore = useAppStore();
 const projectStore = useProjectStore();
+const authStore = useAuthStore();
+const message = useMessage();
+const pwdModalOpen = ref(false);
+const pwdSaving = ref(false);
+const pwdForm = reactive({ current: '', next: '' });
 
 const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280);
 const mobileMenuOpen = ref(false);
@@ -128,6 +146,11 @@ const menuOptions = computed<MenuOption[]>(() => {
       key: 'quality-ops',
       icon: renderIcon(Clock),
     },
+    {
+      label: '协作 & 安全审计',
+      key: 'access',
+      icon: renderIcon(Shield),
+    },
   ];
 });
 
@@ -170,9 +193,50 @@ function handleProjectSwitch(pid: number): void {
   void router.push(`/projects/${pid}/overview`);
 }
 
+const userMenuOptions = computed<DropdownOption[]>(() => {
+  const opts: DropdownOption[] = [
+    { label: '修改密码', key: 'change-password' },
+  ];
+  if (authStore.authEnabled) {
+    opts.push({ label: '退出登录', key: 'logout' });
+  }
+  return opts;
+});
+
+function handleUserMenuSelect(key: string): void {
+  if (key === 'change-password') {
+    pwdForm.current = '';
+    pwdForm.next = '';
+    pwdModalOpen.value = true;
+    return;
+  }
+  if (key === 'logout') {
+    authStore.logout();
+    void router.replace('/login');
+  }
+}
+
+async function handleChangePassword(): Promise<void> {
+  if (!pwdForm.current || pwdForm.next.length < 6) {
+    message.warning('请输入原密码及至少 6 位新密码');
+    return;
+  }
+  pwdSaving.value = true;
+  try {
+    await changeOwnPassword(pwdForm.current, pwdForm.next);
+    message.success('密码修改成功');
+    pwdModalOpen.value = false;
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    pwdSaving.value = false;
+  }
+}
+
 onMounted(() => {
   window.addEventListener('resize', onResize);
   void appStore.refreshHealth();
+  void authStore.bootstrap();
   void projectStore.loadProjects();
 });
 
@@ -265,6 +329,35 @@ onBeforeUnmount(() => {
           <span v-if="!isCompactHeader">LLM 配置</span>
         </NButton>
 
+        <NButton
+          v-if="authStore.isSuperadmin || !authStore.authEnabled"
+          size="small"
+          quaternary
+          :circle="isCompactHeader"
+          :type="route.name === 'admin-ops' ? 'primary' : 'default'"
+          aria-label="系统运维"
+          @click="router.push('/admin')"
+        >
+          <template #icon>
+            <Wrench :size="16" />
+          </template>
+          <span v-if="!isCompactHeader">系统运维</span>
+        </NButton>
+
+        <NDropdown
+          v-if="authStore.user"
+          :options="userMenuOptions"
+          trigger="click"
+          @select="handleUserMenuSelect"
+        >
+          <NButton size="small" quaternary :circle="isCompactHeader" aria-label="当前用户">
+            <template #icon>
+              <UserCircle :size="16" />
+            </template>
+            <span v-if="!isCompactHeader">{{ authStore.user.username }}</span>
+          </NButton>
+        </NDropdown>
+
         <NButton size="small" quaternary circle aria-label="切换主题" @click="appStore.toggleTheme()">
           <template #icon>
             <Sun v-if="appStore.isDark" :size="16" />
@@ -328,6 +421,20 @@ onBeforeUnmount(() => {
         />
       </NDrawerContent>
     </NDrawer>
+    <NModal v-model:show="pwdModalOpen" preset="card" title="修改登录密码" style="width: 400px">
+      <NForm>
+        <NFormItem label="当前密码">
+          <NInput v-model:value="pwdForm.current" type="password" show-password-on="click" />
+        </NFormItem>
+        <NFormItem label="新密码（至少 6 位）">
+          <NInput v-model:value="pwdForm.next" type="password" show-password-on="click" />
+        </NFormItem>
+        <NSpace justify="end">
+          <NButton @click="pwdModalOpen = false">取消</NButton>
+          <NButton type="primary" :loading="pwdSaving" @click="handleChangePassword">保存</NButton>
+        </NSpace>
+      </NForm>
+    </NModal>
   </NLayout>
 </template>
 

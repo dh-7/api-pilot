@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router';
+import { useAuthStore } from '@/stores/auth';
 import { useProjectStore } from '@/stores/project';
 
 declare module 'vue-router' {
@@ -6,6 +7,8 @@ declare module 'vue-router' {
     title?: string;
     requiresProject?: boolean;
     navKey?: string;
+    public?: boolean;
+    requiresSuperadmin?: boolean;
   }
 }
 
@@ -13,6 +16,16 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/',
     redirect: '/projects',
+  },
+  {
+    path: '/login',
+    name: 'login',
+    component: () => import('@/views/LoginView.vue'),
+    meta: {
+      title: '登录',
+      requiresProject: false,
+      public: true,
+    },
   },
   {
     path: '/projects',
@@ -119,6 +132,16 @@ const routes: RouteRecordRaw[] = [
     },
   },
   {
+    path: '/projects/:pid/access',
+    name: 'project-access',
+    component: () => import('@/views/ProjectAccessView.vue'),
+    meta: {
+      title: '协作 & 安全审计',
+      requiresProject: true,
+      navKey: 'access',
+    },
+  },
+  {
     path: '/settings/llm',
     name: 'llm-settings',
     component: () => import('@/views/LlmSettingsView.vue'),
@@ -126,6 +149,17 @@ const routes: RouteRecordRaw[] = [
       title: '全局 LLM 配置中心',
       requiresProject: false,
       navKey: 'llm-settings',
+    },
+  },
+  {
+    path: '/admin',
+    name: 'admin-ops',
+    component: () => import('@/views/AdminOpsView.vue'),
+    meta: {
+      title: '系统运维控制台',
+      requiresProject: false,
+      navKey: 'admin',
+      requiresSuperadmin: true,
     },
   },
   {
@@ -142,6 +176,31 @@ const routes: RouteRecordRaw[] = [
 export const router = createRouter({
   history: createWebHistory(),
   routes,
+});
+
+router.beforeEach(async (to) => {
+  const authStore = useAuthStore();
+  await authStore.bootstrap();
+
+  if (to.meta.public) {
+    if (to.name === 'login' && authStore.authenticated && authStore.authEnabled) {
+      return { path: '/projects' };
+    }
+    return true;
+  }
+
+  if (authStore.authEnabled && !authStore.authenticated) {
+    return {
+      name: 'login',
+      query: { redirect: to.fullPath },
+    };
+  }
+
+  if (to.meta.requiresSuperadmin && authStore.authEnabled && !authStore.isSuperadmin) {
+    return { path: '/projects' };
+  }
+
+  return true;
 });
 
 router.afterEach((to) => {

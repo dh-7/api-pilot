@@ -48,6 +48,7 @@ const form = reactive({
   name: '',
   base_url: 'http://127.0.0.1:8001',
   global_vars: {} as Record<string, unknown>,
+  secret_vars: {} as Record<string, unknown>,
 });
 
 const isEditMode = computed(() => editingEnvId.value !== null);
@@ -71,6 +72,7 @@ function openCreateModal(): void {
   form.name = '';
   form.base_url = 'http://127.0.0.1:8001';
   form.global_vars = {};
+  form.secret_vars = {};
   modalVisible.value = true;
 }
 
@@ -79,6 +81,7 @@ function openEditModal(row: EnvironmentRead): void {
   form.name = row.name;
   form.base_url = row.base_url;
   form.global_vars = { ...(row.global_vars || {}) };
+  form.secret_vars = { ...(row.secret_vars_masked || {}) };
   modalVisible.value = true;
 }
 
@@ -95,6 +98,7 @@ async function handleSave(): Promise<void> {
         name: form.name.trim(),
         base_url: form.base_url.trim(),
         global_vars: form.global_vars,
+        secret_vars: Object.fromEntries(Object.entries(form.secret_vars).map(([k, v]) => [k, String(v ?? '')])),
       });
       message.success('环境已更新');
     } else {
@@ -102,6 +106,7 @@ async function handleSave(): Promise<void> {
         name: form.name.trim(),
         base_url: form.base_url.trim(),
         global_vars: form.global_vars,
+        secret_vars: Object.fromEntries(Object.entries(form.secret_vars).map(([k, v]) => [k, String(v ?? '')])),
       });
       message.success('环境已创建');
     }
@@ -177,6 +182,21 @@ const columns = computed<DataTableColumns<EnvironmentRead>>(() => [
         NSpace,
         { size: 4, wrap: true },
         () => keys.slice(0, 4).map((k) => h(NTag, { size: 'tiny', class: 'mono-text' }, () => k)),
+      );
+    },
+  },
+  {
+    title: '加密密钥变量',
+    key: 'secret_keys',
+    render: (row) => {
+      const keys = row.secret_keys || [];
+      if (keys.length === 0) {
+        return h('span', { style: { opacity: '0.5' } }, '无');
+      }
+      return h(
+        NSpace,
+        { size: 4, wrap: true },
+        () => keys.slice(0, 4).map((k) => h(NTag, { size: 'tiny', type: 'warning', class: 'mono-text' }, () => k)),
       );
     },
   },
@@ -264,6 +284,9 @@ onMounted(() => {
         </NFormItem>
         <NFormItem label="全局变量 (global_vars)">
           <KeyValueEditor v-model="form.global_vars" highlight-sensitive />
+        </NFormItem>
+        <NFormItem label="静态加密密钥变量 (secret_vars，落库密文且不写入 YAML)">
+          <KeyValueEditor v-model="form.secret_vars" highlight-sensitive />
         </NFormItem>
       </NForm>
 

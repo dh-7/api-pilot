@@ -1,0 +1,621 @@
+"""REST API endpoints for authentication, user management, project RBAC, tokens & audit logs."""
+
+from __future__ import annotations
+
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from api_pilot.api.deps import (
+    get_current_principal,
+    require_project_access,
+    require_superadmin,
+)
+from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.db import get_db
+from api_pilot.core.security import hash_password, rate_limiter, verify_password
+from api_pilot.models import ApiToken, AuditLog, ProjectMember, User
+from api_pilot.schemas import (
+    ApiTokenCreate,
+    ApiTokenIssuedResponse,
+    ApiTokenRead,
+    AuditLogRead,
+    AuthStatusResponse,
+    ChangePasswordRequest,
+    DeleteResponse,
+    LoginRequest,
+    LoginResponse,
+    ProjectMemberCreate,
+    ProjectMemberRead,
+    ProjectMemberUpdate,
+    UserCreate,
+    UserRead,
+    UserUpdate,
+)
+from api_pilot.services.auth_service import (
+    AuthPrincipal,
+    authenticate_user,
+    count_active_superadmins,
+    create_access_token,
+    ensure_initial_admin,
+    get_client_ip,
+    issue_project_api_token,
+    record_audit_log,
+    resolve_bearer_principal,
+)
+
+router = APIRouter(tags=["auth"])
+
+
+def _resolve_actor_user(
+    db: Session,
+    principal: AuthPrincipal,
+    settings: Settings,
+) -> User:
+    if principal.user_id is not None:
+        user = db.get(User, principal.user_id)
+        if user is not None:
+            return user
+    return ensure_initial_admin(db, settings=settings)
+
+
+@router.get("/auth/status", response_model=AuthStatusResponse)
+def get_auth_status(
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> AuthStatusResponse:
+    """Return whether authentication is enforced and the current caller profile if authenticated."""
+    if authorization and authorization.strip().lower().startswith("bearer "):
+        raw_token = authorization.strip().split(None, 1)[1]
+        try:
+            principal = resolve_bearer_principal(db, raw_token, settings=settings)
+        except HTTPException:
+            return AuthStatusResponse(
+                auth_enabled=settings.auth_enabled,
+                authenticated=False,
+                user=None,
+            )
+        user = db.get(User, principal.user_id) if principal.user_id is not None else None
+        return AuthStatusResponse(
+            auth_enabled=settings.auth_enabled,
+            authenticated=True,
+            user=UserRead.model_validate(user) if user is not None else None,
+        )
+
+    if not settings.auth_enabled:
+        admin = ensure_initial_admin(db, settings=settings)
+        return AuthStatusResponse(
+            auth_enabled=False,
+            authenticated=True,
+            user=UserRead.model_validate(admin),
+        )
+
+    return AuthStatusResponse(
+        auth_enabled=True,
+        authenticated=False,
+        user=None,
+    )
+
+
+@router.post("/auth/login", response_model=LoginResponse)
+def login(
+    payload: LoginRequest,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> LoginResponse:
+    """Authenticate username + password and issue an HS256 JWT access token."""
+    client_ip = get_client_ip(request) or "local"
+    rate_limiter.check(
+        "login",
+        f"{client_ip}:{payload.username.strip().lower()}",
+        limit_per_minute=settings.rate_limit_login_per_minute,
+    )
+    ensure_initial_admin(db, settings=settings)
+    user = authenticate_user(db, payload.username, payload.password)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token, ttl_seconds = create_access_token(user, settings=settings)
+    principal = AuthPrincipal(
+        user_id=user.id,
+        username=user.username,
+        is_superadmin=bool(user.is_superadmin),
+        auth_method="jwt",
+    )
+    record_audit_log(
+        db,
+        action="auth.login",
+        resource_type="user",
+        resource_id=user.id,
+        principal=principal,
+        detail={"username": user.username},
+        request=request,
+    )
+    return LoginResponse(
+        access_token=token,
+        expires_in_seconds=ttl_seconds,
+        user=UserRead.model_validate(user),
+    )
+
+
+@router.get("/auth/me", response_model=UserRead)
+def get_me(
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> User:
+    """Return the authenticated caller's user profile."""
+    return _resolve_actor_user(db, principal, settings)
+
+
+@router.post("/auth/change-password")
+def change_password(
+    payload: ChangePasswordRequest,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> dict[str, Any]:
+    """Update the authenticated user's password after verifying current password."""
+    user = _resolve_actor_user(db, principal, settings)
+    if not verify_password(payload.current_password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect",
+        )
+    user.password_hash = hash_password(payload.new_password)
+    db.commit()
+    record_audit_log(
+        db,
+        action="auth.change_password",
+        resource_type="user",
+        resource_id=user.id,
+        principal=principal,
+        detail={"username": user.username},
+        request=request,
+    )
+    return {"updated": True, "username": user.username}
+
+
+# ---------------------------------------------------------------------------
+# Superadmin User Management (/api/v1/users)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/users", response_model=list[UserRead])
+def list_users(
+    db: Annotated[Session, Depends(get_db)],
+    _principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
+) -> list[User]:
+    """List all platform user accounts (superadmin only)."""
+    return list(db.scalars(select(User).order_by(User.id.asc())).all())
+
+
+@router.post("/users", response_model=UserRead, status_code=status.HTTP_201_CREATED)
+def create_user(
+    payload: UserCreate,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
+) -> User:
+    """Create a new platform user account (superadmin only)."""
+    username = payload.username.strip()
+    existing = db.scalars(select(User).where(User.username == username)).first()
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Username '{username}' already exists",
+        )
+    user = User(
+        username=username,
+        email=payload.email,
+        password_hash=hash_password(payload.password),
+        is_superadmin=payload.is_superadmin,
+        is_active=payload.is_active,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    record_audit_log(
+        db,
+        action="user.create",
+        resource_type="user",
+        resource_id=user.id,
+        principal=principal,
+        detail={"username": user.username, "is_superadmin": user.is_superadmin},
+        request=request,
+    )
+    return user
+
+
+@router.put("/users/{uid}", response_model=UserRead)
+def update_user(
+    uid: int,
+    payload: UserUpdate,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
+) -> User:
+    """Update a user's attributes or reset password (superadmin only)."""
+    user = db.get(User, uid)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"User {uid} not found")
+
+    updates = payload.model_dump(exclude_unset=True)
+    will_lose_superadmin = (
+        user.is_superadmin
+        and user.is_active
+        and (
+            updates.get("is_superadmin") is False
+            or updates.get("is_active") is False
+        )
+    )
+    if will_lose_superadmin and count_active_superadmins(db) <= 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot demote or disable the last active superadmin",
+        )
+
+    if "password" in updates:
+        raw_pw = updates.pop("password")
+        if raw_pw:
+            user.password_hash = hash_password(str(raw_pw))
+    for field, val in updates.items():
+        setattr(user, field, val)
+
+    db.commit()
+    db.refresh(user)
+    record_audit_log(
+        db,
+        action="user.update",
+        resource_type="user",
+        resource_id=user.id,
+        principal=principal,
+        detail={"username": user.username, "fields": sorted(payload.model_fields_set)},
+        request=request,
+    )
+    return user
+
+
+@router.delete("/users/{uid}", response_model=DeleteResponse)
+def delete_user(
+    uid: int,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
+) -> DeleteResponse:
+    """Delete a user account (superadmin only; protects self and last active superadmin)."""
+    user = db.get(User, uid)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"User {uid} not found")
+    if principal.user_id is not None and principal.user_id == uid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot delete your own currently logged-in account",
+        )
+    if user.is_superadmin and user.is_active and count_active_superadmins(db) <= 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot delete the last active superadmin",
+        )
+    username = user.username
+    db.delete(user)
+    db.commit()
+    record_audit_log(
+        db,
+        action="user.delete",
+        resource_type="user",
+        resource_id=uid,
+        principal=principal,
+        detail={"username": username},
+        request=request,
+    )
+    return DeleteResponse(id=uid)
+
+
+# ---------------------------------------------------------------------------
+# Project RBAC Membership (/api/v1/projects/{pid}/members)
+# ---------------------------------------------------------------------------
+
+
+def _serialize_member(member: ProjectMember, user: User) -> ProjectMemberRead:
+    role_val = member.role if member.role in {"admin", "maintainer", "viewer"} else "viewer"
+    return ProjectMemberRead(
+        id=member.id,
+        project_id=member.project_id,
+        user_id=member.user_id,
+        username=user.username,
+        email=user.email,
+        is_superadmin=bool(user.is_superadmin),
+        role=role_val,  # type: ignore[arg-type]
+        created_at=member.created_at,
+    )
+
+
+@router.get("/projects/{pid}/members", response_model=list[ProjectMemberRead])
+def list_project_members(
+    pid: int,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> list[ProjectMemberRead]:
+    """List all RBAC members of a project (viewer+)."""
+    require_project_access(db, principal, pid, min_role="viewer")
+    rows = db.execute(
+        select(ProjectMember, User)
+        .join(User, User.id == ProjectMember.user_id)
+        .where(ProjectMember.project_id == pid)
+        .order_by(ProjectMember.id.asc())
+    ).all()
+    return [_serialize_member(m, u) for m, u in rows]
+
+
+@router.post(
+    "/projects/{pid}/members",
+    response_model=ProjectMemberRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def add_project_member(
+    pid: int,
+    payload: ProjectMemberCreate,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> ProjectMemberRead:
+    """Add or upsert a user's project RBAC role (project admin only)."""
+    require_project_access(db, principal, pid, min_role="admin")
+    target_user: User | None = None
+    if payload.user_id is not None:
+        target_user = db.get(User, payload.user_id)
+    elif payload.username:
+        target_user = db.scalars(
+            select(User).where(User.username == payload.username.strip())
+        ).first()
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Provide user_id or username",
+        )
+    if target_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Target user not found",
+        )
+
+    existing = db.scalars(
+        select(ProjectMember).where(
+            ProjectMember.project_id == pid,
+            ProjectMember.user_id == target_user.id,
+        )
+    ).first()
+    if existing is not None:
+        existing.role = payload.role
+        member = existing
+    else:
+        member = ProjectMember(project_id=pid, user_id=target_user.id, role=payload.role)
+        db.add(member)
+    db.commit()
+    db.refresh(member)
+    record_audit_log(
+        db,
+        action="project.member.upsert",
+        resource_type="project_member",
+        resource_id=member.id,
+        project_id=pid,
+        principal=principal,
+        detail={"target_username": target_user.username, "role": member.role},
+        request=request,
+    )
+    return _serialize_member(member, target_user)
+
+
+@router.put("/projects/{pid}/members/{uid}", response_model=ProjectMemberRead)
+def update_project_member(
+    pid: int,
+    uid: int,
+    payload: ProjectMemberUpdate,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> ProjectMemberRead:
+    """Update an existing project member's role (project admin only)."""
+    require_project_access(db, principal, pid, min_role="admin")
+    member = db.scalars(
+        select(ProjectMember).where(
+            ProjectMember.project_id == pid,
+            ProjectMember.user_id == uid,
+        )
+    ).first()
+    if member is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"User {uid} is not a member of project {pid}",
+        )
+    target_user = db.get(User, uid)
+    if target_user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"User {uid} not found")
+    member.role = payload.role
+    db.commit()
+    db.refresh(member)
+    record_audit_log(
+        db,
+        action="project.member.update",
+        resource_type="project_member",
+        resource_id=member.id,
+        project_id=pid,
+        principal=principal,
+        detail={"target_username": target_user.username, "role": member.role},
+        request=request,
+    )
+    return _serialize_member(member, target_user)
+
+
+@router.delete("/projects/{pid}/members/{uid}", response_model=DeleteResponse)
+def remove_project_member(
+    pid: int,
+    uid: int,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> DeleteResponse:
+    """Remove a user from a project (project admin only)."""
+    require_project_access(db, principal, pid, min_role="admin")
+    member = db.scalars(
+        select(ProjectMember).where(
+            ProjectMember.project_id == pid,
+            ProjectMember.user_id == uid,
+        )
+    ).first()
+    if member is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"User {uid} is not a member of project {pid}",
+        )
+    member_id = member.id
+    db.delete(member)
+    db.commit()
+    record_audit_log(
+        db,
+        action="project.member.remove",
+        resource_type="project_member",
+        resource_id=member_id,
+        project_id=pid,
+        principal=principal,
+        detail={"target_user_id": uid},
+        request=request,
+    )
+    return DeleteResponse(id=uid)
+
+
+# ---------------------------------------------------------------------------
+# Project CI API Tokens (/api/v1/projects/{pid}/tokens)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/projects/{pid}/tokens", response_model=list[ApiTokenRead])
+def list_project_tokens(
+    pid: int,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> list[ApiToken]:
+    """List all CI/CD API tokens scoped to a project (project admin only)."""
+    require_project_access(db, principal, pid, min_role="admin")
+    return list(
+        db.scalars(
+            select(ApiToken)
+            .where(ApiToken.project_id == pid)
+            .order_by(ApiToken.id.desc())
+        ).all()
+    )
+
+
+@router.post(
+    "/projects/{pid}/tokens",
+    response_model=ApiTokenIssuedResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_project_token(
+    pid: int,
+    payload: ApiTokenCreate,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> ApiTokenIssuedResponse:
+    """Issue a new project-scoped CI/CD API token (plaintext returned once)."""
+    require_project_access(db, principal, pid, min_role="admin")
+    owner = _resolve_actor_user(db, principal, settings)
+    token_row, raw_token = issue_project_api_token(
+        db,
+        project_id=pid,
+        user_id=owner.id,
+        name=payload.name,
+        role=payload.role,
+        expires_in_days=payload.expires_in_days,
+    )
+    record_audit_log(
+        db,
+        action="api_token.create",
+        resource_type="api_token",
+        resource_id=token_row.id,
+        project_id=pid,
+        principal=principal,
+        detail={"name": token_row.name, "role": token_row.role, "prefix": token_row.token_prefix},
+        request=request,
+    )
+    return ApiTokenIssuedResponse(
+        id=token_row.id,
+        project_id=token_row.project_id,
+        user_id=token_row.user_id,
+        name=token_row.name,
+        token_prefix=token_row.token_prefix,
+        role=token_row.role,  # type: ignore[arg-type]
+        expires_at=token_row.expires_at,
+        last_used_at=token_row.last_used_at,
+        created_at=token_row.created_at,
+        raw_token=raw_token,
+    )
+
+
+@router.delete("/projects/{pid}/tokens/{tid}", response_model=DeleteResponse)
+def revoke_project_token(
+    pid: int,
+    tid: int,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> DeleteResponse:
+    """Revoke a project-scoped API token immediately (project admin only)."""
+    require_project_access(db, principal, pid, min_role="admin")
+    token_row = db.get(ApiToken, tid)
+    if token_row is None or token_row.project_id != pid:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"API token {tid} not found in project {pid}",
+        )
+    token_name = token_row.name
+    db.delete(token_row)
+    db.commit()
+    record_audit_log(
+        db,
+        action="api_token.revoke",
+        resource_type="api_token",
+        resource_id=tid,
+        project_id=pid,
+        principal=principal,
+        detail={"name": token_name},
+        request=request,
+    )
+    return DeleteResponse(id=tid)
+
+
+# ---------------------------------------------------------------------------
+# Project Audit Logs (/api/v1/projects/{pid}/audit-logs)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/projects/{pid}/audit-logs", response_model=list[AuditLogRead])
+def list_project_audit_logs(
+    pid: int,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    action: Annotated[str | None, Query(max_length=100)] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> list[AuditLog]:
+    """Query recent audit logs for a project (viewer+)."""
+    require_project_access(db, principal, pid, min_role="viewer")
+    stmt = (
+        select(AuditLog)
+        .where(AuditLog.project_id == pid)
+        .order_by(AuditLog.id.desc())
+        .limit(limit)
+    )
+    if action:
+        stmt = stmt.where(AuditLog.action == action.strip())
+    return list(db.scalars(stmt).all())

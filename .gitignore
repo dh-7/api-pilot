@@ -21,6 +21,8 @@ htmlcov/
 *.sqlite3
 runs/
 cases/
+backups/
+.env.production
 
 # IDE & OS
 .vscode/

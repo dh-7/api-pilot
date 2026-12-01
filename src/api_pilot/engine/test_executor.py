@@ -839,7 +839,20 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
     teardown_cases = [c for c in cases if str(c.get("phase") or "main") == "teardown"]
 
     context_vars: dict[str, Any] = {}
-    sensitive_values: list[str] = []
+    sensitive_values: list[str] = [
+        str(v)
+        for v in (input_payload.get("sensitive_values") or [])
+        if isinstance(v, str) and v
+    ]
+    max_load_concurrency = max(1, int(input_payload.get("max_load_concurrency_limit", 200)))
+    max_load_requests = max(1, int(input_payload.get("max_load_requests_limit", 5000)))
+    for case_item in cases:
+        lp = case_item.get("load_profile")
+        if isinstance(lp, dict):
+            if "concurrency" in lp:
+                lp["concurrency"] = min(max_load_concurrency, max(1, int(lp["concurrency"])))
+            if "total_requests" in lp:
+                lp["total_requests"] = min(max_load_requests, max(1, int(lp["total_requests"])))
     case_results: list[dict[str, Any]] = []
     status_by_code: dict[str, str] = {}
     setup_failed_name: str | None = None

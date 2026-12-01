@@ -134,7 +134,22 @@ assertions:
   - 变量来源优先级：`DDT 行参数 row_vars` > `当前运行提取上下文 vars` > `环境 global_vars`。
   - 通过平衡大括号扫描器支持嵌套变量与白名单动态函数（如 `{{$hmac_sha256({{secret}}, {{payload}})}}`）；针对 `request.path` 中 OpenAPI 风格的 `{var_name}` 路径参数，若上下文或环境变量存在同名键则一并替换。
 
-## 5. Non-Goals（当前单机自托管阶段明确不做）
-- 不包含用户注册/登录、多租户与 RBAC 权限体系。
-- 不包含 UI 自动化（Playwright/Selenium）与重型分布式中间件（Celery/Redis/MySQL/PostgreSQL）。
+### 4.3 Phase 6 生产级新增数据表、接口与安全基线（ADR-018）
+- **新增 5 张核心表与版本化迁移追踪（`V001`~`V006`，`schema_migrations`）**：
+  12. `users`: `id`, `username`(unique), `email`, `password_hash`(scrypt), `is_superadmin`, `is_active`, `last_login_at`, `created_at`
+  13. `project_members`: `id`, `project_id`(FK CASCADE), `user_id`(FK CASCADE), `role`(`admin|maintainer|viewer`), `created_at`（联合唯一 `(project_id, user_id)`）
+  14. `api_tokens`: `id`, `project_id`(FK CASCADE 可空), `user_id`(FK CASCADE), `name`, `token_prefix`, `token_hash`(SHA-256 unique), `role`, `expires_at`, `last_used_at`, `created_at`
+  15. `audit_logs`: `id`, `project_id`(FK SET NULL), `actor_user_id`(FK SET NULL), `actor_username`, `action`, `resource_type`, `resource_id`, `detail`(JSON), `ip_address`, `request_id`, `created_at`
+  16. `llm_usage_logs`: `id`, `project_id`(FK SET NULL), `user_id`(FK SET NULL), `llm_config_id`(FK SET NULL), `provider`, `model`, `operation_type`, `prompt_tokens`, `completion_tokens`, `total_tokens`, `latency_ms`, `status`, `error_msg`, `created_at`
+  - 同时为 `environments` 新增 `secret_vars`(JSON，入库加密为 `enc:v1:...` 密文，API 仅返回 `secret_vars_masked` 与 `secret_keys`，磁盘 YAML 不落明文，运行结束后自动擦除 `runs/{rid}/input.json` 密钥)；`llm_configs.api_key` 入库强制加密为 `enc:v1:...`。
+- **新增 REST 接口与运维端点**：
+  - 认证与用户：`GET /api/v1/auth/status`、`POST /api/v1/auth/login`、`GET /api/v1/auth/me`、`POST /api/v1/auth/change-password`、`GET/POST/PUT/DELETE /api/v1/users`
+  - 项目协作与治理：`GET/POST/PUT/DELETE /api/v1/projects/{pid}/members`、`GET/POST/DELETE /api/v1/projects/{pid}/tokens`、`GET /api/v1/projects/{pid}/audit-logs`、`GET /api/v1/projects/{pid}/llm-usage`
+  - 系统运维（超管）：`GET /api/v1/admin/migrations`、`GET/POST /api/v1/admin/backups`、`GET /api/v1/admin/backups/{filename}`、`POST /api/v1/admin/retention/cleanup`、`GET /api/v1/admin/audit-logs`、`GET /api/v1/admin/llm-usage`
+  - 可观测性：`GET /health/ready`（深度就绪探针）、`GET /metrics`（Prometheus 指标）与全链路 `X-Request-ID` 响应头。
+  - 配额与限流：触发每日 Token 配额（`LLM_DAILY_TOKEN_QUOTA`）或滑动窗口速率限制时返回 HTTP `429`。
+
+## 5. Non-Goals（当前轻量单机生产阶段明确不做）
+- 不引入重型分布式中间件（Celery/Redis/MySQL/PostgreSQL/Kafka），生产部署坚持单容器单 Worker（`--workers 1`）+ SQLite WAL。
+- 不包含外部企业 IdP/SSO（LDAP/SAML/OAuth2）与 UI 自动化（Playwright/Selenium）。
 - 严禁让大模型直接生成 Python 代码并 `eval`/`exec`。

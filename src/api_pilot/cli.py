@@ -259,7 +259,7 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
             db.refresh(run)
 
             effective_base_url = (args.base_url or env.base_url).strip()
-            merged_global_vars = {**dict(env.global_vars or {}), **cli_vars}
+            merged_global_vars = {**dict(env.effective_global_vars or {}), **cli_vars}
             try:
                 result_payload = _execute_run_with_timeout(
                     {
@@ -717,8 +717,14 @@ def _cmd_run_bundle(args: argparse.Namespace) -> int:
 def _cmd_trigger_remote(args: argparse.Namespace) -> int:
     server = args.server.rstrip("/")
     headers: dict[str, str] = {}
+    api_token = getattr(args, "api_token", None) or os.environ.get("APIPILOT_API_TOKEN")
+    if api_token:
+        headers["Authorization"] = f"Bearer {api_token.strip()}"
     if args.token:
-        headers["X-Webhook-Token"] = args.token
+        if args.token.strip().startswith("ap_live_") and "Authorization" not in headers:
+            headers["Authorization"] = f"Bearer {args.token.strip()}"
+        else:
+            headers["X-Webhook-Token"] = args.token
 
     payload: dict[str, Any] = {
         "wait": False,
@@ -855,6 +861,12 @@ def build_parser() -> argparse.ArgumentParser:
     trig_p.add_argument("--suite-name", type=str, default=None)
     trig_p.add_argument("--env-name", type=str, default=None)
     trig_p.add_argument("--token", type=str, default=None)
+    trig_p.add_argument(
+        "--api-token",
+        type=str,
+        default=None,
+        help="Bearer CI API token (or APIPILOT_API_TOKEN env)",
+    )
     trig_p.add_argument("--trigger-source", type=str, default="cli")
     trig_p.add_argument("--timeout", type=float, default=120.0)
     trig_p.add_argument("--junit-out", type=str, default=None)

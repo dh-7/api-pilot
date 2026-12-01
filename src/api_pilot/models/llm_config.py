@@ -1,11 +1,17 @@
 """ORM model and key-masking helper for dynamic LLM configurations."""
 
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Integer, String
+from sqlalchemy import Boolean, DateTime, Integer, String, event
 from sqlalchemy.orm import Mapped, mapped_column
 
 from api_pilot.core.db import Base
+from api_pilot.core.security import (
+    SecretDecryptionError,
+    decrypt_secret_value,
+    encrypt_secret_value,
+)
 from api_pilot.models.base import utc_now
 
 
@@ -35,6 +41,23 @@ class LLMConfig(Base):
     )
 
     @property
+    def decrypted_api_key(self) -> str:
+        """Decrypt and return the plaintext API key in memory for outbound LLM calls."""
+        try:
+            return decrypt_secret_value(self.api_key)
+        except SecretDecryptionError:
+            return ""
+
+    @property
     def api_key_masked(self) -> str:
         """Return masked representation of the stored API key."""
-        return mask_api_key(self.api_key)
+        plain = self.decrypted_api_key
+        return mask_api_key(plain) if plain else "****"
+
+
+@event.listens_for(LLMConfig, "before_insert")
+@event.listens_for(LLMConfig, "before_update")
+def _encrypt_llm_config_api_key(_mapper: Any, _connection: Any, target: LLMConfig) -> None:
+    """Automatically encrypt LLMConfig.api_key at rest before database write."""
+    if target.api_key:
+        target.api_key = encrypt_secret_value(target.api_key)

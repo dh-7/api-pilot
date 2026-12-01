@@ -314,6 +314,35 @@ async def _dispatch_run_callback(
         logger.warning("Webhook callback failed for run %s: %s", run_id, exc)
 
 
+def _sanitize_run_input_file(input_path: Path, secret_keys: tuple[str, ...]) -> None:
+    """Erase decrypted environment secrets from runs/{rid}/input.json after run finishes."""
+    if not input_path.is_file():
+        return
+    try:
+        loaded = json.loads(input_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            return
+        modified = False
+        if "sensitive_values" in loaded and loaded["sensitive_values"]:
+            loaded["sensitive_values"] = []
+            modified = True
+        gvars = loaded.get("global_vars")
+        if isinstance(gvars, dict) and secret_keys:
+            for key in secret_keys:
+                if key in gvars and gvars[key] != "***":
+                    gvars[key] = "***"
+                    modified = True
+        if modified:
+            tmp_path = input_path.with_suffix(".json.tmp")
+            tmp_path.write_text(
+                json.dumps(loaded, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            tmp_path.replace(input_path)
+    except OSError:
+        logger.debug("Skipping input.json sanitization for %s", input_path)
+
+
 async def _execute_run_in_background(
     run_id: int,
     input_path: Path,
@@ -326,6 +355,7 @@ async def _execute_run_in_background(
     callback_meta: dict[str, Any] | None = None,
     max_concurrent_runs: int = 4,
     allow_private_network_urls: bool = True,
+    secret_keys: tuple[str, ...] = (),
 ) -> None:
     """Run Pytest in an isolated subprocess bounded by loop-scoped concurrency semaphore."""
     active_handle = handle or _ActiveRunHandle(run_id=run_id)
@@ -440,6 +470,7 @@ async def _execute_run_in_background(
         await asyncio.to_thread(_mark_run_failed, session_factory, run_id)
     finally:
         _active_runs.pop(run_id, None)
+        await asyncio.to_thread(_sanitize_run_input_file, input_path, secret_keys)
         if callback_url:
             await _dispatch_run_callback(
                 session_factory,
@@ -613,13 +644,21 @@ def create_and_schedule_suite_run(
     input_path = run_dir / "input.json"
     output_path = run_dir / "result.json"
 
+    from api_pilot.core.config import get_settings as _get_runtime_settings
+
+    runtime_settings = _get_runtime_settings()
+    decrypted_secrets = env.decrypted_secret_vars
+    secret_keys_tuple = tuple(sorted(decrypted_secrets.keys()))
     input_payload = {
         "run_id": test_run.id,
         "suite_id": suite.id,
         "env_id": env.id,
         "base_url": env.base_url,
-        "global_vars": env.global_vars,
+        "global_vars": env.effective_global_vars,
+        "sensitive_values": [v for v in decrypted_secrets.values() if v],
         "mask_request_headers": mask_request_headers,
+        "max_load_concurrency_limit": runtime_settings.max_load_concurrency_limit,
+        "max_load_requests_limit": runtime_settings.max_load_requests_limit,
         "cases": execution_cases,
     }
     input_path.write_text(
@@ -648,6 +687,7 @@ def create_and_schedule_suite_run(
             callback_meta=callback_meta,
             max_concurrent_runs=max_concurrent_runs,
             allow_private_network_urls=allow_private_network_urls,
+            secret_keys=secret_keys_tuple,
         )
     )
     handle.task = task
@@ -682,3 +722,37 @@ def recover_interrupted_runs(session_factory: sessionmaker[Session] | None = Non
             len(interrupted),
         )
         return len(interrupted)
+
+def get_active_run_count() -> int:
+    """Return the number of currently active/queued suite runs in this process."""
+    return len(_active_runs)
+
+
+async def shutdown_active_runs(
+    *,
+    timeout_seconds: float = 10.0,
+) -> int:
+    """Gracefully wait for in-flight Pytest runs on shutdown, killing leftovers after timeout."""
+    pending_tasks = [task for task in list(_background_tasks) if not task.done()]
+    active_handles = list(_active_runs.values())
+    if not pending_tasks and not active_handles:
+        return 0
+
+    wait_budget = max(0.1, float(timeout_seconds))
+    if pending_tasks:
+        _done, still_pending = await asyncio.wait(pending_tasks, timeout=wait_budget)
+    else:
+        still_pending = set()
+
+    terminated = 0
+    for handle in list(_active_runs.values()):
+        handle.request_cancel()
+        terminated += 1
+
+    if still_pending:
+        for task in still_pending:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*still_pending, return_exceptions=True)
+
+    return terminated

@@ -2,11 +2,21 @@
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from api_pilot.api.deps import get_project_or_404
+from api_pilot.api.deps import get_current_principal, require_project_access
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.security import read_upload_bytes_limited
@@ -38,6 +48,7 @@ from api_pilot.services import (
     save_cases_yaml_batch,
     save_project_data_file,
 )
+from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
 
 router = APIRouter(tags=["cases"])
 
@@ -67,10 +78,11 @@ def _validate_endpoint_ownership(db: Session, project_id: int, endpoint_id: int)
 def list_cases(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     endpoint_id: Annotated[int | None, Query(description="Filter by endpoint ID")] = None,
 ) -> list[TestCase]:
-    """List test cases belonging to a project (synced from YAML files when present)."""
-    get_project_or_404(db, pid)
+    """List test cases belonging to a project (viewer+)."""
+    require_project_access(db, principal, pid, min_role="viewer")
     stmt = select(TestCase).where(TestCase.project_id == pid).order_by(TestCase.id)
     if endpoint_id is not None:
         stmt = stmt.where(TestCase.endpoint_id == endpoint_id)
@@ -88,9 +100,10 @@ def create_case(
     payload: TestCaseCreate,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestCase:
-    """Create a standardized 8-element test case and persist it to YAML + DB index."""
-    get_project_or_404(db, pid)
+    """Create a standardized 8-element test case and persist it to YAML + DB (maintainer+)."""
+    require_project_access(db, principal, pid, min_role="maintainer")
     if payload.endpoint_id is not None:
         _validate_endpoint_ownership(db, pid, payload.endpoint_id)
 
@@ -105,18 +118,24 @@ def create_case(
 def get_case(
     cid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestCase:
-    """Get a single standardized test case by ID (synced from YAML when present)."""
-    return hydrate_case_from_yaml(_get_case_or_404(db, cid))
+    """Get a single standardized test case by ID (viewer+)."""
+    tc = _get_case_or_404(db, cid)
+    require_project_access(db, principal, tc.project_id, min_role="viewer")
+    return hydrate_case_from_yaml(tc)
 
 
 @router.get("/cases/{cid}/yaml")
 def get_case_yaml(
     cid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> Response:
-    """Return the standardized 8-element YAML representation of a test case."""
-    test_case = hydrate_case_from_yaml(_get_case_or_404(db, cid))
+    """Return the standardized 8-element YAML representation of a test case (viewer+)."""
+    tc = _get_case_or_404(db, cid)
+    require_project_access(db, principal, tc.project_id, min_role="viewer")
+    test_case = hydrate_case_from_yaml(tc)
     return Response(
         content=dump_case_yaml(test_case),
         media_type="text/yaml; charset=utf-8",
@@ -127,9 +146,10 @@ def get_case_yaml(
 def export_project_cases_as_yaml(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> Response:
-    """Export all test cases of a project as a single UTF-8 YAML document."""
-    get_project_or_404(db, pid)
+    """Export all test cases of a project as a single UTF-8 YAML document (viewer+)."""
+    require_project_access(db, principal, pid, min_role="viewer")
     stmt = select(TestCase).where(TestCase.project_id == pid).order_by(TestCase.id)
     cases = list(db.scalars(stmt).all())
     return Response(
@@ -148,9 +168,10 @@ def import_project_cases_from_yaml(
     file: Annotated[UploadFile, File(...)],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestCaseYamlImportResult:
-    """Import one or more 8-element test cases from an uploaded YAML file."""
-    get_project_or_404(db, pid)
+    """Import one or more 8-element test cases from an uploaded YAML file (maintainer+)."""
+    require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
         parsed_cases = parse_cases_yaml_bytes(raw_bytes)
@@ -182,9 +203,12 @@ def update_case(
     payload: TestCaseUpdate,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestCase:
-    """Update an existing standardized test case and sync its YAML file."""
-    test_case = hydrate_case_from_yaml(_get_case_or_404(db, cid))
+    """Update an existing standardized test case and sync its YAML file (maintainer+)."""
+    raw_tc = _get_case_or_404(db, cid)
+    require_project_access(db, principal, raw_tc.project_id, min_role="maintainer")
+    test_case = hydrate_case_from_yaml(raw_tc)
     updates = payload.model_dump(exclude_unset=True)
 
     if "endpoint_id" in updates:
@@ -242,9 +266,10 @@ def list_data_files(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> list[DataFileSummary]:
-    """List DDT YAML data files under a project's data/ directory."""
-    get_project_or_404(db, pid)
+    """List DDT YAML data files under a project's data/ directory (viewer+)."""
+    require_project_access(db, principal, pid, min_role="viewer")
     try:
         items = list_project_data_files(pid, cases_dir=resolve_cases_dir(settings))
     except CaseYamlError as exc:
@@ -261,9 +286,10 @@ def get_data_file(
     filename: str,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> DataFileRead:
-    """Read rows of a project's DDT YAML data file."""
-    get_project_or_404(db, pid)
+    """Read rows of a project's DDT YAML data file (viewer+)."""
+    require_project_access(db, principal, pid, min_role="viewer")
     try:
         rows = read_project_data_file(pid, filename, cases_dir=resolve_cases_dir(settings))
     except CaseYamlError as exc:
@@ -288,9 +314,10 @@ def upsert_data_file(
     payload: DataFileUpsert,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> DataFileRead:
-    """Create or replace a project's DDT YAML data file."""
-    get_project_or_404(db, pid)
+    """Create or replace a project's DDT YAML data file (maintainer+)."""
+    require_project_access(db, principal, pid, min_role="maintainer")
     try:
         saved = save_project_data_file(
             pid,
@@ -312,9 +339,10 @@ def remove_data_file(
     filename: str,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> dict[str, Any]:
-    """Delete a project's DDT YAML data file."""
-    get_project_or_404(db, pid)
+    """Delete a project's DDT YAML data file (maintainer+)."""
+    require_project_access(db, principal, pid, min_role="maintainer")
     try:
         deleted = delete_project_data_file(
             pid,
@@ -337,12 +365,27 @@ def remove_data_file(
 @router.delete("/cases/{cid}", response_model=DeleteResponse)
 def delete_case(
     cid: int,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> DeleteResponse:
-    """Delete a test case by ID along with its persisted YAML file."""
+    """Delete a test case by ID along with its persisted YAML file (maintainer+)."""
     test_case = _get_case_or_404(db, cid)
+    require_project_access(db, principal, test_case.project_id, min_role="maintainer")
+    project_id = test_case.project_id
+    case_name = test_case.name
     yaml_path = test_case.yaml_path
     db.delete(test_case)
     db.commit()
     delete_case_yaml(yaml_path)
+    record_audit_log(
+        db,
+        action="case.delete",
+        resource_type="test_case",
+        resource_id=cid,
+        project_id=project_id,
+        principal=principal,
+        detail={"name": case_name},
+        request=request,
+    )
     return DeleteResponse(id=cid)

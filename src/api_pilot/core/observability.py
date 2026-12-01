@@ -1,0 +1,146 @@
+"""Observability primitives: request-ID correlation, structured logging, and Prometheus metrics."""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from collections import defaultdict
+from contextvars import ContextVar
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from api_pilot.models import LLMUsageLog, TestRun
+
+request_id_ctx: ContextVar[str | None] = ContextVar("apipilot_request_id", default=None)
+
+
+def get_current_request_id() -> str | None:
+    """Return the active HTTP request ID bound to the current execution context."""
+    return request_id_ctx.get()
+
+
+class JsonLogFormatter(logging.Formatter):
+    """Structured JSON formatter enriched with active request_id for production log ingestion."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "ts": datetime.now(UTC).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        req_id = get_current_request_id()
+        if req_id:
+            payload["request_id"] = req_id
+        if record.exc_info:
+            payload["exc_info"] = self.formatException(record.exc_info)
+        return json.dumps(payload, ensure_ascii=False)
+
+
+def configure_logging(*, app_env: str = "dev") -> None:
+    """Configure structured JSON logging in production environments."""
+    if app_env.lower() not in {"prod", "production"}:
+        return
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(JsonLogFormatter())
+        root_logger.addHandler(handler)
+    else:
+        for existing_handler in root_logger.handlers:
+            existing_handler.setFormatter(JsonLogFormatter())
+
+
+class MetricsRegistry:
+    """Thread-safe in-process Prometheus metrics collector."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._http_requests: dict[tuple[str, str, int], int] = defaultdict(int)
+        self._http_duration_sum: float = 0.0
+        self._http_duration_count: int = 0
+
+    def record_http_request(
+        self,
+        *,
+        method: str,
+        path: str,
+        status_code: int,
+        duration_seconds: float,
+    ) -> None:
+        """Record a single completed HTTP request observation."""
+        normalized_path = path if len(path) <= 120 else path[:120]
+        with self._lock:
+            self._http_requests[(method.upper(), normalized_path, int(status_code))] += 1
+            self._http_duration_sum += max(0.0, float(duration_seconds))
+            self._http_duration_count += 1
+
+    def reset(self) -> None:
+        """Clear collected in-memory metrics (used by tests)."""
+        with self._lock:
+            self._http_requests.clear()
+            self._http_duration_sum = 0.0
+            self._http_duration_count = 0
+
+    def render_prometheus(self, db: Session, *, active_runs: int = 0) -> str:
+        """Render Prometheus text exposition format (0.0.4) combining HTTP, run, and LLM metrics."""
+        lines: list[str] = [
+            "# HELP apipilot_http_requests_total Total HTTP requests handled by ApiPilot.",
+            "# TYPE apipilot_http_requests_total counter",
+        ]
+        with self._lock:
+            items = sorted(self._http_requests.items())
+            dur_sum = self._http_duration_sum
+            dur_count = self._http_duration_count
+
+        for (method, path, status_code), count in items:
+            safe_path = path.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(
+                f'apipilot_http_requests_total{{method="{method}",'
+                f'path="{safe_path}",status="{status_code}"}} {count}'
+            )
+
+        lines.extend(
+            [
+                "# HELP apipilot_http_request_duration_seconds_sum Total HTTP request duration.",
+                "# TYPE apipilot_http_request_duration_seconds_sum counter",
+                f"apipilot_http_request_duration_seconds_sum {dur_sum:.6f}",
+                "# HELP apipilot_http_request_duration_seconds_count Total timed HTTP requests.",
+                "# TYPE apipilot_http_request_duration_seconds_count counter",
+                f"apipilot_http_request_duration_seconds_count {dur_count}",
+                "# HELP apipilot_active_runs Currently active Pytest subprocess runs.",
+                "# TYPE apipilot_active_runs gauge",
+                f"apipilot_active_runs {max(0, int(active_runs))}",
+                "# HELP apipilot_test_runs_total Total test runs grouped by status.",
+                "# TYPE apipilot_test_runs_total gauge",
+            ]
+        )
+
+        run_rows = db.execute(
+            select(TestRun.status, func.count(TestRun.id)).group_by(TestRun.status)
+        ).all()
+        for run_status, count in sorted(run_rows, key=lambda r: str(r[0])):
+            lines.append(f'apipilot_test_runs_total{{status="{run_status}"}} {int(count)}')
+
+        total_tokens = int(
+            db.scalar(select(func.coalesce(func.sum(LLMUsageLog.total_tokens), 0))) or 0
+        )
+        total_llm_calls = int(db.scalar(select(func.count(LLMUsageLog.id))) or 0)
+        lines.extend(
+            [
+                "# HELP apipilot_llm_calls_total Total recorded LLM calls.",
+                "# TYPE apipilot_llm_calls_total counter",
+                f"apipilot_llm_calls_total {total_llm_calls}",
+                "# HELP apipilot_llm_tokens_total Total recorded LLM tokens consumed.",
+                "# TYPE apipilot_llm_tokens_total counter",
+                f"apipilot_llm_tokens_total {total_tokens}",
+            ]
+        )
+        return "\n".join(lines) + "\n"
+
+
+metrics_registry = MetricsRegistry()

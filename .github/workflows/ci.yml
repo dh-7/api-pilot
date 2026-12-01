@@ -1,0 +1,60 @@
+name: ApiPilot CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  backend:
+    name: Backend Lint, Typecheck & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Ruff lint
+        run: uv run ruff check src tests
+      - name: Mypy typecheck
+        run: uv run mypy src
+      - name: Pytest suite (offline mock mode)
+        env:
+          LLM_MODE: mock
+          AUTH_ENABLED: "false"
+        run: uv run pytest -q
+
+  frontend:
+    name: Frontend Lint, Typecheck, Tests & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: ESLint
+        run: npm run lint
+      - name: TypeScript check
+        run: npm run typecheck
+      - name: Vitest unit tests
+        run: npm run test
+      - name: Production bundle build
+        run: npm run build
+
+  docker-smoke:
+    name: Docker Multi-Stage Build Smoke
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production image
+        run: docker build -t apipilot:ci .

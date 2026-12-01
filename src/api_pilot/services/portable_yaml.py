@@ -88,20 +88,23 @@ def build_environments_yaml_payload(
     *,
     mask_secrets: bool = False,
 ) -> dict[str, Any]:
-    """Serialize environments into a portable dictionary."""
-    return {
-        "environments": [
-            {
-                "name": env.name,
-                "base_url": env.base_url,
-                "global_vars": _mask_global_vars(
-                    dict(env.global_vars or {}),
-                    mask_secrets=mask_secrets,
-                ),
-            }
-            for env in environments
-        ]
-    }
+    """Serialize environments into a portable dictionary (never exporting plaintext secret_vars)."""
+    items: list[dict[str, Any]] = []
+    for env in environments:
+        entry: dict[str, Any] = {
+            "name": env.name,
+            "base_url": env.base_url,
+            "global_vars": _mask_global_vars(
+                dict(env.global_vars or {}),
+                mask_secrets=mask_secrets,
+            ),
+        }
+        secret_keys = env.secret_keys
+        if secret_keys:
+            # Never persist or export plaintext secret_vars to YAML files on disk
+            entry["secret_vars"] = {key: "***" for key in secret_keys}
+        items.append(entry)
+    return {"environments": items}
 
 
 def export_environments_yaml(
@@ -161,10 +164,19 @@ def _upsert_environments_from_items(
         except ValidationError as exc:
             raise PortableYamlError(f"environments[{idx}] invalid: {exc}") from exc
 
+        cleaned_secrets = {
+            str(k): str(v)
+            for k, v in (spec.secret_vars or {}).items()
+            if str(v).strip() not in {"", "***", "****"}
+        }
         existing = existing_by_name.get(spec.name)
         if existing is not None:
             existing.base_url = spec.base_url
             existing.global_vars = dict(spec.global_vars)
+            if cleaned_secrets:
+                merged_secrets = dict(existing.secret_vars or {})
+                merged_secrets.update(cleaned_secrets)
+                existing.secret_vars = merged_secrets
             updated += 1
             touched.append(existing)
         else:
@@ -173,6 +185,7 @@ def _upsert_environments_from_items(
                 name=spec.name,
                 base_url=spec.base_url,
                 global_vars=dict(spec.global_vars),
+                secret_vars=cleaned_secrets,
             )
             db.add(env)
             existing_by_name[spec.name] = env

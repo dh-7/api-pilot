@@ -1,0 +1,36 @@
+services:
+  apipilot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: apipilot:latest
+    container_name: apipilot
+    restart: unless-stopped
+    ports:
+      - "${APIPILOT_PORT:-8000}:8000"
+    env_file:
+      - .env.production
+    environment:
+      APP_ENV: prod
+      DATABASE_URL: sqlite:////data/db/api_pilot.db
+      CASES_DIR: /data/cases
+      RUNS_DIR: /data/runs
+      BACKUPS_DIR: /data/backups
+      FRONTEND_DIST_DIR: /app/frontend/dist
+    volumes:
+      - apipilot_db:/data/db
+      - apipilot_cases:/data/cases
+      - apipilot_runs:/data/runs
+      - apipilot_backups:/data/backups
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  apipilot_db:
+  apipilot_cases:
+  apipilot_runs:
+  apipilot_backups:

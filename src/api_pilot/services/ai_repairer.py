@@ -191,6 +191,7 @@ async def generate_repair_proposal(
     llm_config_id: int | None = None,
     llm_client: LLMClient | None = None,
     cases_dir: Path | None = None,
+    user_id: int | None = None,
 ) -> CaseRepairProposal:
     """基于诊断归因生成受控 AI 增量修复提案（严格拦截 real_bug 与断言放宽）。"""
     case_result = db.get(CaseResult, crid)
@@ -301,6 +302,9 @@ async def generate_repair_proposal(
         messages,
         llm_config_id=llm_config_id,
         mock_context=mock_context,
+        operation_type="repair",
+        project_id=hydrated_case.project_id,
+        user_id=user_id,
     )
 
     try:

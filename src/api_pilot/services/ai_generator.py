@@ -390,6 +390,9 @@ async def _run_generation_with_repair(
     mock_context: dict[str, Any],
     max_retries: int,
     require_eight_elements: bool | None = None,
+    operation_type: str = "generate_cases",
+    project_id: int | None = None,
+    user_id: int | None = None,
 ) -> tuple[list[TestCaseSpec], int, LLMCompletionResult]:
     """Invoke LLMClient and retry with validation feedback up to max_retries."""
     if max_retries < 0:
@@ -405,6 +408,9 @@ async def _run_generation_with_repair(
             messages,
             llm_config_id=llm_config_id,
             mock_context=mock_context,
+            operation_type=operation_type,
+            project_id=project_id,
+            user_id=user_id,
         )
         last_completion = completion
         strict_8 = (
@@ -493,6 +499,7 @@ async def generate_test_cases_for_endpoint(
     max_retries: int = 2,
     cases_dir: Path | None = None,
     require_eight_elements: bool | None = None,
+    user_id: int | None = None,
 ) -> AIGenerationResult:
     """Generate, validate, self-repair (up to max_retries), and optionally persist cases."""
     active_strategies: list[CaseType] = (
@@ -537,6 +544,9 @@ async def generate_test_cases_for_endpoint(
         mock_context=mock_context,
         max_retries=max_retries,
         require_eight_elements=require_eight_elements,
+        operation_type="generate_cases",
+        project_id=endpoint.project_id,
+        user_id=user_id,
     )
 
     data_files_created: list[str] = []
@@ -642,6 +652,7 @@ async def generate_flow_for_endpoints(
     max_retries: int = 2,
     cases_dir: Path | None = None,
     require_eight_elements: bool | None = None,
+    user_id: int | None = None,
 ) -> AIFlowGenerationResult:
     """Generate an ordered variable-chained test flow across multiple endpoints."""
     if not endpoints:
@@ -684,6 +695,9 @@ async def generate_flow_for_endpoints(
         mock_context=mock_context,
         max_retries=max_retries,
         require_eight_elements=require_eight_elements,
+        operation_type="generate_flow",
+        project_id=project_id,
+        user_id=user_id,
     )
 
     saved_cases: list[TestCase] = []

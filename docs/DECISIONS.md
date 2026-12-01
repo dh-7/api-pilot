@@ -100,3 +100,12 @@
   2. **协议与四态口径向后兼容扩展**：`TestCaseSpec` 扩展多源 `ExtractRule`、`cookies`/`retry`（非幂等 `POST`/`PATCH` 默认禁止重试）/`poll_until`/`depends_on`/`coverage_points`/`contract_key`；引入 `skipped` 四态并全链路统一 `total == passed + failed + skipped`；`coverage_rate` 保持映射 `design_coverage_rate` 并新增 `verified_pass_rate`。
   3. **零重型中间件数据库演进**：SQLite 自动迁移补列并新增 `case_revisions`、`case_repair_proposals`、`regression_schedules` 三张轻量表，全部外键显式定义 `ON DELETE CASCADE` / `SET NULL`；定时调度使用纯 Python 5 段 Cron + `lifespan` 受控协程 + SQLite 条件更新防重入。
   4. **受控 AI 自愈红线**：7 类诊断归因枚举（旧无 `category` 输出自动降级为 `indeterminate`），`real_bug`/`env_issue`/`network_error` 强制禁止自动修改用例；修复提案必须通过隔离前置回放回归验证并写入 `case_revisions` 后方可应用，支持一键回滚。
+
+## ADR-018：Phase 6 轻量单机生产级演进决策（T27 ~ T32，经人类 L3 审批）
+- **背景**：将平台从个人自托管原型升级为团队内部可投产的生产级平台，需补齐多用户与项目级 RBAC、敏感凭据静态加密、LLM 稳定性与 Token 配额计量、数据库版本化迁移与历史产物生命周期清理、SQLite 在线热备份、可观测性与子进程优雅停机、以及单实例容器化交付，同时继续遵守零重型外部中间件（不引入 Redis/Celery/PostgreSQL）原则。
+- **决策**：
+  1. **多用户 + 项目级 RBAC + CI API Token 双模式鉴权（`T27`）**：新增 `users`、`project_members`（`admin | maintainer | viewer`）、`api_tokens`（SHA-256 哈希落库，明文仅创建时返回一次）与 `audit_logs` 表。支持 `AUTH_ENABLED=true|false`：当 `AUTH_ENABLED=true` 时全局强制鉴权；当 `AUTH_ENABLED=false` 时对未带 Token 请求回退至内置系统超管（确保既有 94 项离线测试 100% 兼容），但对显式携带 `Authorization: Bearer` 的请求始终执行真实身份解析与 RBAC 校验。
+  2. **零外部编译依赖的静态认证加密（`T28`）**：基于 `APIPILOT_SECRET_KEY` 实现 `enc:v1:<nonce+ciphertext+hmac_sha256>` 信封加密；`llm_configs.api_key` 与 `environments.secret_vars` 落库前强制加密，仅在调用/运行期内存解密；磁盘 `environments.yaml` 对 `secret_vars` 写出掩码占位符，执行完毕后立即擦除 `runs/{rid}/input.json` 中的敏感值。
+  3. **LLM 指数退避重试与 Token 账单配额（`T29`）**：新增 `llm_usage_logs` 表，记录每次生成/串联/诊断/自愈的 `prompt_tokens`、`completion_tokens`、`total_tokens` 与 `latency_ms`；支持 `LLM_DAILY_TOKEN_QUOTA` 每日配额门禁（超限返回 HTTP `429`）与上游调用指数退避重试。
+  4. **版本化 Schema 迁移、生命周期清理与 SQLite 在线热备份（`T30`）**：引入 `schema_migrations` 版本化迁移引擎管理 `V001`~`V006`；基于 `RETENTION_MAX_DAYS` 与 `RETENTION_MAX_RUNS_PER_SUITE` 定期清理过期 `TestRun` 与 `runs/{rid}` 目录；利用 `sqlite3.Connection.backup()` 实现零停机在线热备份并连同 `cases/` 打包为 `.tar.gz` 快照。
+  5. **可观测性、优雅停机与单 Worker 容器化（`T31`~`T32`）**：新增 `X-Request-ID` 追踪、`GET /health/ready` 深度探针、`GET /metrics` Prometheus 指标与进程内滑动窗口限流；`lifespan` 退出时优雅回收在途 Pytest 子进程；前端补齐登录态、成员/Token/审计/备份管理；提供多阶段 `Dockerfile`（固定 `--workers 1` 保障进程内句柄与调度器一致性）、`docker-compose.yml` 与 GitHub Actions CI。

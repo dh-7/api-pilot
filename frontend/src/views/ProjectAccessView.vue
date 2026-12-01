@@ -1,0 +1,411 @@
+<script setup lang="ts">
+import { computed, h, onMounted, reactive, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NDataTable,
+  NForm,
+  NFormItem,
+  NGi,
+  NGrid,
+  NInput,
+  NInputNumber,
+  NModal,
+  NPopconfirm,
+  NSelect,
+  NSpace,
+  NStatistic,
+  NTabPane,
+  NTabs,
+  NTag,
+  NText,
+  useMessage,
+  type DataTableColumns,
+} from 'naive-ui';
+import { Copy, KeyRound, Plus, RefreshCw, Shield, Trash2 } from 'lucide-vue-next';
+import {
+  createProjectToken,
+  fetchProjectLlmUsage,
+  listProjectAuditLogs,
+  listProjectMembers,
+  listProjectTokens,
+  removeProjectMember,
+  revokeProjectToken,
+  updateProjectMemberRole,
+  upsertProjectMember,
+} from '@/api/auth';
+import { extractApiErrorMessage } from '@/api/client';
+import type {
+  ApiTokenRead,
+  AuditLogRead,
+  LLMUsageLogRead,
+  ProjectLLMUsageSummary,
+  ProjectMemberRead,
+  ProjectRole,
+} from '@/api/types';
+import { formatDateTime } from '@/utils/format';
+
+const route = useRoute();
+const message = useMessage();
+
+const pid = computed(() => Number(route.params.pid));
+const activeTab = ref('members');
+
+const members = ref<ProjectMemberRead[]>([]);
+const tokens = ref<ApiTokenRead[]>([]);
+const auditLogs = ref<AuditLogRead[]>([]);
+const llmUsage = ref<ProjectLLMUsageSummary | null>(null);
+const loading = ref(false);
+
+const memberModalOpen = ref(false);
+const memberForm = reactive<{ username: string; role: ProjectRole }>({
+  username: '',
+  role: 'maintainer',
+});
+
+const tokenModalOpen = ref(false);
+const tokenForm = reactive<{ name: string; role: ProjectRole; expires_in_days: number }>({
+  name: '',
+  role: 'maintainer',
+  expires_in_days: 90,
+});
+const newlyIssuedToken = ref('');
+
+const roleOptions = [
+  { label: 'Admin（项目管理员）', value: 'admin' },
+  { label: 'Maintainer（维护者）', value: 'maintainer' },
+  { label: 'Viewer（只读观察者）', value: 'viewer' },
+];
+
+function roleTagType(role: string): 'error' | 'info' | 'default' {
+  if (role === 'admin') return 'error';
+  if (role === 'maintainer') return 'info';
+  return 'default';
+}
+
+async function loadAll(): Promise<void> {
+  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
+  loading.value = true;
+  try {
+    const [mRes, aRes, uRes] = await Promise.all([
+      listProjectMembers(pid.value),
+      listProjectAuditLogs(pid.value, 100),
+      fetchProjectLlmUsage(pid.value, 30),
+    ]);
+    members.value = mRes;
+    auditLogs.value = aRes;
+    llmUsage.value = uRes;
+    try {
+      tokens.value = await listProjectTokens(pid.value);
+    } catch {
+      tokens.value = [];
+    }
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function handleAddMember(): Promise<void> {
+  if (!memberForm.username.trim()) {
+    message.warning('请输入用户名');
+    return;
+  }
+  try {
+    await upsertProjectMember(pid.value, {
+      username: memberForm.username.trim(),
+      role: memberForm.role,
+    });
+    message.success('成员权限已更新');
+    memberModalOpen.value = false;
+    memberForm.username = '';
+    await loadAll();
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  }
+}
+
+async function handleChangeMemberRole(userId: number, role: ProjectRole): Promise<void> {
+  try {
+    await updateProjectMemberRole(pid.value, userId, role);
+    message.success('角色已更新');
+    await loadAll();
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  }
+}
+
+async function handleRemoveMember(userId: number): Promise<void> {
+  try {
+    await removeProjectMember(pid.value, userId);
+    message.success('已移除项目成员');
+    await loadAll();
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  }
+}
+
+async function handleCreateToken(): Promise<void> {
+  if (!tokenForm.name.trim()) {
+    message.warning('请输入 Token 名称');
+    return;
+  }
+  try {
+    const issued = await createProjectToken(pid.value, {
+      name: tokenForm.name.trim(),
+      role: tokenForm.role,
+      expires_in_days: tokenForm.expires_in_days,
+    });
+    newlyIssuedToken.value = issued.raw_token;
+    tokenForm.name = '';
+    tokenModalOpen.value = false;
+    message.success('API Token 已签发，请立即妥善保存');
+    await loadAll();
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  }
+}
+
+async function handleRevokeToken(tid: number): Promise<void> {
+  try {
+    await revokeProjectToken(pid.value, tid);
+    message.success('API Token 已吊销');
+    await loadAll();
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  }
+}
+
+async function copyToken(): Promise<void> {
+  if (!newlyIssuedToken.value) return;
+  try {
+    await navigator.clipboard.writeText(newlyIssuedToken.value);
+    message.success('已复制到剪贴板');
+  } catch {
+    message.warning('复制失败，请手动选中复制');
+  }
+}
+
+const memberColumns: DataTableColumns<ProjectMemberRead> = [
+  { title: '用户名', key: 'username' },
+  { title: '邮箱', key: 'email', render: (row) => row.email || '-' },
+  {
+    title: '项目角色',
+    key: 'role',
+    render: (row) =>
+      h(NSelect, {
+        size: 'small',
+        value: row.role,
+        options: roleOptions,
+        style: { width: '190px' },
+        onUpdateValue: (val: ProjectRole) => {
+          void handleChangeMemberRole(row.user_id, val);
+        },
+      }),
+  },
+  {
+    title: '加入时间',
+    key: 'created_at',
+    render: (row) => formatDateTime(row.created_at),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 100,
+    render: (row) =>
+      h(
+        NPopconfirm,
+        { onPositiveClick: () => void handleRemoveMember(row.user_id) },
+        {
+          default: () => `确认将 ${row.username} 移出本项目？`,
+          trigger: () =>
+            h(
+              NButton,
+              { size: 'small', type: 'error', quaternary: true },
+              { icon: () => h(Trash2, { size: 14 }), default: () => '移除' },
+            ),
+        },
+      ),
+  },
+];
+
+const tokenColumns: DataTableColumns<ApiTokenRead> = [
+  { title: '名称', key: 'name' },
+  { title: '前缀', key: 'token_prefix', render: (row) => h(NTag, { size: 'small' }, { default: () => `${row.token_prefix}...` }) },
+  {
+    title: '角色',
+    key: 'role',
+    render: (row) => h(NTag, { size: 'small', type: roleTagType(row.role) }, { default: () => row.role }),
+  },
+  { title: '过期时间', key: 'expires_at', render: (row) => formatDateTime(row.expires_at) },
+  { title: '最近使用', key: 'last_used_at', render: (row) => formatDateTime(row.last_used_at) },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 100,
+    render: (row) =>
+      h(
+        NPopconfirm,
+        { onPositiveClick: () => void handleRevokeToken(row.id) },
+        {
+          default: () => `吊销 Token "${row.name}" 后使用该 Token 的 CI 任务将立即失效，确认？`,
+          trigger: () =>
+            h(
+              NButton,
+              { size: 'small', type: 'error', quaternary: true },
+              { default: () => '吊销' },
+            ),
+        },
+      ),
+  },
+];
+
+const auditColumns: DataTableColumns<AuditLogRead> = [
+  { title: '时间', key: 'created_at', width: 170, render: (row) => formatDateTime(row.created_at) },
+  { title: '操作人', key: 'actor_username', width: 120 },
+  { title: '动作', key: 'action', width: 180, render: (row) => h(NTag, { size: 'small', type: 'info' }, { default: () => row.action }) },
+  { title: '资源', key: 'resource_type', width: 140, render: (row) => `${row.resource_type}${row.resource_id ? `#${row.resource_id}` : ''}` },
+  { title: 'Request ID', key: 'request_id', width: 150, ellipsis: { tooltip: true } },
+  { title: '详情', key: 'detail', render: (row) => JSON.stringify(row.detail) },
+];
+
+const usageLogColumns: DataTableColumns<LLMUsageLogRead> = [
+  { title: '时间', key: 'created_at', width: 170, render: (row) => formatDateTime(row.created_at) },
+  { title: '操作类型', key: 'operation_type', width: 140 },
+  { title: '模型', key: 'model', render: (row) => `${row.provider}/${row.model}` },
+  { title: 'Tokens (P/C/Total)', key: 'total_tokens', render: (row) => `${row.prompt_tokens} / ${row.completion_tokens} / ${row.total_tokens}` },
+  { title: '耗时', key: 'latency_ms', width: 95, render: (row) => `${row.latency_ms} ms` },
+  {
+    title: '状态',
+    key: 'status',
+    width: 90,
+    render: (row) => h(NTag, { size: 'small', type: row.status === 'success' ? 'success' : 'error' }, { default: () => row.status }),
+  },
+];
+
+onMounted(() => void loadAll());
+watch(pid, () => void loadAll());
+</script>
+
+<template>
+  <NSpace vertical :size="16">
+    <NCard :bordered="true">
+      <template #header>
+        <NSpace align="center" :size="8">
+          <Shield :size="18" />
+          <span>项目协作、CI Token 与安全审计</span>
+        </NSpace>
+      </template>
+      <template #header-extra>
+        <NButton size="small" :loading="loading" @click="loadAll">
+          <template #icon><RefreshCw :size="14" /></template>
+          刷新
+        </NButton>
+      </template>
+
+      <NAlert v-if="newlyIssuedToken" type="warning" closable style="margin-bottom: 16px" @close="newlyIssuedToken = ''">
+        <template #header>新签发的 CI API Token（仅展示一次，请立即保存）</template>
+        <NSpace align="center">
+          <code>{{ newlyIssuedToken }}</code>
+          <NButton size="tiny" type="primary" @click="copyToken">
+            <template #icon><Copy :size="12" /></template>
+            复制
+          </NButton>
+        </NSpace>
+      </NAlert>
+
+      <NTabs v-model:value="activeTab" type="line" animated>
+        <NTabPane name="members" tab="项目成员 (RBAC)">
+          <NSpace vertical :size="12">
+            <NSpace justify="space-between" align="center">
+              <NText depth="3">支持 admin（完全管理）、maintainer（用例与运行）、viewer（只读查看）三级角色隔离。</NText>
+              <NButton type="primary" size="small" @click="memberModalOpen = true">
+                <template #icon><Plus :size="14" /></template>
+                添加成员
+              </NButton>
+            </NSpace>
+            <NDataTable :columns="memberColumns" :data="members" :bordered="false" size="small" />
+          </NSpace>
+        </NTabPane>
+
+        <NTabPane name="tokens" tab="CI API Token">
+          <NSpace vertical :size="12">
+            <NSpace justify="space-between" align="center">
+              <NText depth="3">仅作用于本项目的长期 CI 凭据，数据库仅存 SHA-256 摘要，可用于 api-pilot trigger --api-token。</NText>
+              <NButton type="primary" size="small" @click="tokenModalOpen = true">
+                <template #icon><KeyRound :size="14" /></template>
+                签发 Token
+              </NButton>
+            </NSpace>
+            <NDataTable :columns="tokenColumns" :data="tokens" :bordered="false" size="small" />
+          </NSpace>
+        </NTabPane>
+
+        <NTabPane name="audit" tab="实名审计日志">
+          <NDataTable :columns="auditColumns" :data="auditLogs" :bordered="false" size="small" :pagination="{ pageSize: 15 }" />
+        </NTabPane>
+
+        <NTabPane name="llm-usage" tab="LLM Token 用量">
+          <NSpace v-if="llmUsage" vertical :size="16">
+            <NGrid :cols="4" :x-gap="12" :y-gap="12" responsive="screen">
+              <NGi>
+                <NCard size="small"><NStatistic label="近 30 天调用次数" :value="llmUsage.total_calls" /></NCard>
+              </NGi>
+              <NGi>
+                <NCard size="small"><NStatistic label="近 30 天总 Token" :value="llmUsage.total_tokens" /></NCard>
+              </NGi>
+              <NGi>
+                <NCard size="small"><NStatistic label="今日已用 Token" :value="llmUsage.today_tokens" /></NCard>
+              </NGi>
+              <NGi>
+                <NCard size="small">
+                  <NStatistic
+                    label="每日配额剩余"
+                    :value="llmUsage.daily_token_quota > 0 ? (llmUsage.quota_remaining ?? 0) : '不限'"
+                  />
+                </NCard>
+              </NGi>
+            </NGrid>
+            <NDataTable :columns="usageLogColumns" :data="llmUsage.recent_logs" :bordered="false" size="small" :pagination="{ pageSize: 10 }" />
+          </NSpace>
+        </NTabPane>
+      </NTabs>
+    </NCard>
+
+    <NModal v-model:show="memberModalOpen" preset="card" title="添加 / 更新项目成员" style="width: 440px">
+      <NForm>
+        <NFormItem label="用户名">
+          <NInput v-model:value="memberForm.username" placeholder="输入已有平台账号的用户名" />
+        </NFormItem>
+        <NFormItem label="项目角色">
+          <NSelect v-model:value="memberForm.role" :options="roleOptions" />
+        </NFormItem>
+        <NSpace justify="end">
+          <NButton @click="memberModalOpen = false">取消</NButton>
+          <NButton type="primary" @click="handleAddMember">保存</NButton>
+        </NSpace>
+      </NForm>
+    </NModal>
+
+    <NModal v-model:show="tokenModalOpen" preset="card" title="签发项目 CI API Token" style="width: 440px">
+      <NForm>
+        <NFormItem label="Token 名称">
+          <NInput v-model:value="tokenForm.name" placeholder="例如：GitHub Actions Release Pipeline" />
+        </NFormItem>
+        <NFormItem label="角色权限">
+          <NSelect v-model:value="tokenForm.role" :options="roleOptions" />
+        </NFormItem>
+        <NFormItem label="有效天数">
+          <NInputNumber v-model:value="tokenForm.expires_in_days" :min="1" :max="3650" style="width: 100%" />
+        </NFormItem>
+        <NSpace justify="end">
+          <NButton @click="tokenModalOpen = false">取消</NButton>
+          <NButton type="primary" @click="handleCreateToken">立即签发</NButton>
+        </NSpace>
+      </NForm>
+    </NModal>
+  </NSpace>
+</template>

@@ -4,11 +4,11 @@ import os
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from api_pilot.api.deps import get_project_or_404
+from api_pilot.api.deps import get_current_principal, require_project_access
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.security import read_upload_bytes_limited
@@ -31,6 +31,7 @@ from api_pilot.services import (
     resolve_cases_dir,
     sync_project_suites_yaml,
 )
+from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
 
 router = APIRouter(tags=["suites"])
 
@@ -78,9 +79,10 @@ def _resolve_runs_dir(settings: Settings) -> Path:
 def list_suites(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> list[TestSuite]:
-    """List all test suites belonging to a project."""
-    get_project_or_404(db, pid)
+    """List all test suites belonging to a project (viewer+)."""
+    require_project_access(db, principal, pid, min_role="viewer")
     stmt = select(TestSuite).where(TestSuite.project_id == pid).order_by(TestSuite.id)
     return list(db.scalars(stmt).all())
 
@@ -95,9 +97,10 @@ def create_suite(
     payload: TestSuiteCreate,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestSuite:
-    """Create a new ordered test suite and sync suites.yaml."""
-    get_project_or_404(db, pid)
+    """Create a new ordered test suite and sync suites.yaml (maintainer+)."""
+    require_project_access(db, principal, pid, min_role="maintainer")
     _validate_suite_case_ids(db, pid, payload.case_ids)
 
     suite = TestSuite(
@@ -116,9 +119,10 @@ def create_suite(
 def export_project_suites_yaml(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> Response:
-    """Export all test suites of a project using portable case_code references."""
-    get_project_or_404(db, pid)
+    """Export all test suites of a project using portable case_code references (viewer+)."""
+    require_project_access(db, principal, pid, min_role="viewer")
     return Response(
         content=export_suites_yaml(db, pid),
         media_type="text/yaml; charset=utf-8",
@@ -135,9 +139,10 @@ def import_project_suites_yaml(
     file: Annotated[UploadFile, File(...)],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestSuiteYamlImportResult:
-    """Import test suites from YAML (resolving case_codes -> case_ids)."""
-    get_project_or_404(db, pid)
+    """Import test suites from YAML (maintainer+)."""
+    require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
         created, updated, suites = import_suites_yaml(
@@ -165,9 +170,12 @@ def import_project_suites_yaml(
 def get_suite(
     sid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestSuite:
-    """Get a single test suite by ID."""
-    return _get_suite_or_404(db, sid)
+    """Get a single test suite by ID (viewer+)."""
+    suite = _get_suite_or_404(db, sid)
+    require_project_access(db, principal, suite.project_id, min_role="viewer")
+    return suite
 
 
 @router.put("/suites/{sid}", response_model=TestSuiteRead)
@@ -176,9 +184,11 @@ def update_suite(
     payload: TestSuiteUpdate,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestSuite:
-    """Update an existing test suite, validating case ownership and syncing suites.yaml."""
+    """Update an existing test suite and sync suites.yaml (maintainer+)."""
     suite = _get_suite_or_404(db, sid)
+    require_project_access(db, principal, suite.project_id, min_role="maintainer")
     updates = payload.model_dump(exclude_unset=True)
 
     if "case_ids" in updates and payload.case_ids is not None:
@@ -197,15 +207,29 @@ def update_suite(
 @router.delete("/suites/{sid}", response_model=DeleteResponse)
 def delete_suite(
     sid: int,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> DeleteResponse:
-    """Delete a test suite by ID and sync suites.yaml."""
+    """Delete a test suite by ID and sync suites.yaml (maintainer+)."""
     suite = _get_suite_or_404(db, sid)
+    require_project_access(db, principal, suite.project_id, min_role="maintainer")
     project_id = suite.project_id
+    suite_name = suite.name
     db.delete(suite)
     db.commit()
     sync_project_suites_yaml(db, project_id, cases_dir=resolve_cases_dir(settings))
+    record_audit_log(
+        db,
+        action="suite.delete",
+        resource_type="test_suite",
+        resource_id=sid,
+        project_id=project_id,
+        principal=principal,
+        detail={"name": suite_name},
+        request=request,
+    )
     return DeleteResponse(id=sid)
 
 
@@ -217,11 +241,14 @@ def delete_suite(
 async def run_suite(
     sid: int,
     payload: TestSuiteRunRequest,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestSuiteRunResponse:
-    """Schedule asynchronous Pytest execution of a test suite against an environment."""
+    """Schedule asynchronous Pytest execution of a test suite against an env (maintainer+)."""
     suite = _get_suite_or_404(db, sid)
+    require_project_access(db, principal, suite.project_id, min_role="maintainer")
     env = db.get(Environment, payload.env_id)
     if env is None or env.project_id != suite.project_id:
         raise HTTPException(
@@ -248,6 +275,16 @@ async def run_suite(
             detail=str(exc),
         ) from exc
 
+    record_audit_log(
+        db,
+        action="suite.run",
+        resource_type="test_run",
+        resource_id=test_run.id,
+        project_id=suite.project_id,
+        principal=principal,
+        detail={"suite_id": suite.id, "env_id": env.id},
+        request=request,
+    )
     return TestSuiteRunResponse(
         run_id=test_run.id,
         suite_id=test_run.suite_id,

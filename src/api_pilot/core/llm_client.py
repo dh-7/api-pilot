@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from openai import AsyncOpenAI
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.mock_llm import generate_mock_completion
-from api_pilot.models import LLMConfig
+from api_pilot.models import LLMConfig, LLMUsageLog
 
 ConfigSource = Literal["explicit", "db_default", "env_fallback"]
 
@@ -40,6 +43,10 @@ class LLMInvocationError(LLMClientError):
     """Raised when an upstream LLM call fails, times out, or returns an invalid payload."""
 
 
+class LLMQuotaExceededError(LLMClientError):
+    """Raised when daily LLM token consumption reaches or exceeds the configured quota."""
+
+
 @dataclass(slots=True, frozen=True)
 class ResolvedLLMConfig:
     """Effective LLM connection configuration resolved from explicit ID, DB default, or .env."""
@@ -61,6 +68,86 @@ class LLMCompletionResult:
     content: str
     config: ResolvedLLMConfig
     mode: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    latency_ms: int = 0
+
+
+def _estimate_tokens(text: str) -> int:
+    """Heuristic token estimator (~4 chars per token) when upstream usage is absent."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return 0
+    return max(1, (len(cleaned) + 3) // 4)
+
+
+def _estimate_messages_tokens(messages: list[dict[str, str]]) -> int:
+    total = 0
+    for msg in messages:
+        total += _estimate_tokens(str(msg.get("content") or "")) + 4
+    return max(1, total)
+
+
+def check_daily_token_quota(
+    db: Session,
+    *,
+    project_id: int | None = None,
+    settings: Settings | None = None,
+) -> None:
+    """Verify today's total LLM token usage is below configured daily quota (0 = unlimited)."""
+    active_settings = settings or get_settings()
+    quota = int(active_settings.llm_daily_token_quota or 0)
+    if quota <= 0:
+        return
+    now_utc = datetime.now(UTC)
+    day_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0).replace(tzinfo=None)
+    stmt = select(func.coalesce(func.sum(LLMUsageLog.total_tokens), 0)).where(
+        LLMUsageLog.created_at >= day_start
+    )
+    if project_id is not None:
+        stmt = stmt.where(LLMUsageLog.project_id == project_id)
+    used_today = int(db.scalar(stmt) or 0)
+    if used_today >= quota:
+        scope = f"project {project_id}" if project_id is not None else "platform"
+        raise LLMQuotaExceededError(
+            f"Daily LLM token quota exceeded for {scope} ({used_today}/{quota} tokens)"
+        )
+
+
+def record_llm_usage(
+    db: Session,
+    *,
+    resolved: ResolvedLLMConfig,
+    operation_type: str = "completion",
+    project_id: int | None = None,
+    user_id: int | None = None,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    total_tokens: int = 0,
+    latency_ms: int = 0,
+    status: str = "success",
+    error_msg: str | None = None,
+) -> LLMUsageLog:
+    """Persist an LLM token usage and latency ledger row."""
+    log_row = LLMUsageLog(
+        project_id=project_id,
+        user_id=user_id,
+        llm_config_id=resolved.config_id,
+        provider=resolved.provider,
+        model=resolved.model,
+        operation_type=operation_type,
+        prompt_tokens=max(0, int(prompt_tokens)),
+        completion_tokens=max(0, int(completion_tokens)),
+        total_tokens=max(0, int(total_tokens or (prompt_tokens + completion_tokens))),
+        latency_ms=max(0, int(latency_ms)),
+        status=status,
+        error_msg=error_msg[:1000] if isinstance(error_msg, str) else None,
+    )
+    db.add(log_row)
+    db.commit()
+    db.refresh(log_row)
+    return log_row
 
 
 def resolve_llm_config(
@@ -81,7 +168,7 @@ def resolve_llm_config(
             name=cfg.name,
             provider=cfg.provider,
             base_url=cfg.base_url,
-            api_key=cfg.api_key,
+            api_key=cfg.decrypted_api_key,
             model=cfg.model,
             timeout_seconds=active_settings.llm_timeout_seconds,
             source="explicit",
@@ -96,7 +183,7 @@ def resolve_llm_config(
             name=default_cfg.name,
             provider=default_cfg.provider,
             base_url=default_cfg.base_url,
-            api_key=default_cfg.api_key,
+            api_key=default_cfg.decrypted_api_key,
             model=default_cfg.model,
             timeout_seconds=active_settings.llm_timeout_seconds,
             source="db_default",
@@ -144,21 +231,57 @@ class LLMClient:
         temperature: float = 0.2,
         max_tokens: int | None = None,
         mock_context: dict[str, Any] | None = None,
+        operation_type: str = "completion",
+        project_id: int | None = None,
+        user_id: int | None = None,
     ) -> LLMCompletionResult:
         """Execute a chat completion using resolved DB/.env config and configured mode."""
         active_settings = self._settings or get_settings()
+        check_daily_token_quota(db, project_id=project_id, settings=active_settings)
         resolved = resolve_llm_config(
             db,
             llm_config_id=llm_config_id,
             settings=active_settings,
         )
-        return await self.complete_with_config(
-            resolved,
-            messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            mock_context=mock_context,
+        started = time.perf_counter()
+        try:
+            result = await self.complete_with_config(
+                resolved,
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                mock_context=mock_context,
+            )
+        except Exception as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            record_llm_usage(
+                db,
+                resolved=resolved,
+                operation_type=operation_type,
+                project_id=project_id,
+                user_id=user_id,
+                prompt_tokens=_estimate_messages_tokens(messages),
+                completion_tokens=0,
+                total_tokens=_estimate_messages_tokens(messages),
+                latency_ms=elapsed_ms,
+                status="error",
+                error_msg=str(exc),
+            )
+            raise
+
+        record_llm_usage(
+            db,
+            resolved=resolved,
+            operation_type=operation_type,
+            project_id=project_id,
+            user_id=user_id,
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            total_tokens=result.total_tokens,
+            latency_ms=result.latency_ms,
+            status="success",
         )
+        return result
 
     async def complete_with_config(
         self,
@@ -171,16 +294,23 @@ class LLMClient:
     ) -> LLMCompletionResult:
         """Execute a chat completion with an already-resolved LLM config (DB-free)."""
         active_settings = self._settings or get_settings()
+        started = time.perf_counter()
+        prompt_est = _estimate_messages_tokens(messages)
 
         if self._transport is not None:
             raw_reply = self._transport(messages, resolved)
             content = await raw_reply if inspect.isawaitable(raw_reply) else raw_reply
             if not isinstance(content, str) or not content.strip():
                 raise LLMInvocationError("Custom LLM transport returned empty content")
+            comp_est = _estimate_tokens(content)
             return LLMCompletionResult(
                 content=content,
                 config=resolved,
                 mode=active_settings.llm_mode,
+                prompt_tokens=prompt_est,
+                completion_tokens=comp_est,
+                total_tokens=prompt_est + comp_est,
+                latency_ms=int((time.perf_counter() - started) * 1000),
             )
 
         if active_settings.llm_mode == "mock":
@@ -195,16 +325,21 @@ class LLMClient:
                 )
             if not isinstance(content, str) or not content.strip():
                 raise LLMInvocationError("Mock LLM handler returned empty content")
+            comp_est = _estimate_tokens(content)
             return LLMCompletionResult(
                 content=content,
                 config=resolved,
                 mode="mock",
+                prompt_tokens=prompt_est,
+                completion_tokens=comp_est,
+                total_tokens=prompt_est + comp_est,
+                latency_ms=int((time.perf_counter() - started) * 1000),
             )
 
         if active_settings.llm_mode != "openai_compatible":
             raise LLMInvocationError(f"Unsupported llm_mode: {active_settings.llm_mode}")
 
-        content = await self._call_openai_compatible(
+        content, p_tokens, c_tokens, t_tokens = await self._call_openai_compatible(
             resolved,
             messages,
             temperature=temperature,
@@ -214,6 +349,10 @@ class LLMClient:
             content=content,
             config=resolved,
             mode="openai_compatible",
+            prompt_tokens=p_tokens,
+            completion_tokens=c_tokens,
+            total_tokens=t_tokens,
+            latency_ms=int((time.perf_counter() - started) * 1000),
         )
 
     async def _call_openai_compatible(
@@ -223,7 +362,11 @@ class LLMClient:
         *,
         temperature: float,
         max_tokens: int | None,
-    ) -> str:
+    ) -> tuple[str, int, int, int]:
+        active_settings = self._settings or get_settings()
+        max_retries = max(0, int(active_settings.llm_max_retries))
+        backoff_base_s = max(0.01, float(active_settings.llm_retry_backoff_ms) / 1000.0)
+
         created_client = False
         if self._client_factory is not None:
             client = self._client_factory(resolved)
@@ -243,12 +386,23 @@ class LLMClient:
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
 
+        response: Any = None
+        last_exc: Exception | None = None
         try:
-            response = await client.chat.completions.create(**kwargs)
-        except Exception as exc:
-            raise LLMInvocationError(
-                f"LLM completion failed ({resolved.provider}/{resolved.model}): {exc}"
-            ) from exc
+            for attempt in range(max_retries + 1):
+                try:
+                    response = await client.chat.completions.create(**kwargs)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt >= max_retries:
+                        break
+                    await asyncio.sleep(backoff_base_s * (2**attempt))
+            if last_exc is not None:
+                raise LLMInvocationError(
+                    f"LLM completion failed ({resolved.provider}/{resolved.model}): {last_exc}"
+                ) from last_exc
         finally:
             if created_client and hasattr(client, "close") and callable(client.close):
                 close_res = client.close()
@@ -266,7 +420,18 @@ class LLMClient:
             raise LLMInvocationError(
                 f"LLM completion returned empty content ({resolved.provider}/{resolved.model})"
             )
-        return content
+
+        usage = getattr(response, "usage", None)
+        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
+        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0
+        total_tokens = int(getattr(usage, "total_tokens", 0) or 0) if usage else 0
+        if prompt_tokens <= 0:
+            prompt_tokens = _estimate_messages_tokens(messages)
+        if completion_tokens <= 0:
+            completion_tokens = _estimate_tokens(content)
+        if total_tokens <= 0:
+            total_tokens = prompt_tokens + completion_tokens
+        return content, prompt_tokens, completion_tokens, total_tokens
 
 
 __all__ = [
@@ -278,8 +443,11 @@ __all__ = [
     "LLMCompletionResult",
     "LLMConfigNotFoundError",
     "LLMInvocationError",
+    "LLMQuotaExceededError",
     "MockHandler",
     "ResolvedLLMConfig",
+    "check_daily_token_quota",
     "generate_mock_completion",
+    "record_llm_usage",
     "resolve_llm_config",
 ]

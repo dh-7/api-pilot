@@ -3,7 +3,7 @@
 ## 当前状态
 - **Current Phase**: Phase 5 全面质量与能力升级（`T10`~`T26`，Phase A ~ Phase F 全部已完成并验收通过）
 - **Last Completed**: Phase 5 全面质量与能力升级（`ADR-017`：工程安全底座加固、深层 Schema 与 Pairwise 可信 7 态覆盖率、白名单动态函数/5 源提取/四态控制原语引擎、契约自包含 YAML Bundle v2.0 与统一退出码 CLI、字段级契约影响分析 + 7 类 AI 诊断 + 受控 AI 自愈与回滚闭环、轻量单机 Cron 调度器 + 趋势/Flaky 分析 + 前端工作台全量同步）
-- **Next Task**: 无（全量 94 项后端测试 + 8 项前端测试 + 静态检查与构建全部绿灯通过）
+- **Next Task**: 无（Phase 6 T27~T32 已全部完成；全量 99 项后端测试 + 8 项前端测试 + 静态检查与构建全部绿灯通过）
 - **Blocked**: 无
 
 ## 已完成里程碑记录
@@ -78,6 +78,14 @@
   4. **Phase D（T19~T20 契约自包含 Bundle v2.0 与 CI/CD 加固）**：升级 [portable_yaml.py](file:///d:/Projects/api-pilot/src/api_pilot/services/portable_yaml.py) 支持 `contracts.yaml` 自动同步与 Bundle v2.0（向下兼容 v1.0）；升级 [cli.py](file:///d:/Projects/api-pilot/src/api_pilot/cli.py) 支持零库 `run-yaml`/`run-bundle` 自动注入契约执行 `json_schema` 断言、`--var` 变量覆盖、`--timeout` 隔离子进程超时与统一退出码 `0/1/2/3`，更新 [CI_CD.md](file:///d:/Projects/api-pilot/docs/CI_CD.md)；
   5. **Phase E（T21~T23 契约影响分析与受控 AI 自愈闭环）**：新增 [contract_impact.py](file:///d:/Projects/api-pilot/src/api_pilot/services/contract_impact.py) 字段级 Diff 与用例影响分析；升级 [ai_diagnoser.py](file:///d:/Projects/api-pilot/src/api_pilot/services/ai_diagnoser.py) 输出 7 类归因并硬锁 `real_bug` 禁止自修；新增 [case_repair.py](file:///d:/Projects/api-pilot/src/api_pilot/models/case_repair.py)、[ai_repairer.py](file:///d:/Projects/api-pilot/src/api_pilot/services/ai_repairer.py) 与 [repairs.py](file:///d:/Projects/api-pilot/src/api_pilot/api/repairs.py) 实现 Unified Diff、反放宽校验、前置链路回放隔离验证、DDT 行级修复、版本快照与一键回滚；
   6. **Phase F（T24~T26 轻量调度、趋势/Flaky 与前端同步）**：新增 [schedule.py](file:///d:/Projects/api-pilot/src/api_pilot/models/schedule.py)、[cron_utils.py](file:///d:/Projects/api-pilot/src/api_pilot/services/cron_utils.py)、[scheduler_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/scheduler_service.py)（单机原子防重入 + `lifespan` 优雅回收）、[analytics_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/analytics_service.py)（趋势聚合与 Flaky 评分）与前端 [QualityOpsView.vue](file:///d:/Projects/api-pilot/frontend/src/views/QualityOpsView.vue)、[RunDetailView.vue](file:///d:/Projects/api-pilot/frontend/src/views/RunDetailView.vue)、[EndpointsView.vue](file:///d:/Projects/api-pilot/frontend/src/views/EndpointsView.vue) 全量同步；`scripts/verify.ps1` 全绿通过（后端 94 passed + 前端 8 passed + 构建通过）。
+
+- **[Phase 6 轻量单机生产级演进（`T27`~`T32`，`ADR-018`）]**：
+  1. **T27 多用户认证、项目级 RBAC、CI API Token 与审计日志**：新增 `users`、`project_members`（`admin|maintainer|viewer`）、`api_tokens`（`ap_live_` SHA-256 哈希落库）与 `audit_logs` 模型，实现 [auth_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/auth_service.py)、[auth.py](file:///d:/Projects/api-pilot/src/api_pilot/api/auth.py) 与全业务路由 RBAC 接入，支持 `AUTH_ENABLED=true|false` 平滑兼容与 CLI `api-pilot trigger --api-token`；
+  2. **T28 静态敏感数据加密、密钥隔离与速率限制**：在 [security.py](file:///d:/Projects/api-pilot/src/api_pilot/core/security.py) 实现 `enc:v1:...` Encrypt-then-MAC 信封加密与滑动窗口限流器；`llm_configs.api_key` 与 `environments.secret_vars` 入库自动加密、磁盘 `environments.yaml` 永不写明文、运行结束后自动擦除 `runs/{rid}/input.json` 密钥；
+  3. **T29 LLM 指数退避重试、Token 账单与每日配额**：新增 `llm_usage_logs` 表，升级 [llm_client.py](file:///d:/Projects/api-pilot/src/api_pilot/core/llm_client.py) 支持指数退避重试、用量入库与 `LLM_DAILY_TOKEN_QUOTA` 配额门禁（超限返回 HTTP `429`），提供 `GET /api/v1/projects/{pid}/llm-usage` 与全站用量聚合；
+  4. **T30 版本化迁移、生命周期清理与 SQLite 在线热备份**：新增 [migrations.py](file:///d:/Projects/api-pilot/src/api_pilot/core/migrations.py)（`V001`~`V006` + `schema_migrations`）、[maintenance_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/maintenance_service.py) 与 [admin.py](file:///d:/Projects/api-pilot/src/api_pilot/api/admin.py)，实现过期运行批次/目录清理与基于 `sqlite3.Connection.backup()` 的零停机 `.tar.gz` 热备份与轮转；
+  5. **T31 可观测性、子进程优雅停机与前端生产工作台**：新增 [observability.py](file:///d:/Projects/api-pilot/src/api_pilot/core/observability.py) 实现 `X-Request-ID`、`GET /health/ready`、`GET /metrics` Prometheus 指标与生产态 JSON 日志，在 `lifespan` 退出时优雅回收在途 Pytest 子进程；前端新增 [LoginView.vue](file:///d:/Projects/api-pilot/frontend/src/views/LoginView.vue)、[ProjectAccessView.vue](file:///d:/Projects/api-pilot/frontend/src/views/ProjectAccessView.vue)、[AdminOpsView.vue](file:///d:/Projects/api-pilot/frontend/src/views/AdminOpsView.vue) 及加密 `secret_vars` 管理；
+  6. **T32 生产容器化与 CI 流水线**：新增多阶段 `Dockerfile`（固定 `--workers 1`、非 root 账号、`/health/ready` 健康检查）、`.dockerignore`、`docker-compose.yml`、`.env.production.example`、`.github/workflows/ci.yml` 并同步更新 `README.md` 与 `docs/SPEC.md`；新增 [test_phase6_production_hardening.py](file:///d:/Projects/api-pilot/tests/test_phase6_production_hardening.py)，`scripts/verify.ps1` 全绿通过（后端 99 passed + 前端 8 passed + 构建通过）。
 
 ## 跨会话接力说明（给下一个 Codex 会话）
 1. MVP Phase 1（`T00`~`T07`）全部后端核心引擎与 REST API 已完成并通过 `scripts/verify.ps1` 验收。

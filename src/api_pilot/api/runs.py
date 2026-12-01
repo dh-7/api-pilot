@@ -2,13 +2,24 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from api_pilot.api.deps import get_llm_client, get_project_or_404
+from api_pilot.api.deps import (
+    enforce_llm_rate_limit,
+    get_current_principal,
+    get_llm_client,
+    require_project_access,
+)
+from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
-from api_pilot.core.llm_client import LLMClient, LLMClientError, LLMConfigNotFoundError
+from api_pilot.core.llm_client import (
+    LLMClient,
+    LLMClientError,
+    LLMConfigNotFoundError,
+    LLMQuotaExceededError,
+)
 from api_pilot.models import CaseResult, Environment, TestRun, TestSuite
 from api_pilot.schemas import (
     CaseResultRead,
@@ -18,6 +29,7 @@ from api_pilot.schemas import (
     TestRunDetailRead,
     TestRunRead,
 )
+from api_pilot.schemas.auth import ProjectRole
 from api_pilot.schemas.schedule import ProjectFlakyReport, ProjectTrendsReport
 from api_pilot.services import (
     CaseResultNotFoundError,
@@ -33,16 +45,30 @@ from api_pilot.services import (
     export_run_junit_xml,
 )
 from api_pilot.services.analytics_service import get_project_flaky_cases, get_project_trends
+from api_pilot.services.auth_service import AuthPrincipal
 
 router = APIRouter(tags=["runs"])
+
+
+def _assert_run_project_access(
+    db: Session,
+    principal: AuthPrincipal,
+    run: TestRun,
+    *,
+    min_role: ProjectRole = "viewer",
+) -> None:
+    suite = db.get(TestSuite, run.suite_id)
+    if suite is not None:
+        require_project_access(db, principal, suite.project_id, min_role=min_role)
 
 
 @router.get("/runs/{rid}", response_model=TestRunDetailRead)
 def get_run_detail(
     rid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestRun:
-    """Fetch a test run along with its per-case execution results."""
+    """Fetch a test run along with its per-case execution results (viewer+)."""
     stmt = (
         select(TestRun)
         .options(selectinload(TestRun.case_results))
@@ -54,6 +80,7 @@ def get_run_detail(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Test run {rid} not found",
         )
+    _assert_run_project_access(db, principal, test_run, min_role="viewer")
     test_run.case_results.sort(key=lambda item: item.id)
     return test_run
 
@@ -62,9 +89,10 @@ def get_run_detail(
 def list_project_runs(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> list[TestRun]:
-    """List historical test runs for a project ordered by run ID descending."""
-    get_project_or_404(db, pid)
+    """List historical test runs for a project ordered by run ID descending (viewer+)."""
+    require_project_access(db, principal, pid, min_role="viewer")
     stmt = (
         select(TestRun)
         .join(TestSuite, TestRun.suite_id == TestSuite.id)
@@ -78,11 +106,12 @@ def list_project_runs(
 def get_project_analytics_trends(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     days: Annotated[int, Query(ge=1, le=365)] = 30,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> ProjectTrendsReport:
-    """获取项目历史执行通过率与耗时趋势分析报告。"""
-    get_project_or_404(db, pid)
+    """获取项目历史执行通过率与耗时趋势分析报告（viewer+）。"""
+    require_project_access(db, principal, pid, min_role="viewer")
     return get_project_trends(db, pid, days=days, limit=limit)
 
 
@@ -90,11 +119,12 @@ def get_project_analytics_trends(
 def get_project_analytics_flaky(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     limit: Annotated[int, Query(ge=1, le=100)] = 30,
     min_runs: Annotated[int, Query(ge=1, le=20)] = 2,
 ) -> ProjectFlakyReport:
-    """获取项目 Flaky 不稳定用例排行榜（基于状态翻转率与重试恢复率）。"""
-    get_project_or_404(db, pid)
+    """获取项目 Flaky 不稳定用例排行榜（viewer+）。"""
+    require_project_access(db, principal, pid, min_role="viewer")
     return get_project_flaky_cases(db, pid, limit=limit, min_runs=min_runs)
 
 
@@ -102,8 +132,12 @@ def get_project_analytics_flaky(
 def cancel_run(
     rid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestRun:
-    """Cancel a pending or running test suite execution batch."""
+    """Cancel a pending or running test suite execution batch (maintainer+)."""
+    test_run = db.get(TestRun, rid)
+    if test_run is not None:
+        _assert_run_project_access(db, principal, test_run, min_role="maintainer")
     try:
         return cancel_suite_run(db, rid)
     except TestRunNotFoundError as exc:
@@ -121,11 +155,18 @@ def cancel_run(
 @router.post("/runs/{rid}/diagnose-failed", response_model=RunBatchDiagnoseResponse)
 async def diagnose_run_failed(
     rid: int,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     llm_client: Annotated[LLMClient, Depends(get_llm_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     payload: Annotated[DiagnoseFailedRequest | None, Body()] = None,
 ) -> RunBatchDiagnoseResponse:
-    """Batch-diagnose all failed/error CaseResults in a completed/cancelled test run."""
+    """Batch-diagnose all failed/error CaseResults in a finished run (maintainer+)."""
+    test_run = db.get(TestRun, rid)
+    if test_run is not None:
+        _assert_run_project_access(db, principal, test_run, min_role="maintainer")
+    enforce_llm_rate_limit(request, principal, settings)
     req = payload or DiagnoseFailedRequest()
     try:
         result = await diagnose_run_failed_cases(
@@ -134,7 +175,13 @@ async def diagnose_run_failed(
             llm_config_id=req.llm_config_id,
             force=req.force,
             llm_client=llm_client,
+            user_id=principal.user_id,
         )
+    except LLMQuotaExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
     except (TestRunNotFoundError, LLMConfigNotFoundError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -163,6 +210,7 @@ async def diagnose_run_failed(
 
 def _load_finished_run_for_report(
     db: Session,
+    principal: AuthPrincipal,
     rid: int,
 ) -> tuple[TestRun, str | None, str | None]:
     stmt = (
@@ -176,6 +224,7 @@ def _load_finished_run_for_report(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Test run {rid} not found",
         )
+    _assert_run_project_access(db, principal, test_run, min_role="viewer")
     if test_run.status in {"pending", "running"}:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -190,9 +239,10 @@ def _load_finished_run_for_report(
 def export_run_junit_report(
     rid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> Response:
-    """Export JUnit XML report for a finished test run."""
-    test_run, suite_name, env_name = _load_finished_run_for_report(db, rid)
+    """Export JUnit XML report for a finished test run (viewer+)."""
+    test_run, suite_name, env_name = _load_finished_run_for_report(db, principal, rid)
     summary, cases = build_report_payload_from_run(
         test_run,
         suite_name=suite_name,
@@ -210,10 +260,11 @@ def export_run_junit_report(
 def export_run_html_report_route(
     rid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     download: Annotated[bool, Query()] = False,
 ) -> Response:
-    """Export standalone offline HTML report for a finished test run."""
-    test_run, suite_name, env_name = _load_finished_run_for_report(db, rid)
+    """Export standalone offline HTML report for a finished test run (viewer+)."""
+    test_run, suite_name, env_name = _load_finished_run_for_report(db, principal, rid)
     summary, cases = build_report_payload_from_run(
         test_run,
         suite_name=suite_name,
@@ -235,11 +286,20 @@ def export_run_html_report_route(
 @router.post("/case-results/{crid}/diagnose", response_model=CaseResultRead)
 async def diagnose_case(
     crid: int,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     llm_client: Annotated[LLMClient, Depends(get_llm_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     payload: Annotated[DiagnoseRequest | None, Body()] = None,
 ) -> CaseResult:
-    """Trigger AI root-cause diagnosis for a failed/error CaseResult and persist it."""
+    """Trigger AI root-cause diagnosis for a failed/error CaseResult (maintainer+)."""
+    cr = db.get(CaseResult, crid)
+    if cr is not None:
+        run_row = db.get(TestRun, cr.run_id)
+        if run_row is not None:
+            _assert_run_project_access(db, principal, run_row, min_role="maintainer")
+    enforce_llm_rate_limit(request, principal, settings)
     req = payload or DiagnoseRequest()
     try:
         return await diagnose_case_result(
@@ -247,7 +307,13 @@ async def diagnose_case(
             crid,
             llm_config_id=req.llm_config_id,
             llm_client=llm_client,
+            user_id=principal.user_id,
         )
+    except LLMQuotaExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
     except (CaseResultNotFoundError, LLMConfigNotFoundError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

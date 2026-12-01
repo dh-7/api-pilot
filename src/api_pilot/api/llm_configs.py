@@ -1,13 +1,14 @@
-"""REST API endpoints for managing dynamic LLM configurations."""
+"""REST API endpoints for managing dynamic encrypted LLM configurations."""
 
 import inspect
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from openai import AsyncOpenAI
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from api_pilot.api.deps import get_current_principal, require_superadmin
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.models import LLMConfig
@@ -18,6 +19,7 @@ from api_pilot.schemas import (
     LLMConfigTestResult,
     LLMConfigUpdate,
 )
+from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
 
 router = APIRouter(prefix="/llm-configs", tags=["llm-configs"])
 
@@ -34,7 +36,10 @@ def _get_llm_config_or_404(db: Session, cid: int) -> LLMConfig:
 
 
 @router.get("", response_model=list[LLMConfigRead])
-def list_llm_configs(db: Annotated[Session, Depends(get_db)]) -> list[LLMConfig]:
+def list_llm_configs(
+    db: Annotated[Session, Depends(get_db)],
+    _principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> list[LLMConfig]:
     """List all LLM configurations with masked API keys."""
     return list(db.scalars(select(LLMConfig).order_by(LLMConfig.id)).all())
 
@@ -42,9 +47,11 @@ def list_llm_configs(db: Annotated[Session, Depends(get_db)]) -> list[LLMConfig]
 @router.post("", response_model=LLMConfigRead, status_code=status.HTTP_201_CREATED)
 def create_llm_config(
     payload: LLMConfigCreate,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
 ) -> LLMConfig:
-    """Create a new LLM configuration, enforcing single-default exclusivity."""
+    """Create a new LLM configuration (encrypted at rest; superadmin only)."""
     if payload.is_default:
         db.execute(update(LLMConfig).values(is_default=False))
 
@@ -59,6 +66,15 @@ def create_llm_config(
     db.add(cfg)
     db.commit()
     db.refresh(cfg)
+    record_audit_log(
+        db,
+        action="llm_config.create",
+        resource_type="llm_config",
+        resource_id=cfg.id,
+        principal=principal,
+        detail={"name": cfg.name, "provider": cfg.provider, "model": cfg.model},
+        request=request,
+    )
     return cfg
 
 
@@ -66,6 +82,7 @@ def create_llm_config(
 def get_llm_config(
     cid: int,
     db: Annotated[Session, Depends(get_db)],
+    _principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> LLMConfig:
     """Get a single LLM configuration with masked API key."""
     return _get_llm_config_or_404(db, cid)
@@ -75,9 +92,11 @@ def get_llm_config(
 def update_llm_config(
     cid: int,
     payload: LLMConfigUpdate,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
 ) -> LLMConfig:
-    """Update an LLM configuration while preserving existing key when blank/omitted."""
+    """Update an LLM configuration while preserving existing encrypted key when blank."""
     cfg = _get_llm_config_or_404(db, cid)
     updates = payload.model_dump(exclude_unset=True)
 
@@ -92,18 +111,39 @@ def update_llm_config(
 
     db.commit()
     db.refresh(cfg)
+    record_audit_log(
+        db,
+        action="llm_config.update",
+        resource_type="llm_config",
+        resource_id=cfg.id,
+        principal=principal,
+        detail={"name": cfg.name, "model": cfg.model},
+        request=request,
+    )
     return cfg
 
 
 @router.delete("/{cid}", response_model=DeleteResponse)
 def delete_llm_config(
     cid: int,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
 ) -> DeleteResponse:
-    """Delete an LLM configuration by ID."""
+    """Delete an LLM configuration by ID (superadmin only)."""
     cfg = _get_llm_config_or_404(db, cid)
+    cfg_name = cfg.name
     db.delete(cfg)
     db.commit()
+    record_audit_log(
+        db,
+        action="llm_config.delete",
+        resource_type="llm_config",
+        resource_id=cid,
+        principal=principal,
+        detail={"name": cfg_name},
+        request=request,
+    )
     return DeleteResponse(id=cid)
 
 
@@ -112,8 +152,9 @@ async def test_llm_config(
     cid: int,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    _principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
 ) -> LLMConfigTestResult:
-    """Check connectivity for an LLM configuration (offline deterministic in mock mode)."""
+    """Check connectivity for an LLM configuration (decrypting stored key in memory)."""
     cfg = _get_llm_config_or_404(db, cid)
 
     if settings.llm_mode == "mock":
@@ -126,7 +167,7 @@ async def test_llm_config(
         )
 
     client = AsyncOpenAI(
-        api_key=cfg.api_key,
+        api_key=cfg.decrypted_api_key,
         base_url=cfg.base_url,
         timeout=settings.llm_timeout_seconds,
     )

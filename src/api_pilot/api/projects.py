@@ -1,12 +1,22 @@
-"""REST API endpoints for managing projects."""
+"""REST API endpoints for managing projects, bundles, and project LLM usage."""
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from api_pilot.api.deps import get_project_or_404
+from api_pilot.api.deps import get_current_principal, require_project_access
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.security import read_upload_bytes_limited
@@ -15,6 +25,7 @@ from api_pilot.schemas import (
     DeleteResponse,
     ProjectBundleImportResult,
     ProjectCreate,
+    ProjectLLMUsageSummary,
     ProjectRead,
     ProjectUpdate,
 )
@@ -25,26 +36,67 @@ from api_pilot.services import (
     import_project_bundle_yaml,
     resolve_cases_dir,
 )
+from api_pilot.services.auth_service import (
+    AuthPrincipal,
+    grant_project_creator_admin,
+    list_accessible_project_ids,
+    record_audit_log,
+)
+from api_pilot.services.llm_usage_service import get_llm_usage_summary
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
 
+def _assert_can_create_project(principal: AuthPrincipal) -> None:
+    if principal.is_superadmin:
+        return
+    if principal.auth_method == "api_token":
+        if principal.token_project_id is not None or principal.token_role == "viewer":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: API token is not permitted to create projects",
+            )
+
+
 @router.get("", response_model=list[ProjectRead])
-def list_projects(db: Annotated[Session, Depends(get_db)]) -> list[Project]:
-    """List all projects ordered by ID."""
-    return list(db.scalars(select(Project).order_by(Project.id)).all())
+def list_projects(
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> list[Project]:
+    """List projects accessible to the current principal ordered by ID."""
+    accessible = list_accessible_project_ids(db, principal)
+    stmt = select(Project).order_by(Project.id)
+    if accessible is not None:
+        if not accessible:
+            return []
+        stmt = stmt.where(Project.id.in_(accessible))
+    return list(db.scalars(stmt).all())
 
 
 @router.post("", response_model=ProjectRead, status_code=status.HTTP_201_CREATED)
 def create_project(
     payload: ProjectCreate,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> Project:
-    """Create a new project."""
+    """Create a new project and grant creator project-admin role."""
+    _assert_can_create_project(principal)
     project = Project(name=payload.name, description=payload.description)
     db.add(project)
     db.commit()
     db.refresh(project)
+    grant_project_creator_admin(db, project_id=project.id, principal=principal)
+    record_audit_log(
+        db,
+        action="project.create",
+        resource_type="project",
+        resource_id=project.id,
+        project_id=project.id,
+        principal=principal,
+        detail={"name": project.name},
+        request=request,
+    )
     return project
 
 
@@ -55,10 +107,13 @@ def create_project(
 )
 def import_bundle(
     file: Annotated[UploadFile, File(...)],
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> ProjectBundleImportResult:
     """Import a complete portable project YAML bundle into a new project."""
+    _assert_can_create_project(principal)
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
         summary = import_project_bundle_yaml(
@@ -71,26 +126,41 @@ def import_bundle(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
-    return ProjectBundleImportResult.model_validate(summary)
+    result = ProjectBundleImportResult.model_validate(summary)
+    grant_project_creator_admin(db, project_id=result.project_id, principal=principal)
+    record_audit_log(
+        db,
+        action="project.import_bundle",
+        resource_type="project",
+        resource_id=result.project_id,
+        project_id=result.project_id,
+        principal=principal,
+        detail={"project_name": result.project_name},
+        request=request,
+    )
+    return result
 
 
 @router.get("/{pid}", response_model=ProjectRead)
 def get_project(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> Project:
-    """Get a single project by ID."""
-    return get_project_or_404(db, pid)
+    """Get a single project by ID (viewer+)."""
+    return require_project_access(db, principal, pid, min_role="viewer")
 
 
 @router.put("/{pid}", response_model=ProjectRead)
 def update_project(
     pid: int,
     payload: ProjectUpdate,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> Project:
-    """Update an existing project's name or description."""
-    project = get_project_or_404(db, pid)
+    """Update an existing project's name or description (project admin)."""
+    project = require_project_access(db, principal, pid, min_role="admin")
     updates = payload.model_dump(exclude_unset=True)
     if "name" in updates and payload.name is not None:
         project.name = payload.name
@@ -98,6 +168,16 @@ def update_project(
         project.description = payload.description
     db.commit()
     db.refresh(project)
+    record_audit_log(
+        db,
+        action="project.update",
+        resource_type="project",
+        resource_id=project.id,
+        project_id=project.id,
+        principal=principal,
+        detail={"fields": sorted(updates.keys())},
+        request=request,
+    )
     return project
 
 
@@ -106,13 +186,14 @@ def export_bundle(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     mask_secrets: Annotated[
         bool,
         Query(description="Mask sensitive global_vars keys in exported environments"),
     ] = False,
 ) -> Response:
-    """Export an entire project (environments, data files, cases, suites) as YAML."""
-    project = get_project_or_404(db, pid)
+    """Export an entire project (environments, data files, cases, suites) as YAML (viewer+)."""
+    project = require_project_access(db, principal, pid, min_role="viewer")
     content = export_project_bundle_yaml(
         db,
         project,
@@ -125,15 +206,42 @@ def export_bundle(
     )
 
 
-@router.delete("/{pid}", response_model=DeleteResponse)
-def delete_project(
+@router.get("/{pid}/llm-usage", response_model=ProjectLLMUsageSummary)
+def get_project_llm_usage(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    days: Annotated[int, Query(ge=1, le=365)] = 30,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> ProjectLLMUsageSummary:
+    """Return project-level LLM token usage ledger and daily quota summary (viewer+)."""
+    require_project_access(db, principal, pid, min_role="viewer")
+    return get_llm_usage_summary(db, project_id=pid, days=days, limit=limit, settings=settings)
+
+
+@router.delete("/{pid}", response_model=DeleteResponse)
+def delete_project(
+    pid: int,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> DeleteResponse:
-    """Delete a project, its cascade-owned resources, and its YAML cases directory."""
-    project = get_project_or_404(db, pid)
+    """Delete a project, its cascade-owned resources, and its YAML cases directory (admin)."""
+    project = require_project_access(db, principal, pid, min_role="admin")
+    project_name = project.name
     db.delete(project)
     db.commit()
     delete_project_cases_dir(pid, cases_dir=resolve_cases_dir(settings))
+    record_audit_log(
+        db,
+        action="project.delete",
+        resource_type="project",
+        resource_id=pid,
+        project_id=None,
+        principal=principal,
+        detail={"deleted_project_id": pid, "name": project_name},
+        request=request,
+    )
     return DeleteResponse(id=pid)

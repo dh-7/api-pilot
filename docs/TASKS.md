@@ -147,3 +147,44 @@
   - **Scope**: `frontend/src/api/*`、`frontend/src/views/*`、`frontend/src/components/*`、`docs/SPEC.md`、`docs/PROGRESS.md`
   - **Acceptance Criteria**:
     - 同步 7 态覆盖率、多源提取/控制原语编辑、7 类诊断与 Patch Diff 审核/回滚、定时回归与趋势/Flaky UI；`scripts/verify.ps1` 前后端全绿。
+
+## Phase 6 轻量单机生产级演进（T27 ~ T32）
+
+- [x] **T27: 多用户认证、项目级 RBAC（Admin/Maintainer/Viewer）、CI API Token 与实名审计日志**
+  - **Scope**: `src/api_pilot/models/auth.py`、`src/api_pilot/schemas/auth.py`、`src/api_pilot/services/auth_service.py`、`src/api_pilot/api/auth.py`、`src/api_pilot/api/deps.py`、各业务路由 RBAC 接入
+  - **Acceptance Criteria**:
+    - 完成 `users`、`project_members`、`api_tokens`、`audit_logs` 模型与自动引导首个超级管理员；
+    - 支持 JWT 登录（`/api/v1/auth/login`、`/me`、`/change-password`）、超管用户管理（`/api/v1/users`）、项目成员管理（`/api/v1/projects/{pid}/members`）、项目 API Token 管理（`/api/v1/projects/{pid}/tokens`）与项目审计日志（`/api/v1/projects/{pid}/audit-logs`）；
+    - 严格执行 `admin`/`maintainer`/`viewer` 权限边界与非成员隔离，同时保持 `AUTH_ENABLED=false` 下既有测试兼容，`verify.ps1` 全绿。
+
+- [x] **T28: 静态敏感数据加密（Encryption at Rest）、环境变量密钥隔离与速率限制**
+  - **Scope**: `src/api_pilot/core/security.py`、`src/api_pilot/models/llm_config.py`、`src/api_pilot/models/project.py`、`src/api_pilot/services/portable_yaml.py`、`src/api_pilot/services/runner_service.py`
+  - **Acceptance Criteria**:
+    - 实现 `enc:v1:...` 对称认证加密；`llm_configs.api_key` 与 `environments.secret_vars` 数据库静态密文存储、运行期内存解密；
+    - `environments.yaml` 不落盘明文 `secret_vars`，测试集运行结束后自动擦除 `runs/{rid}/input.json` 中的敏感凭据；
+    - 实现进程内滑动窗口速率限制器（登录与 LLM 接口限流保护），`verify.ps1` 全绿。
+
+- [x] **T29: LLM 指数退避重试、Token 用量账单与每日配额治理**
+  - **Scope**: `src/api_pilot/models/llm_usage.py`、`src/api_pilot/core/llm_client.py`、`src/api_pilot/services/ai_generator.py`、`src/api_pilot/services/ai_diagnoser.py`、`src/api_pilot/services/ai_repairer.py`、`src/api_pilot/api/projects.py`
+  - **Acceptance Criteria**:
+    - `LLMClient` 支持上游调用指数退避重试、Token 统计与 `llm_usage_logs` 自动落库；
+    - 支持 `LLM_DAILY_TOKEN_QUOTA` 每日配额门禁（超限返回 `429`）与 `GET /api/v1/projects/{pid}/llm-usage` 统计接口，`verify.ps1` 全绿。
+
+- [x] **T30: 版本化数据库迁移引擎、历史运行产物生命周期清理与 SQLite 在线热备份**
+  - **Scope**: `src/api_pilot/core/migrations.py`、`src/api_pilot/core/db.py`、`src/api_pilot/services/maintenance_service.py`、`src/api_pilot/api/admin.py`
+  - **Acceptance Criteria**:
+    - 实现 `schema_migrations` 版本化迁移追踪与幂等升级（`V001`~`V006`）；
+    - 实现 `cleanup_expired_runs`（按保留天数与单 Suite 最大批次数清理 DB 记录及 `runs/{rid}` 目录）；
+    - 基于 `sqlite3.Connection.backup()` 实现零停机在线热备份打包（`.tar.gz` 含 SQLite 快照与 `cases/` 目录）与备份轮转，`verify.ps1` 全绿。
+
+- [x] **T31: 可观测性（Request-ID / `/health/ready` / `/metrics`）、子进程优雅停机与前端生产工作台升级**
+  - **Scope**: `src/api_pilot/main.py`、`src/api_pilot/services/runner_service.py`、`frontend/src/*`
+  - **Acceptance Criteria**:
+    - 支持 `X-Request-ID` 响应头、`GET /health/ready` 深度就绪检查、`GET /metrics` Prometheus 指标以及 `lifespan` 退出时的在途子进程优雅回收；
+    - 前端新增登录页、用户状态栏、项目成员/API Token/审计日志/LLM 用量及系统运维备份面板，`verify.ps1` 前后端全绿。
+
+- [x] **T32: 生产容器化（多阶段 `Dockerfile` + `docker-compose.yml`）与 GitHub Actions CI 流水线**
+  - **Scope**: `Dockerfile`、`.dockerignore`、`docker-compose.yml`、`.env.production.example`、`.github/workflows/ci.yml`、`README.md`、`docs/SPEC.md`
+  - **Acceptance Criteria**:
+    - 提供多阶段构建 `Dockerfile`（固定 `--workers 1`、非 root 账号、健康检查）、`docker-compose.yml` 数据卷持久化编排与 GitHub Actions CI 工作流；
+    - 同步更新 `README.md`、`docs/SPEC.md` 与 `docs/PROGRESS.md`，全套 `scripts/verify.ps1` 验收通过。

@@ -2,6 +2,8 @@
 
 from fastapi import APIRouter
 
+from api_pilot.api.admin import router as admin_router
+from api_pilot.api.auth import router as auth_router
 from api_pilot.api.cases import router as cases_router
 from api_pilot.api.endpoints import endpoint_actions_router
 from api_pilot.api.endpoints import router as endpoints_router
@@ -15,6 +17,8 @@ from api_pilot.api.suites import router as suites_router
 from api_pilot.api.webhooks import router as webhooks_router
 
 api_router = APIRouter(prefix="/api/v1")
+api_router.include_router(auth_router)
+api_router.include_router(admin_router)
 api_router.include_router(projects_router)
 api_router.include_router(environments_router)
 api_router.include_router(llm_configs_router)

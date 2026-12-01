@@ -3,10 +3,15 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, event
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api_pilot.core.db import Base
+from api_pilot.core.security import (
+    decrypt_secret_dict,
+    encrypt_secret_dict,
+    mask_secret_dict,
+)
 from api_pilot.models.base import utc_now
 
 if TYPE_CHECKING:
@@ -68,6 +73,11 @@ class Environment(Base):
         default=dict,
         nullable=False,
     )
+    secret_vars: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        default=dict,
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,
@@ -75,3 +85,35 @@ class Environment(Base):
     )
 
     project: Mapped[Project] = relationship(back_populates="environments")
+
+    @property
+    def decrypted_secret_vars(self) -> dict[str, str]:
+        """Decrypt stored secret_vars in memory for test execution."""
+        return decrypt_secret_dict(self.secret_vars)
+
+    @property
+    def secret_vars_masked(self) -> dict[str, str]:
+        """Return masked view of secret_vars for safe API responses."""
+        return mask_secret_dict(self.secret_vars)
+
+    @property
+    def secret_keys(self) -> list[str]:
+        """Return sorted list of configured secret variable keys."""
+        if not isinstance(self.secret_vars, dict):
+            return []
+        return sorted(str(k) for k in self.secret_vars)
+
+    @property
+    def effective_global_vars(self) -> dict[str, Any]:
+        """Return merged global_vars + decrypted secret_vars for runtime execution."""
+        merged = dict(self.global_vars or {})
+        merged.update(self.decrypted_secret_vars)
+        return merged
+
+
+@event.listens_for(Environment, "before_insert")
+@event.listens_for(Environment, "before_update")
+def _encrypt_environment_secrets(_mapper: Any, _connection: Any, target: Environment) -> None:
+    """Ensure Environment.secret_vars values are always encrypted at rest."""
+    if target.secret_vars:
+        target.secret_vars = encrypt_secret_dict(target.secret_vars)

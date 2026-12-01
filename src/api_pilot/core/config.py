@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./api_pilot.db"
     runs_dir: str = "./runs"
     cases_dir: str = "./cases"
+    backups_dir: str = "./backups"
     frontend_dist_dir: str = "./frontend/dist"
 
     llm_mode: Literal["mock", "openai_compatible"] = "mock"
@@ -22,6 +23,9 @@ class Settings(BaseSettings):
     llm_api_key: str = "sk-mock-replace-me"
     llm_model: str = "deepseek-chat"
     llm_timeout_seconds: int = 60
+    llm_max_retries: int = 2
+    llm_retry_backoff_ms: int = 300
+    llm_daily_token_quota: int = 0
     webhook_secret: str = ""
 
     max_concurrent_runs: int = 4
@@ -29,6 +33,24 @@ class Settings(BaseSettings):
     allow_private_network_urls: bool = True
     mask_request_headers: bool = True
     enable_scheduler: bool = False
+
+    # Phase 6: Production Auth, RBAC, Encryption & Retention
+    auth_enabled: bool = False
+    apipilot_secret_key: str = "apipilot-dev-secret-key-change-in-production-32bytes"
+    access_token_expire_minutes: int = 720
+    initial_admin_username: str = "admin"
+    initial_admin_password: str = "Admin@123456"
+    initial_admin_email: str = "admin@example.com"
+
+    rate_limit_login_per_minute: int = 20
+    rate_limit_llm_per_minute: int = 60
+    max_load_concurrency_limit: int = 200
+    max_load_requests_limit: int = 5000
+
+    retention_max_days: int = 30
+    retention_max_runs_per_suite: int = 200
+    backup_keep_count: int = 10
+    graceful_shutdown_timeout_seconds: float = 10.0
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -11,7 +11,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import get_settings
-from api_pilot.core.llm_client import LLMClient, LLMClientError, resolve_llm_config
+from api_pilot.core.llm_client import (
+    LLMClient,
+    LLMClientError,
+    check_daily_token_quota,
+    record_llm_usage,
+    resolve_llm_config,
+)
 from api_pilot.engine.extractor import find_unresolved_placeholders
 from api_pilot.models import ApiEndpoint, CaseResult, TestCase, TestRun
 from api_pilot.services.runner_service import TestRunNotFoundError
@@ -412,6 +418,7 @@ async def diagnose_case_result(
     *,
     llm_config_id: int | None = None,
     llm_client: LLMClient | None = None,
+    user_id: int | None = None,
 ) -> CaseResult:
     """Diagnose a failed/error CaseResult using LLMClient and persist ai_diagnosis & category."""
     case_result = db.get(CaseResult, crid)
@@ -428,12 +435,25 @@ async def diagnose_case_result(
     messages = build_diagnosis_messages(context)
     mock_context = _build_mock_context(context)
 
+    project_id_val: int | None = None
+    if case_result.case_id is not None:
+        tc_row = db.get(TestCase, case_result.case_id)
+        if tc_row is not None:
+            project_id_val = tc_row.project_id
+    if project_id_val is None:
+        run_row = db.get(TestRun, case_result.run_id)
+        if run_row is not None and run_row.suite is not None:
+            project_id_val = run_row.suite.project_id
+
     active_client = llm_client or LLMClient()
     completion = await active_client.chat_completion(
         db,
         messages,
         llm_config_id=llm_config_id,
         mock_context=mock_context,
+        operation_type="diagnose",
+        project_id=project_id_val,
+        user_id=user_id,
     )
 
     diagnosis_text, category = _normalize_diagnosis_output(completion.content)
@@ -453,6 +473,7 @@ async def diagnose_run_failed_cases(
     force: bool = False,
     llm_client: LLMClient | None = None,
     concurrency: int = 3,
+    user_id: int | None = None,
 ) -> BatchDiagnoseResult:
     """Diagnose all failed/error CaseResults in a finished TestRun with bounded concurrency."""
     test_run = db.get(TestRun, run_id)
@@ -511,13 +532,16 @@ async def diagnose_run_failed_cases(
             case_results=failed_results,
         )
 
+    batch_project_id = test_run.suite.project_id if test_run.suite is not None else None
+    check_daily_token_quota(db, project_id=batch_project_id)
+
     semaphore = asyncio.Semaphore(max(1, concurrency))
 
     async def _run_one(
         case_result: CaseResult,
         messages: list[dict[str, str]],
         mock_context: dict[str, Any],
-    ) -> tuple[CaseResult, str | None, str | None, str | None]:
+    ) -> tuple[CaseResult, str | None, str | None, str | None, Any]:
         async with semaphore:
             try:
                 completion = await active_client.complete_with_config(
@@ -526,9 +550,9 @@ async def diagnose_run_failed_cases(
                     mock_context=mock_context,
                 )
                 norm_text, cat = _normalize_diagnosis_output(completion.content)
-                return case_result, norm_text, cat, None
+                return case_result, norm_text, cat, None, completion
             except Exception as exc:
-                return case_result, None, None, str(exc)
+                return case_result, None, None, str(exc), None
 
     outcomes = await asyncio.gather(
         *[_run_one(cr, msgs, mctx) for cr, msgs, mctx in targets]
@@ -536,13 +560,35 @@ async def diagnose_run_failed_cases(
 
     diagnosed_count = 0
     failed_diagnoses: list[dict[str, Any]] = []
-    for case_result, diagnosis_text, category, err_msg in outcomes:
+    for case_result, diagnosis_text, category, err_msg, completion_obj in outcomes:
         if diagnosis_text is not None:
             case_result.ai_diagnosis = diagnosis_text
             case_result.diagnosis_category = category or "indeterminate"
             db.add(case_result)
             diagnosed_count += 1
+            if completion_obj is not None:
+                record_llm_usage(
+                    db,
+                    resolved=resolved_config,
+                    operation_type="diagnose_batch",
+                    project_id=batch_project_id,
+                    user_id=user_id,
+                    prompt_tokens=completion_obj.prompt_tokens,
+                    completion_tokens=completion_obj.completion_tokens,
+                    total_tokens=completion_obj.total_tokens,
+                    latency_ms=completion_obj.latency_ms,
+                    status="success",
+                )
         else:
+            record_llm_usage(
+                db,
+                resolved=resolved_config,
+                operation_type="diagnose_batch",
+                project_id=batch_project_id,
+                user_id=user_id,
+                status="error",
+                error_msg=err_msg,
+            )
             failed_diagnoses.append(
                 {
                     "case_result_id": case_result.id,
@@ -553,7 +599,7 @@ async def diagnose_run_failed_cases(
 
     if diagnosed_count > 0:
         db.commit()
-        for cr, diagnosis_text, _cat, _err in outcomes:
+        for cr, diagnosis_text, _cat, _err, _comp in outcomes:
             if diagnosis_text is not None:
                 db.refresh(cr)
     elif failed_diagnoses:
