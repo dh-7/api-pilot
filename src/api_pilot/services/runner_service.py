@@ -18,7 +18,11 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from api_pilot.core.security import SSRFBlockedError, post_json_with_safe_redirects
+from api_pilot.core.security import (
+    SSRFBlockedError,
+    parse_csv_list,
+    post_json_with_safe_redirects,
+)
 from api_pilot.models import ApiEndpoint, CaseResult, Environment, TestCase, TestRun, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.services.case_storage import CaseYamlError, load_case_execution_payload
@@ -212,22 +216,73 @@ def _persist_run_result(
         session.commit()
 
 
+_SUBPROCESS_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "PYTHONUTF8",
+        "PYTHONIOENCODING",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "VIRTUAL_ENV",
+        "UV_CACHE_DIR",
+    }
+)
+
+
 def _build_subprocess_env(input_path: Path, output_path: Path) -> dict[str, str]:
-    """Build environment variables for the isolated Pytest subprocess."""
-    proc_env = os.environ.copy()
+    """仅透传白名单必需系统环境变量，杜绝主进程密钥泄露给 Pytest 子进程。"""
+    proc_env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        if key.upper() in _SUBPROCESS_ENV_ALLOWLIST:
+            proc_env[key] = value
     proc_env["APIPILOT_RUN_INPUT"] = str(input_path.resolve())
     proc_env["APIPILOT_RUN_OUTPUT"] = str(output_path.resolve())
 
-    existing_pythonpath = proc_env.get("PYTHONPATH", "")
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
     src_str = str(SRC_ROOT)
     if existing_pythonpath:
         parts = existing_pythonpath.split(os.pathsep)
         if src_str not in parts:
             proc_env["PYTHONPATH"] = f"{src_str}{os.pathsep}{existing_pythonpath}"
+        else:
+            proc_env["PYTHONPATH"] = existing_pythonpath
     else:
         proc_env["PYTHONPATH"] = src_str
 
     return proc_env
+
+
+def _close_async_subprocess_transport(
+    proc: asyncio.subprocess.Process | None,
+) -> None:
+    """显式关闭异步子进程底层管道传输句柄，防止 Windows ProactorEventLoop 泄漏告警。"""
+    if proc is None:
+        return
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        try:
+            transport.close()
+        except Exception:
+            pass
 
 
 def _run_pytest_subprocess_sync(
@@ -433,6 +488,10 @@ async def _execute_run_in_background(
                         )
                         await asyncio.to_thread(_mark_run_failed, session_factory, run_id)
                     return
+                finally:
+                    _close_async_subprocess_transport(proc)
+                    active_handle.async_proc = None
+                    await asyncio.sleep(0)
                 returncode = proc.returncode if proc.returncode is not None else -1
                 stdout_text = stdout_bytes.decode("utf-8", errors="replace")
                 stderr_text = stderr_bytes.decode("utf-8", errors="replace")
@@ -469,7 +528,10 @@ async def _execute_run_in_background(
         logger.exception("Background suite run %s failed unexpectedly", run_id)
         await asyncio.to_thread(_mark_run_failed, session_factory, run_id)
     finally:
+        _close_async_subprocess_transport(active_handle.async_proc)
+        active_handle.async_proc = None
         _active_runs.pop(run_id, None)
+        await asyncio.sleep(0)
         await asyncio.to_thread(_sanitize_run_input_file, input_path, secret_keys)
         if callback_url:
             await _dispatch_run_callback(
@@ -655,8 +717,12 @@ def create_and_schedule_suite_run(
         "env_id": env.id,
         "base_url": env.base_url,
         "global_vars": env.effective_global_vars,
+        "secret_keys": list(secret_keys_tuple),
         "sensitive_values": [v for v in decrypted_secrets.values() if v],
         "mask_request_headers": mask_request_headers,
+        "allow_private_network_urls": allow_private_network_urls,
+        "allowed_target_hosts": list(parse_csv_list(runtime_settings.allowed_target_hosts)),
+        "max_response_bytes": runtime_settings.max_executor_response_bytes,
         "max_load_concurrency_limit": runtime_settings.max_load_concurrency_limit,
         "max_load_requests_limit": runtime_settings.max_load_requests_limit,
         "cases": execution_cases,
@@ -697,9 +763,58 @@ def create_and_schedule_suite_run(
     return test_run
 
 
-def recover_interrupted_runs(session_factory: sessionmaker[Session] | None = None) -> int:
+def sanitize_stale_run_inputs(runs_dir: Path) -> int:
+    """扫描运行目录并擦除服务异常崩溃遗留的 input.json 明文敏感凭据。"""
+    if not runs_dir.exists() or not runs_dir.is_dir():
+        return 0
+    cleaned = 0
+    for child in runs_dir.iterdir():
+        if not child.is_dir():
+            continue
+        input_path = child / "input.json"
+        if not input_path.is_file():
+            continue
+        try:
+            loaded = json.loads(input_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(loaded, dict):
+            continue
+        raw_keys = loaded.get("secret_keys")
+        secret_keys = (
+            tuple(str(k) for k in raw_keys if isinstance(k, str) and k)
+            if isinstance(raw_keys, list)
+            else ()
+        )
+        has_secrets = bool(loaded.get("sensitive_values"))
+        gvars = loaded.get("global_vars")
+        if not has_secrets and isinstance(gvars, dict) and secret_keys:
+            has_secrets = any(
+                k in gvars and gvars[k] not in {"", "***"}
+                for k in secret_keys
+            )
+        if has_secrets:
+            _sanitize_run_input_file(input_path, secret_keys)
+            cleaned += 1
+    return cleaned
+
+
+def recover_interrupted_runs(
+    session_factory: sessionmaker[Session] | None = None,
+    *,
+    runs_dir: Path | None = None,
+) -> int:
     """Mark leftover pending/running TestRun records as failed on application startup."""
+    from api_pilot.core.config import get_settings as _get_runtime_settings
     from api_pilot.core.db import SessionLocal
+
+    active_runs_dir = (runs_dir or Path(_get_runtime_settings().runs_dir)).resolve()
+    sanitized_count = sanitize_stale_run_inputs(active_runs_dir)
+    if sanitized_count > 0:
+        logger.warning(
+            "Sanitized plaintext secrets from %d leftover run input file(s)",
+            sanitized_count,
+        )
 
     active_factory = session_factory or SessionLocal
     now = utc_now()

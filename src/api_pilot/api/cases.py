@@ -13,7 +13,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import get_current_principal, require_project_access
@@ -77,16 +77,35 @@ def _validate_endpoint_ownership(db: Session, project_id: int, endpoint_id: int)
 @router.get("/projects/{pid}/cases", response_model=list[TestCaseRead])
 def list_cases(
     pid: int,
+    response: Response,
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     endpoint_id: Annotated[int | None, Query(description="Filter by endpoint ID")] = None,
+    limit: Annotated[int | None, Query(ge=1, le=500, description="Page size")] = None,
+    offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
+    hydrate_yaml: Annotated[
+        bool, Query(description="Hydrate each case from disk YAML")
+    ] = True,
 ) -> list[TestCase]:
-    """List test cases belonging to a project (viewer+)."""
+    """List test cases belonging to a project with optional pagination (viewer+)."""
     require_project_access(db, principal, pid, min_role="viewer")
-    stmt = select(TestCase).where(TestCase.project_id == pid).order_by(TestCase.id)
+    base_where = [TestCase.project_id == pid]
     if endpoint_id is not None:
-        stmt = stmt.where(TestCase.endpoint_id == endpoint_id)
+        base_where.append(TestCase.endpoint_id == endpoint_id)
+
+    total_count = int(
+        db.scalar(select(func.count(TestCase.id)).where(*base_where)) or 0
+    )
+    response.headers["X-Total-Count"] = str(total_count)
+
+    stmt = select(TestCase).where(*base_where).order_by(TestCase.id)
+    if offset > 0:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
     cases = list(db.scalars(stmt).all())
+    if not hydrate_yaml:
+        return cases
     return [hydrate_case_from_yaml(case) for case in cases]
 
 

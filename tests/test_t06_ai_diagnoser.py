@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
@@ -419,7 +420,9 @@ def test_build_diagnosis_context_and_snapshot_fallbacks(db_session: Session) -> 
     messages = build_diagnosis_messages(ctx_full)
     assert len(messages) == 2
     assert messages[0]["role"] == "system"
+    assert "简体中文" in messages[0]["content"]
     user_prompt = messages[1]["content"]
+    assert "简体中文" in user_prompt
     assert "Create a new order" in user_prompt
     assert '"quantity": 0' in user_prompt
     assert "Expected status_code [400, 422], got 201" in user_prompt
@@ -561,6 +564,8 @@ async def test_mock_diagnosis_covers_target_app_defects(db_session: Session) -> 
     qty_diag = json.loads(qty_res.ai_diagnosis)
     assert "quantity" in qty_diag["root_cause"].lower()
     assert "201" in qty_diag["root_cause"]
+    assert re.search(r"[\u4e00-\u9fff]", qty_diag["root_cause"])
+    assert re.search(r"[\u4e00-\u9fff]", qty_diag["suggestion"])
 
     # Defect #1b: insufficient stock / overselling
     oversell_cr = CaseResult(
@@ -599,6 +604,8 @@ async def test_mock_diagnosis_covers_target_app_defects(db_session: Session) -> 
     oversell_diag = json.loads(oversell_res.ai_diagnosis)
     assert "stock" in oversell_diag["root_cause"].lower()
     assert "overselling" in oversell_diag["root_cause"].lower()
+    assert re.search(r"[\u4e00-\u9fff]", oversell_diag["root_cause"])
+    assert re.search(r"[\u4e00-\u9fff]", oversell_diag["suggestion"])
 
     # Defect #2: IDOR / horizontal authorization bypass
     idor_res = await diagnose_case_result(
@@ -611,6 +618,8 @@ async def test_mock_diagnosis_covers_target_app_defects(db_session: Session) -> 
     lowered_idor = idor_diag["root_cause"].lower()
     assert "idor" in lowered_idor or "authorization" in lowered_idor
     assert "200" in idor_diag["root_cause"]
+    assert re.search(r"[\u4e00-\u9fff]", idor_diag["root_cause"])
+    assert re.search(r"[\u4e00-\u9fff]", idor_diag["suggestion"])
 
 
 async def test_diagnose_api_integration_and_error_status_codes(

@@ -356,7 +356,7 @@ async def test_llm_configs_crud_masking_and_default_exclusivity(
     db_session.expire_all()
     stored_cfg1 = db_session.get(LLMConfig, cfg1["id"])
     stored_cfg2 = db_session.get(LLMConfig, cfg2["id"])
-    assert stored_cfg1 is not None and stored_cfg1.api_key.startswith("enc:v1:")
+    assert stored_cfg1 is not None and stored_cfg1.api_key.startswith(("enc:v1:", "enc:v2:"))
     assert stored_cfg1.decrypted_api_key == "sk-secret-key-1234"
     assert stored_cfg2 is not None and stored_cfg2.is_default is False
 

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
@@ -15,7 +15,7 @@ from api_pilot.api.deps import (
 )
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
-from api_pilot.core.security import hash_password, rate_limiter, verify_password
+from api_pilot.core.security import hash_password, parse_csv_list, rate_limiter, verify_password
 from api_pilot.models import ApiToken, AuditLog, ProjectMember, User
 from api_pilot.schemas import (
     ApiTokenCreate,
@@ -108,7 +108,10 @@ def login(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> LoginResponse:
     """Authenticate username + password and issue an HS256 JWT access token."""
-    client_ip = get_client_ip(request) or "local"
+    client_ip = (
+        get_client_ip(request, trusted_proxies=parse_csv_list(settings.trusted_proxy_ips))
+        or "local"
+    )
     rate_limiter.check(
         "login",
         f"{client_ip}:{payload.username.strip().lower()}",
@@ -163,7 +166,7 @@ def change_password(
     settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> dict[str, Any]:
-    """Update the authenticated user's password after verifying current password."""
+    """Update the authenticated user's password, revoke prior JWTs, and return a fresh token."""
     user = _resolve_actor_user(db, principal, settings)
     if not verify_password(payload.current_password, user.password_hash):
         raise HTTPException(
@@ -171,7 +174,11 @@ def change_password(
             detail="Current password is incorrect",
         )
     user.password_hash = hash_password(payload.new_password)
+    user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
+    user.must_change_password = False
     db.commit()
+    db.refresh(user)
+    new_token, ttl_seconds = create_access_token(user, settings=settings)
     record_audit_log(
         db,
         action="auth.change_password",
@@ -181,7 +188,36 @@ def change_password(
         detail={"username": user.username},
         request=request,
     )
-    return {"updated": True, "username": user.username}
+    return {
+        "updated": True,
+        "username": user.username,
+        "access_token": new_token,
+        "expires_in_seconds": ttl_seconds,
+    }
+
+
+@router.post("/auth/logout")
+def logout(
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> dict[str, Any]:
+    """Revoke all active JWT sessions for the current user by incrementing token_version."""
+    if principal.user_id is not None:
+        user = db.get(User, principal.user_id)
+        if user is not None:
+            user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
+            db.commit()
+    record_audit_log(
+        db,
+        action="auth.logout",
+        resource_type="user",
+        resource_id=principal.user_id,
+        principal=principal,
+        detail={"username": principal.username, "auth_method": principal.auth_method},
+        request=request,
+    )
+    return {"logged_out": True}
 
 
 # ---------------------------------------------------------------------------
@@ -191,11 +227,22 @@ def change_password(
 
 @router.get("/users", response_model=list[UserRead])
 def list_users(
+    response: Response,
     db: Annotated[Session, Depends(get_db)],
     _principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
+    limit: Annotated[int | None, Query(ge=1, le=500, description="Page size")] = None,
+    offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
 ) -> list[User]:
-    """List all platform user accounts (superadmin only)."""
-    return list(db.scalars(select(User).order_by(User.id.asc())).all())
+    """List all platform user accounts with optional pagination (superadmin only)."""
+    total_count = int(db.scalar(select(func.count(User.id))) or 0)
+    response.headers["X-Total-Count"] = str(total_count)
+
+    stmt = select(User).order_by(User.id.asc())
+    if offset > 0:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    return list(db.scalars(stmt).all())
 
 
 @router.post("/users", response_model=UserRead, status_code=status.HTTP_201_CREATED)
@@ -263,12 +310,18 @@ def update_user(
             detail="Cannot demote or disable the last active superadmin",
         )
 
+    revoke_tokens = False
     if "password" in updates:
         raw_pw = updates.pop("password")
         if raw_pw:
             user.password_hash = hash_password(str(raw_pw))
+            revoke_tokens = True
+    if updates.get("is_active") is False or updates.get("is_superadmin") is False:
+        revoke_tokens = True
     for field, val in updates.items():
         setattr(user, field, val)
+    if revoke_tokens:
+        user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
 
     db.commit()
     db.refresh(user)

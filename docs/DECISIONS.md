@@ -109,3 +109,18 @@
   3. **LLM 指数退避重试与 Token 账单配额（`T29`）**：新增 `llm_usage_logs` 表，记录每次生成/串联/诊断/自愈的 `prompt_tokens`、`completion_tokens`、`total_tokens` 与 `latency_ms`；支持 `LLM_DAILY_TOKEN_QUOTA` 每日配额门禁（超限返回 HTTP `429`）与上游调用指数退避重试。
   4. **版本化 Schema 迁移、生命周期清理与 SQLite 在线热备份（`T30`）**：引入 `schema_migrations` 版本化迁移引擎管理 `V001`~`V006`；基于 `RETENTION_MAX_DAYS` 与 `RETENTION_MAX_RUNS_PER_SUITE` 定期清理过期 `TestRun` 与 `runs/{rid}` 目录；利用 `sqlite3.Connection.backup()` 实现零停机在线热备份并连同 `cases/` 打包为 `.tar.gz` 快照。
   5. **可观测性、优雅停机与单 Worker 容器化（`T31`~`T32`）**：新增 `X-Request-ID` 追踪、`GET /health/ready` 深度探针、`GET /metrics` Prometheus 指标与进程内滑动窗口限流；`lifespan` 退出时优雅回收在途 Pytest 子进程；前端补齐登录态、成员/Token/审计/备份管理；提供多阶段 `Dockerfile`（固定 `--workers 1` 保障进程内句柄与调度器一致性）、`docker-compose.yml` 与 GitHub Actions CI。
+
+## ADR-019：Phase 7 生产级安全红线与长期运维闭环（T33 ~ T38，经人类 L2/L3 审批）
+- **背景**：完成 Phase 6 后，系统已具备 RBAC、静态加密与容器化基础，但源码审计暴露出执行器/LLM 探测 SSRF 缺口、子进程全量环境变量继承、生产弱配置仅 warning 不阻断、JWT 无吊销与 `X-Forwarded-For` 伪造绕过限流、`/metrics` 无鉴权与高基数、以及缺少备份恢复闭环与列表分页等生产风险。
+- **决策**：
+  1. **全链路 SSRF 防护与子进程最小环境（`T33`）**：在 `test_executor.py` 同步/并发执行器及 `llm_configs` 接入逐跳 SSRF 校验与响应体流式体积上限（`MAX_EXECUTOR_RESPONSE_BYTES`），新增 `ALLOWED_TARGET_HOSTS` 白名单放行合法测试靶机同时永久硬拦截云元数据（`169.254.169.254`）；`Environment.base_url` 保存期强制校验 HTTP(S) 与元数据拦截、运行时执行期按白名单策略拦截私网；`_build_subprocess_env` 仅透传最小白名单系统变量，启动 `recover_interrupted_runs` 自动擦除崩溃残留 `runs/*/input.json` 明文凭据。
+  2. **生产 Fail-Fast、JWT 即时吊销与可信代理限流（`T34`）**：新增 `V007` 迁移为 `users` 追加 `token_version` 与 `must_change_password`；`APP_ENV=prod` 下默认密钥/短密钥、`AUTH_ENABLED=false` 或默认超管密码首次启动直接阻断；改密/停用/降权与 `POST /api/v1/auth/logout` 均递增 `token_version` 立即吊销存量 JWT；仅当直连对端命中 `TRUSTED_PROXY_IPS` 时解析 `X-Forwarded-For`；限流器引入过期回收与容量上限；默认启用安全响应头与生产态隐藏 `/docs`。
+  3. **AES-256-GCM 静态加密升级、密钥分离与 `/metrics` 治理（`T35`）**：引入 `cryptography>=43.0.0`（L2）升级静态加密为标准 AES-256-GCM（`enc:v2:`）并兼容解密历史 `enc:v1:`；拆分独立静态加密主密钥 `APIPILOT_ENCRYPTION_KEY` 并提供 `api-pilot rotate-key` 单事务轮转重加密 CLI；`/metrics` 改用路由模板标签（消除高基数）与 5 秒 DB 统计缓存，并在 `AUTH_ENABLED=true` 时校验 `METRICS_AUTH_TOKEN` 或平台超管凭据。
+  4. **备份校验恢复闭环、自动定时维护、列表分页与 LLM 容错（`T36`~`T38`）**：备份清单写入 `db_sha256` 并提供 `verify_backup_archive`、`restore_from_backup`（含 `.pre-restore` 自动回滚点）与 `api-pilot restore-backup` CLI；支持审计/LLM 日志保留清理及 `AUTO_BACKUP_CRON`/`AUTO_RETENTION_CRON` 定时自动执行；`cases`/`runs`/`endpoints`/`suites`/`users` 补齐向后兼容的 `limit`/`offset` 与 `X-Total-Count`；`V007` 增加 3 个高频复合索引；LLM 客户端区分 4xx 永久错误不再无效重试并加并发配额互斥锁；补齐 Caddy/Nginx TLS 反代模板与 CI 容器运行态冒烟检查。
+
+## ADR-020：全维度测试用例生成、执行原语扩展与覆盖率去水分（经人类 L3 审批）
+- **背景**：平台执行引擎虽已具备 `load_profile`、`repeat`、`poll_until` 等高级能力，但 AI Prompt 与确定性规划器未充分将其纳入自动生成；同时存在单接口生成缺少性能压测/幂等重放/协议级畸形报文/On-Point 边界值/内联安全矩阵、以及 `performance:load` 与项目级 `flow` 覆盖率统计虚高的问题。
+- **决策**：
+  1. **协议与断言扩展（L3）**：`CaseType` 扩展为 6 类（新增 `performance`、`idempotency`）；`RequestSpec` 新增互斥字段 `raw_body`；`AssertionType` 扩展至 21 种，新增 `body_not_contains`、`header_exists`、`header_contains`、`repeat_statuses_eq`、`repeat_consistent_jsonpath`。
+  2. **自动触发与零冲突矩阵分层**：未显式指定 `strategies` 时，`standard` 默认 4 类兼容既有调用，`exhaustive` 自动启用全部 6 类；安全 DDT 矩阵采用内联 `parameters` 承载（不额外生成第 3 个落盘 `data/*.yaml` 文件），在完整覆盖鉴权篡改/多类注入/Mass Assignment/防堆栈泄露的同时保持对 `data_files_created` 契约的 100% 向下兼容；动态唯一模板（`{{$random_str}}`/`{{$random_email}}`）同步适配 `minLength`/`maxLength` 避免唯一键碰撞。
+  3. **覆盖率口径去水分与请求级业务上下文**：拆细 `performance:latency` 与 `performance:load`（单靠 `response_time_lt` 不再虚计并发压测），新增独立 `idempotency`（`replay`/`concurrent_race`）与协议异常点位，`evaluate_project_coverage` 按多端点资源域聚合 `flow` 覆盖率；在 `GenerateCasesRequest` / `GenerateFlowRequest` 增加可选 `business_rules` 与 `role_matrix`（零 DB 迁移），未传入时维持 `advisory` 人工提示。

@@ -19,6 +19,7 @@ dependencies = [
     "pyjwt>=2.9.0",
     "pyyaml>=6.0",
     "jsonschema>=4.23.0",
+    "cryptography>=43.0.0",
 ]
 
 [project.scripts]
@@ -52,3 +53,6 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    "error::pytest.PytestUnraisableExceptionWarning",
+]

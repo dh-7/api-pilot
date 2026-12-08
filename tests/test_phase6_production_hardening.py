@@ -326,7 +326,7 @@ async def test_t28_encryption_at_rest_secret_vars_sanitization_and_rate_limit(
 
     # 1. AEAD tamper detection unit test
     ct = encrypt_secret_value("my-secret-value", secret_key=settings.apipilot_secret_key)
-    assert ct.startswith("enc:v1:")
+    assert ct.startswith(("enc:v1:", "enc:v2:"))
     assert (
         decrypt_secret_value(ct, secret_key=settings.apipilot_secret_key, strict=True)
         == "my-secret-value"
@@ -361,7 +361,7 @@ async def test_t28_encryption_at_rest_secret_vars_sanitization_and_rate_limit(
     with factory() as db:
         row = db.get(LLMConfig, cfg_id)
         assert row is not None
-        assert row.api_key.startswith("enc:v1:")
+        assert row.api_key.startswith(("enc:v1:", "enc:v2:"))
         assert "supersecret" not in row.api_key
         assert row.decrypted_api_key == "sk-live-supersecret-9876"
 
@@ -414,7 +414,7 @@ async def test_t28_encryption_at_rest_secret_vars_sanitization_and_rate_limit(
         with factory() as db:
             env_row = db.get(Environment, env_id)
             assert env_row is not None
-            assert env_row.secret_vars["API_SECRET"].startswith("enc:v1:")
+            assert env_row.secret_vars["API_SECRET"].startswith(("enc:v1:", "enc:v2:"))
             assert env_row.decrypted_secret_vars["API_SECRET"] == secret_val
 
         env_yaml = (tmp_path / "cases" / f"project_{pid}" / "environments.yaml").read_text(
@@ -612,14 +612,14 @@ async def test_t30_migrations_retention_cleanup_and_online_backup(
     )
     admin_hdr = {"Authorization": f"Bearer {admin_token}"}
 
-    # 1. Migration status reports V006 up to date
+    # 1. Migration status reports V007 up to date
     mig_resp = await auth_client.get("/api/v1/admin/migrations", headers=admin_hdr)
     assert mig_resp.status_code == 200
     mig = mig_resp.json()
-    assert mig["head_version"] == "V006"
-    assert mig["current_version"] == "V006"
+    assert mig["head_version"] == "V007"
+    assert mig["current_version"] == "V007"
     assert mig["up_to_date"] is True
-    assert mig["applied_count"] == 6
+    assert mig["applied_count"] == 7
 
     # 2. Seed old run + 4 recent runs + 1 running run + corresponding runs/{rid} directories
     pid = (
@@ -753,8 +753,10 @@ async def test_t30_migrations_retention_cleanup_and_online_backup(
 
 async def test_t31_observability_readiness_metrics_and_graceful_shutdown(
     auth_client: httpx.AsyncClient,
+    isolated_env: tuple[Settings, sessionmaker[Session], Path],
 ) -> None:
     """Verify X-Request-ID, /health/ready, /metrics Prometheus output, and shutdown_active_runs."""
+    settings, _factory, _tmp = isolated_env
     resp = await auth_client.get("/health", headers={"X-Request-ID": "req-trace-123"})
     assert resp.status_code == 200
     assert resp.headers.get("X-Request-ID") == "req-trace-123"
@@ -764,10 +766,21 @@ async def test_t31_observability_readiness_metrics_and_graceful_shutdown(
     r_data = ready.json()
     assert r_data["status"] == "ready"
     assert r_data["checks"]["database"]["ok"] is True
-    assert r_data["checks"]["database"]["migration_version"] == "V006"
+    assert r_data["checks"]["database"]["migration_version"] == "V007"
     assert "X-Request-ID" in ready.headers
 
-    metrics = await auth_client.get("/metrics")
+    unauth_metrics = await auth_client.get("/metrics")
+    assert unauth_metrics.status_code == 401
+
+    admin_token = await _login(
+        auth_client,
+        settings.initial_admin_username,
+        settings.initial_admin_password,
+    )
+    metrics = await auth_client.get(
+        "/metrics",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
     assert metrics.status_code == 200
     assert "apipilot_http_requests_total" in metrics.text
     assert "apipilot_active_runs" in metrics.text

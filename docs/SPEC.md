@@ -58,15 +58,15 @@ assertions:
     target: ""
     expected: 1000
 ```
-* `case_type`: `"positive" | "boundary" | "negative" | "security"`
+* `case_type`: `"positive" | "boundary" | "negative" | "security" | "performance" | "idempotency"`
 * `priority`: `"P0" | "P1" | "P2" | "P3"`
 * `phase`: 可选执行阶段 `"setup" | "main" | "teardown"`（默认 `"main"`；`setup` 失败触发 `main` Fail-Fast 跳过，且即使 `main` 阶段用例失败，`teardown` 阶段清理用例仍保证执行）。
 * `depends_on`: 可选上游依赖 `case_code` 列表；当任一上游依赖失败或跳过时，当前用例自动标记为 `skipped`。
 * `coverage_points`: 可选显式覆盖点标识列表（`list[str]`），贯穿用例、YAML 与执行结果，用于精准计算 7 态覆盖率与双指标（`design_coverage_rate` / `coverage_rate` 与 `verified_pass_rate`）。
 * `load_profile`: 可选并发压测配置 `{ concurrency: 1~200, total_requests: 1~5000, timeout_seconds: 1.0~300.0 }`；配置后执行引擎在隔离 Pytest 子进程内以异步协程并发施压并输出 `load_metrics`。
-* `request`: 除 `method`、`path`、`headers`、`cookies`（显式请求 Cookie，保持跨用例零 Cookie 污染）、`query`、`json_body` 外，支持互斥可选体 `form_body`（表单键值）与 `multipart_body`（声明式表单与内联文件 `{filename, content|content_base64, content_type}`）、单用例 `timeout_ms`（100~300000ms）、重放次数 `repeat`（1~50，默认 1）与 `repeat_rerender`、前置等待 `delay_before_ms`（0~60000ms）、非幂等保护指数退避重试 `retry`（`RetryPolicy`，默认拦截 `POST`/`PATCH` 自动重试并记录 `attempts`）以及异步状态轮询 `poll_until`（`PollConfig`，与 `repeat > 1` 互斥）。
+* `request`: 除 `method`、`path`、`headers`、`cookies`（显式请求 Cookie，保持跨用例零 Cookie 污染）、`query`、`json_body` 外，支持互斥可选体 `form_body`（表单键值）、`multipart_body`（声明式表单与内联文件 `{filename, content|content_base64, content_type}`）与 `raw_body`（原始文本/畸形 JSON 协议探测报文）、单用例 `timeout_ms`（100~300000ms）、重放次数 `repeat`（1~50，默认 1）与 `repeat_rerender`、前置等待 `delay_before_ms`（0~60000ms）、非幂等保护指数退避重试 `retry`（`RetryPolicy`，默认拦截 `POST`/`PATCH` 自动重试并记录 `attempts`）以及异步状态轮询 `poll_until`（`PollConfig`，与 `repeat > 1` 互斥）。
 * `extract`: 支持 5 源变量提取 `source`（`"json" | "header" | "cookie" | "regex" | "text"`，默认 `"json"`，兼容 `jsonpath`/`expression` 别名）与 `required`、`default`、`sensitive` 选项。
-* `assertions[].type`: `"status_code" | "jsonpath_eq" | "jsonpath_contains" | "jsonpath_exists" | "response_time_lt" | "json_schema" | "header_eq" | "jsonpath_gt" | "jsonpath_gte" | "jsonpath_lt" | "jsonpath_lte" | "p95_latency_lt" | "p99_latency_lt" | "error_rate_lt" | "rps_gt" | "success_count_lte"`（其中 `json_schema` 缺省 `expected` 时自动复用关联 `api_endpoints.response_schema`，且支持按 `error_responses` 匹配非 2xx 错误体）。
+* `assertions[].type`: `"status_code" | "jsonpath_eq" | "jsonpath_contains" | "jsonpath_exists" | "response_time_lt" | "json_schema" | "header_eq" | "header_exists" | "header_contains" | "body_not_contains" | "jsonpath_gt" | "jsonpath_gte" | "jsonpath_lt" | "jsonpath_lte" | "p95_latency_lt" | "p99_latency_lt" | "error_rate_lt" | "rps_gt" | "success_count_lte" | "repeat_statuses_eq" | "repeat_consistent_jsonpath"`（其中 `json_schema` 缺省 `expected` 时自动复用关联 `api_endpoints.response_schema`，且支持按 `error_responses` 匹配非 2xx 错误体；`body_not_contains` 防敏感/堆栈泄露；`repeat_*` 断言支持跨重放次数状态序列与字段一致性校验）。
 * 动态占位符与安全白名单函数（零 `eval`/`exec`，平衡大括号扫描器支持嵌套变量）：`{{var_name}}`（上下文/环境变量/DDT 行参数）、`{{$random_phone}}`、`{{$random_email}}`、`{{$random_str(length?)}}`、`{{$random_int(min?, max?)}}`、`{{$timestamp}}`、`{{$timestamp_ms}}`、`{{$uuid}}`、`{{$random_date(fmt?)}}`、`{{$date_offset(days?, hours?, fmt?)}}`、`{{$md5(...)}}`、`{{$sha256(...)}}`、`{{$hmac_sha256(key, msg)}}`、`{{$base64_encode(...)}}`、`{{$base64_decode(...)}}`。
 * **参数化 / 数据驱动（DDT）**：用例支持可选 `parameters`（内联参数行列表 `list[dict]`）与 `data_file`（相对 `{CASES_DIR}/project_{project_id}/` 的 YAML 数据集路径，如 `data/orders.yaml`）；运行期按行展开执行（变量优先级：`行参数 row_vars` > `提取上下文 context_vars` > `环境 global_vars`），支持 `assertions[].expected` / `target` 使用 `{{var}}` 动态渲染；`exhaustive` 模式可基于深层 Schema 遍历与 IPOG Pairwise 算法自动合成涵盖 Header/Cookie/Query/Body/Form/Multipart 与嵌套字段变异的 DDT 矩阵。
 * **YAML 持久化路径与原子写入**：单条用例以独立 `.yaml` 文件存储于 `{CASES_DIR}/project_{project_id}/{case_code}_{id}.yaml`（默认 `CASES_DIR=./cases`，同项目 `case_code` 冲突自动递增后缀消歧）；项目数据文件位于 `{CASES_DIR}/project_{project_id}/data/*.yaml`；环境、测试集与展开契约快照同步至 `environments.yaml`、`suites.yaml` 与 `contracts.yaml`。所有 YAML/DDT 文件采用同目录临时文件 + `os.replace` 原子写入。
@@ -105,8 +105,8 @@ assertions:
 * `POST /api/v1/projects/{pid}/import/curl`, `POST /api/v1/projects/{pid}/import/postman`: 支持 cURL 命令与 Postman Collection v2.0/v2.1 快速导入为标准化用例、接口资产与测试集
 * `GET /api/v1/projects/{pid}/endpoints`: 接口资产列表（支持可选 `method`、`tag`、`keyword` 查询参数）
 * `GET /api/v1/projects/{pid}/coverage`, `GET /api/v1/endpoints/{eid}/coverage-preview`: 基于深层 OpenAPI 契约与显式 `coverage_points` 的 7 态覆盖率分析、双指标（`design_coverage_rate`/`coverage_rate` + `verified_pass_rate`）与缺失测试点预览
-* `POST /api/v1/endpoints/{eid}/generate-cases`: 传入策略列表 `strategies`（默认 `["positive", "boundary", "negative", "security"]`）、覆盖级别 `coverage_level`（`standard | exhaustive`）、`use_ddt_matrix` 及可选 `llm_config_id`，AI 生成用例与深层/Pairwise DDT 参数矩阵校验后入库
-* `POST /api/v1/projects/{pid}/generate-flow`: 支持 `flow_mode`（`functional | security_idor | resilience`）与 `auto_order` 依赖序推荐的多接口串联场景流生成
+* `POST /api/v1/endpoints/{eid}/generate-cases`: 支持策略列表 `strategies`（未传时 `standard` 默认 4 类，`exhaustive` 自动启用全部 6 类 `["positive", "boundary", "negative", "security", "performance", "idempotency"]`）、覆盖级别 `coverage_level`（`standard | exhaustive`）、`use_ddt_matrix`、可选自定义 `load_profile`、可选业务上下文 `business_rules`/`role_matrix` 及可选 `llm_config_id`，AI 生成用例与深层/Pairwise/On-Point/内联安全 DDT 矩阵、协议异常/性能基线/幂等竞态用例校验后入库
+* `POST /api/v1/projects/{pid}/generate-flow`: 支持 `flow_mode`（`functional | security_idor | resilience`）、`auto_order` 依赖序推荐、可选 `business_rules`/`role_matrix` 的多接口串联场景流生成（`resilience` 自动生成 `repeat: 2` 幂等重放与 `teardown` 清理）
 * `GET/POST /api/v1/projects/{pid}/cases`, `GET/PUT/DELETE /api/v1/cases/{cid}`, `GET /api/v1/cases/{cid}/yaml`, `GET /api/v1/projects/{pid}/cases/export-yaml`, `POST /api/v1/projects/{pid}/cases/import-yaml`: 用例管理与 YAML 读写导入导出（列表支持可选 `endpoint_id` 过滤）
 * `GET /api/v1/projects/{pid}/data-files`, `GET/PUT/DELETE /api/v1/projects/{pid}/data-files/{filename}`: 项目 DDT 参数化 YAML 数据文件管理
 * `GET/POST /api/v1/projects/{pid}/suites`, `GET/PUT/DELETE /api/v1/suites/{sid}`, `GET /api/v1/projects/{pid}/suites/export-yaml`, `POST /api/v1/projects/{pid}/suites/import-yaml`: 测试集编排与基于 `case_code` 的 YAML 可移植导入导出
@@ -148,6 +148,18 @@ assertions:
   - 系统运维（超管）：`GET /api/v1/admin/migrations`、`GET/POST /api/v1/admin/backups`、`GET /api/v1/admin/backups/{filename}`、`POST /api/v1/admin/retention/cleanup`、`GET /api/v1/admin/audit-logs`、`GET /api/v1/admin/llm-usage`
   - 可观测性：`GET /health/ready`（深度就绪探针）、`GET /metrics`（Prometheus 指标）与全链路 `X-Request-ID` 响应头。
   - 配额与限流：触发每日 Token 配额（`LLM_DAILY_TOKEN_QUOTA`）或滑动窗口速率限制时返回 HTTP `429`。
+
+### 4.4 Phase 7 生产级安全加固与长期运维契约（ADR-019）
+- **版本化迁移 `V007`**：为 `users` 表新增 `token_version`（默认 `1`）与 `must_change_password`（默认 `false`），并新增复合索引 `ix_test_runs_status_finished_at`、`ix_audit_logs_project_created_at`、`ix_llm_usage_logs_project_created_at`。
+- **认证吊销与生产启动门禁**：
+  - 新增 `POST /api/v1/auth/logout` 递增用户 `token_version` 即时吊销所有存量 JWT；`POST /api/v1/auth/change-password` 同步递增 `token_version` 并返回新 `access_token` 替换当前会话。
+  - `APP_ENV=prod` 时对默认/短 `APIPILOT_SECRET_KEY`、`AUTH_ENABLED=false` 或首次引导默认密码执行 Fail-Fast 阻断启动，生产态隐藏 `/docs`/`/redoc`/`/openapi.json` 并附带安全响应头；仅当直连对端命中 `TRUSTED_PROXY_IPS` 时解析 `X-Forwarded-For`。
+- **加密升级、密钥分离与指标鉴权**：
+  - 静态加密升级为 AES-256-GCM（`enc:v2:`，兼容解密 `enc:v1:`），支持独立 `APIPILOT_ENCRYPTION_KEY` 及 `api-pilot rotate-key` CLI。
+  - `/metrics` 使用 FastAPI 路由模板低基数标签并内置 5 秒 DB 查询缓存；`AUTH_ENABLED=true` 时仅允许 `METRICS_AUTH_TOKEN` 或超管访问。
+- **执行器防护与可维护性**：
+  - 执行器强制逐跳 SSRF 校验与流式响应体上限（`MAX_EXECUTOR_RESPONSE_BYTES`），支持 `ALLOWED_TARGET_HOSTS` 白名单，子进程仅继承最小白名单环境变量；核心列表路由（`cases`/`runs`/`endpoints`/`suites`/`users`）支持可选 `limit`/`offset` 分页与 `X-Total-Count`。
+  - 新增 `api-pilot restore-backup <archive.tar.gz> [--dry-run]` 校验并恢复数据库与 `cases/`，支持 `AUTO_BACKUP_CRON`/`AUTO_RETENTION_CRON` 定时自动运维与审计/LLM 日志过期清理。
 
 ## 5. Non-Goals（当前轻量单机生产阶段明确不做）
 - 不引入重型分布式中间件（Celery/Redis/MySQL/PostgreSQL/Kafka），生产部署坚持单容器单 Worker（`--workers 1`）+ SQLite WAL。

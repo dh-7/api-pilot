@@ -188,3 +188,41 @@
   - **Acceptance Criteria**:
     - 提供多阶段构建 `Dockerfile`（固定 `--workers 1`、非 root 账号、健康检查）、`docker-compose.yml` 数据卷持久化编排与 GitHub Actions CI 工作流；
     - 同步更新 `README.md`、`docs/SPEC.md` 与 `docs/PROGRESS.md`，全套 `scripts/verify.ps1` 验收通过。
+
+## Phase 7 生产级安全红线与长期稳定运维闭环（T33 ~ T38，ADR-019）
+
+- [x] **T33: 执行器与 LLM 探测 SSRF 全链路防护、子进程最小环境与残留明文清理**
+  - **Scope**: `src/api_pilot/core/config.py`、`src/api_pilot/core/security.py`、`src/api_pilot/engine/test_executor.py`、`src/api_pilot/api/environments.py`、`src/api_pilot/api/llm_configs.py`、`src/api_pilot/services/runner_service.py`
+  - **Acceptance Criteria**:
+    - 同步/并发执行器逐跳校验 SSRF 与流式响应上限，支持 `ALLOWED_TARGET_HOSTS` 白名单且云元数据始终硬拦截；
+    - 子进程仅继承最小白名单系统变量；`recover_interrupted_runs` 自动擦除遗留 `runs/*/input.json` 明文凭据，`verify.ps1` 全绿。
+
+- [x] **T34: 生产 Fail-Fast 启动门禁、JWT `token_version` 即时吊销、可信代理限流与安全响应头**
+  - **Scope**: `src/api_pilot/models/auth.py`、`src/api_pilot/schemas/auth.py`、`src/api_pilot/core/migrations.py`、`src/api_pilot/services/auth_service.py`、`src/api_pilot/api/auth.py`、`src/api_pilot/api/deps.py`、`src/api_pilot/core/security.py`、`src/api_pilot/main.py`
+  - **Acceptance Criteria**:
+    - `V007` 迁移补齐 `users.token_version`/`must_change_password`；改密、停用与 `/auth/logout` 立即吊销存量 JWT；
+    - `APP_ENV=prod` 默认密钥/关闭鉴权/默认密码直接 Fail-Fast；仅信任 `TRUSTED_PROXY_IPS` 解析 `X-Forwarded-For`；安全头与生产隐藏 `/docs` 生效，`verify.ps1` 全绿。
+
+- [x] **T35: `/metrics` 鉴权与低基数路由模板、AES-256-GCM 升级与密钥轮转 CLI**
+  - **Scope**: `pyproject.toml`、`src/api_pilot/core/security.py`、`src/api_pilot/core/observability.py`、`src/api_pilot/main.py`、`src/api_pilot/services/maintenance_service.py`、`src/api_pilot/cli.py`
+  - **Acceptance Criteria**:
+    - 引入 `cryptography` 升级 `enc:v2:` AES-256-GCM（兼容 `enc:v1:`），支持 `APIPILOT_ENCRYPTION_KEY` 密钥分离与 `api-pilot rotate-key` 单事务轮转；
+    - `/metrics` 使用路由模板标签与 DB 统计缓存，在 `AUTH_ENABLED=true` 下强制校验 `METRICS_AUTH_TOKEN` 或超管权限，`verify.ps1` 全绿。
+
+- [x] **T36: 备份完整性校验、一键恢复 CLI 与自动定时运维**
+  - **Scope**: `src/api_pilot/services/maintenance_service.py`、`src/api_pilot/services/scheduler_service.py`、`src/api_pilot/cli.py`
+  - **Acceptance Criteria**:
+    - `manifest.json` 记录 `db_sha256`；新增 `verify_backup_archive`、`restore_from_backup`（含 `.pre-restore` 回滚点）与 `api-pilot restore-backup` CLI；
+    - 支持审计/LLM 日志保留清理与 `AUTO_BACKUP_CRON`/`AUTO_RETENTION_CRON` 自动调度，`verify.ps1` 全绿。
+
+- [x] **T37: 列表可选分页、V007 复合索引与 LLM 错误分类重试/并发配额锁**
+  - **Scope**: `src/api_pilot/api/cases.py`、`runs.py`、`endpoints.py`、`suites.py`、`auth.py`、`src/api_pilot/models/*`、`src/api_pilot/core/llm_client.py`
+  - **Acceptance Criteria**:
+    - 5 个核心列表支持可选 `limit`/`offset` + `X-Total-Count` 与 `hydrate_yaml=false`；创建 3 个复合索引；
+    - LLM 客户端对 4xx 永久错误立即失败不重试并修复并发配额竞态，`verify.ps1` 全绿。
+
+- [x] **T38: 前端安全联动、TLS 反代模板、CI 容器冒烟、专项测试与文档验收**
+  - **Scope**: `frontend/src/*`、`deploy/*`、`docker-compose.yml`、`.env.production.example`、`.github/workflows/ci.yml`、`tests/test_phase7_production_readiness.py`、`docs/*`
+  - **Acceptance Criteria**:
+    - 前端支持登出吊销、强制改密提醒条与清理日志提示并新增 Vitest 安全测试；提供 Caddy/Nginx TLS 模板与容器启动冒烟 CI；
+    - `tests/test_phase7_production_readiness.py` 全部通过且 `scripts/verify.ps1` 前后端全绿。

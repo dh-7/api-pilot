@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import random
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from openai import AsyncOpenAI
+from openai import (
+    AsyncOpenAI,
+    AuthenticationError,
+    BadRequestError,
+    NotFoundError,
+    PermissionDeniedError,
+    UnprocessableEntityError,
+)
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -87,6 +96,63 @@ def _estimate_messages_tokens(messages: list[dict[str, str]]) -> int:
     for msg in messages:
         total += _estimate_tokens(str(msg.get("content") or "")) + 4
     return max(1, total)
+
+
+_NON_RETRYABLE_STATUS_CODES = frozenset({400, 401, 403, 404, 422})
+_NON_RETRYABLE_OPENAI_ERRORS = (
+    AuthenticationError,
+    PermissionDeniedError,
+    BadRequestError,
+    NotFoundError,
+    UnprocessableEntityError,
+)
+_quota_lock = threading.Lock()
+
+
+def _is_retryable_llm_error(exc: Exception) -> bool:
+    """区分永久错误（400/401/403/404/422 立即失败）与临时故障（429/5xx/网络超时可重试）。"""
+    if isinstance(exc, _NON_RETRYABLE_OPENAI_ERRORS):
+        return False
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and status_code in _NON_RETRYABLE_STATUS_CODES:
+        return False
+    return True
+
+
+def _reserve_quota_if_needed(
+    db: Session,
+    *,
+    resolved: ResolvedLLMConfig,
+    operation_type: str,
+    project_id: int | None,
+    user_id: int | None,
+    estimated_prompt_tokens: int,
+    settings: Settings,
+) -> LLMUsageLog | None:
+    """在互斥锁内校验每日配额并预占估算额度，消除并发场景下的配额竞态超支。"""
+    quota = int(settings.llm_daily_token_quota or 0)
+    with _quota_lock:
+        check_daily_token_quota(db, project_id=project_id, settings=settings)
+        if quota <= 0:
+            return None
+        reserved = LLMUsageLog(
+            project_id=project_id,
+            user_id=user_id,
+            llm_config_id=resolved.config_id,
+            provider=resolved.provider,
+            model=resolved.model,
+            operation_type=operation_type,
+            prompt_tokens=max(0, int(estimated_prompt_tokens)),
+            completion_tokens=0,
+            total_tokens=max(0, int(estimated_prompt_tokens)),
+            latency_ms=0,
+            status="pending",
+            error_msg=None,
+        )
+        db.add(reserved)
+        db.commit()
+        db.refresh(reserved)
+        return reserved
 
 
 def check_daily_token_quota(
@@ -237,10 +303,19 @@ class LLMClient:
     ) -> LLMCompletionResult:
         """Execute a chat completion using resolved DB/.env config and configured mode."""
         active_settings = self._settings or get_settings()
-        check_daily_token_quota(db, project_id=project_id, settings=active_settings)
         resolved = resolve_llm_config(
             db,
             llm_config_id=llm_config_id,
+            settings=active_settings,
+        )
+        est_prompt = _estimate_messages_tokens(messages)
+        reserved_row = _reserve_quota_if_needed(
+            db,
+            resolved=resolved,
+            operation_type=operation_type,
+            project_id=project_id,
+            user_id=user_id,
+            estimated_prompt_tokens=est_prompt,
             settings=active_settings,
         )
         started = time.perf_counter()
@@ -254,33 +329,51 @@ class LLMClient:
             )
         except Exception as exc:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
+            if reserved_row is not None:
+                reserved_row.prompt_tokens = est_prompt
+                reserved_row.completion_tokens = 0
+                reserved_row.total_tokens = est_prompt
+                reserved_row.latency_ms = max(0, elapsed_ms)
+                reserved_row.status = "error"
+                reserved_row.error_msg = str(exc)[:1000]
+                db.commit()
+            else:
+                record_llm_usage(
+                    db,
+                    resolved=resolved,
+                    operation_type=operation_type,
+                    project_id=project_id,
+                    user_id=user_id,
+                    prompt_tokens=est_prompt,
+                    completion_tokens=0,
+                    total_tokens=est_prompt,
+                    latency_ms=elapsed_ms,
+                    status="error",
+                    error_msg=str(exc),
+                )
+            raise
+
+        if reserved_row is not None:
+            reserved_row.prompt_tokens = max(0, int(result.prompt_tokens))
+            reserved_row.completion_tokens = max(0, int(result.completion_tokens))
+            reserved_row.total_tokens = max(0, int(result.total_tokens))
+            reserved_row.latency_ms = max(0, int(result.latency_ms))
+            reserved_row.status = "success"
+            reserved_row.error_msg = None
+            db.commit()
+        else:
             record_llm_usage(
                 db,
                 resolved=resolved,
                 operation_type=operation_type,
                 project_id=project_id,
                 user_id=user_id,
-                prompt_tokens=_estimate_messages_tokens(messages),
-                completion_tokens=0,
-                total_tokens=_estimate_messages_tokens(messages),
-                latency_ms=elapsed_ms,
-                status="error",
-                error_msg=str(exc),
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+                total_tokens=result.total_tokens,
+                latency_ms=result.latency_ms,
+                status="success",
             )
-            raise
-
-        record_llm_usage(
-            db,
-            resolved=resolved,
-            operation_type=operation_type,
-            project_id=project_id,
-            user_id=user_id,
-            prompt_tokens=result.prompt_tokens,
-            completion_tokens=result.completion_tokens,
-            total_tokens=result.total_tokens,
-            latency_ms=result.latency_ms,
-            status="success",
-        )
         return result
 
     async def complete_with_config(
@@ -396,9 +489,11 @@ class LLMClient:
                     break
                 except Exception as exc:
                     last_exc = exc
-                    if attempt >= max_retries:
+                    if not _is_retryable_llm_error(exc) or attempt >= max_retries:
                         break
-                    await asyncio.sleep(backoff_base_s * (2**attempt))
+                    delay_s = backoff_base_s * (2**attempt)
+                    jitter_s = random.uniform(0.0, min(0.05, delay_s * 0.1))
+                    await asyncio.sleep(delay_s + jitter_s)
             if last_exc is not None:
                 raise LLMInvocationError(
                     f"LLM completion failed ({resolved.provider}/{resolved.model}): {last_exc}"

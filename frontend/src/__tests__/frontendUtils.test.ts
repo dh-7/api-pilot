@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import axios from 'axios';
 import { ApiClientError, extractApiErrorMessage } from '@/api/client';
-import { parseDiagnosisText } from '@/composables/useDiagnosisParser';
+import { formatDiagnosisCategoryLabel, parseDiagnosisText } from '@/composables/useDiagnosisParser';
 import {
   formatCaseTypeLabel,
+  formatCoverageCategoryLabel,
   formatEndpointSummary,
   formatJsonPretty,
   formatModuleLabel,
@@ -141,6 +142,22 @@ describe('useDiagnosisParser', () => {
     expect(driftParsed?.isRepairable).toBe(true);
   });
 
+  it('formats primitive array evidence as bullet lines and uses pure Chinese category labels', () => {
+    const parsed = parseDiagnosisText(
+      JSON.stringify({
+        category: 'real_bug',
+        confidence: 0.85,
+        is_repairable_by_case_update: false,
+        root_cause: '登录接口密码错误时返回 HTTP 200',
+        evidence: ['预期状态码 400，实际返回 200', '响应体 status 为 fail'],
+        suggestion: '在密码校验失败分支返回 HTTP 400。',
+      }),
+    );
+
+    expect(parsed?.evidence).toBe('• 预期状态码 400，实际返回 200\n• 响应体 status 为 fail');
+    expect(formatDiagnosisCategoryLabel('real_bug')).toBe('真实服务端缺陷');
+  });
+
   it('returns null for empty diagnosis', () => {
     expect(parseDiagnosisText('   ')).toBeNull();
     expect(parseDiagnosisText(null)).toBeNull();
@@ -180,7 +197,13 @@ describe('API error extraction and format helpers', () => {
     expect(formatCaseTypeLabel('boundary')).toBe('边界');
     expect(formatCaseTypeLabel('negative')).toBe('异常');
     expect(formatCaseTypeLabel('security')).toBe('安全');
+    expect(formatCaseTypeLabel('performance')).toBe('性能');
+    expect(formatCaseTypeLabel('idempotency')).toBe('幂等');
     expect(getCaseTypeTagType('security')).toBe('info');
+    expect(getCaseTypeTagType('performance')).toBe('warning');
+    expect(getCaseTypeTagType('idempotency')).toBe('default');
+    expect(formatCoverageCategoryLabel('idempotency')).toBe('幂等与并发');
+    expect(formatCoverageCategoryLabel('business')).toBe('业务规则');
     expect(formatModuleLabel('default')).toBe('默认模块');
     expect(formatModuleLabel('auth')).toBe('认证鉴权');
     expect(formatTagLabel('orders')).toBe('订单管理');

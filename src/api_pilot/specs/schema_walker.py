@@ -34,6 +34,8 @@ class ObjectConstraint:
     segments: tuple[str, ...]
     dependent_required: dict[str, list[str]] = field(default_factory=dict)
     additional_properties_forbidden: bool = False
+    min_properties: int | None = None
+    max_properties: int | None = None
     properties: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -259,13 +261,35 @@ def walk_request_schema(
                     if isinstance(dv, list) and dv:
                         dep_req[str(dk)] = [str(x) for x in dv]
             add_forbidden = effective.get("additionalProperties") is False
-            if dep_req or add_forbidden:
+            raw_min_props = effective.get("minProperties")
+            raw_max_props = effective.get("maxProperties")
+            min_props = (
+                int(raw_min_props)
+                if (
+                    isinstance(raw_min_props, int)
+                    and not isinstance(raw_min_props, bool)
+                    and raw_min_props > 0
+                )
+                else None
+            )
+            max_props = (
+                int(raw_max_props)
+                if (
+                    isinstance(raw_max_props, int)
+                    and not isinstance(raw_max_props, bool)
+                    and raw_max_props >= 0
+                )
+                else None
+            )
+            if dep_req or add_forbidden or min_props is not None or max_props is not None:
                 result.object_constraints.append(
                     ObjectConstraint(
                         path=node_path or "$",
                         segments=segments,
                         dependent_required=dep_req,
                         additional_properties_forbidden=add_forbidden,
+                        min_properties=min_props,
+                        max_properties=max_props,
                         properties=props_dict,
                     )
                 )

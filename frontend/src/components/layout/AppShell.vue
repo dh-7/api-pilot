@@ -2,6 +2,7 @@
 import { computed, h, onBeforeUnmount, onMounted, reactive, ref, type Component } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
+  NAlert,
   NBreadcrumb,
   NBreadcrumbItem,
   NButton,
@@ -223,8 +224,14 @@ async function handleChangePassword(): Promise<void> {
   }
   pwdSaving.value = true;
   try {
-    await changeOwnPassword(pwdForm.current, pwdForm.next);
-    message.success('密码修改成功');
+    const res = await changeOwnPassword(pwdForm.current, pwdForm.next);
+    if (res.access_token) {
+      authStore.setToken(res.access_token);
+    }
+    if (authStore.user) {
+      authStore.user.must_change_password = false;
+    }
+    message.success('密码修改成功，旧设备登录凭据已自动失效');
     pwdModalOpen.value = false;
   } catch (err) {
     message.error(extractApiErrorMessage(err));
@@ -395,6 +402,20 @@ onBeforeUnmount(() => {
       </NLayoutSider>
 
       <NLayoutContent class="app-content">
+        <NAlert
+          v-if="authStore.user?.must_change_password"
+          type="warning"
+          :bordered="true"
+          style="margin-bottom: 14px"
+        >
+          <NSpace align="center" justify="space-between" style="width: 100%">
+            <span>检测到当前账号仍在使用初始默认密码，请立即修改密码以确保生产安全。</span>
+            <NButton size="tiny" type="warning" @click="handleUserMenuSelect('change-password')">
+              立即修改密码
+            </NButton>
+          </NSpace>
+        </NAlert>
+
         <div class="breadcrumb-bar">
           <NBreadcrumb>
             <NBreadcrumbItem @click="router.push('/projects')">ApiPilot</NBreadcrumbItem>

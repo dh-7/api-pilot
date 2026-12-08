@@ -613,6 +613,7 @@ def _build_generic_mock_cases(
     strategies: Sequence[CaseType],
     *,
     coverage_level: str = "standard",
+    load_profile: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Synthesize valid TestCaseSpec dicts from generic OpenAPI request/response schemas."""
     upper_method = method.upper()
@@ -799,6 +800,61 @@ def _build_generic_mock_cases(
                         ],
                     }
                 )
+        elif strategy == "performance":
+            is_read = upper_method in {"GET", "HEAD", "OPTIONS"}
+            lp = dict(load_profile) if load_profile else (
+                {"concurrency": 5, "total_requests": 20, "timeout_seconds": 15.0}
+                if is_read
+                else {"concurrency": 3, "total_requests": 6, "timeout_seconds": 15.0}
+            )
+            cases.append(
+                {
+                    "name": f"{upper_method} {path} - 性能 - 并发压测与P95耗时",
+                    "case_type": "performance",
+                    "coverage_points": ["performance:load", "performance:latency"],
+                    "load_profile": lp,
+                    "request": {
+                        "method": upper_method,
+                        "path": positive_path,
+                        "headers": positive_headers,
+                        "query": positive_query,
+                        "json_body": positive_body,
+                    },
+                    "extract": [],
+                    "assertions": [
+                        {"type": "error_rate_lt", "target": "", "expected": 0.05},
+                        {"type": "p95_latency_lt", "target": "", "expected": 2000},
+                        {"type": "rps_gt", "target": "", "expected": 1},
+                    ],
+                }
+            )
+        elif strategy == "idempotency":
+            if upper_method in {"GET", "HEAD", "OPTIONS"}:
+                rep_expected: list[Any] = [expected_ok, expected_ok]
+            elif upper_method == "DELETE":
+                rep_expected = [expected_ok, [expected_ok, 204, 404]]
+            else:
+                rep_expected = [expected_ok, [expected_ok, 400, 409, 422]]
+            cases.append(
+                {
+                    "name": f"{upper_method} {path} - 幂等 - 重复重放校验",
+                    "case_type": "idempotency",
+                    "coverage_points": ["idempotency:replay"],
+                    "request": {
+                        "method": upper_method,
+                        "path": positive_path,
+                        "headers": positive_headers,
+                        "query": positive_query,
+                        "json_body": positive_body,
+                        "repeat": 2,
+                        "repeat_rerender": False,
+                    },
+                    "extract": [],
+                    "assertions": [
+                        {"type": "repeat_statuses_eq", "target": "", "expected": rep_expected},
+                    ],
+                }
+            )
 
     if coverage_level == "exhaustive" and "negative" in strategies:
         documented_errors = [
@@ -864,7 +920,14 @@ def _parse_context_from_messages(
     strategies: list[CaseType] = ["positive", "boundary", "negative", "security"]
     strat_match = _STRATEGIES_LINE_RE.search(combined)
     if strat_match:
-        allowed: set[str] = {"positive", "boundary", "negative", "security"}
+        allowed: set[str] = {
+            "positive",
+            "boundary",
+            "negative",
+            "security",
+            "performance",
+            "idempotency",
+        }
         parsed_strats = [
             cast(CaseType, item.strip().strip("\"'[]"))
             for item in strat_match.group("strategies").split(",")
@@ -931,12 +994,11 @@ def _generate_mock_diagnosis(mock_context: dict[str, Any]) -> str:
         confidence = 0.9
         is_repairable = False
         root_cause = (
-            f"Request execution error for '{case_name}' ({method} {path}): "
-            f"HTTP {status_code}; {error_msg}."
+            f"用例「{case_name}」({method} {path}) 执行期间发生请求异常："
+            f"HTTP {status_code}；{error_msg}。"
         )
         suggestion = (
-            "Verify target service availability, environment base_url, "
-            "network connectivity, and request timeout settings."
+            "请检查目标服务可用性、环境 base_url 配置、网络连通性及请求超时时间设置。"
         )
     elif (
         method == "POST"
@@ -950,14 +1012,16 @@ def _generate_mock_diagnosis(mock_context: dict[str, Any]) -> str:
         confidence = 0.96
         is_repairable = False
         root_cause = (
-            f"Missing input validation on {method} {path} ('{case_name}'): "
-            f"received HTTP {status_code} and created an order with non-positive "
-            f"quantity={quantity} instead of rejecting it with 400/422."
+            f"接口 {method} {path}（「{case_name}」）缺少输入参数校验："
+            f"服务端返回 HTTP {status_code} 并允许使用非正数 quantity={quantity} 创建订单，"
+            f"未按预期以 400/422 拒绝非法下单请求。"
         )
-        evidence_parts.append(f"actual_request.json_body.quantity={quantity}, HTTP {status_code}")
+        evidence_parts.append(
+            f"请求体 actual_request.json_body.quantity={quantity}，实际响应 HTTP {status_code}"
+        )
         suggestion = (
-            "Add validation enforcing quantity > 0 (e.g., Pydantic Field(gt=0) or "
-            "explicit check returning HTTP 400/422) before creating the order."
+            "请在下单入参校验中强制要求 quantity > 0（例如使用 Pydantic Field(gt=0) "
+            "或显式校验并返回 HTTP 400/422），避免生成非法订单。"
         )
     elif (
         method == "POST"
@@ -977,16 +1041,16 @@ def _generate_mock_diagnosis(mock_context: dict[str, Any]) -> str:
         confidence = 0.95
         is_repairable = False
         root_cause = (
-            f"Missing inventory sufficiency check on {method} {path} ('{case_name}'): "
-            f"received HTTP {status_code}; requested quantity={quantity} exceeded "
-            f"available stock (remaining_stock={remaining_stock}), causing overselling."
+            f"接口 {method} {path}（「{case_name}」）缺少库存充足性校验："
+            f"服务端返回 HTTP {status_code}；请求下单数量 quantity={quantity} 已超过可用库存"
+            f"（stock 不足，导致 remaining_stock={remaining_stock}），触发超卖（overselling）缺陷。"
         )
         evidence_parts.append(
-            f"quantity={quantity}, remaining_stock={remaining_stock}, HTTP {status_code}"
+            f"quantity={quantity}, remaining_stock={remaining_stock}, 实际响应 HTTP {status_code}"
         )
         suggestion = (
-            "Check payload.quantity <= product.stock inside an atomic lock/transaction "
-            "and return HTTP 400/409 when stock is insufficient."
+            "请在原子锁或数据库事务内校验 payload.quantity <= product.stock，"
+            "库存不足时拦截请求并返回 HTTP 400/409。"
         )
     elif (
         method == "GET"
@@ -1004,26 +1068,27 @@ def _generate_mock_diagnosis(mock_context: dict[str, Any]) -> str:
         confidence = 0.95
         is_repairable = False
         root_cause = (
-            f"Broken horizontal authorization (IDOR) on {method} {path} ('{case_name}'): "
-            f"received HTTP {status_code} instead of 403/404, exposing order data "
-            f"without verifying resource ownership against current_user."
+            f"接口 {method} {path}（「{case_name}」）存在水平越权缺陷"
+            f"（IDOR / broken authorization）：服务端返回 HTTP {status_code} "
+            f"而非预期的 403/404，未校验订单资源归属与 current_user 是否一致。"
         )
         evidence_parts.append(
-            f"query={json.dumps(req_query, ensure_ascii=False)}, HTTP {status_code}"
+            f"请求查询参数 query={json.dumps(req_query, ensure_ascii=False)}，"
+            f"实际响应 HTTP {status_code}"
         )
         suggestion = (
-            "Enforce ownership verification (user_id == current_user.id / "
-            "order.user_id == current_user.id) and return HTTP 403 or 404 on mismatch."
+            "请在服务端强制执行资源归属权校验（user_id == current_user.id / "
+            "order.user_id == current_user.id），越权访问时返回 HTTP 403 或 404。"
         )
     elif has_unresolved:
         category = "invalid_test_data"
         confidence = 0.88
         is_repairable = True
         root_cause = (
-            f"Unresolved template variable(s) {unresolved_vars} in '{case_name}' "
-            f"caused invalid request parameters."
+            f"用例「{case_name}」存在未解析的模板变量 {unresolved_vars}，"
+            f"导致实际发送的请求参数无效。"
         )
-        suggestion = "Fix upstream extract rule or replace undefined placeholder in test data."
+        suggestion = "请检查并修复前置用例的 extract 提取规则，或替换测试数据中未定义的变量占位符。"
     elif contract_drift or (
         case_type == "positive" and status_code in {400, 422} and endpoint_info.get("known")
     ):
@@ -1031,10 +1096,10 @@ def _generate_mock_diagnosis(mock_context: dict[str, Any]) -> str:
         confidence = 0.85
         is_repairable = True
         root_cause = (
-            f"Contract drift or missing required request field on {method} {path} "
-            f"('{case_name}'): received HTTP {status_code}; {error_msg}."
+            f"接口 {method} {path}（「{case_name}」）疑似发生 OpenAPI 契约漂移或缺少必填请求字段："
+            f"实际返回 HTTP {status_code}；{error_msg}。"
         )
-        suggestion = "Align request body/parameters and assertions with the latest OpenAPI schema."
+        suggestion = "请对照最新 OpenAPI Schema 同步请求体/请求参数与断言规则。"
     elif (
         case_type == "positive"
         and status_code in {200, 201}
@@ -1049,16 +1114,16 @@ def _generate_mock_diagnosis(mock_context: dict[str, Any]) -> str:
         confidence = 0.82
         is_repairable = True
         root_cause = (
-            f"Outdated assertion expectation on {method} {path} ('{case_name}'): "
-            f"endpoint succeeded with HTTP {status_code} but JSONPath assertion mismatched."
+            f"接口 {method} {path}（「{case_name}」）存在过时的断言预期："
+            f"接口请求已返回 HTTP {status_code}，但 JSONPath 断言校验未通过。"
         )
-        suggestion = "Update outdated JSONPath target/expected value to match current contract."
+        suggestion = "请根据当前接口返回结构更新过时的 JSONPath 提取路径或期望值。"
     else:
         root_cause = (
-            f"Mock diagnosis for '{case_name}' ({method} {path}): "
-            f"received HTTP {status_code}; {error_msg}."
+            f"用例「{case_name}」({method} {path}) 离线诊断："
+            f"实际返回 HTTP {status_code}；{error_msg}。"
         )
-        suggestion = "Verify request validation, authorization checks, and response schema."
+        suggestion = "请结合接口契约核查请求参数校验、权限控制及响应 Schema 是否一致。"
 
     return json.dumps(
         {
@@ -1367,6 +1432,40 @@ def _build_mock_flow_cases(
                     flow_cases.extend(probes)
 
     if flow_mode == "resilience":
+        # Add idempotency replay probe for the primary mutating or query step before teardown
+        replay_source = next(
+            (
+                c
+                for c in flow_cases
+                if isinstance(c.get("request"), dict)
+                and str(c["request"].get("method", "")).upper() in {"POST", "PUT", "PATCH", "GET"}
+            ),
+            None,
+        )
+        if replay_source is not None:
+            src_req = dict(replay_source["request"])
+            src_method = str(src_req.get("method", "GET")).upper()
+            base_ok = 201 if src_method == "POST" else 200
+            rep_seq: list[Any] = (
+                [base_ok, base_ok]
+                if src_method in {"GET", "HEAD", "OPTIONS"}
+                else [base_ok, [base_ok, 400, 409, 422]]
+            )
+            src_req["repeat"] = 2
+            src_req["repeat_rerender"] = False
+            flow_cases.append(
+                {
+                    "name": f"Resilience: {src_method} {src_req.get('path', '/')} - 幂等重放校验",
+                    "case_type": "idempotency",
+                    "phase": "main",
+                    "coverage_points": ["idempotency:replay"],
+                    "request": src_req,
+                    "extract": [],
+                    "assertions": [
+                        {"type": "repeat_statuses_eq", "target": "", "expected": rep_seq},
+                    ],
+                }
+            )
         for ep in endpoints:
             method = str(ep.get("method", "GET")).upper()
             path = str(ep.get("path", "/"))
@@ -1456,6 +1555,9 @@ def generate_mock_completion(
 
     endpoint_tags: Sequence[str] | None = None
     coverage_level = "standard"
+    load_profile: dict[str, Any] | None = None
+    business_rules: list[str] = []
+    role_matrix: list[str] = []
     if mock_context and mock_context.get("task") == "generate_cases":
         endpoint_info = mock_context.get("endpoint") or {}
         method = str(endpoint_info.get("method", "GET")).upper()
@@ -1465,6 +1567,14 @@ def generate_mock_completion(
         request_schema = dict(endpoint_info.get("request_schema") or {})
         response_schema = dict(endpoint_info.get("response_schema") or {})
         coverage_level = str(mock_context.get("coverage_level") or "standard")
+        raw_lp = mock_context.get("load_profile")
+        load_profile = dict(raw_lp) if isinstance(raw_lp, dict) else None
+        business_rules = [
+            str(r) for r in (mock_context.get("business_rules") or []) if str(r).strip()
+        ]
+        role_matrix = [
+            str(r) for r in (mock_context.get("role_matrix") or []) if str(r).strip()
+        ]
         raw_strategies = mock_context.get("strategies") or [
             "positive",
             "boundary",
@@ -1474,7 +1584,7 @@ def generate_mock_completion(
         strategies: list[CaseType] = [
             cast(CaseType, s)
             for s in raw_strategies
-            if s in {"positive", "boundary", "negative", "security"}
+            if s in {"positive", "boundary", "negative", "security", "performance", "idempotency"}
         ]
     else:
         method, path, strategies = _parse_context_from_messages(messages)
@@ -1490,31 +1600,87 @@ def generate_mock_completion(
             response_schema,
             strategies,
             coverage_level=coverage_level,
+            load_profile=load_profile,
         )
-    elif (
-        coverage_level == "exhaustive"
-        and "security" in strategies
-        and request_schema.get("security")
-    ):
+    else:
         cases = list(cases)
-        cases.append(
-            {
-                "name": f"{method} {path} - 安全 - 篡改Invalid Token拦截",
-                "case_type": "security",
-                "coverage_points": ["security:invalid_token"],
-                "request": {
-                    "method": method,
-                    "path": path.replace("{order_id}", "1"),
-                    "headers": {"Authorization": "Bearer invalid.tampered.token"},
-                    "query": {},
-                    "json_body": {"product_id": 1, "quantity": 1} if method == "POST" else None,
-                },
-                "extract": [],
-                "assertions": [
-                    {"type": "status_code", "target": "", "expected": [401, 403]},
-                ],
-            }
-        )
+        # Supplement target_app templates with generic performance/idempotency cases when requested
+        extra_strats = [s for s in strategies if s in {"performance", "idempotency"}]
+        if extra_strats:
+            cases.extend(
+                _build_generic_mock_cases(
+                    method,
+                    path,
+                    request_schema,
+                    response_schema,
+                    extra_strats,
+                    coverage_level=coverage_level,
+                    load_profile=load_profile,
+                )
+            )
+        if (
+            coverage_level == "exhaustive"
+            and "security" in strategies
+            and request_schema.get("security")
+        ):
+            cases.append(
+                {
+                    "name": f"{method} {path} - 安全 - 篡改Invalid Token拦截",
+                    "case_type": "security",
+                    "coverage_points": ["security:invalid_token"],
+                    "request": {
+                        "method": method,
+                        "path": path.replace("{order_id}", "1"),
+                        "headers": {"Authorization": "Bearer invalid.tampered.token"},
+                        "query": {},
+                        "json_body": {"product_id": 1, "quantity": 1} if method == "POST" else None,
+                    },
+                    "extract": [],
+                    "assertions": [
+                        {"type": "status_code", "target": "", "expected": [401, 403]},
+                    ],
+                }
+            )
+
+    if business_rules or role_matrix:
+        template_req = dict(cases[0]["request"]) if cases else {
+            "method": method,
+            "path": path,
+            "headers": {},
+            "query": {},
+            "json_body": None,
+        }
+        ok_code = extract_primary_2xx_status(method, response_schema)
+        for idx, rule_text in enumerate(business_rules, start=1):
+            cases.append(
+                {
+                    "name": f"{method} {path} - 业务规则#{idx}: {rule_text[:36]}",
+                    "case_type": "negative",
+                    "coverage_points": [f"business:rule_{idx}"],
+                    "request": dict(template_req),
+                    "extract": [],
+                    "assertions": [
+                        {"type": "status_code", "target": "", "expected": [ok_code, 400, 409, 422]},
+                    ],
+                }
+            )
+        if role_matrix:
+            rbac_req = dict(template_req)
+            rbac_headers = dict(rbac_req.get("headers") or {})
+            rbac_headers["Authorization"] = "Bearer {{low_privilege_token}}"
+            rbac_req["headers"] = rbac_headers
+            cases.append(
+                {
+                    "name": f"{method} {path} - 安全 - 垂直越权RBAC ({role_matrix[0][:24]})",
+                    "case_type": "security",
+                    "coverage_points": ["security:vertical_rbac"],
+                    "request": rbac_req,
+                    "extract": [],
+                    "assertions": [
+                        {"type": "status_code", "target": "", "expected": [401, 403]},
+                    ],
+                }
+            )
 
     return json.dumps(
         {"cases": _enrich_mock_eight_elements(cases, tags=endpoint_tags)},

@@ -81,6 +81,8 @@ const caseTypeOptions: SelectOption[] = [
   { label: '边界', value: 'boundary' },
   { label: '异常', value: 'negative' },
   { label: '安全', value: 'security' },
+  { label: '性能', value: 'performance' },
+  { label: '幂等', value: 'idempotency' },
 ];
 
 const filteredCases = computed(() => {

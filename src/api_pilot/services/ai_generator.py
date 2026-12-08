@@ -10,15 +10,18 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from api_pilot.core.llm_client import LLMClient, LLMClientError, LLMCompletionResult
 from api_pilot.models import ApiEndpoint, TestCase, TestSuite
 from api_pilot.schemas.test_case import (
+    ALL_CASE_STRATEGIES,
     DEFAULT_CASE_STRATEGIES,
     CaseType,
     CoverageLevel,
     FlowMode,
+    LoadProfile,
     TestCaseSpec,
     dump_request_spec,
     validate_strict_eight_elements,
@@ -34,6 +37,7 @@ from api_pilot.services.coverage_planner import (
     plan_endpoint_coverage,
     recommend_flow_order,
     synthesize_ddt_matrices,
+    synthesize_protocol_and_non_functional_cases,
 )
 from api_pilot.services.portable_yaml import sync_project_suites_yaml
 
@@ -53,8 +57,9 @@ Return ONLY a valid JSON object of the form:
       "case_code": "TC_MODULE_001",
       "module": "所属中文模块名，如：认证鉴权、商品管理、订单管理",
       "name": "简洁清晰的中文用例标题，如：创建订单-正常下单",
-      "case_type": "positive | boundary | negative | security",
+      "case_type": "positive | boundary | negative | security | performance | idempotency",
       "priority": "P0 | P1 | P2 | P3",
+      "coverage_points": ["positive:valid"],
       "preconditions": [
         "前置条件中文说明，例如：已登录并获取有效 {{auth_token}}"
       ],
@@ -97,30 +102,46 @@ Rules:
   Chinese (简体中文). Keep protocol enum/key fields ("case_type", "priority", "request.method",
   "assertions[].type", "case_code", JSONPath expressions, and {{var_name}}) in their exact
   canonical ASCII format.
-- Only use allowed case_type values: "positive", "boundary", "negative", "security".
+- Only use allowed case_type values:
+  "positive", "boundary", "negative", "security", "performance", "idempotency".
 - Only use allowed priority values: "P0", "P1", "P2", "P3".
 - Allowed assertion types:
   "status_code", "jsonpath_eq", "jsonpath_contains", "jsonpath_exists", "response_time_lt",
-  "json_schema", "header_eq", "jsonpath_gt", "jsonpath_gte", "jsonpath_lt", "jsonpath_lte",
-  "p95_latency_lt", "p99_latency_lt", "error_rate_lt", "rps_gt", "success_count_lte".
+  "json_schema", "header_eq", "header_exists", "header_contains", "body_not_contains",
+  "jsonpath_gt", "jsonpath_gte", "jsonpath_lt", "jsonpath_lte",
+  "p95_latency_lt", "p99_latency_lt", "error_rate_lt", "rps_gt", "success_count_lte",
+  "repeat_statuses_eq", "repeat_consistent_jsonpath".
 - For "status_code", "expected" may be a single integer (e.g., 200) OR a list of acceptable
   integers (e.g., [403, 404] for multi-tenant isolation, or [401, 422] when auth varies).
-- Optional lifecycle/request fields: "phase" ("setup" | "main" | "teardown"), "repeat" (1..50),
-  "delay_before_ms" (0..60000).
+- Optional execution & coverage fields:
+  * "coverage_points": list of checklist keys covered by this case (e.g., ["positive:valid"]).
+  * "phase": "setup" | "main" | "teardown"; "depends_on": list of upstream case_code strings.
+  * "load_profile": {"concurrency": 5, "total_requests": 20, "timeout_seconds": 15.0}
+    (only for performance/race cases; cannot combine with repeat > 1, retry, or poll_until).
+  * "request.cookies": explicit Cookie dict; "request.repeat" (1..50),
+    "request.repeat_rerender" (bool), "request.delay_before_ms" (0..60000).
+  * "request.retry": {"max_retries": 2, "backoff_ms": 200, "allow_non_idempotent": false};
+    "request.poll_until": {"interval_ms": 500, "timeout_ms": 15000, "until_assertions": [...]}.
+  * "extract" supports 5 sources via {"var_name": "...",
+    "source": "json|header|cookie|regex|text", "expression": "...",
+    "required": false, "default": null, "sensitive": false}.
 - If Response Schema contains "error_responses" or "error_codes" (4xx/5xx), generate negative or
   security cases covering those documented error codes and response formats.
-- Request body options (use at most one of json_body, form_body, multipart_body; optional
-  timeout_ms): "json_body" (JSON), "form_body" (application/x-www-form-urlencoded dict),
-  "multipart_body" (dict), "timeout_ms" (integer ms, 100~300000).
+- Request body options (use at most one of json_body, form_body, multipart_body, raw_body;
+  optional timeout_ms): "json_body" (JSON), "form_body" (x-www-form-urlencoded dict),
+  "multipart_body" (dict), "raw_body" (raw string for malformed JSON or text/plain probes),
+  "timeout_ms" (integer ms, 100~300000).
 - Negative/boundary payload hygiene:
-  * Never place malformed raw JSON strings inside "json_body" (a string value is serialized as a
-    valid JSON string literal); test schema violations with missing required fields, {}, null,
-    invalid types, invalid enums, or out-of-range boundaries instead.
+  * Never place malformed raw JSON strings inside "json_body" (use "raw_body" instead when
+    testing malformed JSON syntax); test schema violations with missing required fields, {},
+    null, invalid types, invalid enums, or out-of-range boundaries instead.
   * Check "required" vs "default" in Request Schema before expecting 422 when omitting a field:
     optional or defaulted fields (e.g., OAuth2 password with default "") may return [401, 422]
     rather than strictly 422.
 - Dynamic placeholders supported:
-  "{{var_name}}", "{{$random_phone}}", "{{$random_email}}", "{{$random_str}}".
+  "{{var_name}}", "{{$random_phone}}", "{{$random_email}}", "{{$random_str(length?)}}",
+  "{{$random_int(min?, max?)}}", "{{$timestamp}}", "{{$uuid}}",
+  "{{$hmac_sha256(key, msg)}}", "{{$base64_encode(...)}}".
 - NEVER invent undefined {{...}} placeholders for dummy or invalid test values (e.g., use literal
   "invalid_token", NOT "{{invalid_token}}"). Only use {{var_name}} when var_name comes from an
   upstream extract rule, available_vars, or known environment/auth context (e.g., {{auth_token}}).
@@ -255,6 +276,9 @@ def build_generation_messages(
     available_vars: Sequence[str] | None = None,
     coverage_level: CoverageLevel = "standard",
     coverage_plan_text: str | None = None,
+    load_profile: LoadProfile | None = None,
+    business_rules: Sequence[str] | None = None,
+    role_matrix: Sequence[str] | None = None,
 ) -> list[dict[str, str]]:
     """Build initial system + user chat messages containing endpoint contract and strategies."""
     strategies_text = ", ".join(strategies)
@@ -267,10 +291,29 @@ def build_generation_messages(
         if available_vars
         else ""
     )
+    lp_section = (
+        f"- Preferred Load Profile for performance cases: {json.dumps(load_profile.model_dump())}\n"
+        if load_profile
+        else ""
+    )
+    rules_section = (
+        "- Business Rules / State Machine Constraints (cover via dedicated cases):\n"
+        + "\n".join(f"  * {r}" for r in business_rules if str(r).strip())
+        + "\n"
+        if business_rules
+        else ""
+    )
+    roles_section = (
+        "- Role / RBAC Matrix (cover with coverage_points=['security:vertical_rbac']):\n"
+        + "\n".join(f"  * {r}" for r in role_matrix if str(r).strip())
+        + "\n"
+        if role_matrix
+        else ""
+    )
     checklist_section = f"\n{coverage_plan_text}\n" if coverage_plan_text else ""
     depth_instruction = (
         "Cover ALL requested strategies AND every applicable error code, required/typed field, "
-        "boundary constraint, and security rule from the checklist above."
+        "boundary constraint, security, performance, and idempotency rule from the checklist above."
         if coverage_level == "exhaustive"
         else "Cover each requested strategy with at least one test case"
     )
@@ -283,12 +326,16 @@ def build_generation_messages(
         f"- Tags: {tags_text}\n"
         f"- Strategies: {strategies_text}\n"
         f"- Coverage Level: {coverage_level}\n"
-        f"{vars_section}\n"
+        f"{vars_section}"
+        f"{lp_section}"
+        f"{rules_section}"
+        f"{roles_section}\n"
         f"Request Schema:\n{request_schema_json}\n\n"
         f"Response Schema:\n{response_schema_json}\n"
         f"{checklist_section}\n"
         "- Keep request.method strictly equal to the target endpoint method above (do not switch "
-        "to GET/DELETE to guess 405, as the same path may validly serve other HTTP methods).\n"
+        "to GET/DELETE to guess 405, as the same path may validly serve other HTTP methods "
+        "unless explicitly testing negative:method_not_allowed).\n"
         f"{depth_instruction} and return ONLY "
         'a JSON object formatted as {"cases": [<TestCaseSpec>, ...]}.'
     )
@@ -304,6 +351,8 @@ def build_flow_generation_messages(
     scenario: str | None = None,
     flow_mode: FlowMode = "functional",
     include_defect_probes: bool = False,
+    business_rules: Sequence[str] | None = None,
+    role_matrix: Sequence[str] | None = None,
 ) -> list[dict[str, str]]:
     """Build chat messages instructing the LLM to generate an ordered, chained flow."""
     step_blocks: list[str] = []
@@ -339,11 +388,26 @@ def build_flow_generation_messages(
     elif flow_mode == "resilience":
         mode_rules = (
             "- FLOW MODE = resilience (Error Recovery, Idempotency & Cleanup):\n"
-            "  * Include duplicate/idempotency replay probes (e.g., repeat: 2 or duplicate submit) "
-            "or post-delete 404 verification.\n"
+            "  * Include at least one idempotency replay probe with case_type='idempotency', "
+            "request.repeat=2, and assertions using repeat_statuses_eq (plus "
+            "repeat_consistent_jsonpath when an ID is returned), or post-delete 404 verification.\n"
             "  * Mark cleanup DELETE steps with phase='teardown' so cleanup runs "
             "even if main steps fail.\n"
         )
+    rules_block = (
+        "- Business Rules to enforce:\n"
+        + "\n".join(f"  * {r}" for r in business_rules if str(r).strip())
+        + "\n"
+        if business_rules
+        else ""
+    )
+    roles_block = (
+        "- Role / RBAC Matrix to verify:\n"
+        + "\n".join(f"  * {r}" for r in role_matrix if str(r).strip())
+        + "\n"
+        if role_matrix
+        else ""
+    )
     scenario_line = f"Scenario Goal: {scenario}\n\n" if scenario else ""
 
     user_content = (
@@ -361,6 +425,8 @@ def build_flow_generation_messages(
         "- Keep login credentials consistent with the preceding registration step if both exist.\n"
         "- When adding defect probes alongside a DELETE step, place read/auth probes that rely on "
         "an existing {{extracted_id}} BEFORE the DELETE step, or target a literal ID afterwards.\n"
+        f"{rules_block}"
+        f"{roles_block}"
         f"{mode_rules}"
         f"- {probe_instruction}\n"
         '- Return ONLY a JSON object formatted as {"cases": [<TestCaseSpec>, ...]}.'
@@ -493,6 +559,9 @@ async def generate_test_cases_for_endpoint(
     available_vars: Sequence[str] | None = None,
     coverage_level: CoverageLevel = "standard",
     use_ddt_matrix: bool = True,
+    load_profile: LoadProfile | None = None,
+    business_rules: Sequence[str] | None = None,
+    role_matrix: Sequence[str] | None = None,
     llm_config_id: int | None = None,
     save: bool = True,
     llm_client: LLMClient | None = None,
@@ -502,22 +571,53 @@ async def generate_test_cases_for_endpoint(
     user_id: int | None = None,
 ) -> AIGenerationResult:
     """Generate, validate, self-repair (up to max_retries), and optionally persist cases."""
-    active_strategies: list[CaseType] = (
-        list(dict.fromkeys(strategies)) if strategies else list(DEFAULT_CASE_STRATEGIES)
-    )
+    if strategies is not None:
+        active_strategies: list[CaseType] = list(dict.fromkeys(strategies))
+    elif coverage_level == "exhaustive":
+        active_strategies = list(ALL_CASE_STRATEGIES)
+    else:
+        active_strategies = list(DEFAULT_CASE_STRATEGIES)
+
+    sibling_methods = [
+        str(m).upper()
+        for m in db.scalars(
+            select(ApiEndpoint.method).where(
+                ApiEndpoint.project_id == endpoint.project_id,
+                ApiEndpoint.path == endpoint.path,
+                ApiEndpoint.is_deprecated.is_(False),
+                ApiEndpoint.is_spec_deprecated.is_(False),
+            )
+        ).all()
+    ] or [endpoint.method.upper()]
+
+    clean_rules = [str(r).strip() for r in (business_rules or []) if str(r).strip()]
+    clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
+
     active_client = llm_client or LLMClient()
-    planned_points = plan_endpoint_coverage(endpoint)
-    coverage_plan_text = (
-        format_coverage_plan_for_prompt(planned_points)
-        if coverage_level == "exhaustive" or (endpoint.response_schema or {}).get("error_codes")
-        else None
+    planned_points = plan_endpoint_coverage(
+        endpoint,
+        sibling_methods=sibling_methods,
+        business_rules=clean_rules,
+        role_matrix=clean_roles,
     )
+    need_checklist = (
+        coverage_level == "exhaustive"
+        or bool((endpoint.response_schema or {}).get("error_codes"))
+        or bool(clean_rules)
+        or bool(clean_roles)
+        or "performance" in active_strategies
+        or "idempotency" in active_strategies
+    )
+    coverage_plan_text = format_coverage_plan_for_prompt(planned_points) if need_checklist else None
     messages = build_generation_messages(
         endpoint,
         active_strategies,
         available_vars=available_vars,
         coverage_level=coverage_level,
         coverage_plan_text=coverage_plan_text,
+        load_profile=load_profile,
+        business_rules=clean_rules,
+        role_matrix=clean_roles,
     )
     mock_context: dict[str, Any] = {
         "task": "generate_cases",
@@ -534,6 +634,10 @@ async def generate_test_cases_for_endpoint(
         "strategies": active_strategies,
         "available_vars": list(available_vars or []),
         "coverage_level": coverage_level,
+        "load_profile": load_profile.model_dump() if load_profile else None,
+        "business_rules": clean_rules,
+        "role_matrix": clean_roles,
+        "sibling_methods": sibling_methods,
     }
 
     specs, retries_used, last_completion = await _run_generation_with_repair(
@@ -566,6 +670,41 @@ async def generate_test_cases_for_endpoint(
                 matrix.case_spec.parameters = matrix.rows
             specs.append(matrix.case_spec)
 
+    # Deterministic supplement for protocol probes, inline security, performance & idempotency
+    if coverage_level == "exhaustive" and use_ddt_matrix:
+        suppl_strategies: list[CaseType] = list(active_strategies)
+    else:
+        suppl_strategies = [s for s in active_strategies if s in {"performance", "idempotency"}]
+
+    if suppl_strategies:
+        extra_specs = synthesize_protocol_and_non_functional_cases(
+            endpoint,
+            strategies=suppl_strategies,
+            sibling_methods=sibling_methods,
+            load_profile=load_profile.model_dump() if load_profile else None,
+            business_rules=clean_rules,
+            role_matrix=clean_roles,
+        )
+        existing_points = {pt for s in specs for pt in s.coverage_points}
+        has_perf_load = any(
+            s.load_profile is not None and s.case_type == "performance" for s in specs
+        )
+        has_idem_replay = any(s.request.repeat > 1 for s in specs)
+        has_idem_race = any(
+            s.load_profile is not None and s.case_type == "idempotency" for s in specs
+        )
+        for extra in extra_specs:
+            if extra.case_type == "performance" and has_perf_load:
+                continue
+            if "idempotency:replay" in extra.coverage_points and has_idem_replay:
+                continue
+            if "idempotency:concurrent_race" in extra.coverage_points and has_idem_race:
+                continue
+            if extra.coverage_points and all(pt in existing_points for pt in extra.coverage_points):
+                continue
+            specs.append(extra)
+            existing_points.update(extra.coverage_points)
+
     saved_cases: list[TestCase] = []
     if save:
         saved_cases = _persist_generated_cases(
@@ -579,6 +718,9 @@ async def generate_test_cases_for_endpoint(
             db,
             endpoint,
             cases_dir=cases_dir,
+            sibling_methods=sibling_methods,
+            business_rules=clean_rules,
+            role_matrix=clean_roles,
         )
     else:
         preview_cases = [
@@ -611,6 +753,9 @@ async def generate_test_cases_for_endpoint(
             endpoint,
             cases=preview_cases,
             cases_dir=cases_dir,
+            sibling_methods=sibling_methods,
+            business_rules=clean_rules,
+            role_matrix=clean_roles,
         )
 
     return AIGenerationResult(
@@ -644,6 +789,8 @@ async def generate_flow_for_endpoints(
     flow_mode: FlowMode = "functional",
     auto_order: bool = False,
     include_defect_probes: bool = False,
+    business_rules: Sequence[str] | None = None,
+    role_matrix: Sequence[str] | None = None,
     llm_config_id: int | None = None,
     save: bool = True,
     create_suite: bool = True,
@@ -659,12 +806,16 @@ async def generate_flow_for_endpoints(
         raise ValueError("endpoints must not be empty")
 
     ordered_eps = recommend_flow_order(endpoints) if auto_order else list(endpoints)
+    clean_rules = [str(r).strip() for r in (business_rules or []) if str(r).strip()]
+    clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
     active_client = llm_client or LLMClient()
     messages = build_flow_generation_messages(
         ordered_eps,
         scenario=scenario,
         flow_mode=flow_mode,
         include_defect_probes=include_defect_probes,
+        business_rules=clean_rules,
+        role_matrix=clean_roles,
     )
     mock_context: dict[str, Any] = {
         "task": "generate_flow",
@@ -672,6 +823,8 @@ async def generate_flow_for_endpoints(
         "scenario": scenario,
         "flow_mode": flow_mode,
         "include_defect_probes": include_defect_probes,
+        "business_rules": clean_rules,
+        "role_matrix": clean_roles,
         "endpoints": [
             {
                 "id": ep.id,

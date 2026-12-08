@@ -19,7 +19,11 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import get_current_principal, require_project_access
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
-from api_pilot.core.security import read_upload_bytes_limited
+from api_pilot.core.security import (
+    SSRFBlockedError,
+    read_upload_bytes_limited,
+    validate_outbound_url,
+)
 from api_pilot.models import Environment
 from api_pilot.schemas import (
     DeleteResponse,
@@ -87,6 +91,17 @@ def create_environment(
 ) -> Environment:
     """Create a new test environment with optional encrypted secret_vars (maintainer+)."""
     require_project_access(db, principal, pid, min_role="maintainer")
+    try:
+        # 保存环境时校验合法 HTTP(S) 与云元数据硬红线；私网白名单策略在执行器发包时强制拦截
+        validated_base_url = validate_outbound_url(
+            payload.base_url,
+            allow_private_networks=True,
+        )
+    except SSRFBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
     cleaned_secrets = {
         str(k): str(v)
         for k, v in (payload.secret_vars or {}).items()
@@ -95,7 +110,7 @@ def create_environment(
     env = Environment(
         project_id=pid,
         name=payload.name,
-        base_url=payload.base_url,
+        base_url=validated_base_url,
         global_vars=payload.global_vars,
         secret_vars=cleaned_secrets,
     )
@@ -184,6 +199,17 @@ def update_environment(
     """Update an existing test environment and sync environments.yaml (maintainer+)."""
     env = _get_environment_or_404(db, principal, pid, eid, min_role="maintainer")
     updates = payload.model_dump(exclude_unset=True)
+    if "base_url" in updates and updates["base_url"] is not None:
+        try:
+            updates["base_url"] = validate_outbound_url(
+                str(updates["base_url"]),
+                allow_private_networks=True,
+            )
+        except SSRFBlockedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
     if "secret_vars" in updates:
         incoming_secrets = updates.pop("secret_vars") or {}
         existing_secrets = dict(env.secret_vars or {})

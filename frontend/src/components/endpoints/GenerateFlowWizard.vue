@@ -6,6 +6,7 @@ import {
   NButton,
   NCard,
   NCheckbox,
+  NDynamicTags,
   NEmpty,
   NForm,
   NFormItem,
@@ -68,6 +69,8 @@ const form = reactive({
   flow_mode: 'functional' as FlowMode,
   auto_order: true,
   include_defect_probes: false,
+  business_rules: [] as string[],
+  role_matrix: [] as string[],
   llm_config_id: null as number | null,
   save: true,
   create_suite: true,
@@ -115,6 +118,8 @@ watch(
     form.flow_mode = 'functional';
     form.auto_order = true;
     form.include_defect_probes = false;
+    form.business_rules = [];
+    form.role_matrix = [];
     form.llm_config_id = null;
     form.save = true;
     form.create_suite = true;
@@ -156,6 +161,8 @@ async function handleGenerate(): Promise<void> {
       flow_mode: form.flow_mode,
       auto_order: form.auto_order,
       include_defect_probes: form.include_defect_probes,
+      business_rules: form.business_rules,
+      role_matrix: form.role_matrix,
       llm_config_id: form.llm_config_id,
       save: form.save,
       create_suite: form.save ? form.create_suite : false,
@@ -327,6 +334,14 @@ async function handleSavePreview(): Promise<void> {
             自动创建有序测试集 (TestSuite)
           </NCheckbox>
         </NSpace>
+        <div class="grid-2" style="margin-top: 12px">
+          <NFormItem label="业务状态机规则 (business_rules，可选)">
+            <NDynamicTags v-model:value="form.business_rules" />
+          </NFormItem>
+          <NFormItem label="角色权限矩阵 (role_matrix，可选)">
+            <NDynamicTags v-model:value="form.role_matrix" />
+          </NFormItem>
+        </div>
       </NForm>
     </div>
 

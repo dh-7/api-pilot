@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { h, onMounted, reactive, ref } from 'vue';
 import {
+  NAlert,
   NButton,
   NCard,
   NDataTable,
@@ -173,7 +174,10 @@ async function handleRetentionCleanup(): Promise<void> {
       max_days: cleanupForm.max_days,
       max_runs_per_suite: cleanupForm.max_runs_per_suite,
     });
-    message.success(`清理完成：移除 ${res.deleted_runs} 条历史批次与 ${res.deleted_run_dirs} 个运行目录`);
+    message.success(
+      `清理完成：移除 ${res.deleted_runs} 条批次、${res.deleted_run_dirs} 个运行目录、` +
+        `${res.deleted_audit_logs ?? 0} 条审计日志与 ${res.deleted_llm_usage_logs ?? 0} 条 LLM 记录`,
+    );
     await loadAll();
   } catch (err) {
     message.error(extractApiErrorMessage(err));
@@ -295,7 +299,7 @@ onMounted(() => void loadAll());
                 <NCard size="small" title="数据库 Schema 版本">
                   <NSpace align="center" justify="space-between">
                     <NTag :type="migrations?.up_to_date ? 'success' : 'warning'">
-                      {{ migrations?.current_version ?? 'N/A' }} / {{ migrations?.head_version ?? 'V006' }}
+                      {{ migrations?.current_version ?? 'N/A' }} / {{ migrations?.head_version ?? 'V007' }}
                     </NTag>
                     <NText depth="3">已应用 {{ migrations?.applied_count ?? 0 }} 项迁移</NText>
                   </NSpace>
@@ -329,6 +333,10 @@ onMounted(() => void loadAll());
                 </NCard>
               </NGi>
             </NGrid>
+
+            <NAlert type="info" :bordered="false">
+              恢复命令：<code>uv run api-pilot restore-backup &lt;archive.tar.gz&gt; --dry-run</code>（校验通过后去掉 <code>--dry-run</code> 执行还原）。恢复加密凭据需同时保管好 <code>APIPILOT_ENCRYPTION_KEY</code>（或 <code>APIPILOT_SECRET_KEY</code>）。
+            </NAlert>
 
             <NDataTable :columns="backupColumns" :data="backups" :bordered="false" size="small" />
           </NSpace>

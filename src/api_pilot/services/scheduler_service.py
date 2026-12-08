@@ -16,6 +16,7 @@ from api_pilot.models import Environment, RegressionSchedule, TestRun, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.services.case_storage import resolve_cases_dir
 from api_pilot.services.cron_utils import next_run_time, parse_cron_expr
+from api_pilot.services.maintenance_service import cleanup_expired_runs, create_online_backup
 from api_pilot.services.runner_service import (
     SuiteRunValidationError,
     create_and_schedule_suite_run,
@@ -320,6 +321,66 @@ def dispatch_due_schedules(
     return triggered_run_ids
 
 
+class MaintenanceTicker:
+    """基于 Cron 表达式的轻量自动备份与数据保留清理调度器。"""
+
+    def __init__(self, settings: Settings, *, now: datetime | None = None) -> None:
+        self._settings = settings
+        base_now = now or datetime.now(UTC)
+        self.next_backup_at = self._init_next(settings.auto_backup_cron, base_now)
+        self.next_retention_at = self._init_next(settings.auto_retention_cron, base_now)
+
+    @staticmethod
+    def _init_next(cron_expr: str, now: datetime) -> datetime | None:
+        cleaned = (cron_expr or "").strip()
+        if not cleaned:
+            return None
+        try:
+            return next_run_time(cleaned, after=now)
+        except ValueError as exc:
+            logger.warning("Ignoring invalid maintenance cron %r: %s", cleaned, exc)
+            return None
+
+    def tick(
+        self,
+        session_factory: sessionmaker[Session],
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, bool]:
+        """检查并执行到期的自动备份与清理任务。"""
+        current = now or datetime.now(UTC)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=UTC)
+        ran = {"backup": False, "retention": False}
+
+        if self.next_backup_at is not None and current >= self.next_backup_at:
+            self.next_backup_at = self._init_next(self._settings.auto_backup_cron, current)
+            try:
+                record = create_online_backup(settings=self._settings)
+                logger.info("Scheduled online backup created: %s", record.filename)
+                ran["backup"] = True
+            except Exception:
+                logger.exception("Scheduled online backup failed")
+
+        if self.next_retention_at is not None and current >= self.next_retention_at:
+            self.next_retention_at = self._init_next(self._settings.auto_retention_cron, current)
+            try:
+                with session_factory() as db:
+                    res = cleanup_expired_runs(db, settings=self._settings)
+                logger.info(
+                    "Scheduled retention cleanup finished: runs=%d dirs=%d audit=%d llm=%d",
+                    res.deleted_runs,
+                    res.deleted_run_dirs,
+                    res.deleted_audit_logs,
+                    res.deleted_llm_usage_logs,
+                )
+                ran["retention"] = True
+            except Exception:
+                logger.exception("Scheduled retention cleanup failed")
+
+        return ran
+
+
 async def scheduler_loop(
     session_factory: sessionmaker[Session],
     *,
@@ -328,11 +389,17 @@ async def scheduler_loop(
 ) -> None:
     """后台轻量化定时调度协程，配合 FastAPI lifespan 启动与取消回收。"""
     active_settings = settings or get_settings()
+    maintenance_ticker = MaintenanceTicker(active_settings)
     logger.info("ApiPilot lightweight regression scheduler started (poll=%ss)", interval_seconds)
     try:
         while True:
             try:
-                dispatch_due_schedules(session_factory, settings=active_settings)
+                await asyncio.to_thread(
+                    dispatch_due_schedules,
+                    session_factory,
+                    settings=active_settings,
+                )
+                await asyncio.to_thread(maintenance_ticker.tick, session_factory)
             except Exception:
                 logger.exception("Error during scheduler tick")
             await asyncio.sleep(max(1.0, interval_seconds))

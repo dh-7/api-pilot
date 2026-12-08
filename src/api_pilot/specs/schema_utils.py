@@ -72,6 +72,8 @@ def sample_valid_value(schema: Any, *, field_name: str = "", _depth: int = 0) ->
 
     if "example" in schema:
         return copy.deepcopy(schema["example"])
+    if "const" in schema:
+        return copy.deepcopy(schema["const"])
     if "default" in schema:
         return copy.deepcopy(schema["default"])
     if isinstance(schema.get("enum"), list) and schema["enum"]:
@@ -156,7 +158,17 @@ def sample_valid_value(schema: Any, *, field_name: str = "", _depth: int = 0) ->
         }
 
     fmt = str(schema.get("format", "")).lower()
+    raw_min_len = schema.get("minLength")
+    raw_max_len = schema.get("maxLength")
+    min_len = int(raw_min_len) if isinstance(raw_min_len, int) and raw_min_len > 0 else 1
+    max_len = int(raw_max_len) if isinstance(raw_max_len, int) and raw_max_len >= 0 else None
+
     if fmt == "email" or "email" in lowered:
+        if max_len is not None and max_len < 30:
+            if max_len <= 5:
+                return "a@b.c"[:max_len]
+            rand_len = max(1, min(max_len - 5, max(min_len - 5, 4), 256))
+            return f"{{{{$random_str({rand_len})}}}}@t.co"
         return "{{$random_email}}"
     if "phone" in lowered:
         return "{{$random_phone}}"
@@ -171,18 +183,34 @@ def sample_valid_value(schema: Any, *, field_name: str = "", _depth: int = 0) ->
     if fmt == "ipv4":
         return "192.0.2.1"
     if "password" in lowered:
+        if max_len is not None and max_len < 12:
+            return ("TestPass123!"[:max_len]).ljust(min(min_len, max_len), "1")
+        if min_len > 12:
+            return "TestPass123!" + ("a" * (min_len - 12))
         return "TestPass123!"
-    if "username" in lowered:
-        return "user_{{$random_str}}"
+    if any(kw in lowered for kw in ("username", "user_name", "account", "login")):
+        eff_max = max_len if max_len is not None else 64
+        if eff_max >= 18 and min_len <= 13:
+            return "user_{{$random_str}}"
+        target_len = max(min_len, min(eff_max, 12))
+        if target_len <= 256:
+            return f"{{{{$random_str({target_len})}}}}"
+        return ("a" * (target_len - 12)) + "{{$random_str(12)}}"
 
-    min_len = int(schema.get("minLength") or 1)
-    max_len = int(schema.get("maxLength") or 64)
-    base = f"{field_name or 'val'}_{{$random_str}}"
+    eff_max = max_len if max_len is not None else 64
+    prefix = f"{field_name or 'val'}_"
+    if eff_max >= len(prefix) + 8 and min_len <= len(prefix) + 8:
+        rand_len = min(8, eff_max - len(prefix))
+        return f"{prefix}{{{{$random_str({rand_len})}}}}"
     if min_len > 12:
-        base = "a" * min(min_len, max(min_len, max_len))
-    elif max_len < 12:
-        base = "a" * max(min_len, min(max_len, 4))
-    return base
+        target_len = min(min_len, max(min_len, eff_max))
+        if target_len <= 256:
+            return f"{{{{$random_str({target_len})}}}}"
+        return ("a" * (target_len - 12)) + "{{$random_str(12)}}"
+    if eff_max < 12:
+        target_len = max(min_len, min(eff_max, 8))
+        return f"{{{{$random_str({max(1, target_len)})}}}}"
+    return f"{field_name or 'val'}_{{$random_str}}"
 
 
 def extract_primary_2xx_status(method: str, response_schema: dict[str, Any]) -> int:

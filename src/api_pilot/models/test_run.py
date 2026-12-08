@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api_pilot.core.db import Base
@@ -17,6 +17,9 @@ class TestRun(Base):
 
     __test__ = False
     __tablename__ = "test_runs"
+    __table_args__ = (
+        Index("ix_test_runs_status_finished_at", "status", "finished_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     suite_id: Mapped[int] = mapped_column(

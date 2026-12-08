@@ -15,6 +15,7 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 
@@ -24,8 +25,10 @@ if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
 
 from api_pilot.core.security import (  # noqa: E402
+    SSRFBlockedError,
     sanitize_request_snapshot,
     sanitize_response_headers_snapshot,
+    validate_outbound_url,
 )
 from api_pilot.engine.extractor import (  # noqa: E402
     evaluate_assertions,
@@ -36,6 +39,9 @@ from api_pilot.engine.extractor import (  # noqa: E402
 
 _MAX_TEXT_PREVIEW = 4000
 _NON_IDEMPOTENT_METHODS = frozenset({"POST", "PATCH"})
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_MAX_EXECUTOR_REDIRECTS = 5
+_DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
 
 class _NoStoreCookiePolicy(http.cookiejar.DefaultCookiePolicy):
@@ -214,6 +220,10 @@ def _prepare_request_kwargs(
         }
         request_kwargs["data"] = form_data
         actual_request["form_body"] = form_data
+    elif rendered_request.get("raw_body") is not None:
+        raw_str = str(rendered_request["raw_body"])
+        request_kwargs["content"] = raw_str.encode("utf-8")
+        actual_request["raw_body"] = raw_str
     elif rendered_request["json_body"] is not None:
         request_kwargs["json"] = rendered_request["json_body"]
 
@@ -223,12 +233,144 @@ def _prepare_request_kwargs(
     return request_kwargs, actual_request
 
 
+async def _async_send_bounded_request(
+    async_client: httpx.AsyncClient,
+    request_kwargs: dict[str, Any],
+    *,
+    allow_private_networks: bool = True,
+    allowed_target_hosts: tuple[str, ...] = (),
+    max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+) -> httpx.Response:
+    """异步执行 HTTP 请求，强制逐跳 SSRF 校验并限制响应体最大字节数。"""
+    current_kwargs = dict(request_kwargs)
+    current_url = validate_outbound_url(
+        str(current_kwargs.get("url") or ""),
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_target_hosts,
+    )
+    current_kwargs["url"] = current_url
+
+    for _hop in range(_MAX_EXECUTOR_REDIRECTS + 1):
+        async with async_client.stream(
+            follow_redirects=False,
+            **current_kwargs,
+        ) as resp:
+            if resp.status_code in _REDIRECT_STATUSES:
+                location = resp.headers.get("location")
+                if location:
+                    next_url = validate_outbound_url(
+                        urljoin(current_url, location.strip()),
+                        allow_private_networks=allow_private_networks,
+                        allowed_hosts=allowed_target_hosts,
+                    )
+                    current_url = next_url
+                    current_kwargs["url"] = next_url
+                    if resp.status_code in {301, 302, 303} and str(
+                        current_kwargs.get("method", "GET")
+                    ).upper() not in {"GET", "HEAD"}:
+                        current_kwargs["method"] = "GET"
+                        current_kwargs.pop("json", None)
+                        current_kwargs.pop("data", None)
+                        current_kwargs.pop("files", None)
+                        current_kwargs.pop("content", None)
+                    continue
+
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total > max_response_bytes:
+                    raise ValueError(
+                        f"Response body exceeded maximum allowed size of {max_response_bytes} bytes"
+                    )
+                chunks.append(chunk)
+            return httpx.Response(
+                status_code=resp.status_code,
+                headers=resp.headers,
+                content=b"".join(chunks),
+                request=resp.request,
+            )
+
+    raise SSRFBlockedError(
+        f"Too many redirects (>{_MAX_EXECUTOR_REDIRECTS}) while requesting "
+        f"{request_kwargs.get('url')!r}"
+    )
+
+
+def _send_bounded_request(
+    client: httpx.Client,
+    request_kwargs: dict[str, Any],
+    *,
+    allow_private_networks: bool = True,
+    allowed_target_hosts: tuple[str, ...] = (),
+    max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+) -> httpx.Response:
+    """同步执行 HTTP 请求，强制逐跳 SSRF 校验并限制响应体最大字节数。"""
+    current_kwargs = dict(request_kwargs)
+    current_url = validate_outbound_url(
+        str(current_kwargs.get("url") or ""),
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_target_hosts,
+    )
+    current_kwargs["url"] = current_url
+
+    for _hop in range(_MAX_EXECUTOR_REDIRECTS + 1):
+        with client.stream(
+            follow_redirects=False,
+            **current_kwargs,
+        ) as resp:
+            if resp.status_code in _REDIRECT_STATUSES:
+                location = resp.headers.get("location")
+                if location:
+                    next_url = validate_outbound_url(
+                        urljoin(current_url, location.strip()),
+                        allow_private_networks=allow_private_networks,
+                        allowed_hosts=allowed_target_hosts,
+                    )
+                    current_url = next_url
+                    current_kwargs["url"] = next_url
+                    if resp.status_code in {301, 302, 303} and str(
+                        current_kwargs.get("method", "GET")
+                    ).upper() not in {"GET", "HEAD"}:
+                        current_kwargs["method"] = "GET"
+                        current_kwargs.pop("json", None)
+                        current_kwargs.pop("data", None)
+                        current_kwargs.pop("files", None)
+                        current_kwargs.pop("content", None)
+                    continue
+
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_bytes():
+                total += len(chunk)
+                if total > max_response_bytes:
+                    raise ValueError(
+                        f"Response body exceeded maximum allowed size of {max_response_bytes} bytes"
+                    )
+                chunks.append(chunk)
+            return httpx.Response(
+                status_code=resp.status_code,
+                headers=resp.headers,
+                content=b"".join(chunks),
+                request=resp.request,
+            )
+
+    raise SSRFBlockedError(
+        f"Too many redirects (>{_MAX_EXECUTOR_REDIRECTS}) while requesting "
+        f"{request_kwargs.get('url')!r}"
+    )
+
+
 async def _run_concurrent_load(
     base_url: str,
     raw_request: dict[str, Any],
     effective_context: dict[str, Any],
     global_vars: dict[str, Any],
     load_profile: dict[str, Any],
+    *,
+    allow_private_networks: bool = True,
+    allowed_target_hosts: tuple[str, ...] = (),
+    max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
 ) -> tuple[dict[str, Any], dict[str, Any], httpx.Response | None, int]:
     """Execute concurrent async requests inside subprocess with deterministic sample capture."""
     concurrency = max(1, min(200, int(load_profile.get("concurrency", 5))))
@@ -260,7 +402,13 @@ async def _run_concurrent_load(
             async with semaphore:
                 req_start = time.perf_counter()
                 try:
-                    resp = await async_client.request(**req_kwargs)
+                    resp = await _async_send_bounded_request(
+                        async_client,
+                        req_kwargs,
+                        allow_private_networks=allow_private_networks,
+                        allowed_target_hosts=allowed_target_hosts,
+                        max_response_bytes=max_response_bytes,
+                    )
                     elapsed_ms = max(0.0, (time.perf_counter() - req_start) * 1000.0)
                     latencies_ms.append(elapsed_ms)
                     status_counter[resp.status_code] += 1
@@ -309,6 +457,10 @@ def _send_with_safe_retry(
     client: httpx.Client,
     request_kwargs: dict[str, Any],
     retry_cfg: dict[str, Any] | None,
+    *,
+    allow_private_networks: bool = True,
+    allowed_target_hosts: tuple[str, ...] = (),
+    max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
 ) -> tuple[httpx.Response | None, Exception | None, int, list[dict[str, Any]], str | None]:
     """Execute HTTP request honoring RetryPolicy with non-idempotent method protection."""
     method = str(request_kwargs.get("method", "GET")).upper()
@@ -344,7 +496,13 @@ def _send_with_safe_retry(
         client.cookies.clear()
         t0 = time.perf_counter()
         try:
-            resp = client.request(**request_kwargs)
+            resp = _send_bounded_request(
+                client,
+                request_kwargs,
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+                max_response_bytes=max_response_bytes,
+            )
             elapsed = max(0, int(round((time.perf_counter() - t0) * 1000)))
             attempt_history.append(
                 {
@@ -361,6 +519,17 @@ def _send_with_safe_retry(
                 time.sleep(delay_s + jitter)
                 continue
             return resp, None, attempt + 1, attempt_history, blocked_reason
+        except SSRFBlockedError as exc:
+            # SSRF 安全拦截属于确定性拒绝，严禁重试
+            elapsed = max(0, int(round((time.perf_counter() - t0) * 1000)))
+            attempt_history.append(
+                {
+                    "attempt": attempt + 1,
+                    "error": str(exc),
+                    "duration_ms": elapsed,
+                }
+            )
+            return None, exc, attempt + 1, attempt_history, blocked_reason
         except Exception as exc:
             elapsed = max(0, int(round((time.perf_counter() - t0) * 1000)))
             attempt_history.append(
@@ -417,6 +586,9 @@ def execute_single_case(
     mask_request_headers: bool = True,
     sensitive_values: list[str] | None = None,
     dataset_row_index: int | None = None,
+    allow_private_networks: bool = True,
+    allowed_target_hosts: tuple[str, ...] = (),
+    max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
 ) -> dict[str, Any]:
     """Execute one standardized test case, update context_vars, and evaluate assertions."""
     case_id = case_payload.get("case_id")
@@ -445,6 +617,9 @@ def execute_single_case(
                 effective_context,
                 global_vars,
                 load_profile,
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+                max_response_bytes=max_response_bytes,
             )
         )
         unresolved_vars = list(actual_request.get("unresolved_vars") or [])
@@ -492,6 +667,7 @@ def execute_single_case(
             response_json=response_json,
             duration_ms=duration_ms,
             response_headers=response_headers,
+            response_text=resp_text,
             endpoint_response_schema=(
                 endpoint_response_schema if isinstance(endpoint_response_schema, dict) else None
             ),
@@ -545,6 +721,7 @@ def execute_single_case(
     repeat_rerender = bool(rendered_request.get("repeat_rerender", False))
 
     repeat_statuses: list[int] = []
+    repeat_responses_json: list[Any] = []
     attempt_history: list[dict[str, Any]] = []
     retry_blocked_reason: str | None = None
     poll_timed_out = False
@@ -563,6 +740,9 @@ def execute_single_case(
                 client,
                 request_kwargs,
                 retry_cfg,
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+                max_response_bytes=max_response_bytes,
             )
             total_attempts += tries
             attempt_history.extend(hist)
@@ -618,6 +798,9 @@ def execute_single_case(
                 client,
                 request_kwargs,
                 retry_cfg,
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+                max_response_bytes=max_response_bytes,
             )
             total_attempts += tries
             attempt_history.extend(hist)
@@ -628,6 +811,10 @@ def execute_single_case(
             if exc is not None or resp is None:
                 break
             repeat_statuses.append(resp.status_code)
+            try:
+                repeat_responses_json.append(resp.json())
+            except ValueError:
+                repeat_responses_json.append(None)
 
     duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
 
@@ -704,11 +891,14 @@ def execute_single_case(
         response_json=response_json,
         duration_ms=duration_ms,
         response_headers=response_headers,
+        response_text=resp_text_full,
         endpoint_response_schema=(
             endpoint_response_schema if isinstance(endpoint_response_schema, dict) else None
         ),
         context_vars=effective_context,
         global_vars=global_vars,
+        repeat_statuses=repeat_statuses,
+        repeat_responses_json=repeat_responses_json,
     )
 
     extra_errors = [*render_errors, *extraction_errors]
@@ -753,6 +943,9 @@ def _execute_case_entry(
     mask_request_headers: bool = True,
     sensitive_values: list[str] | None = None,
     skip_reason: str | None = None,
+    allow_private_networks: bool = True,
+    allowed_target_hosts: tuple[str, ...] = (),
+    max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
 ) -> str:
     """Execute or skip a single case (or expand its DDT rows) and return aggregate status."""
     raw_rows = case_payload.get("dataset_rows")
@@ -774,6 +967,9 @@ def _execute_case_entry(
             context_vars=context_vars,
             mask_request_headers=mask_request_headers,
             sensitive_values=sensitive_values,
+            allow_private_networks=allow_private_networks,
+            allowed_target_hosts=allowed_target_hosts,
+            max_response_bytes=max_response_bytes,
         )
         case_results.append(result)
         return str(result["status"])
@@ -815,6 +1011,9 @@ def _execute_case_entry(
             mask_request_headers=mask_request_headers,
             sensitive_values=sensitive_values,
             dataset_row_index=idx,
+            allow_private_networks=allow_private_networks,
+            allowed_target_hosts=allowed_target_hosts,
+            max_response_bytes=max_response_bytes,
         )
         case_results.append(result)
         statuses.append(str(result["status"]))
@@ -833,6 +1032,17 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
     global_vars = dict(input_payload.get("global_vars") or {})
     cases = list(input_payload.get("cases") or [])
     mask_request_headers = bool(input_payload.get("mask_request_headers", True))
+    allow_private_networks = bool(input_payload.get("allow_private_network_urls", True))
+    raw_allowed = input_payload.get("allowed_target_hosts")
+    allowed_target_hosts = (
+        tuple(str(h).strip() for h in raw_allowed if isinstance(h, str) and h.strip())
+        if isinstance(raw_allowed, list)
+        else ()
+    )
+    max_response_bytes = max(
+        1024,
+        int(input_payload.get("max_response_bytes") or _DEFAULT_MAX_RESPONSE_BYTES),
+    )
 
     setup_cases = [c for c in cases if str(c.get("phase") or "main") == "setup"]
     main_cases = [c for c in cases if str(c.get("phase") or "main") not in {"setup", "teardown"}]
@@ -879,6 +1089,9 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
                     mask_request_headers=mask_request_headers,
                     sensitive_values=sensitive_values,
                     skip_reason=skip_reason,
+                    allow_private_networks=allow_private_networks,
+                    allowed_target_hosts=allowed_target_hosts,
+                    max_response_bytes=max_response_bytes,
                 )
                 if code:
                     status_by_code[code] = agg_status
@@ -915,6 +1128,9 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
                     mask_request_headers=mask_request_headers,
                     sensitive_values=sensitive_values,
                     skip_reason=skip_reason,
+                    allow_private_networks=allow_private_networks,
+                    allowed_target_hosts=allowed_target_hosts,
+                    max_response_bytes=max_response_bytes,
                 )
                 if code:
                     status_by_code[code] = agg_status
@@ -931,6 +1147,9 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
                         case_results,
                         mask_request_headers=mask_request_headers,
                         sensitive_values=sensitive_values,
+                        allow_private_networks=allow_private_networks,
+                        allowed_target_hosts=allowed_target_hosts,
+                        max_response_bytes=max_response_bytes,
                     )
                 except Exception as exc:
                     case_results.append(

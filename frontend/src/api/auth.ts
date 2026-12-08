@@ -33,14 +33,26 @@ export async function fetchCurrentUser(): Promise<UserRead> {
   return data;
 }
 
+export interface ChangePasswordResponse {
+  updated: boolean;
+  username: string;
+  access_token?: string;
+  expires_in_seconds?: number;
+}
+
 export async function changeOwnPassword(
   currentPassword: string,
   newPassword: string,
-): Promise<void> {
-  await apiClient.post('/api/v1/auth/change-password', {
+): Promise<ChangePasswordResponse> {
+  const { data } = await apiClient.post<ChangePasswordResponse>('/api/v1/auth/change-password', {
     current_password: currentPassword,
     new_password: newPassword,
   });
+  return data;
+}
+
+export async function logoutSession(): Promise<void> {
+  await apiClient.post('/api/v1/auth/logout');
 }
 
 export async function listProjectMembers(pid: number): Promise<ProjectMemberRead[]> {

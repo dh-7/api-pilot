@@ -3,7 +3,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from api_pilot.api.deps import (
@@ -88,17 +88,34 @@ def get_run_detail(
 @router.get("/projects/{pid}/runs", response_model=list[TestRunRead])
 def list_project_runs(
     pid: int,
+    response: Response,
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    limit: Annotated[int | None, Query(ge=1, le=500, description="Page size")] = None,
+    offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
 ) -> list[TestRun]:
     """List historical test runs for a project ordered by run ID descending (viewer+)."""
     require_project_access(db, principal, pid, min_role="viewer")
+    total_count = int(
+        db.scalar(
+            select(func.count(TestRun.id))
+            .join(TestSuite, TestRun.suite_id == TestSuite.id)
+            .where(TestSuite.project_id == pid)
+        )
+        or 0
+    )
+    response.headers["X-Total-Count"] = str(total_count)
+
     stmt = (
         select(TestRun)
         .join(TestSuite, TestRun.suite_id == TestSuite.id)
         .where(TestSuite.project_id == pid)
         .order_by(TestRun.id.desc())
     )
+    if offset > 0:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
     return list(db.scalars(stmt).all())
 
 

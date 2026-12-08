@@ -74,6 +74,8 @@ const CASE_TYPE_LABEL_MAP: Record<string, string> = {
   boundary: '边界',
   negative: '异常',
   security: '安全',
+  performance: '性能',
+  idempotency: '幂等',
 };
 
 const CASE_TYPE_TAG_MAP: Record<string, 'success' | 'warning' | 'error' | 'info' | 'default'> = {
@@ -81,6 +83,21 @@ const CASE_TYPE_TAG_MAP: Record<string, 'success' | 'warning' | 'error' | 'info'
   boundary: 'warning',
   negative: 'error',
   security: 'info',
+  performance: 'warning',
+  idempotency: 'default',
+};
+
+const COVERAGE_CATEGORY_LABEL_MAP: Record<string, string> = {
+  positive: '功能正向',
+  param_validation: '参数校验',
+  boundary: '边界极值',
+  negative: '异常容错',
+  error_code: '错误码',
+  security: '安全防护',
+  performance: '性能与压测',
+  idempotency: '幂等与并发',
+  business: '业务规则',
+  flow: '串联链路',
 };
 
 const MODULE_OR_TAG_LABEL_MAP: Record<string, string> = {
@@ -129,6 +146,10 @@ export function getCaseTypeTagType(
   caseType: string,
 ): 'success' | 'warning' | 'error' | 'info' | 'default' {
   return CASE_TYPE_TAG_MAP[caseType] ?? 'default';
+}
+
+export function formatCoverageCategoryLabel(category: string): string {
+  return COVERAGE_CATEGORY_LABEL_MAP[category] ?? category;
 }
 
 export function formatModuleLabel(moduleName: string | null | undefined): string {

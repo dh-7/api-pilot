@@ -14,7 +14,7 @@ from pydantic import (
     model_validator,
 )
 
-CaseType = Literal["positive", "boundary", "negative", "security"]
+CaseType = Literal["positive", "boundary", "negative", "security", "performance", "idempotency"]
 CasePriority = Literal["P0", "P1", "P2", "P3"]
 CasePhase = Literal["setup", "main", "teardown"]
 CoverageLevel = Literal["standard", "exhaustive"]
@@ -27,6 +27,9 @@ AssertionType = Literal[
     "response_time_lt",
     "json_schema",
     "header_eq",
+    "header_exists",
+    "header_contains",
+    "body_not_contains",
     "jsonpath_gt",
     "jsonpath_gte",
     "jsonpath_lt",
@@ -36,13 +39,17 @@ AssertionType = Literal[
     "error_rate_lt",
     "rps_gt",
     "success_count_lte",
+    "repeat_statuses_eq",
+    "repeat_consistent_jsonpath",
 ]
 ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
 _PRIORITY_BY_CASE_TYPE: dict[CaseType, CasePriority] = {
     "positive": "P0",
     "security": "P1",
+    "idempotency": "P1",
     "negative": "P2",
     "boundary": "P2",
+    "performance": "P2",
 }
 
 
@@ -78,6 +85,8 @@ def build_default_test_data(request: "RequestSpec") -> dict[str, Any]:
         data["form_body"] = dict(request.form_body)
     if request.multipart_body is not None:
         data["multipart_body"] = dict(request.multipart_body)
+    if request.raw_body is not None:
+        data["raw_body"] = request.raw_body
     if request.timeout_ms is not None:
         data["timeout_ms"] = request.timeout_ms
     if not data:
@@ -120,6 +129,13 @@ def build_default_expected_result(assertions: Sequence["AssertionRule"]) -> str:
             parts.append(f"{scope} 符合 JSON Schema 契约")
         elif rule.type == "header_eq":
             parts.append(f"响应头 {rule.target} 等于 {rule.expected!r}")
+        elif rule.type == "header_exists":
+            verb = "存在" if rule.expected is not False else "不存在"
+            parts.append(f"响应头 {rule.target} {verb}")
+        elif rule.type == "header_contains":
+            parts.append(f"响应头 {rule.target} 包含 {rule.expected!r}")
+        elif rule.type == "body_not_contains":
+            parts.append(f"响应体不包含敏感或堆栈特征 {rule.expected!r}")
         elif rule.type == "jsonpath_gt":
             parts.append(f"{rule.target} 大于 {rule.expected!r}")
         elif rule.type == "jsonpath_gte":
@@ -138,6 +154,10 @@ def build_default_expected_result(assertions: Sequence["AssertionRule"]) -> str:
             parts.append(f"吞吐量 RPS 大于 {rule.expected}")
         elif rule.type == "success_count_lte":
             parts.append(f"并发成功请求数不超过 {rule.expected}")
+        elif rule.type == "repeat_statuses_eq":
+            parts.append(f"重放状态码序列匹配 {rule.expected!r}")
+        elif rule.type == "repeat_consistent_jsonpath":
+            parts.append(f"重放响应 {rule.target} 保持幂等一致")
     return "；".join(parts)
 
 
@@ -187,6 +207,7 @@ class RequestSpec(BaseModel):
     json_body: Any = None
     form_body: dict[str, Any] | None = None
     multipart_body: dict[str, Any] | None = None
+    raw_body: str | None = None
     timeout_ms: int | None = Field(default=None, ge=100, le=300_000)
     repeat: int = Field(default=1, ge=1, le=50)
     repeat_rerender: bool = False
@@ -210,6 +231,7 @@ class RequestSpec(BaseModel):
                 ("json_body", self.json_body),
                 ("form_body", self.form_body),
                 ("multipart_body", self.multipart_body),
+                ("raw_body", self.raw_body),
             )
             if val is not None
         ]
@@ -237,6 +259,8 @@ def dump_request_spec(request: RequestSpec) -> dict[str, Any]:
         data["form_body"] = dict(request.form_body)
     if request.multipart_body is not None:
         data["multipart_body"] = dict(request.multipart_body)
+    if request.raw_body is not None:
+        data["raw_body"] = request.raw_body
     if request.timeout_ms is not None:
         data["timeout_ms"] = request.timeout_ms
     if request.repeat != 1:
@@ -515,25 +539,50 @@ DEFAULT_CASE_STRATEGIES: tuple[CaseType, ...] = (
     "negative",
     "security",
 )
+ALL_CASE_STRATEGIES: tuple[CaseType, ...] = (
+    "positive",
+    "boundary",
+    "negative",
+    "security",
+    "performance",
+    "idempotency",
+)
 
 
 class GenerateCasesRequest(BaseModel):
     """Request payload for AI-assisted test case generation on an endpoint."""
 
-    strategies: list[CaseType] = Field(
-        default_factory=lambda: list(DEFAULT_CASE_STRATEGIES),
-        min_length=1,
-    )
+    strategies: list[CaseType] | None = None
     available_vars: list[str] = Field(default_factory=list)
     coverage_level: CoverageLevel = "standard"
     use_ddt_matrix: bool = True
+    load_profile: LoadProfile | None = None
+    business_rules: list[str] = Field(default_factory=list)
+    role_matrix: list[str] = Field(default_factory=list)
     llm_config_id: int | None = None
     save: bool = True
 
     @field_validator("strategies")
     @classmethod
-    def _deduplicate_strategies(cls, value: list[CaseType]) -> list[CaseType]:
-        return list(dict.fromkeys(value))
+    def _deduplicate_strategies(cls, value: list[CaseType] | None) -> list[CaseType] | None:
+        if value is None:
+            return None
+        deduped = list(dict.fromkeys(value))
+        if not deduped:
+            raise ValueError("strategies must not be empty when explicitly provided")
+        return deduped
+
+    @field_validator("business_rules", "role_matrix", mode="before")
+    @classmethod
+    def _normalize_optional_text_list(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return [cleaned] if cleaned else []
+        if isinstance(value, list):
+            return [str(item).strip() for item in value if str(item).strip()]
+        raise ValueError("must be a list of strings")
 
 
 class GenerateCasesResponse(BaseModel):
@@ -560,10 +609,24 @@ class GenerateFlowRequest(BaseModel):
     flow_mode: FlowMode = "functional"
     auto_order: bool = False
     include_defect_probes: bool = False
+    business_rules: list[str] = Field(default_factory=list)
+    role_matrix: list[str] = Field(default_factory=list)
     llm_config_id: int | None = None
     save: bool = True
     create_suite: bool = True
     suite_name: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("business_rules", "role_matrix", mode="before")
+    @classmethod
+    def _normalize_flow_text_list(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return [cleaned] if cleaned else []
+        if isinstance(value, list):
+            return [str(item).strip() for item in value if str(item).strip()]
+        raise ValueError("must be a list of strings")
 
 
 class GenerateFlowResponse(BaseModel):

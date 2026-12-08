@@ -33,6 +33,7 @@ class UserRead(BaseModel):
     email: str | None = None
     is_superadmin: bool
     is_active: bool
+    must_change_password: bool = False
     last_login_at: datetime | None = None
     created_at: datetime
 
@@ -217,5 +218,7 @@ class RetentionCleanupResponse(BaseModel):
 
     deleted_runs: int
     deleted_run_dirs: int
+    deleted_audit_logs: int = 0
+    deleted_llm_usage_logs: int = 0
     max_days: int
     max_runs_per_suite: int

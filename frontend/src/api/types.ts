@@ -1,5 +1,11 @@
 export type LLMMode = 'mock' | 'openai_compatible';
-export type CaseType = 'positive' | 'boundary' | 'negative' | 'security';
+export type CaseType =
+  | 'positive'
+  | 'boundary'
+  | 'negative'
+  | 'security'
+  | 'performance'
+  | 'idempotency';
 export type CasePriority = 'P0' | 'P1' | 'P2' | 'P3';
 export type CasePhase = 'setup' | 'main' | 'teardown';
 export type CoverageLevel = 'standard' | 'exhaustive';
@@ -12,6 +18,9 @@ export type AssertionType =
   | 'response_time_lt'
   | 'json_schema'
   | 'header_eq'
+  | 'header_exists'
+  | 'header_contains'
+  | 'body_not_contains'
   | 'jsonpath_gt'
   | 'jsonpath_gte'
   | 'jsonpath_lt'
@@ -20,7 +29,9 @@ export type AssertionType =
   | 'p99_latency_lt'
   | 'error_rate_lt'
   | 'rps_gt'
-  | 'success_count_lte';
+  | 'success_count_lte'
+  | 'repeat_statuses_eq'
+  | 'repeat_consistent_jsonpath';
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS';
 export type TestRunStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
 export type CaseResultStatus = 'passed' | 'failed' | 'error' | 'skipped';
@@ -279,6 +290,7 @@ export interface RequestSpec {
   json_body: unknown;
   form_body?: Record<string, unknown> | null;
   multipart_body?: Record<string, unknown> | null;
+  raw_body?: string | null;
   timeout_ms?: number | null;
   repeat?: number;
   repeat_rerender?: boolean;
@@ -411,6 +423,9 @@ export interface GenerateCasesRequest {
   available_vars?: string[];
   coverage_level?: CoverageLevel;
   use_ddt_matrix?: boolean;
+  load_profile?: LoadProfile | null;
+  business_rules?: string[];
+  role_matrix?: string[];
   llm_config_id?: number | null;
   save?: boolean;
 }
@@ -515,6 +530,8 @@ export interface GenerateFlowRequest {
   flow_mode?: FlowMode;
   auto_order?: boolean;
   include_defect_probes?: boolean;
+  business_rules?: string[];
+  role_matrix?: string[];
   llm_config_id?: number | null;
   save?: boolean;
   create_suite?: boolean;
@@ -791,6 +808,7 @@ export interface UserRead {
   email: string | null;
   is_superadmin: boolean;
   is_active: boolean;
+  must_change_password?: boolean;
   last_login_at: string | null;
   created_at: string;
 }
@@ -900,6 +918,8 @@ export interface BackupRecordRead {
 export interface RetentionCleanupResponse {
   deleted_runs: number;
   deleted_run_dirs: number;
+  deleted_audit_logs?: number;
+  deleted_llm_usage_logs?: number;
   max_days: number;
   max_runs_per_suite: number;
 }

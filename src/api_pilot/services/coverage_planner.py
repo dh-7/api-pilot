@@ -26,6 +26,7 @@ from api_pilot.schemas.endpoint import (
 from api_pilot.schemas.test_case import (
     AssertionRule,
     CaseType,
+    LoadProfile,
     RequestSpec,
     TestCaseSpec,
     infer_module_from_path,
@@ -58,6 +59,27 @@ from api_pilot.specs.schema_walker import (
 _MAX_SAFE_STR_LEN = 65_536
 _MAX_SAFE_ARRAY_ITEMS = 256
 _DEFAULT_MAX_DDT_ROWS = 80
+_INFO_LEAK_NEEDLES: tuple[str, ...] = (
+    "Traceback (most recent call last)",
+    "SQLSyntaxError",
+    "OperationalError",
+    "sqlalchemy.exc",
+    "Internal Server Error",
+    "password_hash",
+)
+_READ_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_WRITE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH"})
+_STANDARD_HTTP_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH")
+_DEFAULT_READ_LOAD_PROFILE: dict[str, Any] = {
+    "concurrency": 5,
+    "total_requests": 20,
+    "timeout_seconds": 15.0,
+}
+_DEFAULT_WRITE_LOAD_PROFILE: dict[str, Any] = {
+    "concurrency": 3,
+    "total_requests": 6,
+    "timeout_seconds": 15.0,
+}
 
 
 @dataclass(slots=True)
@@ -138,6 +160,95 @@ def _delete_nested_path(container: Any, segments: tuple[str, ...]) -> Any:
     return _remove(copied, segments)
 
 
+def _build_unique_string_for_length(
+    length: int,
+    *,
+    field_name: str = "",
+    schema: dict[str, Any] | None = None,
+) -> str:
+    """Build exact-length string, embedding random token when feasible to prevent collisions."""
+    if length <= 0:
+        return ""
+    fmt = str((schema or {}).get("format", "")).lower()
+    lowered = field_name.lower()
+    if fmt == "email" or "email" in lowered:
+        if length < 5:
+            return "a" * length
+        if length == 5:
+            return "a@b.c"
+        rem = length - 5
+        if rem <= 256:
+            return f"{{{{$random_str({rem})}}}}@t.co"
+        return ("a" * (rem - 256)) + "{{$random_str(256)}}@t.co"
+    if length <= 256:
+        return f"{{{{$random_str({length})}}}}"
+    return ("a" * (length - 12)) + "{{$random_str(12)}}"
+
+
+def _freeze_random_templates(value: Any) -> Any:
+    """Replace dynamic random placeholders with static deterministic literals for race probing."""
+    if isinstance(value, str):
+        out = value.replace("{{$random_email}}", "race_probe@example.com")
+        out = out.replace("{{$random_phone}}", "13800138000")
+        out = re.sub(r"\{\{\s*\$random_str(?:\([^)]*\))?\s*\}\}", "racefixed123", out)
+        out = re.sub(r"\{\{\s*\$random_int(?:\([^)]*\))?\s*\}\}", "42", out)
+        out = out.replace("{{$uuid}}", "123e4567-e89b-12d3-a456-426614174000")
+        return out
+    if isinstance(value, list):
+        return [_freeze_random_templates(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _freeze_random_templates(v) for k, v in value.items()}
+    return value
+
+
+def _has_nonempty_2xx_response_schema(resp_schema: dict[str, Any]) -> bool:
+    """Return True if endpoint response_schema declares a non-empty 2xx JSON Schema."""
+    primary = resp_schema.get("schema")
+    if isinstance(primary, dict) and primary:
+        return True
+    responses = resp_schema.get("responses")
+    if isinstance(responses, dict):
+        for code, entry in responses.items():
+            if str(code).isdigit() and 200 <= int(str(code)) < 300:
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("schema"), dict)
+                    and entry["schema"]
+                ):
+                    return True
+    return False
+
+
+def _detect_response_id_jsonpath(resp_schema: dict[str, Any]) -> str | None:
+    """Heuristically locate an id field JSONPath in a 2xx response schema if present."""
+    schema_obj: dict[str, Any] | None = None
+    if isinstance(resp_schema.get("schema"), dict) and resp_schema["schema"]:
+        schema_obj = resp_schema["schema"]
+    elif isinstance(resp_schema.get("responses"), dict):
+        for code, entry in resp_schema["responses"].items():
+            if str(code).isdigit() and 200 <= int(str(code)) < 300:
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("schema"), dict)
+                    and entry["schema"]
+                ):
+                    schema_obj = entry["schema"]
+                    break
+    if not isinstance(schema_obj, dict):
+        return None
+    props = schema_obj.get("properties")
+    if not isinstance(props, dict):
+        return None
+    if "id" in props:
+        return "$.id"
+    data_schema = props.get("data")
+    if isinstance(data_schema, dict):
+        data_props = data_schema.get("properties")
+        if isinstance(data_props, dict) and "id" in data_props:
+            return "$.data.id"
+    return None
+
+
 def _format_cookie_header(cookies: dict[str, Any]) -> str:
     pairs = [
         f"{k}={v}"
@@ -151,6 +262,9 @@ def plan_endpoint_coverage(
     endpoint: ApiEndpoint,
     *,
     max_depth: int = 8,
+    sibling_methods: Sequence[str] | None = None,
+    business_rules: Sequence[str] | None = None,
+    role_matrix: Sequence[str] | None = None,
 ) -> list[PlannedCoveragePoint]:
     """Derive a deterministic multi-dimensional checklist of expected test points."""
     method = endpoint.method.upper()
@@ -268,6 +382,38 @@ def plan_endpoint_coverage(
                 )
             )
 
+        # Const validation
+        if "const" in schema:
+            _add_point(
+                PlannedCoveragePoint(
+                    key=f"param:const:{target_id}",
+                    category="param_validation",
+                    title=f"常量 const 违背 {target_id}",
+                    description=f"向 {target_id} 传入非固定值 {schema['const']!r}",
+                    expected_statuses=validation_statuses,
+                    source="contract",
+                )
+            )
+
+        # Required non-nullable JSON body field null check
+        if (
+            loc == "body"
+            and f.body_kind == "json"
+            and f.required
+            and not f.is_file
+            and schema.get("nullable") is not True
+        ):
+            _add_point(
+                PlannedCoveragePoint(
+                    key=f"param:null:{target_id}",
+                    category="param_validation",
+                    title=f"必填非空字段传 null {target_id}",
+                    description=f"向非 nullable 必填字段 {target_id} 传入 null",
+                    expected_statuses=validation_statuses,
+                    source="contract",
+                )
+            )
+
         # Enum validation
         if isinstance(schema.get("enum"), list) and schema["enum"]:
             _add_point(
@@ -342,6 +488,17 @@ def plan_endpoint_coverage(
                         source="contract",
                     )
                 )
+            if ("minimum" in schema or "maximum" in schema) and "multipleOf" not in schema:
+                _add_point(
+                    PlannedCoveragePoint(
+                        key=f"boundary:on_point:{target_id}",
+                        category="boundary",
+                        title=f"数值合法临界值 (On-Point) {target_id}",
+                        description=f"向 {target_id} 传入恰好等于边界约束的合法极值",
+                        expected_statuses=[ok_status],
+                        source="contract",
+                    )
+                )
         elif stype == "string":
             has_explicit_len = "minLength" in schema or "maxLength" in schema
             if has_explicit_len or f.required:
@@ -366,6 +523,28 @@ def plan_endpoint_coverage(
                         indeterminate_reason=indet_reason,
                     )
                 )
+                if (
+                    has_explicit_len
+                    and not schema.get("pattern")
+                    and not schema.get("enum")
+                    and "const" not in schema
+                    and (
+                        (isinstance(schema.get("minLength"), int) and schema["minLength"] > 0)
+                        or (isinstance(max_len, int) and 0 < max_len < _MAX_SAFE_STR_LEN)
+                    )
+                ):
+                    _add_point(
+                        PlannedCoveragePoint(
+                            key=f"boundary:on_point:{target_id}",
+                            category="boundary",
+                            title=f"字符串合法临界长度 (On-Point) {target_id}",
+                            description=(
+                                f"向 {target_id} 传入恰好等于 minLength/maxLength 的合法字符串"
+                            ),
+                            expected_statuses=[ok_status],
+                            source="contract",
+                        )
+                    )
         elif stype == "array":
             min_items = schema.get("minItems")
             max_items = schema.get("maxItems")
@@ -410,6 +589,19 @@ def plan_endpoint_coverage(
                         source="contract",
                     )
                 )
+            if (isinstance(min_items, int) and 0 < min_items < _MAX_SAFE_ARRAY_ITEMS) or (
+                isinstance(max_items, int) and 0 < max_items < _MAX_SAFE_ARRAY_ITEMS
+            ):
+                _add_point(
+                    PlannedCoveragePoint(
+                        key=f"boundary:on_point:{target_id}",
+                        category="boundary",
+                        title=f"数组元素数合法临界 (On-Point) {target_id}",
+                        description=f"向 {target_id} 传入恰好等于 minItems/maxItems 的合法数组",
+                        expected_statuses=[ok_status],
+                        source="contract",
+                    )
+                )
 
         if loc == "path":
             _add_point(
@@ -451,6 +643,28 @@ def plan_endpoint_coverage(
                     source="contract",
                 )
             )
+        if obj_c.min_properties is not None:
+            _add_point(
+                PlannedCoveragePoint(
+                    key=f"param:min_props:{prefix}",
+                    category="param_validation",
+                    title=f"对象属性数量低于 minProperties ({prefix})",
+                    description=f"向 {prefix} 传入少于 {obj_c.min_properties} 个属性，预期拒绝",
+                    expected_statuses=validation_statuses,
+                    source="contract",
+                )
+            )
+        if obj_c.max_properties is not None:
+            _add_point(
+                PlannedCoveragePoint(
+                    key=f"param:max_props:{prefix}",
+                    category="param_validation",
+                    title=f"对象属性数量超过 maxProperties ({prefix})",
+                    description=f"向 {prefix} 传入超过 {obj_c.max_properties} 个属性，预期拒绝",
+                    expected_statuses=validation_statuses,
+                    source="contract",
+                )
+            )
 
     # Combinator branches (oneOf / anyOf)
     if walk.variants:
@@ -478,6 +692,44 @@ def plan_endpoint_coverage(
                 source="contract",
             )
         )
+
+    # Protocol-level negative probes for JSON request bodies & disallowed HTTP methods
+    if walk.body_kind == "json" and isinstance(walk.body_schema, dict) and walk.body_schema:
+        _add_point(
+            PlannedCoveragePoint(
+                key="negative:malformed_body",
+                category="negative",
+                title="畸形原始 JSON 报文拦截",
+                description="发送语法非法的原始 JSON 字符串，预期返回 400/422 且不泄露内部堆栈",
+                expected_statuses=validation_statuses,
+                source="heuristic",
+            )
+        )
+        _add_point(
+            PlannedCoveragePoint(
+                key="negative:unsupported_content_type",
+                category="negative",
+                title="不支持的 Content-Type 拦截",
+                description="携带 text/plain Content-Type 发送请求体，预期返回 400/415/422",
+                expected_statuses=[400, 415, 422],
+                source="heuristic",
+            )
+        )
+
+    if sibling_methods is not None:
+        used_methods = {str(m).upper() for m in sibling_methods} | {method}
+        disallowed = [m for m in _STANDARD_HTTP_METHODS if m not in used_methods]
+        if disallowed:
+            _add_point(
+                PlannedCoveragePoint(
+                    key="negative:method_not_allowed",
+                    category="negative",
+                    title=f"未允许 HTTP 方法拦截 ({disallowed[0]})",
+                    description=f"向 {path} 发送未注册方法 {disallowed[0]}，预期返回 405",
+                    expected_statuses=[405],
+                    source="heuristic",
+                )
+            )
 
     if not any(p.category == "negative" for p in points):
         _add_point(
@@ -536,9 +788,56 @@ def plan_endpoint_coverage(
                 key="security:injection_probe",
                 category="security",
                 title="注入载荷安全探测",
-                description="传入 SQL 注入 / XSS 特殊字符载荷，验证服务安全过滤不崩溃",
+                description="传入 SQLi / XSS / 路径遍历 / 命令注入载荷，验证服务安全过滤不崩溃",
                 expected_statuses=[ok_status, 400, 401, 403, 422],
                 source="heuristic",
+            )
+        )
+
+    root_obj_forbids_extra = any(
+        oc.path == "$" and oc.additional_properties_forbidden for oc in walk.object_constraints
+    )
+    if (
+        walk.body_kind == "json"
+        and isinstance(walk.body_schema, dict)
+        and (
+            _resolve_schema_type(walk.body_schema) == "object"
+            or isinstance(walk.body_schema.get("properties"), dict)
+        )
+        and not root_obj_forbids_extra
+    ):
+        _add_point(
+            PlannedCoveragePoint(
+                key="security:mass_assignment",
+                category="security",
+                title="批量赋值越权探测 (Mass Assignment)",
+                description="向请求体注入 is_admin/role 等特权字段，验证服务端安全忽略或拦截",
+                expected_statuses=[ok_status, *validation_statuses, 403],
+                source="heuristic",
+            )
+        )
+
+    _add_point(
+        PlannedCoveragePoint(
+            key="security:info_leak",
+            category="security",
+            title="敏感堆栈与内部信息防泄露",
+            description="校验异常/安全探测响应不泄露 Traceback、SQL 异常或密码哈希等敏感字样",
+            expected_statuses=[ok_status, *validation_statuses, 401, 403, 404],
+            source="heuristic",
+        )
+    )
+
+    clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
+    if clean_roles:
+        _add_point(
+            PlannedCoveragePoint(
+                key="security:vertical_rbac",
+                category="security",
+                title="多角色垂直权限隔离 (RBAC)",
+                description=f"基于角色矩阵（{', '.join(clean_roles)}）验证低权限角色越权拦截",
+                expected_statuses=[401, 403],
+                source="contract",
             )
         )
 
@@ -546,22 +845,77 @@ def plan_endpoint_coverage(
         PlannedCoveragePoint(
             key="performance:latency",
             category="performance",
-            title="响应耗时 / 并发性能阈值",
-            description="校验响应耗时满足 response_time_lt 或并发负载 p95_latency_lt 阈值",
+            title="单次请求响应耗时阈值",
+            description="校验单次正向请求响应耗时满足 response_time_lt 阈值",
+            expected_statuses=[ok_status],
+            source="heuristic",
+        )
+    )
+    _add_point(
+        PlannedCoveragePoint(
+            key="performance:load",
+            category="performance",
+            title="并发压测吞吐与 P95 延迟",
+            description="通过 load_profile 执行并发施压，校验 P95 延迟、错误率与 RPS 达标",
             expected_statuses=[ok_status],
             source="heuristic",
         )
     )
 
+    replay_expected = (
+        [ok_status]
+        if method in _READ_HTTP_METHODS
+        else ([ok_status, 204, 404] if method == "DELETE" else [ok_status, 400, 409, 422])
+    )
+    _add_point(
+        PlannedCoveragePoint(
+            key="idempotency:replay",
+            category="idempotency",
+            title="重复重放幂等性校验",
+            description=f"连续重放 {method} {path} 请求（repeat>=2），验证状态序列与响应一致/防重",
+            expected_statuses=replay_expected,
+            source="heuristic",
+        )
+    )
+    if method in _WRITE_HTTP_METHODS:
+        _add_point(
+            PlannedCoveragePoint(
+                key="idempotency:concurrent_race",
+                category="idempotency",
+                title="并发写入竞态与防重保护",
+                description=f"并发发送相同写载荷至 {method} {path}，验证无 5xx 崩溃与防重保护",
+                expected_statuses=[ok_status, 400, 409, 422],
+                source="heuristic",
+            )
+        )
+
+    clean_rules = [str(r).strip() for r in (business_rules or []) if str(r).strip()]
+    for idx, rule_text in enumerate(clean_rules, start=1):
+        _add_point(
+            PlannedCoveragePoint(
+                key=f"business:rule_{idx}",
+                category="business",
+                title=f"业务规则 #{idx}: {rule_text[:48]}",
+                description=rule_text,
+                expected_statuses=[ok_status, *validation_statuses, 409],
+                source="contract",
+            )
+        )
+
     return points
 
 
-def plan_advisory_points(endpoint: ApiEndpoint) -> list[CoveragePointRead]:
+def plan_advisory_points(
+    endpoint: ApiEndpoint,
+    *,
+    has_business_rules: bool = False,
+    has_role_matrix: bool = False,
+) -> list[CoveragePointRead]:
     """Return non-contract business/security advisories excluded from deterministic coverage."""
     advisories: list[CoveragePointRead] = []
     method = endpoint.method.upper()
     req_schema = dict(endpoint.request_schema or {})
-    if method in {"POST", "PUT", "PATCH", "DELETE"}:
+    if method in {"POST", "PUT", "PATCH", "DELETE"} and not has_business_rules:
         advisories.append(
             CoveragePointRead(
                 key="advisory:business_state_machine",
@@ -575,7 +929,7 @@ def plan_advisory_points(endpoint: ApiEndpoint) -> list[CoveragePointRead]:
                 status="planned",
             )
         )
-    if req_schema.get("security"):
+    if req_schema.get("security") and not has_role_matrix:
         advisories.append(
             CoveragePointRead(
                 key="advisory:vertical_rbac",
@@ -870,6 +1224,31 @@ def synthesize_ddt_matrices(
                             header_override=h_copy,
                         )
                     )
+                if isinstance(schema.get("enum"), list) and schema["enum"]:
+                    h_copy = dict(baseline["headers"])
+                    h_copy[f.name] = "__INVALID_ENUM__"
+                    neg_rows.append(
+                        _make_row_template(
+                            row_name=f"请求头非法枚举_{f.name}",
+                            probe_point=f"param:enum:{target_id}",
+                            expected_status=validation_statuses,
+                            header_override=h_copy,
+                        )
+                    )
+                fmt_h = str(schema.get("format", "")).lower()
+                if fmt_h in {"email", "uuid", "date-time", "date", "uri", "ipv4"} or schema.get(
+                    "pattern"
+                ):
+                    h_copy = dict(baseline["headers"])
+                    h_copy[f.name] = "!@#invalid_format!@#"
+                    neg_rows.append(
+                        _make_row_template(
+                            row_name=f"请求头格式错误_{f.name}",
+                            probe_point=f"param:format:{target_id}",
+                            expected_status=validation_statuses,
+                            header_override=h_copy,
+                        )
+                    )
                 continue
 
             if loc == "cookie":
@@ -891,6 +1270,31 @@ def synthesize_ddt_matrices(
                         _make_row_template(
                             row_name=f"Cookie类型错误_{f.name}",
                             probe_point=f"param:type:{target_id}",
+                            expected_status=validation_statuses,
+                            cookie_override=c_copy,
+                        )
+                    )
+                if isinstance(schema.get("enum"), list) and schema["enum"]:
+                    c_copy = dict(baseline["cookies"])
+                    c_copy[f.name] = "__INVALID_ENUM__"
+                    neg_rows.append(
+                        _make_row_template(
+                            row_name=f"Cookie非法枚举_{f.name}",
+                            probe_point=f"param:enum:{target_id}",
+                            expected_status=validation_statuses,
+                            cookie_override=c_copy,
+                        )
+                    )
+                fmt_c = str(schema.get("format", "")).lower()
+                if fmt_c in {"email", "uuid", "date-time", "date", "uri", "ipv4"} or schema.get(
+                    "pattern"
+                ):
+                    c_copy = dict(baseline["cookies"])
+                    c_copy[f.name] = "!@#invalid_format!@#"
+                    neg_rows.append(
+                        _make_row_template(
+                            row_name=f"Cookie格式错误_{f.name}",
+                            probe_point=f"param:format:{target_id}",
                             expected_status=validation_statuses,
                             cookie_override=c_copy,
                         )
@@ -942,6 +1346,37 @@ def synthesize_ddt_matrices(
                             probe_point=f"param:type:{target_id}",
                             expected_status=validation_statuses,
                             body_override=bad_body,
+                        )
+                    )
+
+                if "const" in schema:
+                    bad_const = (
+                        "__INVALID_CONST__"
+                        if schema["const"] != "__INVALID_CONST__"
+                        else 999999
+                    )
+                    const_body = _set_nested_path(baseline["body_payload"], f.segments, bad_const)
+                    neg_rows.append(
+                        _make_row_template(
+                            row_name=f"违背常量const_{fpath}",
+                            probe_point=f"param:const:{target_id}",
+                            expected_status=validation_statuses,
+                            body_override=const_body,
+                        )
+                    )
+
+                if (
+                    body_kind == "json"
+                    and f.required
+                    and schema.get("nullable") is not True
+                ):
+                    null_body = _set_nested_path(baseline["body_payload"], f.segments, None)
+                    neg_rows.append(
+                        _make_row_template(
+                            row_name=f"必填字段传null_{fpath}",
+                            probe_point=f"param:null:{target_id}",
+                            expected_status=validation_statuses,
+                            body_override=null_body,
                         )
                     )
 
@@ -1049,8 +1484,43 @@ def synthesize_ddt_matrices(
                             query_override=q_copy,
                         )
                     )
+                fmt_q = str(schema.get("format", "")).lower()
+                if fmt_q in {"email", "uuid", "date-time", "date", "uri", "ipv4"} or schema.get(
+                    "pattern"
+                ):
+                    q_copy = dict(baseline["query"])
+                    q_copy[f.name] = "!@#invalid_format!@#"
+                    neg_rows.append(
+                        _make_row_template(
+                            row_name=f"查询参数格式错误_{f.name}",
+                            probe_point=f"param:format:{target_id}",
+                            expected_status=validation_statuses,
+                            query_override=q_copy,
+                        )
+                    )
+                if (
+                    stype in {"integer", "number"}
+                    and isinstance(schema.get("multipleOf"), (int, float))
+                    and schema["multipleOf"] > 0
+                ):
+                    step_q = schema["multipleOf"]
+                    bad_mult_q: Any = (
+                        (int(step_q) + 1)
+                        if stype == "integer" and int(step_q) > 1
+                        else round(float(step_q) * 1.37, 4)
+                    )
+                    q_copy = dict(baseline["query"])
+                    q_copy[f.name] = bad_mult_q
+                    neg_rows.append(
+                        _make_row_template(
+                            row_name=f"查询参数违背步长_{f.name}",
+                            probe_point=f"param:multiple_of:{target_id}",
+                            expected_status=validation_statuses,
+                            query_override=q_copy,
+                        )
+                    )
 
-        # Object-level constraints: dependentRequired & additionalProperties: false
+        # Object-level constraints: dependentRequired, additionalProperties, min/maxProperties
         if baseline["body_payload"] is not None:
             for obj_c in walk.object_constraints:
                 prefix = f"body.{obj_c.path}" if obj_c.path != "$" else "body"
@@ -1089,6 +1559,35 @@ def synthesize_ddt_matrices(
                             body_override=extra_body,
                         )
                     )
+                if obj_c.min_properties is not None and obj_c.min_properties > 0:
+                    min_p_body = _set_nested_path(baseline["body_payload"], obj_c.segments, {})
+                    neg_rows.append(
+                        _make_row_template(
+                            row_name=f"属性数量低于minProperties_{obj_c.path}",
+                            probe_point=f"param:min_props:{prefix}",
+                            expected_status=validation_statuses,
+                            body_override=min_p_body,
+                        )
+                    )
+                if obj_c.max_properties is not None:
+                    base_obj = copy.deepcopy(baseline["body_payload"])
+                    if isinstance(base_obj, dict):
+                        cur = base_obj
+                        for seg in obj_c.segments:
+                            if seg != "[]" and isinstance(cur, dict):
+                                cur = cur.get(seg, {})
+                        if isinstance(cur, dict):
+                            extra_needed = max(1, (obj_c.max_properties + 1) - len(cur))
+                            for e_idx in range(extra_needed):
+                                cur[f"__extra_prop_{e_idx}"] = "v"
+                            neg_rows.append(
+                                _make_row_template(
+                                    row_name=f"属性数量超过maxProperties_{obj_c.path}",
+                                    probe_point=f"param:max_props:{prefix}",
+                                    expected_status=validation_statuses,
+                                    body_override=base_obj,
+                                )
+                            )
             if walk.variants:
                 neg_rows.append(
                     _make_row_template(
@@ -1127,7 +1626,12 @@ def synthesize_ddt_matrices(
                 coverage_points=neg_points,
                 request=_template_request_for_matrix(include_body=has_body),
                 assertions=[
-                    AssertionRule(type="status_code", target="", expected="{{expected_status}}")
+                    AssertionRule(type="status_code", target="", expected="{{expected_status}}"),
+                    AssertionRule(
+                        type="body_not_contains",
+                        target="",
+                        expected=list(_INFO_LEAK_NEEDLES),
+                    ),
                 ],
             )
             results.append(
@@ -1236,6 +1740,25 @@ def synthesize_ddt_matrices(
                                 validation_statuses,
                             )
                         )
+                if "multipleOf" not in schema:
+                    if isinstance(schema.get("minimum"), (int, float)):
+                        boundary_candidates.append(
+                            (
+                                f"{fpath}_合法下界OnPoint",
+                                f"boundary:on_point:{target_id}",
+                                schema["minimum"],
+                                [ok_status],
+                            )
+                        )
+                    if isinstance(schema.get("maximum"), (int, float)):
+                        boundary_candidates.append(
+                            (
+                                f"{fpath}_合法上界OnPoint",
+                                f"boundary:on_point:{target_id}",
+                                schema["maximum"],
+                                [ok_status],
+                            )
+                        )
             elif stype == "string":
                 min_len = schema.get("minLength")
                 max_len = schema.get("maxLength")
@@ -1254,6 +1777,18 @@ def synthesize_ddt_matrices(
                             exp_empty,
                         )
                     )
+                    ws_len = max(3, min_len if isinstance(min_len, int) else 3)
+                    if not isinstance(max_len, int) or ws_len <= max_len:
+                        boundary_candidates.append(
+                            (
+                                f"{fpath}_纯空白字符串",
+                                f"boundary:string_len:{target_id}",
+                                " " * ws_len,
+                                validation_statuses
+                                if schema.get("pattern")
+                                else [ok_status, *validation_statuses],
+                            )
+                        )
                 if isinstance(min_len, int) and min_len > 1:
                     boundary_candidates.append(
                         (
@@ -1271,6 +1806,53 @@ def synthesize_ddt_matrices(
                             f"boundary:string_len:{target_id}",
                             "a" * (max_len + 1),
                             validation_statuses,
+                        )
+                    )
+                has_explicit_len = "minLength" in schema or "maxLength" in schema
+                if (
+                    has_explicit_len
+                    and not schema.get("pattern")
+                    and not schema.get("enum")
+                    and "const" not in schema
+                ):
+                    if isinstance(min_len, int) and min_len > 0:
+                        boundary_candidates.append(
+                            (
+                                f"{fpath}_合法最小长度OnPoint",
+                                f"boundary:on_point:{target_id}",
+                                _build_unique_string_for_length(
+                                    min_len, field_name=f.name, schema=schema
+                                ),
+                                [ok_status],
+                            )
+                        )
+                    if isinstance(max_len, int) and 0 < max_len < _MAX_SAFE_STR_LEN:
+                        boundary_candidates.append(
+                            (
+                                f"{fpath}_合法最大长度OnPoint",
+                                f"boundary:on_point:{target_id}",
+                                _build_unique_string_for_length(
+                                    max_len, field_name=f.name, schema=schema
+                                ),
+                                [ok_status],
+                            )
+                        )
+                fmt_str = str(schema.get("format", "")).lower()
+                if (
+                    not schema.get("pattern")
+                    and not schema.get("enum")
+                    and "const" not in schema
+                    and fmt_str not in {"email", "uuid", "date-time", "date", "uri", "ipv4"}
+                    and "email" not in f.name.lower()
+                    and (not isinstance(min_len, int) or min_len <= 10)
+                    and (not isinstance(max_len, int) or max_len >= 16)
+                ):
+                    boundary_candidates.append(
+                        (
+                            f"{fpath}_Unicode与Emoji边界",
+                            f"boundary:string_len:{target_id}",
+                            "测试_🚀_{{$random_str(4)}}",
+                            [ok_status, *validation_statuses],
                         )
                     )
             elif stype == "array" and loc == "body":
@@ -1293,6 +1875,42 @@ def synthesize_ddt_matrices(
                             f"boundary:array_max:{target_id}",
                             [copy.deepcopy(elem) for _ in range(max_items + 1)],
                             validation_statuses,
+                        )
+                    )
+                if isinstance(min_items, int) and 0 < min_items < _MAX_SAFE_ARRAY_ITEMS:
+                    on_min_arr = [
+                        sample_valid_value(schema.get("items"), field_name=f"{f.name}_{idx}")
+                        for idx in range(min_items)
+                    ]
+                    if schema.get("uniqueItems") and len(on_min_arr) > 1:
+                        on_min_arr = [
+                            (v + i if isinstance(v, int) and not isinstance(v, bool) else v)
+                            for i, v in enumerate(on_min_arr)
+                        ]
+                    boundary_candidates.append(
+                        (
+                            f"{fpath}_合法最小数组长度OnPoint",
+                            f"boundary:on_point:{target_id}",
+                            on_min_arr,
+                            [ok_status],
+                        )
+                    )
+                if isinstance(max_items, int) and 0 < max_items < _MAX_SAFE_ARRAY_ITEMS:
+                    on_max_arr = [
+                        sample_valid_value(schema.get("items"), field_name=f"{f.name}_{idx}")
+                        for idx in range(max_items)
+                    ]
+                    if schema.get("uniqueItems") and len(on_max_arr) > 1:
+                        on_max_arr = [
+                            (v + i if isinstance(v, int) and not isinstance(v, bool) else v)
+                            for i, v in enumerate(on_max_arr)
+                        ]
+                    boundary_candidates.append(
+                        (
+                            f"{fpath}_合法最大数组长度OnPoint",
+                            f"boundary:on_point:{target_id}",
+                            on_max_arr,
+                            [ok_status],
                         )
                     )
 
@@ -1391,13 +2009,14 @@ def synthesize_ddt_matrices(
                 )
             )
 
-    # 3. Pairwise Positive Combination Matrix (only when >= 2 discrete multi-value factors exist)
+    # 3. Pairwise Positive Combination + oneOf/anyOf Combinator Matrix
     if "positive" in strategies:
         pw_factors = _collect_pairwise_factors(fields)
+        pos_rows: list[dict[str, Any]] = []
+        pos_points: list[str] = []
         if len(pw_factors) >= 2:
             combos = generate_pairwise_combinations(pw_factors, max_rows=32)
             field_by_key = {f"{f.location}.{f.path}": f for f in fields}
-            pw_rows: list[dict[str, Any]] = []
             for idx, combo in enumerate(combos, start=1):
                 q_copy = dict(baseline["query"])
                 b_copy = copy.deepcopy(baseline["body_payload"])
@@ -1409,7 +2028,7 @@ def synthesize_ddt_matrices(
                         q_copy[fspec.name] = fval
                     elif fspec.location == "body" and b_copy is not None:
                         b_copy = _set_nested_path(b_copy, fspec.segments, fval)
-                pw_rows.append(
+                pos_rows.append(
                     _flatten_form_fields_into_row(
                         _make_row_template(
                             row_name=f"正交组合#{idx}",
@@ -1420,42 +2039,600 @@ def synthesize_ddt_matrices(
                         )
                     )
                 )
-            if pw_rows:
-                filename = f"{slug}_pairwise_matrix.yaml"
-                data_file = f"data/{filename}"
-                code_slug = (
-                    re.sub(r"[^A-Za-z0-9]+", "_", module_name.upper()).strip("_")[:10] or "API"
+            pos_points.extend(["positive:pairwise", "positive:optional_params"])
+
+        if walk.variants and baseline["body_payload"] is not None:
+            for variant in walk.variants:
+                v_prefix = f"body.{variant.path}" if variant.path != "$" else "body"
+                probe = f"param:combinator:{v_prefix}:{variant.combinator}[{variant.index}]"
+                variant_val = sample_valid_value(variant.schema, field_name=variant.path)
+                b_variant = _set_nested_path(
+                    baseline["body_payload"],
+                    variant.segments,
+                    variant_val,
                 )
-                spec = TestCaseSpec(
-                    case_code=f"TC_{code_slug}_PW_DDT_{endpoint.id}",
+                pos_rows.append(
+                    _flatten_form_fields_into_row(
+                        _make_row_template(
+                            row_name=f"分支_{variant.combinator}_{variant.index}_{v_prefix}",
+                            probe_point=probe,
+                            expected_status=ok_status,
+                            body_override=b_variant,
+                        )
+                    )
+                )
+                if probe not in pos_points:
+                    pos_points.append(probe)
+
+        if pos_rows:
+            filename = f"{slug}_pairwise_matrix.yaml"
+            data_file = f"data/{filename}"
+            code_slug = (
+                re.sub(r"[^A-Za-z0-9]+", "_", module_name.upper()).strip("_")[:10] or "API"
+            )
+            pos_assertions: list[AssertionRule] = [
+                AssertionRule(type="status_code", target="", expected="{{expected_status}}")
+            ]
+            if _has_nonempty_2xx_response_schema(resp_schema):
+                pos_assertions.append(AssertionRule(type="json_schema", target="$", expected=None))
+            spec = TestCaseSpec(
+                case_code=f"TC_{code_slug}_PW_DDT_{endpoint.id}",
+                module=module_name,
+                name=f"{endpoint.method.upper()} {endpoint.path} - 正交与分支组合矩阵 (DDT)",
+                case_type="positive",
+                priority="P1",
+                preconditions=["目标服务可达且鉴权前置变量已就绪"],
+                steps=[
+                    f"1. 从数据文件 {data_file} 加载正交组合与条件分支测试行",
+                    "2. 逐行发送组合请求并校验正常返回与响应契约",
+                ],
+                test_data={"data_file": data_file, "row_count": len(pos_rows)},
+                expected_result=f"所有正交与分支组合行均正常返回 HTTP {ok_status}",
+                data_file=data_file,
+                coverage_points=pos_points,
+                request=_template_request_for_matrix(include_body=has_body),
+                assertions=pos_assertions,
+            )
+            results.append(
+                SynthesizedDdtMatrix(
+                    filename=filename,
+                    data_file=data_file,
+                    rows=pos_rows,
+                    case_spec=spec,
+                )
+            )
+
+    return results
+
+
+def synthesize_protocol_and_non_functional_cases(
+    endpoint: ApiEndpoint,
+    *,
+    strategies: Sequence[CaseType],
+    sibling_methods: Sequence[str] | None = None,
+    load_profile: dict[str, Any] | None = None,
+    business_rules: Sequence[str] | None = None,
+    role_matrix: Sequence[str] | None = None,
+) -> list[TestCaseSpec]:
+    """Synthesize protocol-negative, inline security DDT, performance, and idempotency cases."""
+    req_schema = dict(endpoint.request_schema or {})
+    resp_schema = dict(endpoint.response_schema or {})
+    walk = walk_request_schema(req_schema)
+    fields = walk.fields
+    baseline = _build_baseline_request(endpoint, walk)
+    method = endpoint.method.upper()
+    ok_status = _extract_primary_2xx_status(method, resp_schema)
+    error_statuses = _extract_error_statuses(resp_schema)
+    validation_statuses = [c for c in error_statuses if c in {400, 422}] or [400, 422]
+    module_name = infer_module_from_path(endpoint.path, endpoint.tags)
+    code_slug = re.sub(r"[^A-Za-z0-9]+", "_", module_name.upper()).strip("_")[:10] or "API"
+    extra_cases: list[TestCaseSpec] = []
+
+    def _build_body_request_kwargs(body_payload: Any) -> dict[str, Any]:
+        if body_payload is None:
+            return {"json_body": None}
+        if baseline["body_kind"] == "form" and isinstance(body_payload, dict):
+            return {"form_body": body_payload}
+        if baseline["body_kind"] == "multipart" and isinstance(body_payload, dict):
+            return {"multipart_body": body_payload}
+        return {"json_body": body_payload}
+
+    # 1. Protocol-level Negative Probes (malformed JSON, unsupported Content-Type, 405)
+    if "negative" in strategies:
+        if walk.body_kind == "json" and isinstance(walk.body_schema, dict) and walk.body_schema:
+            malformed_headers = dict(baseline["headers"])
+            malformed_headers["Content-Type"] = "application/json"
+            extra_cases.append(
+                TestCaseSpec(
+                    case_code=f"TC_{code_slug}_MALFORMED_{endpoint.id}",
                     module=module_name,
-                    name=f"{endpoint.method.upper()} {endpoint.path} - Pairwise 正交组合矩阵 (DDT)",
-                    case_type="positive",
-                    priority="P1",
+                    name=f"{method} {endpoint.path} - 异常 - 畸形原始JSON报文拦截",
+                    case_type="negative",
+                    priority="P2",
                     preconditions=["目标服务可达且鉴权前置变量已就绪"],
                     steps=[
-                        f"1. 从数据文件 {data_file} 加载 IPOG 两两正交合法组合",
-                        "2. 逐行发送组合请求并校验正常返回",
+                        "1. 构造语法非法的原始 JSON 字符串报文",
+                        f"2. 发送 {method} {endpoint.path} 并校验返回 400/422 且无内部堆栈泄露",
                     ],
-                    test_data={"data_file": data_file, "row_count": len(pw_rows)},
-                    expected_result=f"所有正交组合行均正常返回 HTTP {ok_status}",
-                    data_file=data_file,
-                    coverage_points=["positive:pairwise", "positive:optional_params"],
-                    request=_template_request_for_matrix(include_body=has_body),
+                    test_data={"raw_body": "{malformed_json"},
+                    expected_result=(
+                        f"服务端拦截畸形 JSON 返回 {validation_statuses} 且不泄露内部堆栈"
+                    ),
+                    coverage_points=["negative:malformed_body", "security:info_leak"],
+                    request=RequestSpec(
+                        method=method,
+                        path=baseline["path"],
+                        headers=malformed_headers,
+                        cookies=dict(baseline["cookies"]),
+                        query=dict(baseline["query"]),
+                        raw_body="{malformed_json",
+                    ),
                     assertions=[
-                        AssertionRule(type="status_code", target="", expected="{{expected_status}}")
+                        AssertionRule(type="status_code", target="", expected=validation_statuses),
+                        AssertionRule(
+                            type="body_not_contains",
+                            target="",
+                            expected=list(_INFO_LEAK_NEEDLES),
+                        ),
                     ],
                 )
-                results.append(
-                    SynthesizedDdtMatrix(
-                        filename=filename,
-                        data_file=data_file,
-                        rows=pw_rows,
-                        case_spec=spec,
+            )
+            bad_ct_headers = dict(baseline["headers"])
+            bad_ct_headers["Content-Type"] = "text/plain"
+            extra_cases.append(
+                TestCaseSpec(
+                    case_code=f"TC_{code_slug}_BAD_CT_{endpoint.id}",
+                    module=module_name,
+                    name=f"{method} {endpoint.path} - 异常 - 不支持的Content-Type拦截",
+                    case_type="negative",
+                    priority="P2",
+                    preconditions=["目标服务可达且鉴权前置变量已就绪"],
+                    steps=[
+                        "1. 将 Content-Type 设为 text/plain 并发送非 JSON 文本体",
+                        f"2. 发送 {method} {endpoint.path} 并校验返回 400/415/422",
+                    ],
+                    test_data={"content_type": "text/plain", "raw_body": "plain=text"},
+                    expected_result="服务端拒绝不支持的媒体类型，返回 HTTP 400/415/422",
+                    coverage_points=["negative:unsupported_content_type"],
+                    request=RequestSpec(
+                        method=method,
+                        path=baseline["path"],
+                        headers=bad_ct_headers,
+                        cookies=dict(baseline["cookies"]),
+                        query=dict(baseline["query"]),
+                        raw_body="plain=text",
+                    ),
+                    assertions=[
+                        AssertionRule(type="status_code", target="", expected=[400, 415, 422]),
+                        AssertionRule(
+                            type="body_not_contains",
+                            target="",
+                            expected=list(_INFO_LEAK_NEEDLES),
+                        ),
+                    ],
+                )
+            )
+
+        if sibling_methods is not None:
+            used_methods = {str(m).upper() for m in sibling_methods} | {method}
+            disallowed = [m for m in _STANDARD_HTTP_METHODS if m not in used_methods]
+            if disallowed:
+                disallowed_method = disallowed[0]
+                extra_cases.append(
+                    TestCaseSpec(
+                        case_code=f"TC_{code_slug}_405_{endpoint.id}",
+                        module=module_name,
+                        name=(
+                            f"{method} {endpoint.path} - 异常 - "
+                            f"不支持方法 {disallowed_method} 返回405"
+                        ),
+                        case_type="negative",
+                        priority="P2",
+                        preconditions=["目标服务可达"],
+                        steps=[
+                            f"1. 使用未注册方法 {disallowed_method} 请求 {endpoint.path}",
+                            "2. 校验返回 HTTP 405 Method Not Allowed",
+                        ],
+                        test_data={"method": disallowed_method, "path": baseline["path"]},
+                        expected_result="返回 HTTP 405 且不泄露堆栈信息",
+                        coverage_points=["negative:method_not_allowed"],
+                        request=RequestSpec(
+                            method=disallowed_method,
+                            path=baseline["path"],
+                            headers=dict(baseline["headers"]),
+                            cookies=dict(baseline["cookies"]),
+                            query=dict(baseline["query"]),
+                        ),
+                        assertions=[
+                            AssertionRule(type="status_code", target="", expected=[405, 400, 404]),
+                            AssertionRule(
+                                type="body_not_contains",
+                                target="",
+                                expected=list(_INFO_LEAK_NEEDLES),
+                            ),
+                        ],
                     )
                 )
 
-    return results
+    # 2. Inline DDT Security Matrix (no extra data_file on disk)
+    if "security" in strategies:
+        sec_rows: list[dict[str, Any]] = []
+        query_keys = list((req_schema.get("query_params") or {}).keys())
+        all_header_keys = list(dict.fromkeys([*baseline["headers"].keys()]))
+        has_body = baseline["body_payload"] is not None
+
+        def _make_sec_row(
+            *,
+            row_name: str,
+            probe_point: str,
+            expected_status: int | list[int],
+            header_override: dict[str, Any] | None = None,
+            query_override: dict[str, Any] | None = None,
+            body_override: Any = "__KEEP__",
+        ) -> dict[str, Any]:
+            row: dict[str, Any] = {
+                "row_name": row_name,
+                "probe_point": probe_point,
+                "expected_status": expected_status,
+            }
+            eff_q = query_override if query_override is not None else baseline["query"]
+            for qk in query_keys:
+                row[f"q_{qk}"] = eff_q.get(qk, OMIT_SENTINEL)
+            eff_h = dict(header_override if header_override is not None else baseline["headers"])
+            for hk in all_header_keys:
+                safe_hk = re.sub(r"[^a-zA-Z0-9_]", "_", hk)
+                row[f"h_{safe_hk}"] = eff_h.get(hk, OMIT_SENTINEL)
+            if body_override != "__KEEP__":
+                row["body_payload"] = body_override
+            elif has_body:
+                row["body_payload"] = copy.deepcopy(baseline["body_payload"])
+            return row
+
+        if req_schema.get("security"):
+            no_auth_h = {
+                k: v
+                for k, v in baseline["headers"].items()
+                if k.lower() not in {"authorization", "x-api-key"}
+            }
+            sec_rows.append(
+                _make_sec_row(
+                    row_name="未携带认证凭据",
+                    probe_point="security:missing_auth",
+                    expected_status=[401, 403],
+                    header_override=no_auth_h,
+                )
+            )
+            tampered_h = dict(baseline["headers"])
+            if any(k.lower() == "authorization" for k in tampered_h):
+                tampered_h["Authorization"] = "Bearer invalid.tampered.token"
+            else:
+                for k in list(tampered_h):
+                    if "key" in k.lower() or "token" in k.lower():
+                        tampered_h[k] = "invalid_tampered_key"
+            sec_rows.append(
+                _make_sec_row(
+                    row_name="篡改或无效Token",
+                    probe_point="security:invalid_token",
+                    expected_status=[401, 403],
+                    header_override=tampered_h,
+                )
+            )
+            expired_h = dict(baseline["headers"])
+            if any(k.lower() == "authorization" for k in expired_h):
+                expired_h["Authorization"] = (
+                    "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+                    "eyJzdWIiOiIxIiwiZXhwIjoxfQ.invalid_sig"
+                )
+                sec_rows.append(
+                    _make_sec_row(
+                        row_name="过期JWT令牌拦截",
+                        probe_point="security:invalid_token",
+                        expected_status=[401, 403],
+                        header_override=expired_h,
+                    )
+                )
+
+        # Pick best injectable string field (prefer query, then body without pattern/enum)
+        string_fields = [
+            f
+            for f in fields
+            if f.location in {"query", "body"}
+            and not f.is_file
+            and _resolve_schema_type(f.schema) == "string"
+            and not f.schema.get("enum")
+            and "const" not in f.schema
+        ]
+        target_str_field = next(
+            (f for f in string_fields if not f.schema.get("pattern")),
+            string_fields[0] if string_fields else None,
+        )
+        if target_str_field is not None:
+            raw_max = target_str_field.schema.get("maxLength")
+            max_l = int(raw_max) if isinstance(raw_max, int) else 256
+            inject_payloads: list[tuple[str, str]] = [
+                ("SQL注入探测", "' OR '1'='1"),
+                ("XSS载荷探测", "<script>alert(1)</script>"),
+                ("路径遍历探测", "../../etc/passwd"),
+                ("命令注入探测", ";id"),
+            ]
+            for inj_label, inj_val in inject_payloads:
+                effective_val = inj_val
+                if max_l >= len(inj_val) + 6 and any(
+                    kw in target_str_field.name.lower() for kw in ("username", "account", "login")
+                ):
+                    effective_val = f"{inj_val}_{{$random_str(4)}}"
+                elif len(effective_val) > max_l:
+                    effective_val = effective_val[:max(1, max_l)]
+                if target_str_field.location == "query":
+                    q_inj = dict(baseline["query"])
+                    q_inj[target_str_field.name] = effective_val
+                    sec_rows.append(
+                        _make_sec_row(
+                            row_name=f"{target_str_field.name}_{inj_label}",
+                            probe_point="security:injection_probe",
+                            expected_status=[ok_status, 400, 401, 403, 422],
+                            query_override=q_inj,
+                        )
+                    )
+                elif baseline["body_payload"] is not None:
+                    b_inj = _set_nested_path(
+                        baseline["body_payload"],
+                        target_str_field.segments,
+                        effective_val,
+                    )
+                    sec_rows.append(
+                        _make_sec_row(
+                            row_name=f"{target_str_field.path}_{inj_label}",
+                            probe_point="security:injection_probe",
+                            expected_status=[ok_status, 400, 401, 403, 422],
+                            body_override=b_inj,
+                        )
+                    )
+
+        root_obj_forbids_extra = any(
+            oc.path == "$" and oc.additional_properties_forbidden for oc in walk.object_constraints
+        )
+        if (
+            walk.body_kind == "json"
+            and isinstance(baseline["body_payload"], dict)
+            and not root_obj_forbids_extra
+        ):
+            ma_body = copy.deepcopy(baseline["body_payload"])
+            ma_body["is_admin"] = True
+            ma_body["role"] = "admin"
+            sec_rows.append(
+                _make_sec_row(
+                    row_name="MassAssignment特权字段注入",
+                    probe_point="security:mass_assignment",
+                    expected_status=[ok_status, *validation_statuses, 403],
+                    body_override=ma_body,
+                )
+            )
+
+        if sec_rows:
+            t_headers = {
+                hk: f"{{{{h_{re.sub(r'[^a-zA-Z0-9_]', '_', hk)}}}}}" for hk in all_header_keys
+            }
+            t_query = {qk: f"{{{{q_{qk}}}}}" for qk in query_keys}
+            sec_req_kwargs: dict[str, Any] = {
+                "method": method,
+                "path": baseline["path"],
+                "headers": t_headers,
+                "cookies": dict(baseline["cookies"]),
+                "query": t_query,
+            }
+            if has_body and baseline["body_kind"] == "json":
+                sec_req_kwargs["json_body"] = "{{body_payload}}"
+            elif (
+                has_body
+                and baseline["body_kind"] in {"form", "multipart"}
+                and isinstance(baseline["body_payload"], dict)
+            ):
+                for row in sec_rows:
+                    p_dict = row.pop("body_payload", {})
+                    for k in baseline["body_payload"]:
+                        safe_k = re.sub(r"[^a-zA-Z0-9_]", "_", str(k))
+                        row[f"f_{safe_k}"] = (
+                            p_dict.get(k, OMIT_SENTINEL)
+                            if isinstance(p_dict, dict)
+                            else OMIT_SENTINEL
+                        )
+                body_tpl_key = (
+                    "form_body" if baseline["body_kind"] == "form" else "multipart_body"
+                )
+                sec_req_kwargs[body_tpl_key] = {
+                    str(k): f"{{{{f_{re.sub(r'[^a-zA-Z0-9_]', '_', str(k))}}}}}"
+                    for k in baseline["body_payload"]
+                }
+
+            sec_points = list(
+                dict.fromkeys([*(str(r["probe_point"]) for r in sec_rows), "security:info_leak"])
+            )
+            extra_cases.append(
+                TestCaseSpec(
+                    case_code=f"TC_{code_slug}_SEC_DDT_{endpoint.id}",
+                    module=module_name,
+                    name=f"{method} {endpoint.path} - 安全探测与防泄露矩阵 (DDT)",
+                    case_type="security",
+                    priority="P1",
+                    preconditions=["目标服务可达且鉴权前置变量已就绪"],
+                    steps=[
+                        "1. 加载内联安全探测参数矩阵（越权/伪造Token/多类注入/Mass Assignment）",
+                        "2. 校验响应状态码拦截行为且响应体不泄露敏感堆栈或内部错误",
+                    ],
+                    test_data={"inline_rows": len(sec_rows)},
+                    expected_result="安全探测请求均被安全拦截或忽略特权字段，且零敏感堆栈泄露",
+                    parameters=sec_rows,
+                    coverage_points=sec_points,
+                    request=RequestSpec(**sec_req_kwargs),
+                    assertions=[
+                        AssertionRule(
+                            type="status_code",
+                            target="",
+                            expected="{{expected_status}}",
+                        ),
+                        AssertionRule(
+                            type="body_not_contains",
+                            target="",
+                            expected=list(_INFO_LEAK_NEEDLES),
+                        ),
+                    ],
+                )
+            )
+
+    # 3. Performance Concurrent Load Baseline
+    if "performance" in strategies:
+        default_lp = (
+            dict(_DEFAULT_READ_LOAD_PROFILE)
+            if method in _READ_HTTP_METHODS
+            else dict(_DEFAULT_WRITE_LOAD_PROFILE)
+        )
+        effective_lp = dict(load_profile) if load_profile else default_lp
+        lp_model = LoadProfile(**effective_lp)
+        extra_cases.append(
+            TestCaseSpec(
+                case_code=f"TC_{code_slug}_PERF_{endpoint.id}",
+                module=module_name,
+                name=f"{method} {endpoint.path} - 性能 - 并发吞吐与P95耗时基线",
+                case_type="performance",
+                priority="P2",
+                preconditions=["目标服务可达且鉴权前置变量已就绪"],
+                steps=[
+                    (
+                        f"1. 以 {lp_model.concurrency} 并发共发送 "
+                        f"{lp_model.total_requests} 次 {method} {endpoint.path} 请求"
+                    ),
+                    "2. 校验并发错误率 < 5%、P95 响应耗时 < 2000ms 且吞吐量 RPS > 1",
+                ],
+                test_data={
+                    "load_profile": lp_model.model_dump(),
+                    "query": dict(baseline["query"]),
+                },
+                expected_result="并发错误率低于 5%，P95 延迟低于 2000ms 且 RPS > 1",
+                load_profile=lp_model,
+                coverage_points=["performance:load", "performance:latency"],
+                request=RequestSpec(
+                    method=method,
+                    path=baseline["path"],
+                    headers=dict(baseline["headers"]),
+                    cookies=dict(baseline["cookies"]),
+                    query=dict(baseline["query"]),
+                    **_build_body_request_kwargs(copy.deepcopy(baseline["body_payload"])),
+                ),
+                assertions=[
+                    AssertionRule(type="error_rate_lt", target="", expected=0.05),
+                    AssertionRule(type="p95_latency_lt", target="", expected=2000),
+                    AssertionRule(type="rps_gt", target="", expected=1),
+                ],
+            )
+        )
+
+    # 4. Idempotency Replay & Concurrent Write Race Probes
+    if "idempotency" in strategies:
+        if method in _READ_HTTP_METHODS:
+            replay_expected: list[Any] = [ok_status, ok_status]
+        elif method == "DELETE":
+            replay_expected = [ok_status, [ok_status, 204, 404]]
+        else:
+            replay_expected = [ok_status, [ok_status, 400, 409, 422]]
+
+        replay_assertions: list[AssertionRule] = [
+            AssertionRule(type="repeat_statuses_eq", target="", expected=replay_expected),
+            AssertionRule(
+                type="body_not_contains",
+                target="",
+                expected=list(_INFO_LEAK_NEEDLES),
+            ),
+        ]
+        id_jsonpath = _detect_response_id_jsonpath(resp_schema)
+        if id_jsonpath:
+            replay_assertions.append(
+                AssertionRule(type="repeat_consistent_jsonpath", target=id_jsonpath, expected=None)
+            )
+
+        extra_cases.append(
+            TestCaseSpec(
+                case_code=f"TC_{code_slug}_IDEM_REPLAY_{endpoint.id}",
+                module=module_name,
+                name=f"{method} {endpoint.path} - 幂等 - 重复重放状态与结果一致性",
+                case_type="idempotency",
+                priority="P1",
+                preconditions=["目标服务可达且鉴权前置变量已就绪"],
+                steps=[
+                    f"1. 使用相同参数连续 2 次重放 {method} {endpoint.path} 请求",
+                    "2. 校验两次状态码序列与响应核心标识符合幂等或防重规则",
+                ],
+                test_data={"repeat": 2, "repeat_rerender": False},
+                expected_result=f"重放状态序列符合 {replay_expected!r}，无 500 或不一致异常",
+                coverage_points=["idempotency:replay"],
+                request=RequestSpec(
+                    method=method,
+                    path=baseline["path"],
+                    headers=dict(baseline["headers"]),
+                    cookies=dict(baseline["cookies"]),
+                    query=dict(baseline["query"]),
+                    repeat=2,
+                    repeat_rerender=False,
+                    **_build_body_request_kwargs(copy.deepcopy(baseline["body_payload"])),
+                ),
+                assertions=replay_assertions,
+            )
+        )
+
+        if method in _WRITE_HTTP_METHODS:
+            race_lp = LoadProfile(**dict(_DEFAULT_WRITE_LOAD_PROFILE))
+            frozen_body = _freeze_random_templates(copy.deepcopy(baseline["body_payload"]))
+            frozen_query = _freeze_random_templates(dict(baseline["query"]))
+            extra_cases.append(
+                TestCaseSpec(
+                    case_code=f"TC_{code_slug}_IDEM_RACE_{endpoint.id}",
+                    module=module_name,
+                    name=f"{method} {endpoint.path} - 幂等 - 并发写入竞态与防重探测",
+                    case_type="idempotency",
+                    priority="P1",
+                    preconditions=["目标服务可达且鉴权前置变量已就绪"],
+                    steps=[
+                        (
+                            f"1. 以 {race_lp.concurrency} 并发共发送 "
+                            f"{race_lp.total_requests} 次相同写入载荷至 {method} {endpoint.path}"
+                        ),
+                        "2. 校验服务端无 5xx 崩溃与敏感堆栈泄露",
+                    ],
+                    test_data={"load_profile": race_lp.model_dump(), "frozen_race_payload": True},
+                    expected_result="并发相同写请求均返回合法业务/防重状态码，无 5xx 崩溃",
+                    load_profile=race_lp,
+                    coverage_points=["idempotency:concurrent_race"],
+                    request=RequestSpec(
+                        method=method,
+                        path=baseline["path"],
+                        headers=dict(baseline["headers"]),
+                        cookies=dict(baseline["cookies"]),
+                        query=frozen_query,
+                        **_build_body_request_kwargs(frozen_body),
+                    ),
+                    assertions=[
+                        AssertionRule(
+                            type="status_code",
+                            target="",
+                            expected=[ok_status, 400, 409, 422],
+                        ),
+                        AssertionRule(
+                            type="success_count_lte",
+                            target="",
+                            expected=race_lp.total_requests,
+                        ),
+                        AssertionRule(
+                            type="body_not_contains",
+                            target="",
+                            expected=list(_INFO_LEAK_NEEDLES),
+                        ),
+                    ],
+                )
+            )
+
+    # Note: optional business_rules & role_matrix parameters are accepted for forward API parity
+    _ = business_rules, role_matrix
+    return extra_cases
 
 
 def format_coverage_plan_for_prompt(points: Sequence[PlannedCoveragePoint]) -> str:
@@ -1534,7 +2711,13 @@ def _extract_case_coverage_signals(
         "invalid" in headers_str or "expired" in headers_str or "tamper" in headers_str
     )
     has_injection = any(
-        sig in serialized_req for sig in ("' or ", "<script", "../", "union select")
+        sig in serialized_req for sig in ("' or ", "<script", "../", "union select", ";id")
+    )
+    raw_repeat = req.get("repeat")
+    repeat_cnt = (
+        int(raw_repeat)
+        if isinstance(raw_repeat, int) and not isinstance(raw_repeat, bool)
+        else 1
     )
 
     return {
@@ -1547,6 +2730,16 @@ def _extract_case_coverage_signals(
         "assertion_types": assertion_types,
         "explicit_points": explicit_points,
         "has_load": bool(hydrated.load_profile),
+        "has_load_assertions": bool(
+            assertion_types & {"p95_latency_lt", "p99_latency_lt", "rps_gt"}
+        ),
+        "has_idempotency_assertions": bool(
+            assertion_types & {"repeat_statuses_eq", "repeat_consistent_jsonpath"}
+        ),
+        "has_race_assertions": bool(assertion_types & {"success_count_lte", "error_rate_lt"}),
+        "has_body_not_contains": "body_not_contains" in assertion_types,
+        "has_raw_body": req.get("raw_body") is not None,
+        "repeat": repeat_cnt,
         "has_missing_auth": has_missing_auth,
         "has_invalid_token": has_invalid_token,
         "has_injection": has_injection,
@@ -1642,6 +2835,8 @@ def _match_case_against_point(
         elif point.category == "negative" and case_type == "negative":
             if point.key.startswith("negative:not_found:") and 404 in item["expected_statuses"]:
                 hit = True
+            elif point.key == "negative:malformed_body" and item["has_raw_body"]:
+                hit = True
             elif point.key == "negative:method_or_payload":
                 hit = any(c in item["expected_statuses"] for c in point.expected_statuses)
         elif point.category == "security" and case_type == "security":
@@ -1651,10 +2846,26 @@ def _match_case_against_point(
                 hit = True
             elif point.key == "security:injection_probe" and item["has_injection"]:
                 hit = True
+            elif point.key == "security:info_leak" and item["has_body_not_contains"]:
+                hit = True
         elif point.category == "performance":
-            if item["has_load"] or bool(
+            if point.key == "performance:load":
+                if item["has_load"] or item["has_load_assertions"]:
+                    hit = True
+            elif item["has_load"] or bool(
                 assertion_types
                 & {"response_time_lt", "p95_latency_lt", "p99_latency_lt", "rps_gt"}
+            ):
+                hit = True
+        elif point.category == "idempotency":
+            if point.key == "idempotency:replay" and (
+                item["repeat"] > 1 or item["has_idempotency_assertions"]
+            ):
+                hit = True
+            elif (
+                point.key == "idempotency:concurrent_race"
+                and item["has_load"]
+                and (item["has_race_assertions"] or case_type == "idempotency")
             ):
                 hit = True
 
@@ -1714,6 +2925,9 @@ def evaluate_endpoint_coverage(
     *,
     cases: Sequence[TestCase] | None = None,
     cases_dir: Path | None = None,
+    sibling_methods: Sequence[str] | None = None,
+    business_rules: Sequence[str] | None = None,
+    role_matrix: Sequence[str] | None = None,
 ) -> EndpointCoverageReport:
     """Evaluate contract coverage with 7-state traceability for a single ApiEndpoint."""
     if cases is None:
@@ -1727,8 +2941,35 @@ def evaluate_endpoint_coverage(
     else:
         linked_cases = list(cases)
 
-    planned = plan_endpoint_coverage(endpoint)
-    advisory_points = plan_advisory_points(endpoint)
+    resolved_siblings: list[str]
+    if sibling_methods is not None:
+        resolved_siblings = [str(m).upper() for m in sibling_methods]
+    elif endpoint.project_id:
+        resolved_siblings = [
+            str(m).upper()
+            for m in db.scalars(
+                select(ApiEndpoint.method).where(
+                    ApiEndpoint.project_id == endpoint.project_id,
+                    ApiEndpoint.path == endpoint.path,
+                    ApiEndpoint.is_deprecated.is_(False),
+                    ApiEndpoint.is_spec_deprecated.is_(False),
+                )
+            ).all()
+        ]
+    else:
+        resolved_siblings = [endpoint.method.upper()]
+
+    planned = plan_endpoint_coverage(
+        endpoint,
+        sibling_methods=resolved_siblings,
+        business_rules=business_rules,
+        role_matrix=role_matrix,
+    )
+    advisory_points = plan_advisory_points(
+        endpoint,
+        has_business_rules=bool([r for r in (business_rules or []) if str(r).strip()]),
+        has_role_matrix=bool([r for r in (role_matrix or []) if str(r).strip()]),
+    )
     case_signals = [_extract_case_coverage_signals(tc, cases_dir=cases_dir) for tc in linked_cases]
 
     persisted_case_ids = [
@@ -1935,12 +3176,17 @@ def evaluate_project_coverage(
         "indeterminate": 0,
     }
 
+    siblings_by_path: dict[str, list[str]] = defaultdict(list)
+    for ep in endpoints:
+        siblings_by_path[ep.path].append(ep.method.upper())
+
     for ep in endpoints:
         rep = evaluate_endpoint_coverage(
             db,
             ep,
             cases=cases_by_ep.get(ep.id, []),
             cases_dir=cases_dir,
+            sibling_methods=siblings_by_path.get(ep.path, [ep.method.upper()]),
         )
         ep_reports.append(rep)
         for st_key, st_cnt in rep.status_counts.items():
@@ -1953,17 +3199,39 @@ def evaluate_project_coverage(
             cat_fail[c.category] += c.failed
             cat_indet[c.category] += c.indeterminate
 
-    # Project-level flow coverage point
-    has_flow = any(
-        bool(tc.extract_rules) or "{{" in str(tc.request_data or {}) for tc in all_cases
-    )
+    # Resource-domain scoped flow coverage (eliminates single-case 100% inflation)
     if endpoints:
-        cat_total["flow"] += 1
-        if has_flow:
-            cat_cov["flow"] += 1
-            status_counts["generated"] += 1
+        domain_eps: dict[str, list[ApiEndpoint]] = defaultdict(list)
+        for ep in endpoints:
+            domain_key = infer_module_from_path(ep.path, None).lower()
+            domain_eps[domain_key].append(ep)
+        multi_ep_domains = {dom: eps for dom, eps in domain_eps.items() if len(eps) >= 2}
+        flow_cases = [
+            tc
+            for tc in all_cases
+            if bool(tc.extract_rules) or "{{" in str(tc.request_data or {})
+        ]
+        if multi_ep_domains:
+            for dom, eps_in_dom in multi_ep_domains.items():
+                cat_total["flow"] += 1
+                dom_ep_ids = {ep.id for ep in eps_in_dom}
+                matched_flow = any(
+                    (tc.endpoint_id in dom_ep_ids)
+                    or f"/{dom}" in str((tc.request_data or {}).get("path", "")).lower()
+                    for tc in flow_cases
+                )
+                if matched_flow:
+                    cat_cov["flow"] += 1
+                    status_counts["generated"] += 1
+                else:
+                    status_counts["uncovered"] += 1
         else:
-            status_counts["uncovered"] += 1
+            cat_total["flow"] += 1
+            if flow_cases:
+                cat_cov["flow"] += 1
+                status_counts["generated"] += 1
+            else:
+                status_counts["uncovered"] += 1
 
     total_points = sum(cat_total.values())
     covered_points = sum(cat_cov.values())

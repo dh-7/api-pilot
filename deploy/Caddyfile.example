@@ -1,0 +1,27 @@
+# ApiPilot 生产反向代理示例（Caddy v2 自动 HTTPS + TLS 终结）
+# 使用前请将 apipilot.example.com 替换为实际域名，并在 .env.production 中将
+# TRUSTED_PROXY_IPS 设置为 Caddy 容器/宿主机内网 IP（例如 172.16.0.0/12,127.0.0.1）。
+
+apipilot.example.com {
+    encode zstd gzip
+
+    # 安全响应头加固（HSTS 仅在 HTTPS 入口启用）
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+
+    # 如需仅向内网 Prometheus 暴露 /metrics，可取消注释并限制来源网段：
+    # @external_metrics {
+    #     path /metrics
+    #     not remote_ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.1
+    # }
+    # respond @external_metrics 403
+
+    reverse_proxy apipilot:8000 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

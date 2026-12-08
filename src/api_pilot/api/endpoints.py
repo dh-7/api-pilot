@@ -10,6 +10,7 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
     UploadFile,
     status,
 )
@@ -291,21 +292,30 @@ def import_postman_collection_route(
 @router.get("/endpoints", response_model=list[EndpointRead])
 def list_endpoints(
     pid: int,
+    response: Response,
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     method: Annotated[str | None, Query(description="Filter by HTTP method")] = None,
     tag: Annotated[str | None, Query(description="Filter by OpenAPI tag")] = None,
     keyword: Annotated[str | None, Query(description="Filter by path or summary keyword")] = None,
+    limit: Annotated[int | None, Query(ge=1, le=500, description="Page size")] = None,
+    offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
 ) -> list[ApiEndpoint]:
-    """List imported OpenAPI endpoints for a project with optional filters."""
+    """List imported OpenAPI endpoints for a project with optional filters & pagination."""
     require_project_access(db, principal, pid, min_role="viewer")
-    return list_project_endpoints(
+    items = list_project_endpoints(
         db,
         pid,
         method=method,
         tag=tag,
         keyword=keyword,
     )
+    response.headers["X-Total-Count"] = str(len(items))
+    if offset > 0:
+        items = items[offset:]
+    if limit is not None:
+        items = items[:limit]
+    return items
 
 
 @router.get("/coverage", response_model=ProjectCoverageReport)
@@ -382,6 +392,9 @@ async def generate_cases_for_endpoint(
             available_vars=req.available_vars,
             coverage_level=req.coverage_level,
             use_ddt_matrix=req.use_ddt_matrix,
+            load_profile=req.load_profile,
+            business_rules=req.business_rules,
+            role_matrix=req.role_matrix,
             llm_config_id=req.llm_config_id,
             save=req.save,
             llm_client=llm_client,
@@ -462,6 +475,8 @@ async def generate_flow_for_project(
             flow_mode=payload.flow_mode,
             auto_order=payload.auto_order,
             include_defect_probes=payload.include_defect_probes,
+            business_rules=payload.business_rules,
+            role_matrix=payload.role_matrix,
             llm_config_id=payload.llm_config_id,
             save=payload.save,
             create_suite=payload.create_suite,

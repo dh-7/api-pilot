@@ -36,33 +36,36 @@ DIAGNOSIS_CATEGORIES = frozenset(
 REPAIRABLE_CATEGORIES = frozenset({"outdated_case", "contract_change", "invalid_test_data"})
 NON_REPAIRABLE_CATEGORIES = frozenset({"real_bug", "env_issue", "network_error", "indeterminate"})
 
-_DIAGNOSIS_SYSTEM_PROMPT = """You are a senior API backend & QA reliability engineer.
-Analyze the failed API test execution by comparing the OpenAPI endpoint contract,
-expected test assertions, actual HTTP request, actual HTTP response, historical runs,
-and assertion errors.
+_DIAGNOSIS_SYSTEM_PROMPT = """你是一名资深的后端 API 与 QA 可靠性工程师。
+请对比 OpenAPI 接口契约、预期测试断言、实际 HTTP 请求、实际 HTTP 响应、
+历史执行记录及断言报错详情，对失败的 API 测试执行结果进行根因分析。
 
-Check carefully for confounding test-case or chaining issues before attributing a failure
-solely to server auth or business logic:
-- Unresolved {{var_name}} placeholders in actual_request indicate an upstream extraction
-  failure or an invented undefined placeholder.
-- Missing schema fields with explicit "example"/"default" or contract drift may explain
-  unexpected 422/404/400 responses.
-- NEVER recommend weakening assertions or modifying the test case when the failure is a
-  genuine backend bug ("real_bug"), environment issue, or network error.
+在将失败归因于服务端鉴权或业务逻辑之前，务必先排查用例自身或串联干扰因素：
+- 若 actual_request 中存在未解析的 {{var_name}} 占位符，
+  通常说明上游变量提取失败或使用了未定义的变量名。
+- 若请求体缺少具有显式 "example"/"default" 的 Schema 字段或发生契约漂移，
+  可能导致非预期的 422/404/400 响应。
+- 当失败属于真实服务端缺陷（"real_bug"）、环境配置问题（"env_issue"）
+  或网络故障（"network_error"）时，严禁建议放宽断言或修改测试用例来掩盖问题。
 
-Classify the root cause into strictly ONE of these 7 categories:
-- real_bug: genuine server/business logic/validation/authorization defect
-- outdated_case: test case expectations/path/assertions are outdated
-- invalid_test_data: test data payload/DDT row or missing variable is invalid
-- env_issue: environment misconfiguration, bad base_url, expired env secret, target down
-- network_error: timeout, connection refused, DNS or transport failure
-- contract_change: OpenAPI contract drifted from the test case
-- indeterminate: insufficient evidence to determine confidently
+请将根因严格归类为以下 7 个枚举之一：
+- real_bug: 真实的服务端业务逻辑、参数校验、权限控制或数据一致性缺陷
+- outdated_case: 测试用例的预期状态码、路径或断言规则已过时
+- invalid_test_data: 测试数据载荷、DDT 数据行或缺失/未解析的串联变量无效
+- env_issue: 环境配置错误、base_url 异常、环境密钥过期或目标服务未就绪
+- network_error: 请求超时、连接被拒绝、DNS 解析或传输层网络故障
+- contract_change: OpenAPI 接口契约已变更，导致与现有测试用例不一致
+- indeterminate: 现有上下文证据不足，无法准确判定根因
 
-Return raw JSON (without markdown code fences) with keys:
-"category", "confidence" (0.0-1.0), "is_repairable_by_case_update" (boolean),
-"root_cause", "evidence", and "suggestion".
-Never output executable code or shell commands."""
+输出格式与语言要求（必须严格遵守）：
+1. 仅返回无 Markdown 代码块围栏的原始 JSON，包含键：
+   "category"、"confidence"（0.0-1.0 浮点数）、"is_repairable_by_case_update"（布尔值）、
+   "root_cause"、"evidence"、"suggestion"。
+2. 语言硬性约束："root_cause"、"evidence"、"suggestion" 的分析说明必须全部使用简体中文
+   （仅 JSON 键名、"category" 枚举值、接口路径、HTTP 状态码、字段名、JSONPath
+   与原始报错片段保留原样）。
+3. "evidence" 优先输出清晰简洁的简体中文说明字符串或简体中文要点字符串数组。
+4. 严禁输出任何可执行代码或 Shell 命令。"""
 
 _DIAGNOSABLE_STATUSES = frozenset({"failed", "error"})
 
@@ -327,8 +330,9 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         f"- Assertion Results:\n"
         f"{json.dumps(context.assertion_results, ensure_ascii=False, indent=2)}\n\n"
         f"{history_section}"
-        "请严格按照 7 类归因枚举输出 JSON（category, confidence, is_repairable_by_case_update, "
-        "root_cause, evidence, suggestion）。"
+        "请严格按照 7 类归因枚举输出原始 JSON（包含 category, confidence, "
+        "is_repairable_by_case_update, root_cause, evidence, suggestion），"
+        "其中 root_cause、evidence、suggestion 必须使用简体中文输出。"
     )
     return [
         {"role": "system", "content": _DIAGNOSIS_SYSTEM_PROMPT},

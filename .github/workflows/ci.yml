@@ -51,10 +51,34 @@ jobs:
         run: npm run build
 
   docker-smoke:
-    name: Docker Multi-Stage Build Smoke
+    name: Docker Multi-Stage Build & Runtime Smoke
     runs-on: ubuntu-latest
     needs: [backend, frontend]
     steps:
       - uses: actions/checkout@v4
       - name: Build production image
         run: docker build -t apipilot:ci .
+      - name: Run container and verify readiness + auth guards
+        run: |
+          docker run -d --name apipilot-smoke -p 18000:8000 \
+            -e APP_ENV=prod \
+            -e AUTH_ENABLED=true \
+            -e APIPILOT_SECRET_KEY=ci-random-secret-key-at-least-32-bytes-long \
+            -e APIPILOT_ENCRYPTION_KEY=ci-random-encryption-key-at-least-32-bytes \
+            -e INITIAL_ADMIN_PASSWORD=CiStrongAdminPass!2026 \
+            -e METRICS_AUTH_TOKEN=ci-metrics-token-secret \
+            -e ALLOW_PRIVATE_NETWORK_URLS=false \
+            apipilot:ci
+          trap "docker rm -f apipilot-smoke || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18000/health/ready; then
+              echo "Readiness OK"
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18000/health/ready
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/api/v1/projects)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/metrics)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer ci-metrics-token-secret' http://127.0.0.1:18000/metrics)" = "200"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/docs)" = "404"

@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.llm_client import LLMClient
-from api_pilot.core.security import rate_limiter
+from api_pilot.core.security import parse_csv_list, rate_limiter
 from api_pilot.models import Project
 from api_pilot.schemas.auth import ProjectRole
 from api_pilot.services.auth_service import (
@@ -102,5 +102,6 @@ def enforce_llm_rate_limit(
     settings: Settings,
 ) -> None:
     """Apply per-user/IP sliding-window rate limit on LLM endpoints."""
-    key = f"{principal.username}:{get_client_ip(request) or 'local'}"
+    proxies = parse_csv_list(settings.trusted_proxy_ips)
+    key = f"{principal.username}:{get_client_ip(request, trusted_proxies=proxies) or 'local'}"
     rate_limiter.check("llm", key, limit_per_minute=settings.rate_limit_llm_per_minute)

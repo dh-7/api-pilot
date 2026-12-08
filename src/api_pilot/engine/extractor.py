@@ -280,6 +280,17 @@ def render_request_spec(
             dict(rendered_mp_raw) if isinstance(rendered_mp_raw, dict) else {}
         )
 
+    raw_text_body = request.get("raw_body")
+    rendered_raw_body: str | None = None
+    if raw_text_body is not None:
+        rendered_raw_val = render_template(
+            str(raw_text_body),
+            context_vars=context_vars,
+            global_vars=global_vars,
+            render_errors=render_errors,
+        )
+        rendered_raw_body = str(rendered_raw_val)
+
     raw_timeout_ms = request.get("timeout_ms")
     timeout_ms = int(raw_timeout_ms) if isinstance(raw_timeout_ms, (int, float)) else None
     raw_repeat = request.get("repeat")
@@ -308,6 +319,8 @@ def render_request_spec(
         result["form_body"] = rendered_form_body
     if rendered_multipart_body is not None:
         result["multipart_body"] = rendered_multipart_body
+    if rendered_raw_body is not None:
+        result["raw_body"] = rendered_raw_body
     if timeout_ms is not None:
         result["timeout_ms"] = timeout_ms
     if repeat != 1:
@@ -589,10 +602,13 @@ def evaluate_assertions(
     response_json: Any,
     duration_ms: int | float,
     response_headers: dict[str, str] | None = None,
+    response_text: str | None = None,
     endpoint_response_schema: dict[str, Any] | None = None,
     context_vars: dict[str, Any] | None = None,
     global_vars: dict[str, Any] | None = None,
     load_metrics: dict[str, Any] | None = None,
+    repeat_statuses: list[int] | None = None,
+    repeat_responses_json: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate all configured assertions (rendering {{var}} templates) and return results."""
     results: list[dict[str, Any]] = []
@@ -806,6 +822,179 @@ def evaluate_assertions(
                         error = (
                             f"Header '{header_name}' expected {expected_str!r}, got {actual!r}"
                         )
+
+        elif assertion_type == "header_exists":
+            header_name = target.strip()
+            expected_bool = True if expected is None else bool(expected)
+            if not header_name:
+                passed = False
+                error = "Assertion target header name is empty"
+            else:
+                exists = header_name.lower() in headers_lower
+                actual = exists
+                passed = exists is expected_bool
+                if not passed:
+                    error = (
+                        f"Header '{header_name}' existence expected {expected_bool}, got {exists}"
+                    )
+
+        elif assertion_type == "header_contains":
+            header_name = target.strip()
+            if not header_name:
+                passed = False
+                error = "Assertion target header name is empty"
+            else:
+                lookup_key = header_name.lower()
+                if lookup_key not in headers_lower:
+                    actual = None
+                    passed = False
+                    error = f"Response header '{header_name}' not found"
+                else:
+                    actual = headers_lower[lookup_key]
+                    needle = "" if expected is None else str(expected)
+                    passed = needle.lower() in actual.lower()
+                    if not passed:
+                        error = (
+                            f"Header '{header_name}' value {actual!r} "
+                            f"does not contain {needle!r}"
+                        )
+
+        elif assertion_type == "body_not_contains":
+            effective_text = (
+                response_text
+                if response_text is not None
+                else (
+                    json.dumps(response_json, ensure_ascii=False)
+                    if response_json is not None
+                    else ""
+                )
+            )
+            if isinstance(expected, list):
+                needles = [str(item) for item in expected if item is not None and str(item)]
+            elif expected is not None and str(expected):
+                needles = [str(expected)]
+            else:
+                needles = []
+
+            if not needles:
+                passed = False
+                error = "body_not_contains requires non-empty forbidden substring(s)"
+            else:
+                lowered_body = effective_text.lower()
+                matched_forbidden = [n for n in needles if n.lower() in lowered_body]
+                actual = matched_forbidden
+                passed = len(matched_forbidden) == 0
+                if not passed:
+                    error = (
+                        "Response body contains forbidden leak/error pattern(s): "
+                        + ", ".join(repr(x) for x in matched_forbidden)
+                    )
+
+        elif assertion_type == "repeat_statuses_eq":
+            statuses = list(repeat_statuses or [])
+            actual = statuses
+            if len(statuses) < 2:
+                passed = False
+                error = "repeat_statuses_eq requires repeat >= 2 execution"
+            elif not isinstance(expected, list) or len(expected) != len(statuses):
+                passed = False
+                error = (
+                    f"repeat_statuses_eq expected sequence length {len(statuses)}, "
+                    f"got {expected!r}"
+                )
+            else:
+                mismatch_idx: int | None = None
+                for idx, (got_code, exp_item) in enumerate(zip(statuses, expected, strict=True)):
+                    if isinstance(exp_item, list):
+                        allowed = [
+                            int(c)
+                            for c in exp_item
+                            if not isinstance(c, bool) and isinstance(c, (int, float, str))
+                        ]
+                        ok = got_code in allowed
+                    elif not isinstance(exp_item, bool) and isinstance(
+                        exp_item, (int, float, str)
+                    ):
+                        try:
+                            ok = got_code == int(exp_item)
+                        except (TypeError, ValueError):
+                            ok = False
+                    else:
+                        ok = False
+                    if not ok:
+                        mismatch_idx = idx
+                        break
+                passed = mismatch_idx is None
+                if not passed and mismatch_idx is not None:
+                    error = (
+                        f"Repeat attempt #{mismatch_idx + 1} expected status "
+                        f"{expected[mismatch_idx]!r}, got {statuses[mismatch_idx]}"
+                    )
+
+        elif assertion_type == "repeat_consistent_jsonpath":
+            statuses = list(repeat_statuses or [])
+            resp_jsons = list(repeat_responses_json or [])
+            if len(statuses) < 2 or len(resp_jsons) < 2:
+                passed = False
+                error = "repeat_consistent_jsonpath requires repeat >= 2 execution"
+            elif not target.strip():
+                passed = False
+                error = "Assertion target JSONPath is empty"
+            else:
+                ok_indices = [i for i, code in enumerate(statuses) if 200 <= code < 300]
+                if not ok_indices:
+                    actual = statuses
+                    passed = False
+                    error = (
+                        "repeat_consistent_jsonpath found no 2xx responses across repeat: "
+                        f"{statuses!r}"
+                    )
+                else:
+                    extracted_vals: list[Any] = []
+                    extract_err: str | None = None
+                    for idx in ok_indices:
+                        rj = resp_jsons[idx] if idx < len(resp_jsons) else None
+                        matched, val, lookup_err = _evaluate_jsonpath_target(rj, target)
+                        if not matched:
+                            extract_err = f"Repeat #{idx + 1}: {lookup_err}"
+                            break
+                        extracted_vals.append(val)
+                    actual = extracted_vals
+                    if extract_err is not None:
+                        passed = False
+                        error = extract_err
+                    elif len(ok_indices) >= 2:
+                        first_val = extracted_vals[0]
+                        all_equal = all(
+                            _json_values_equal(first_val, item) for item in extracted_vals[1:]
+                        )
+                        passed = all_equal
+                        if not passed:
+                            error = (
+                                f"Repeat responses for '{target}' were inconsistent: "
+                                f"{extracted_vals!r}"
+                            )
+                    else:
+                        # Single 2xx (typically attempt #1) + subsequent conflict rejections
+                        non_ok_statuses = [
+                            code for i, code in enumerate(statuses) if i not in ok_indices
+                        ]
+                        strict_mode = str(expected or "").strip().lower() == "strict"
+                        if strict_mode:
+                            passed = False
+                            error = (
+                                f"Strict repeat consistency expected all 2xx, got {statuses!r}"
+                            )
+                        elif ok_indices[0] == 0 and all(
+                            c in {400, 409, 422} for c in non_ok_statuses
+                        ):
+                            passed = True
+                        else:
+                            passed = False
+                            error = (
+                                "Repeat responses did not stay consistent or reject duplicates "
+                                f"cleanly: {statuses!r}"
+                            )
 
         elif assertion_type in {"jsonpath_gt", "jsonpath_gte", "jsonpath_lt", "jsonpath_lte"}:
             matched, value, lookup_err = _evaluate_jsonpath_target(response_json, target)

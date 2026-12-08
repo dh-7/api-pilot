@@ -66,6 +66,8 @@ const caseTypeOptions: SelectOption[] = [
   { label: '边界', value: 'boundary' },
   { label: '异常', value: 'negative' },
   { label: '安全', value: 'security' },
+  { label: '性能', value: 'performance' },
+  { label: '幂等', value: 'idempotency' },
 ];
 
 const priorityOptions: SelectOption[] = [
@@ -87,6 +89,9 @@ const assertionTypeOptions: SelectOption[] = [
   { label: '响应耗时上限 (response_time_lt)', value: 'response_time_lt' },
   { label: 'JSON Schema 契约 (json_schema)', value: 'json_schema' },
   { label: '响应头等于 (header_eq)', value: 'header_eq' },
+  { label: '响应头存在性 (header_exists)', value: 'header_exists' },
+  { label: '响应头包含 (header_contains)', value: 'header_contains' },
+  { label: '响应体不含敏感词 (body_not_contains)', value: 'body_not_contains' },
   { label: '数值大于 (jsonpath_gt)', value: 'jsonpath_gt' },
   { label: '数值大于等于 (jsonpath_gte)', value: 'jsonpath_gte' },
   { label: '数值小于 (jsonpath_lt)', value: 'jsonpath_lt' },
@@ -96,6 +101,8 @@ const assertionTypeOptions: SelectOption[] = [
   { label: '并发错误率上限 (error_rate_lt)', value: 'error_rate_lt' },
   { label: '吞吐量 RPS 下限 (rps_gt)', value: 'rps_gt' },
   { label: '并发成功数上限 (success_count_lte)', value: 'success_count_lte' },
+  { label: '重放状态码序列 (repeat_statuses_eq)', value: 'repeat_statuses_eq' },
+  { label: '重放结果一致性 (repeat_consistent_jsonpath)', value: 'repeat_consistent_jsonpath' },
 ];
 
 const phaseOptions: SelectOption[] = [
@@ -140,10 +147,11 @@ const form = reactive({
   path: '/',
   headers: {} as Record<string, unknown>,
   query: {} as Record<string, unknown>,
-  bodyMode: 'none' as 'none' | 'json' | 'form' | 'multipart',
+  bodyMode: 'none' as 'none' | 'json' | 'form' | 'multipart' | 'raw',
   jsonBodyRaw: '',
   formBody: {} as Record<string, unknown>,
   multipartBodyRaw: '',
+  rawBodyRaw: '',
   timeoutMs: null as number | null,
   repeat: 1,
   loadProfile: null as LoadProfile | null,
@@ -181,12 +189,15 @@ function parseExpectedValue(raw: string, type: AssertionType): unknown {
     const num = Number(trimmed);
     if (!Number.isNaN(num) && trimmed !== '') return num;
   }
-  if (type === 'jsonpath_exists') {
+  if (type === 'jsonpath_exists' || type === 'header_exists') {
     if (trimmed === 'false') return false;
     if (trimmed === 'true' || trimmed === '') return true;
   }
-  if (type === 'header_eq') {
+  if (type === 'header_eq' || type === 'header_contains') {
     return raw;
+  }
+  if (type === 'repeat_consistent_jsonpath' && trimmed === '') {
+    return null;
   }
   if (trimmed === 'true') return true;
   if (trimmed === 'false') return false;
@@ -225,26 +236,36 @@ function hydrateFormFromCase(tc: TestCaseRead | null): void {
     form.timeoutMs = tc.request.timeout_ms ?? null;
     form.repeat = tc.request.repeat ?? 1;
     form.loadProfile = tc.load_profile ? { ...tc.load_profile } : null;
-    if (tc.request.multipart_body) {
+    if (tc.request.raw_body !== null && tc.request.raw_body !== undefined) {
+      form.bodyMode = 'raw';
+      form.rawBodyRaw = tc.request.raw_body;
+      form.jsonBodyRaw = '';
+      form.formBody = {};
+      form.multipartBodyRaw = '';
+    } else if (tc.request.multipart_body) {
       form.bodyMode = 'multipart';
       form.multipartBodyRaw = JSON.stringify(tc.request.multipart_body, null, 2);
       form.formBody = {};
       form.jsonBodyRaw = '';
+      form.rawBodyRaw = '';
     } else if (tc.request.form_body) {
       form.bodyMode = 'form';
       form.formBody = { ...tc.request.form_body };
       form.multipartBodyRaw = '';
       form.jsonBodyRaw = '';
+      form.rawBodyRaw = '';
     } else if (tc.request.json_body !== null && tc.request.json_body !== undefined) {
       form.bodyMode = 'json';
       form.jsonBodyRaw = JSON.stringify(tc.request.json_body, null, 2);
       form.formBody = {};
       form.multipartBodyRaw = '';
+      form.rawBodyRaw = '';
     } else {
       form.bodyMode = 'none';
       form.jsonBodyRaw = '';
       form.formBody = {};
       form.multipartBodyRaw = '';
+      form.rawBodyRaw = '';
     }
     form.extract = tc.extract.map((rule) => ({ ...rule }));
     form.assertions = tc.assertions.map((rule) => ({
@@ -275,6 +296,7 @@ function hydrateFormFromCase(tc: TestCaseRead | null): void {
     form.jsonBodyRaw = '';
     form.formBody = {};
     form.multipartBodyRaw = '';
+    form.rawBodyRaw = '';
     form.timeoutMs = null;
     form.repeat = 1;
     form.loadProfile = null;
@@ -306,7 +328,10 @@ function buildPayloadFromForm(): TestCaseCreate {
   let jsonBody: unknown = null;
   let formBody: Record<string, unknown> | null = null;
   let multipartBody: Record<string, unknown> | null = null;
-  if (form.bodyMode === 'json' && form.jsonBodyRaw.trim()) {
+  let rawBody: string | null = null;
+  if (form.bodyMode === 'raw') {
+    rawBody = form.rawBodyRaw;
+  } else if (form.bodyMode === 'json' && form.jsonBodyRaw.trim()) {
     jsonBody = JSON.parse(form.jsonBodyRaw);
   } else if (form.bodyMode === 'form') {
     formBody = { ...form.formBody };
@@ -352,6 +377,7 @@ function buildPayloadFromForm(): TestCaseCreate {
       json_body: jsonBody,
       ...(formBody !== null ? { form_body: formBody } : {}),
       ...(multipartBody !== null ? { multipart_body: multipartBody } : {}),
+      ...(rawBody !== null ? { raw_body: rawBody } : {}),
       ...(form.timeoutMs !== null ? { timeout_ms: form.timeoutMs } : {}),
       ...(form.repeat > 1 ? { repeat: form.repeat } : {}),
     },
@@ -413,6 +439,7 @@ function parseYamlToPayload(rawYaml: string): TestCaseCreate {
       ...(typeof req.multipart_body === 'object' && req.multipart_body !== null
         ? { multipart_body: req.multipart_body as Record<string, unknown> }
         : {}),
+      ...(typeof req.raw_body === 'string' ? { raw_body: req.raw_body } : {}),
       ...(typeof req.timeout_ms === 'number' ? { timeout_ms: req.timeout_ms } : {}),
       ...(typeof req.repeat === 'number' ? { repeat: req.repeat } : {}),
     },
@@ -456,26 +483,36 @@ function handleSwitchViewMode(nextMode: 'form' | 'yaml'): void {
     form.timeoutMs = payload.request.timeout_ms ?? null;
     form.repeat = payload.request.repeat ?? 1;
     form.loadProfile = payload.load_profile ? { ...payload.load_profile } : null;
-    if (payload.request.multipart_body) {
+    if (typeof payload.request.raw_body === 'string') {
+      form.bodyMode = 'raw';
+      form.rawBodyRaw = payload.request.raw_body;
+      form.jsonBodyRaw = '';
+      form.formBody = {};
+      form.multipartBodyRaw = '';
+    } else if (payload.request.multipart_body) {
       form.bodyMode = 'multipart';
       form.multipartBodyRaw = JSON.stringify(payload.request.multipart_body, null, 2);
       form.formBody = {};
       form.jsonBodyRaw = '';
+      form.rawBodyRaw = '';
     } else if (payload.request.form_body) {
       form.bodyMode = 'form';
       form.formBody = { ...payload.request.form_body };
       form.multipartBodyRaw = '';
       form.jsonBodyRaw = '';
+      form.rawBodyRaw = '';
     } else if (payload.request.json_body !== null && payload.request.json_body !== undefined) {
       form.bodyMode = 'json';
       form.jsonBodyRaw = JSON.stringify(payload.request.json_body, null, 2);
       form.formBody = {};
       form.multipartBodyRaw = '';
+      form.rawBodyRaw = '';
     } else {
       form.bodyMode = 'none';
       form.jsonBodyRaw = '';
       form.formBody = {};
       form.multipartBodyRaw = '';
+      form.rawBodyRaw = '';
     }
     form.extract = (payload.extract ?? []).map((r) => ({ ...r }));
     form.assertions = (payload.assertions ?? []).map((r) => ({
@@ -655,6 +692,7 @@ async function handleSubmit(): Promise<void> {
                 <NRadioButton value="json">JSON Body</NRadioButton>
                 <NRadioButton value="form">Form 表单</NRadioButton>
                 <NRadioButton value="multipart">Multipart 上传</NRadioButton>
+                <NRadioButton value="raw">Raw 原始报文</NRadioButton>
               </NRadioGroup>
             </NFormItem>
             <NFormItem v-if="form.bodyMode === 'json'" label="JSON Body">
@@ -668,6 +706,9 @@ async function handleSubmit(): Promise<void> {
               label="Multipart Body（文件示例: {&quot;file&quot;: {&quot;filename&quot;: &quot;a.txt&quot;, &quot;content&quot;: &quot;hello&quot;}}）"
             >
               <CodeEditor v-model="form.multipartBodyRaw" language="json" min-height="120px" max-height="260px" />
+            </NFormItem>
+            <NFormItem v-else-if="form.bodyMode === 'raw'" label="Raw Body（支持畸形 JSON 或 text/plain 原始报文）">
+              <NInput v-model:value="form.rawBodyRaw" type="textarea" :rows="4" class="mono-text" placeholder="{malformed_json" />
             </NFormItem>
             <NFormItem label="JSONPath 变量提取 (extract)">
               <NSpace vertical style="width: 100%" :size="8">

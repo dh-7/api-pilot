@@ -32,6 +32,10 @@ from api_pilot.services.case_storage import (
     load_case_execution_payload,
     load_case_spec_from_yaml,
 )
+from api_pilot.services.maintenance_service import (
+    restore_from_backup,
+    rotate_encrypted_secrets,
+)
 from api_pilot.services.report_exporter import (
     build_report_payload_from_run,
     export_run_html_report,
@@ -797,6 +801,48 @@ def _cmd_trigger_remote(args: argparse.Namespace) -> int:
         return EXIT_CONFIG_ERROR
 
 
+def _cmd_restore_backup(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    archive_path = Path(args.archive)
+    db_url = args.database_url or settings.database_url
+    cases_dir = Path(args.cases_dir) if args.cases_dir else Path(settings.cases_dir)
+    try:
+        report = restore_from_backup(
+            archive_path,
+            database_url=db_url,
+            cases_dir=cases_dir,
+            dry_run=bool(args.dry_run),
+            settings=settings,
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return EXIT_SUCCESS
+
+
+def _cmd_rotate_key(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    db_url = args.database_url or settings.database_url
+    engine = create_db_engine(db_url)
+    init_db(engine)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
+    try:
+        with factory() as db:
+            summary = rotate_encrypted_secrets(
+                db,
+                old_key=str(args.old_key),
+                new_key=str(args.new_key),
+            )
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+    finally:
+        engine.dispose()
+    print(json.dumps({"rotated": True, **summary}, ensure_ascii=False, indent=2))
+    return EXIT_SUCCESS
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level ArgumentParser for api-pilot headless CLI."""
     parser = argparse.ArgumentParser(
@@ -873,6 +919,23 @@ def build_parser() -> argparse.ArgumentParser:
     trig_p.add_argument("--html-out", type=str, default=None)
     trig_p.add_argument("--json-out", type=str, default=None)
 
+    restore_p = sub.add_parser(
+        "restore-backup",
+        help="Verify and restore SQLite DB and cases/ from a hot-backup .tar.gz archive",
+    )
+    restore_p.add_argument("archive", type=str, help="Path to backup .tar.gz archive")
+    restore_p.add_argument("--dry-run", action="store_true", help="Verify only without writing")
+    restore_p.add_argument("--database-url", type=str, default=None)
+    restore_p.add_argument("--cases-dir", type=str, default=None)
+
+    rotate_p = sub.add_parser(
+        "rotate-key",
+        help="Re-encrypt all DB secrets (llm_configs & environments) to a new key",
+    )
+    rotate_p.add_argument("--old-key", required=True, type=str)
+    rotate_p.add_argument("--new-key", required=True, type=str)
+    rotate_p.add_argument("--database-url", type=str, default=None)
+
     return parser
 
 
@@ -888,6 +951,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run_bundle(args)
     if args.command == "trigger":
         return _cmd_trigger_remote(args)
+    if args.command == "restore-backup":
+        return _cmd_restore_backup(args)
+    if args.command == "rotate-key":
+        return _cmd_rotate_key(args)
     return EXIT_CONFIG_ERROR
 
 

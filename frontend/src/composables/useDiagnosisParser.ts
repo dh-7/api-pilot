@@ -13,13 +13,13 @@ export interface ParsedDiagnosis {
 }
 
 const CATEGORY_LABELS: Record<string, string> = {
-  real_bug: '真实服务端缺陷 (real_bug)',
-  outdated_case: '过时测试用例 (outdated_case)',
-  invalid_test_data: '测试数据异常 (invalid_test_data)',
-  env_issue: '环境配置问题 (env_issue)',
-  network_error: '网络/超时故障 (network_error)',
-  contract_change: 'OpenAPI 契约漂移 (contract_change)',
-  indeterminate: '无法判定 (indeterminate)',
+  real_bug: '真实服务端缺陷',
+  outdated_case: '过时测试用例',
+  invalid_test_data: '测试数据异常',
+  env_issue: '环境配置问题',
+  network_error: '网络/超时故障',
+  contract_change: 'OpenAPI 契约漂移',
+  indeterminate: '无法判定',
 };
 
 export function formatDiagnosisCategoryLabel(category: string | null | undefined): string {
@@ -55,6 +55,12 @@ function toDisplayString(val: unknown): string {
   }
   if (typeof val === 'string') {
     return val;
+  }
+  if (
+    Array.isArray(val) &&
+    val.every((item) => typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')
+  ) {
+    return val.map((item) => `• ${String(item)}`).join('\n');
   }
   return formatJsonPretty(val);
 }

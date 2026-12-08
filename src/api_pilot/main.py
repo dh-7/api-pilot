@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 import time
@@ -12,9 +13,10 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from api_pilot.api import api_router
@@ -27,13 +29,17 @@ from api_pilot.core.observability import (
     metrics_registry,
     request_id_ctx,
 )
+from api_pilot.core.security import parse_csv_list
+from api_pilot.models import User
 from api_pilot.services import recover_interrupted_runs
-from api_pilot.services.auth_service import ensure_initial_admin
+from api_pilot.services.auth_service import ensure_initial_admin, resolve_bearer_principal
 from api_pilot.services.runner_service import get_active_run_count, shutdown_active_runs
 from api_pilot.services.scheduler_service import scheduler_loop
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _DEFAULT_DEV_SECRET = "apipilot-dev-secret-key-change-in-production-32bytes"
+_DEFAULT_ADMIN_PASSWORD = "Admin@123456"
+_DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
 logger = logging.getLogger(__name__)
 
 
@@ -47,18 +53,29 @@ def resolve_frontend_dist_dir(settings: Settings) -> Path:
     return configured
 
 
-def _warn_production_baseline(settings: Settings) -> None:
+def validate_production_baseline(
+    settings: Settings,
+    *,
+    db_has_superadmin: bool = False,
+) -> None:
+    """在生产环境下强制校验安全基线，不满足红线直接阻断启动（Fail-Fast）。"""
     if settings.app_env.lower() not in {"prod", "production"}:
         return
     if (
         settings.apipilot_secret_key == _DEFAULT_DEV_SECRET
-        or len(settings.apipilot_secret_key) < 32
+        or len(settings.apipilot_secret_key.strip()) < 32
     ):
-        logger.warning(
-            "Production security warning: APIPILOT_SECRET_KEY is using the default or short value"
+        raise RuntimeError(
+            "Production startup blocked: APIPILOT_SECRET_KEY must be a custom key (>=32 chars)"
         )
     if not settings.auth_enabled:
-        logger.warning("Production security warning: AUTH_ENABLED is false in production mode")
+        raise RuntimeError(
+            "Production startup blocked: AUTH_ENABLED must be true in production mode"
+        )
+    if not db_has_superadmin and settings.initial_admin_password == _DEFAULT_ADMIN_PASSWORD:
+        raise RuntimeError(
+            "Production startup blocked: INITIAL_ADMIN_PASSWORD must be customized before bootstrap"
+        )
     if settings.allow_private_network_urls:
         logger.warning(
             "Production security warning: ALLOW_PRIVATE_NETWORK_URLS is true in production mode"
@@ -70,12 +87,19 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Initialize DB + migrations, bootstrap admin, recover runs, and gracefully drain on exit."""
     settings = get_settings()
     configure_logging(app_env=settings.app_env)
-    _warn_production_baseline(settings)
+    validate_production_baseline(settings, db_has_superadmin=True)
 
     init_db()
     with SessionLocal() as bootstrap_db:
+        has_superadmin = bool(
+            bootstrap_db.scalar(
+                select(func.count(User.id)).where(User.is_superadmin.is_(True))
+            )
+            or 0
+        )
+        validate_production_baseline(settings, db_has_superadmin=has_superadmin)
         ensure_initial_admin(bootstrap_db, settings=settings)
-    recover_interrupted_runs()
+    recover_interrupted_runs(runs_dir=Path(settings.runs_dir))
 
     sched_task: asyncio.Task[None] | None = None
     if settings.enable_scheduler:
@@ -107,13 +131,39 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_startup_cors_origins = parse_csv_list(get_settings().cors_allowed_origins)
+if _startup_cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(_startup_cors_origins),
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+
+def _active_runtime_settings() -> Settings:
+    provider = app.dependency_overrides.get(get_settings, get_settings)
+    return provider()  # type: ignore[no-any-return]
+
 
 @app.middleware("http")
 async def observability_middleware(
     request: Request,
     call_next: Callable[[Request], Awaitable[Response]],
 ) -> Response:
-    """Attach X-Request-ID correlation token and record Prometheus HTTP metrics."""
+    """Attach X-Request-ID, enforce prod docs hide & security headers, and record metrics."""
+    active_settings = _active_runtime_settings()
+    if (
+        active_settings.app_env.lower() in {"prod", "production"}
+        and active_settings.disable_docs_in_prod
+        and request.url.path in _DOCS_PATHS
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={"detail": "Not Found"},
+        )
+
     incoming_id = (request.headers.get("x-request-id") or "").strip()
     req_id = incoming_id[:64] if incoming_id else uuid.uuid4().hex
     token = request_id_ctx.set(req_id)
@@ -123,12 +173,29 @@ async def observability_middleware(
         response = await call_next(request)
         status_code = response.status_code
         response.headers["X-Request-ID"] = req_id
+        if active_settings.enable_security_headers:
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("X-Frame-Options", "DENY")
+            response.headers.setdefault(
+                "Referrer-Policy",
+                "strict-origin-when-cross-origin",
+            )
+            response.headers.setdefault(
+                "Permissions-Policy",
+                "camera=(), microphone=(), geolocation=()",
+            )
         return response
     finally:
         elapsed = time.perf_counter() - started
+        route_obj = request.scope.get("route")
+        route_path = getattr(route_obj, "path", None)
+        if not route_path or route_path == "/{full_path:path}":
+            metric_path = "/__spa_or_unmatched__"
+        else:
+            metric_path = str(route_path)
         metrics_registry.record_http_request(
             method=request.method,
-            path=request.url.path,
+            path=metric_path,
             status_code=status_code,
             duration_seconds=elapsed,
         )
@@ -210,8 +277,29 @@ def readiness_check(
 @app.get("/metrics", include_in_schema=False)
 def prometheus_metrics(
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
 ) -> Response:
-    """Expose Prometheus text exposition metrics for scraping."""
+    """Expose Prometheus metrics (requires metrics token or superadmin in auth mode)."""
+    if settings.auth_enabled:
+        raw_header = (authorization or "").strip()
+        parts = raw_header.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication credentials required for /metrics",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        token = parts[1].strip()
+        metrics_secret = settings.metrics_auth_token.strip()
+        if not (metrics_secret and hmac.compare_digest(token, metrics_secret)):
+            principal = resolve_bearer_principal(db, token, settings=settings)
+            if not principal.is_superadmin:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Forbidden: superadmin or metrics token required",
+                )
+
     body = metrics_registry.render_prometheus(db, active_runs=get_active_run_count())
     return Response(
         content=body,

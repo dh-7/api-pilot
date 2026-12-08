@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import get_current_principal, require_superadmin
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
+from api_pilot.core.security import SSRFBlockedError, parse_csv_list, validate_outbound_url
 from api_pilot.models import LLMConfig
 from api_pilot.schemas import (
     DeleteResponse,
@@ -49,16 +50,29 @@ def create_llm_config(
     payload: LLMConfigCreate,
     request: Request,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
 ) -> LLMConfig:
     """Create a new LLM configuration (encrypted at rest; superadmin only)."""
+    try:
+        validated_base_url = validate_outbound_url(
+            payload.base_url,
+            allow_private_networks=settings.allow_private_network_urls,
+            allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
+        )
+    except SSRFBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
     if payload.is_default:
         db.execute(update(LLMConfig).values(is_default=False))
 
     cfg = LLMConfig(
         name=payload.name,
         provider=payload.provider,
-        base_url=payload.base_url,
+        base_url=validated_base_url,
         api_key=payload.api_key,
         model=payload.model,
         is_default=payload.is_default,
@@ -94,11 +108,24 @@ def update_llm_config(
     payload: LLMConfigUpdate,
     request: Request,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
 ) -> LLMConfig:
     """Update an LLM configuration while preserving existing encrypted key when blank."""
     cfg = _get_llm_config_or_404(db, cid)
     updates = payload.model_dump(exclude_unset=True)
+    if "base_url" in updates and updates["base_url"] is not None:
+        try:
+            updates["base_url"] = validate_outbound_url(
+                str(updates["base_url"]),
+                allow_private_networks=settings.allow_private_network_urls,
+                allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
+            )
+        except SSRFBlockedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
 
     if "api_key" in updates and not updates["api_key"]:
         updates.pop("api_key")
@@ -156,6 +183,17 @@ async def test_llm_config(
 ) -> LLMConfigTestResult:
     """Check connectivity for an LLM configuration (decrypting stored key in memory)."""
     cfg = _get_llm_config_or_404(db, cid)
+    try:
+        validated_url = validate_outbound_url(
+            cfg.base_url,
+            allow_private_networks=settings.allow_private_network_urls,
+            allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
+        )
+    except SSRFBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
 
     if settings.llm_mode == "mock":
         return LLMConfigTestResult(
@@ -168,7 +206,7 @@ async def test_llm_config(
 
     client = AsyncOpenAI(
         api_key=cfg.decrypted_api_key,
-        base_url=cfg.base_url,
+        base_url=validated_url,
         timeout=settings.llm_timeout_seconds,
     )
     try:

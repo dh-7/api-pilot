@@ -7,6 +7,8 @@ import {
   NCard,
   NCheckbox,
   NCheckboxGroup,
+  NCollapse,
+  NCollapseItem,
   NDataTable,
   NDrawer,
   NDrawerContent,
@@ -14,6 +16,7 @@ import {
   NForm,
   NFormItem,
   NInput,
+  NInputNumber,
   NModal,
   NSelect,
   NSpace,
@@ -55,6 +58,7 @@ import type {
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import GenerateFlowWizard from '@/components/endpoints/GenerateFlowWizard.vue';
 import {
+  formatCoverageCategoryLabel,
   formatEndpointSummary,
   formatJsonPretty,
   formatTagLabel,
@@ -85,14 +89,36 @@ const genTargetEndpoint = ref<EndpointRead | null>(null);
 const previewSpecs = ref<TestCaseSpec[]>([]);
 const genMeta = ref('');
 
+const STANDARD_STRATEGIES: CaseType[] = ['positive', 'boundary', 'negative', 'security'];
+const ALL_STRATEGIES: CaseType[] = [
+  'positive',
+  'boundary',
+  'negative',
+  'security',
+  'performance',
+  'idempotency',
+];
+
 const genForm = reactive({
-  strategies: ['positive', 'boundary', 'negative', 'security'] as CaseType[],
+  strategies: [...ALL_STRATEGIES] as CaseType[],
   available_vars: [] as string[],
   coverage_level: 'exhaustive' as CoverageLevel,
   use_ddt_matrix: true,
+  customLoadEnabled: false,
+  loadConcurrency: 5,
+  loadTotalRequests: 20,
+  business_rules: [] as string[],
+  role_matrix: [] as string[],
   llm_config_id: null as number | null,
   save: true,
 });
+
+watch(
+  () => genForm.coverage_level,
+  (level) => {
+    genForm.strategies = level === 'exhaustive' ? [...ALL_STRATEGIES] : [...STANDARD_STRATEGIES];
+  },
+);
 
 const coverageModalVisible = ref(false);
 const coverageLoading = ref(false);
@@ -196,10 +222,15 @@ function openGenerateModal(ep: EndpointRead): void {
   previewSpecs.value = [];
   genMeta.value = '';
   endpointCoveragePreview.value = null;
-  genForm.strategies = ['positive', 'boundary', 'negative', 'security'];
-  genForm.available_vars = [];
   genForm.coverage_level = 'exhaustive';
+  genForm.strategies = [...ALL_STRATEGIES];
+  genForm.available_vars = [];
   genForm.use_ddt_matrix = true;
+  genForm.customLoadEnabled = false;
+  genForm.loadConcurrency = ep.method.toUpperCase() === 'GET' ? 5 : 3;
+  genForm.loadTotalRequests = ep.method.toUpperCase() === 'GET' ? 20 : 6;
+  genForm.business_rules = [];
+  genForm.role_matrix = [];
   genForm.llm_config_id = null;
   genForm.save = true;
   genModalVisible.value = true;
@@ -241,6 +272,17 @@ async function handleGenerateCases(): Promise<void> {
       available_vars: genForm.available_vars,
       coverage_level: genForm.coverage_level,
       use_ddt_matrix: genForm.use_ddt_matrix,
+      ...(genForm.customLoadEnabled
+        ? {
+            load_profile: {
+              concurrency: genForm.loadConcurrency,
+              total_requests: genForm.loadTotalRequests,
+              timeout_seconds: 15.0,
+            },
+          }
+        : {}),
+      business_rules: genForm.business_rules,
+      role_matrix: genForm.role_matrix,
       llm_config_id: genForm.llm_config_id,
       save: genForm.save,
     });
@@ -589,11 +631,13 @@ onMounted(() => {
       <NForm label-placement="top" size="small">
         <NFormItem label="生成策略">
           <NCheckboxGroup v-model:value="genForm.strategies">
-            <NSpace>
+            <NSpace wrap>
               <NCheckbox value="positive" label="正向" />
               <NCheckbox value="boundary" label="边界" />
               <NCheckbox value="negative" label="异常" />
               <NCheckbox value="security" label="安全" />
+              <NCheckbox value="performance" label="性能压测" />
+              <NCheckbox value="idempotency" label="幂等重放" />
             </NSpace>
           </NCheckboxGroup>
         </NFormItem>
@@ -605,8 +649,8 @@ onMounted(() => {
             <NSelect
               v-model:value="genForm.coverage_level"
               :options="[
-                { label: '深度覆盖（含全部错误码 + 参数边界矩阵）', value: 'exhaustive' },
-                { label: '标准覆盖（每策略代表性用例）', value: 'standard' },
+                { label: '深度覆盖（6类全维度 + DDT 参数/边界/安全矩阵）', value: 'exhaustive' },
+                { label: '标准覆盖（默认4类策略代表性用例）', value: 'standard' },
               ]"
             />
           </NFormItem>
@@ -617,6 +661,30 @@ onMounted(() => {
             />
           </NFormItem>
         </div>
+        <NCollapse style="margin-bottom: 12px">
+          <NCollapseItem title="高级选项：自定义压测基线、业务规则与角色矩阵" name="advanced">
+            <NSpace vertical :size="8">
+              <NSpace align="center" :size="12" wrap>
+                <NSwitch v-model:value="genForm.customLoadEnabled" />
+                <span>自定义性能压测基线 (load_profile)</span>
+                <template v-if="genForm.customLoadEnabled">
+                  <span>并发：</span>
+                  <NInputNumber v-model:value="genForm.loadConcurrency" :min="1" :max="200" size="tiny" style="width: 90px" />
+                  <span>总请求：</span>
+                  <NInputNumber v-model:value="genForm.loadTotalRequests" :min="1" :max="5000" size="tiny" style="width: 100px" />
+                </template>
+              </NSpace>
+              <div class="grid-2">
+                <NFormItem label="业务状态机规则 (business_rules，可选)">
+                  <NDynamicTags v-model:value="genForm.business_rules" />
+                </NFormItem>
+                <NFormItem label="多角色权限矩阵 (role_matrix，可选)">
+                  <NDynamicTags v-model:value="genForm.role_matrix" />
+                </NFormItem>
+              </div>
+            </NSpace>
+          </NCollapseItem>
+        </NCollapse>
         <div class="grid-2">
           <NFormItem label="指定 LLM 配置（可选，默认走全局默认配置）">
             <NSelect v-model:value="genForm.llm_config_id" :options="llmOptions" clearable />
@@ -694,7 +762,7 @@ onMounted(() => {
             :type="cat.rate >= 80 ? 'success' : cat.rate > 0 ? 'warning' : 'error'"
             size="small"
           >
-            {{ cat.category }}: {{ cat.covered }}/{{ cat.total }} ({{ cat.rate }}% · 验通 {{ cat.verified_pass_rate ?? 0 }}%)
+            {{ formatCoverageCategoryLabel(cat.category) }}: {{ cat.covered }}/{{ cat.total }} ({{ cat.rate }}% · 验通 {{ cat.verified_pass_rate ?? 0 }}%)
           </NTag>
         </NSpace>
         <NDataTable

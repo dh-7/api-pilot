@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -17,6 +19,7 @@ from api_pilot.core.security import (
     generate_api_token,
     hash_api_token,
     hash_password,
+    parse_csv_list,
     verify_password,
 )
 from api_pilot.models import ApiToken, AuditLog, Project, ProjectMember, User
@@ -77,12 +80,18 @@ def ensure_initial_admin(
         db.refresh(existing_by_name)
         return existing_by_name
 
+    must_change = (
+        active_settings.app_env.lower() in {"prod", "production"}
+        and active_settings.initial_admin_password == "Admin@123456"
+    )
     admin = User(
         username=active_settings.initial_admin_username,
         email=active_settings.initial_admin_email,
         password_hash=hash_password(active_settings.initial_admin_password),
         is_superadmin=True,
         is_active=True,
+        token_version=1,
+        must_change_password=must_change,
     )
     db.add(admin)
     db.commit()
@@ -95,7 +104,7 @@ def create_access_token(
     *,
     settings: Settings | None = None,
 ) -> tuple[str, int]:
-    """Sign a short-lived HS256 JWT access token for a user."""
+    """Sign a short-lived HS256 JWT access token bound to user's token_version."""
     active_settings = settings or get_settings()
     ttl_seconds = max(60, int(active_settings.access_token_expire_minutes) * 60)
     now = datetime.now(UTC)
@@ -103,6 +112,7 @@ def create_access_token(
         "sub": str(user.id),
         "username": user.username,
         "is_superadmin": bool(user.is_superadmin),
+        "tv": int(getattr(user, "token_version", 1) or 1),
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(seconds=ttl_seconds)).timestamp()),
         "type": "access",
@@ -218,6 +228,14 @@ def resolve_bearer_principal(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account not found or disabled",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token_ver = decoded.get("tv")
+    current_ver = int(getattr(user, "token_version", 1) or 1)
+    if not isinstance(token_ver, int) or token_ver != current_ver:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access token has been revoked",
             headers={"WWW-Authenticate": "Bearer"},
         )
     return AuthPrincipal(
@@ -385,18 +403,50 @@ def count_active_superadmins(db: Session) -> int:
     )
 
 
-def get_client_ip(request: Request | None) -> str | None:
-    """Extract client IP address from X-Forwarded-For or ASGI peer info."""
+def _ip_matches_trusted_proxies(raw_ip: str | None, trusted_proxies: Sequence[str]) -> bool:
+    if not raw_ip or not trusted_proxies:
+        return False
+    try:
+        peer_ip = ipaddress.ip_address(raw_ip.strip())
+    except ValueError:
+        return False
+    for entry in trusted_proxies:
+        cleaned = str(entry).strip()
+        if not cleaned:
+            continue
+        try:
+            net = ipaddress.ip_network(cleaned, strict=False)
+            if peer_ip in net:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def get_client_ip(
+    request: Request | None,
+    *,
+    trusted_proxies: Sequence[str] | None = None,
+) -> str | None:
+    """提取客户端真实 IP：仅当直连对端命中受信代理白名单时才解析 X-Forwarded-For。"""
     if request is None:
         return None
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        first = forwarded.split(",")[0].strip()
-        if first:
-            return first[:64]
-    if request.client and request.client.host:
-        return str(request.client.host)[:64]
-    return None
+    peer_host = str(request.client.host)[:64] if request.client and request.client.host else None
+    proxies = (
+        tuple(trusted_proxies)
+        if trusted_proxies is not None
+        else parse_csv_list(get_settings().trusted_proxy_ips)
+    )
+    if _ip_matches_trusted_proxies(peer_host, proxies):
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            candidates = [part.strip() for part in forwarded.split(",") if part.strip()]
+            for candidate in reversed(candidates):
+                if not _ip_matches_trusted_proxies(candidate, proxies):
+                    return candidate[:64]
+            if candidates:
+                return candidates[0][:64]
+    return peer_host
 
 
 def record_audit_log(

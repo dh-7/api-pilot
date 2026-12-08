@@ -1,4 +1,4 @@
-"""Versioned database schema migration manager (V001 ~ V006) with checksum tracking."""
+"""Versioned database schema migration manager (V001 ~ V007) with checksum tracking."""
 
 from __future__ import annotations
 
@@ -158,6 +158,30 @@ def _v006_production_rbac_encryption_audit_usage(target_engine: Engine) -> None:
                 )
 
 
+def _v007_production_security_hardening_and_indexes(target_engine: Engine) -> None:
+    """V007: Add users.token_version/must_change_password and hot composite indexes."""
+    _add_missing_sqlite_columns(
+        target_engine,
+        "users",
+        (
+            ("token_version", "INTEGER NOT NULL DEFAULT 1"),
+            ("must_change_password", "BOOLEAN NOT NULL DEFAULT 0"),
+        ),
+    )
+    inspector = inspect(target_engine)
+    index_defs = (
+        ("test_runs", "ix_test_runs_status_finished_at", "status, finished_at"),
+        ("audit_logs", "ix_audit_logs_project_created_at", "project_id, created_at"),
+        ("llm_usage_logs", "ix_llm_usage_logs_project_created_at", "project_id, created_at"),
+    )
+    with target_engine.begin() as conn:
+        for table_name, index_name, cols in index_defs:
+            if inspector.has_table(table_name):
+                conn.execute(
+                    text(f"CREATE INDEX IF NOT EXISTS {index_name} ON {table_name} ({cols})")
+                )
+
+
 MIGRATIONS: tuple[MigrationSpec, ...] = (
     MigrationSpec(
         version="V001",
@@ -196,6 +220,14 @@ MIGRATIONS: tuple[MigrationSpec, ...] = (
             "Add RBAC users/members/tokens, audit_logs, llm_usage_logs, and secret encryption"
         ),
         upgrade_fn=_v006_production_rbac_encryption_audit_usage,
+    ),
+    MigrationSpec(
+        version="V007",
+        name="production_security_hardening_and_indexes",
+        description=(
+            "Add users.token_version, users.must_change_password, and composite query indexes"
+        ),
+        upgrade_fn=_v007_production_security_hardening_and_indexes,
     ),
 )
 

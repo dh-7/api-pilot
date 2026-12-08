@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from collections import defaultdict
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -56,13 +57,17 @@ def configure_logging(*, app_env: str = "dev") -> None:
 
 
 class MetricsRegistry:
-    """Thread-safe in-process Prometheus metrics collector."""
+    """Thread-safe in-process Prometheus metrics collector with bounded cardinality & DB cache."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_series: int = 500, db_cache_ttl_seconds: float = 5.0) -> None:
         self._lock = threading.Lock()
         self._http_requests: dict[tuple[str, str, int], int] = defaultdict(int)
         self._http_duration_sum: float = 0.0
         self._http_duration_count: int = 0
+        self._max_series = max(50, int(max_series))
+        self._db_cache_ttl_seconds = max(0.0, float(db_cache_ttl_seconds))
+        self._cached_db_at: float = 0.0
+        self._cached_db_stats: tuple[list[tuple[str, int]], int, int] | None = None
 
     def record_http_request(
         self,
@@ -74,19 +79,65 @@ class MetricsRegistry:
     ) -> None:
         """Record a single completed HTTP request observation."""
         normalized_path = path if len(path) <= 120 else path[:120]
+        series_key = (method.upper(), normalized_path, int(status_code))
         with self._lock:
-            self._http_requests[(method.upper(), normalized_path, int(status_code))] += 1
+            if (
+                series_key not in self._http_requests
+                and len(self._http_requests) >= self._max_series
+            ):
+                series_key = (method.upper(), "/__other__", int(status_code))
+            self._http_requests[series_key] += 1
             self._http_duration_sum += max(0.0, float(duration_seconds))
             self._http_duration_count += 1
 
     def reset(self) -> None:
-        """Clear collected in-memory metrics (used by tests)."""
+        """Clear collected in-memory metrics and DB snapshot cache (used by tests)."""
         with self._lock:
             self._http_requests.clear()
             self._http_duration_sum = 0.0
             self._http_duration_count = 0
+            self._cached_db_at = 0.0
+            self._cached_db_stats = None
 
-    def render_prometheus(self, db: Session, *, active_runs: int = 0) -> str:
+    def _get_db_stats(
+        self,
+        db: Session,
+        *,
+        bypass_cache: bool = False,
+    ) -> tuple[list[tuple[str, int]], int, int]:
+        now = time.monotonic()
+        with self._lock:
+            if (
+                not bypass_cache
+                and self._cached_db_stats is not None
+                and self._db_cache_ttl_seconds > 0
+                and (now - self._cached_db_at) < self._db_cache_ttl_seconds
+            ):
+                return self._cached_db_stats
+
+        run_rows = [
+            (str(run_status), int(count))
+            for run_status, count in db.execute(
+                select(TestRun.status, func.count(TestRun.id)).group_by(TestRun.status)
+            ).all()
+        ]
+        total_tokens = int(
+            db.scalar(select(func.coalesce(func.sum(LLMUsageLog.total_tokens), 0))) or 0
+        )
+        total_llm_calls = int(db.scalar(select(func.count(LLMUsageLog.id))) or 0)
+        stats = (sorted(run_rows, key=lambda r: r[0]), total_tokens, total_llm_calls)
+        with self._lock:
+            self._cached_db_at = now
+            self._cached_db_stats = stats
+        return stats
+
+    def render_prometheus(
+        self,
+        db: Session,
+        *,
+        active_runs: int = 0,
+        bypass_cache: bool = False,
+    ) -> str:
         """Render Prometheus text exposition format (0.0.4) combining HTTP, run, and LLM metrics."""
         lines: list[str] = [
             "# HELP apipilot_http_requests_total Total HTTP requests handled by ApiPilot.",
@@ -120,16 +171,13 @@ class MetricsRegistry:
             ]
         )
 
-        run_rows = db.execute(
-            select(TestRun.status, func.count(TestRun.id)).group_by(TestRun.status)
-        ).all()
-        for run_status, count in sorted(run_rows, key=lambda r: str(r[0])):
-            lines.append(f'apipilot_test_runs_total{{status="{run_status}"}} {int(count)}')
-
-        total_tokens = int(
-            db.scalar(select(func.coalesce(func.sum(LLMUsageLog.total_tokens), 0))) or 0
+        run_rows, total_tokens, total_llm_calls = self._get_db_stats(
+            db,
+            bypass_cache=bypass_cache,
         )
-        total_llm_calls = int(db.scalar(select(func.count(LLMUsageLog.id))) or 0)
+        for run_status, count in run_rows:
+            lines.append(f'apipilot_test_runs_total{{status="{run_status}"}} {count}')
+
         lines.extend(
             [
                 "# HELP apipilot_llm_calls_total Total recorded LLM calls.",

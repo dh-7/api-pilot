@@ -4,8 +4,18 @@ import os
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
-from sqlalchemy import select
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import get_current_principal, require_project_access
@@ -78,12 +88,24 @@ def _resolve_runs_dir(settings: Settings) -> Path:
 @router.get("/projects/{pid}/suites", response_model=list[TestSuiteRead])
 def list_suites(
     pid: int,
+    response: Response,
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    limit: Annotated[int | None, Query(ge=1, le=500, description="Page size")] = None,
+    offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
 ) -> list[TestSuite]:
-    """List all test suites belonging to a project (viewer+)."""
+    """List all test suites belonging to a project with optional pagination (viewer+)."""
     require_project_access(db, principal, pid, min_role="viewer")
+    total_count = int(
+        db.scalar(select(func.count(TestSuite.id)).where(TestSuite.project_id == pid)) or 0
+    )
+    response.headers["X-Total-Count"] = str(total_count)
+
     stmt = select(TestSuite).where(TestSuite.project_id == pid).order_by(TestSuite.id)
+    if offset > 0:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
     return list(db.scalars(stmt).all())
 
 

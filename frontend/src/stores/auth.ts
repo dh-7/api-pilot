@@ -1,7 +1,7 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import { AUTH_TOKEN_STORAGE_KEY } from '@/api/client';
-import { fetchAuthStatus, loginWithPassword } from '@/api/auth';
+import { fetchAuthStatus, loginWithPassword, logoutSession } from '@/api/auth';
 import type { UserRead } from '@/api/types';
 
 export const useAuthStore = defineStore('auth', () => {
@@ -44,11 +44,23 @@ export const useAuthStore = defineStore('auth', () => {
     return res.user;
   }
 
-  function logout(): void {
-    token.value = '';
+  function setToken(nextToken: string): void {
+    token.value = nextToken;
     if (typeof window !== 'undefined') {
-      window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      if (nextToken) {
+        window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, nextToken);
+      } else {
+        window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      }
     }
+  }
+
+  function logout(): void {
+    if (authEnabled.value && token.value) {
+      // 尽量通知服务端递增 token_version 以吊销旧 JWT，同时立即清理本地凭据
+      void logoutSession().catch(() => undefined);
+    }
+    setToken('');
     if (authEnabled.value) {
       authenticated.value = false;
       user.value = null;
@@ -64,6 +76,7 @@ export const useAuthStore = defineStore('auth', () => {
     isSuperadmin,
     bootstrap,
     login,
+    setToken,
     logout,
   };
 });
