@@ -3,11 +3,11 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from api_pilot.core.db import Base
-from api_pilot.models.base import utc_now
+from api_pilot.models.base import JsonVariant, utc_now
 
 
 class CaseRevision(Base):
@@ -22,7 +22,11 @@ class CaseRevision(Base):
         index=True,
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False)
-    snapshot_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    snapshot_json: Mapped[dict[str, Any]] = mapped_column(
+        JsonVariant,
+        default=dict,
+        nullable=False,
+    )
     change_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
     source: Mapped[str] = mapped_column(String(32), default="manual", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -53,10 +57,14 @@ class CaseRepairProposal(Base):
     target_scope: Mapped[str] = mapped_column(String(32), default="case_spec", nullable=False)
     dataset_row_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
-    patch_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    patch_json: Mapped[dict[str, Any]] = mapped_column(JsonVariant, default=dict, nullable=False)
     unified_diff: Mapped[str] = mapped_column(Text, default="", nullable=False)
-    verification_result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
-    audit_log: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    verification_result: Mapped[dict[str, Any] | None] = mapped_column(JsonVariant, nullable=True)
+    audit_log: Mapped[list[dict[str, Any]]] = mapped_column(
+        JsonVariant,
+        default=list,
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,

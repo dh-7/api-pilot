@@ -82,7 +82,11 @@ def create_project(
 ) -> Project:
     """Create a new project and grant creator project-admin role."""
     _assert_can_create_project(principal)
-    project = Project(name=payload.name, description=payload.description)
+    project = Project(
+        name=payload.name,
+        description=payload.description,
+        auto_approve_on_trial_pass=payload.auto_approve_on_trial_pass,
+    )
     db.add(project)
     db.commit()
     db.refresh(project)
@@ -166,6 +170,8 @@ def update_project(
         project.name = payload.name
     if "description" in updates:
         project.description = payload.description
+    if "auto_approve_on_trial_pass" in updates and payload.auto_approve_on_trial_pass is not None:
+        project.auto_approve_on_trial_pass = payload.auto_approve_on_trial_pass
     db.commit()
     db.refresh(project)
     record_audit_log(

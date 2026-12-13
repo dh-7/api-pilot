@@ -226,3 +226,21 @@
   - **Acceptance Criteria**:
     - 前端支持登出吊销、强制改密提醒条与清理日志提示并新增 Vitest 安全测试；提供 Caddy/Nginx TLS 模板与容器启动冒烟 CI；
     - `tests/test_phase7_production_readiness.py` 全部通过且 `scripts/verify.ps1` 前后端全绿。
+
+## Phase 9 企业级生产系统演进（M0 ~ M6，ADR-021）
+
+- [x] **M0: 基线收口、Git 锚点与子进程管道句柄泄漏修复**
+  - **Scope**: `src/api_pilot/services/runner_service.py`、`pyproject.toml`
+  - **Acceptance Criteria**: 修复 Windows `ProactorEventLoop` 子进程传输关闭告警并启用 `PytestUnraisableExceptionWarning` 报错门禁，提交基线 Tag `v0.8.0-single-node`。
+- [x] **M1: PostgreSQL 16 + Alembic `V008` 与数据库单一事实源（DB SSOT）**
+  - **Scope**: `alembic/`、`src/api_pilot/core/db.py`、`src/api_pilot/models/*`、`src/api_pilot/services/case_storage.py`、`src/api_pilot/cli.py`
+  - **Acceptance Criteria**: `JsonVariant` 双方言支持、`V008` 迁移、移除隐式 YAML 覆盖、`ProjectDataFile` 入库与 `import-legacy-cases` CLI 通过验收。
+- [x] **M2 & M3: Redis 协同、分布式 Worker 队列、`stdin` 密钥安全注入与流式执行**
+  - **Scope**: `src/api_pilot/core/redis_coord.py`、`src/api_pilot/services/worker_service.py`、`src/api_pilot/services/runner_service.py`、`src/api_pilot/engine/test_executor.py`、`src/api_pilot/api/runs.py`
+  - **Acceptance Criteria**: 支持 `SKIP LOCKED` 抢占与租约收割、Redis Lua 限流/分布式锁/取消广播、`stdin` 密文注入、NDJSON 流式上报、增量续跑与并发执行通过验收。
+- [x] **M4: AI 用例审核门禁、4xx/5xx 反幻觉护栏与 `eval-llm` 黄金评测集**
+  - **Scope**: `src/api_pilot/services/ai_generator.py`、`src/api_pilot/services/llm_eval_service.py`、`src/api_pilot/api/cases.py`、`.github/workflows/llm-eval.yml`
+  - **Acceptance Criteria**: AI 草稿默认隔离、批量审核与试跑自动通过、4xx/5xx 幻觉断言清洗与 `api-pilot eval-llm` 通过验收。
+- [x] **M5 & M6: OIDC SSO、中文增强报告、集群可观测性、容器/K8s、前端升级与全量门禁验收**
+  - **Scope**: `src/api_pilot/services/oidc_service.py`、`report_exporter.py`、`maintenance_service.py`、`core/observability.py`、`Dockerfile`、`docker-compose.yml`、`deploy/k8s/*`、`frontend/src/*`、`docs/*`
+  - **Acceptance Criteria**: 完成 OIDC/PKCE SSO、历史回归对比与增强中文 HTML 报告、Redis 探活与集群 Prometheus 指标、跨方言逻辑快照备份恢复、K8s 与 PG/Redis CI、Vue 3 工作台同步，最终通过 `scripts/verify.ps1`。

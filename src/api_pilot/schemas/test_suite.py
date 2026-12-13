@@ -13,6 +13,8 @@ class TestSuiteCreate(BaseModel):
 
     name: str = Field(min_length=1, max_length=200)
     case_ids: list[int] = Field(default_factory=list)
+    parallelism: int = Field(default=1, ge=1, le=20)
+    timeout_seconds: int | None = Field(default=None, ge=10, le=86400)
 
 
 class TestSuiteUpdate(BaseModel):
@@ -22,6 +24,8 @@ class TestSuiteUpdate(BaseModel):
 
     name: str | None = Field(default=None, min_length=1, max_length=200)
     case_ids: list[int] | None = None
+    parallelism: int | None = Field(default=None, ge=1, le=20)
+    timeout_seconds: int | None = Field(default=None, ge=10, le=86400)
 
 
 class TestSuiteRead(BaseModel):
@@ -34,6 +38,8 @@ class TestSuiteRead(BaseModel):
     project_id: int
     name: str
     case_ids: list[int]
+    parallelism: int = 1
+    timeout_seconds: int | None = None
     created_at: datetime
 
 
@@ -55,9 +61,18 @@ class TestSuiteRunRequest(BaseModel):
     __test__ = False
 
     env_id: int
+    include_draft: bool = True
 
 
-TestRunStatus = Literal["pending", "running", "completed", "failed", "cancelled"]
+TestRunStatus = Literal[
+    "pending",
+    "running",
+    "completed",
+    "failed",
+    "cancelled",
+    "timed_out",
+    "interrupted",
+]
 
 
 class TestSuiteRunResponse(BaseModel):
@@ -134,6 +149,10 @@ class TestRunRead(BaseModel):
     duration_ms: int
     trigger_source: str = "manual"
     schedule_id: int | None = None
+    worker_id: str | None = None
+    timeout_seconds: int = 7200
+    allow_draft: bool = False
+    parent_run_id: int | None = None
     started_at: datetime | None
     finished_at: datetime | None
 
@@ -142,6 +161,32 @@ class TestRunDetailRead(TestRunRead):
     """Detailed test run representation including ordered per-case results."""
 
     case_results: list[CaseResultRead] = Field(default_factory=list)
+
+
+class RunComparisonItem(BaseModel):
+    """单条用例在两次运行间的状态变化摘要。"""
+
+    case_id: int | None = None
+    case_name: str
+    dataset_row_index: int | None = None
+    previous_status: str | None = None
+    current_status: str
+
+
+class RunComparisonRead(BaseModel):
+    """同一测试集两次运行间的回归差异对比结果。"""
+
+    current_run_id: int
+    base_run_id: int | None = None
+    duration_delta_ms: int = 0
+    regressed_count: int = 0
+    fixed_count: int = 0
+    persistent_failure_count: int = 0
+    new_case_count: int = 0
+    regressed: list[RunComparisonItem] = Field(default_factory=list)
+    fixed: list[RunComparisonItem] = Field(default_factory=list)
+    persistent_failures: list[RunComparisonItem] = Field(default_factory=list)
+    new_cases: list[RunComparisonItem] = Field(default_factory=list)
 
 
 class WebhookTriggerRequest(BaseModel):

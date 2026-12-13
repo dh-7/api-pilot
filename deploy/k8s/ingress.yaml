@@ -1,0 +1,27 @@
+# ApiPilot HTTPS Ingress 模板（基于 NGINX Ingress Controller + cert-manager TLS）
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: apipilot-ingress
+  namespace: apipilot
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/proxy-body-size: "25m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - apipilot.your-org.com
+      secretName: apipilot-tls-cert
+  rules:
+    - host: apipilot.your-org.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: apipilot-api
+                port:
+                  number: 80

@@ -7,23 +7,25 @@ import json
 import secrets
 import shutil
 import sqlite3
+import subprocess
 import tarfile
 import tempfile
 from collections import defaultdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import Date, DateTime, delete, select, text
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.db import Base, create_db_engine, normalize_database_url
 from api_pilot.core.migrations import HEAD_MIGRATION_VERSION
 from api_pilot.core.security import decrypt_secret_value, encrypt_secret_value
 from api_pilot.models import AuditLog, Environment, LLMConfig, LLMUsageLog, TestRun
 from api_pilot.schemas.auth import BackupRecordRead, RetentionCleanupResponse
 
-_TERMINAL_STATUSES = ("completed", "failed", "cancelled")
+_TERMINAL_STATUSES = ("completed", "failed", "cancelled", "timed_out", "interrupted")
 
 
 def _resolve_sqlite_db_path(database_url: str) -> Path:
@@ -157,20 +159,111 @@ def cleanup_expired_runs(
     )
 
 
+def _rotate_backup_archives(target_backups_dir: Path, max_keep: int) -> None:
+    """按最新时间保留前 max_keep 份归档，清理过期备份文件。"""
+    archives = sorted(
+        target_backups_dir.glob("apipilot-backup-*.tar.gz"),
+        key=lambda p: (p.stat().st_mtime, p.name),
+        reverse=True,
+    )
+    for stale in archives[max_keep:]:
+        stale.unlink(missing_ok=True)
+
+
+def _pg_cli_url(database_url: str) -> str:
+    """将 SQLAlchemy postgresql+psycopg:// 转换为 pg_dump/pg_restore 可识别的 postgresql://。"""
+    normalized = normalize_database_url(database_url)
+    if normalized.startswith("postgresql+psycopg://"):
+        return "postgresql://" + normalized[len("postgresql+psycopg://") :]
+    return normalized
+
+
+def _create_postgresql_pg_dump_backup(
+    *,
+    database_url: str,
+    active_cases_dir: Path,
+    target_backups_dir: Path,
+    max_keep: int,
+    active_settings: Settings,
+) -> BackupRecordRead:
+    """使用 pg_dump --format=custom 创建 PostgreSQL 在线热备包。"""
+    pg_dump_bin = shutil.which("pg_dump")
+    if not pg_dump_bin:
+        raise ValueError(
+            "pg_dump executable not found in PATH; use create_logical_snapshot_backup instead"
+        )
+    now = datetime.now(UTC)
+    stamp = now.strftime("%Y%m%d-%H%M%S")
+    suffix = secrets.token_hex(3)
+    filename = f"apipilot-backup-{stamp}-{suffix}.tar.gz"
+    archive_path = target_backups_dir / filename
+
+    with tempfile.TemporaryDirectory(prefix="apipilot-pg-backup-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        dump_file = tmp_dir / "pg_dump.dump"
+        subprocess.run(
+            [
+                pg_dump_bin,
+                "--format=custom",
+                "--no-owner",
+                "--no-privileges",
+                f"--file={dump_file}",
+                _pg_cli_url(database_url),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        dump_sha256 = hashlib.sha256(dump_file.read_bytes()).hexdigest()
+        cases_file_count = (
+            sum(1 for p in active_cases_dir.rglob("*") if p.is_file())
+            if active_cases_dir.exists() and active_cases_dir.is_dir()
+            else 0
+        )
+        manifest = {
+            "app_name": active_settings.app_name,
+            "backup_format": "pg_dump",
+            "created_at": now.isoformat(),
+            "schema_version": HEAD_MIGRATION_VERSION,
+            "db_sha256": dump_sha256,
+            "includes_cases": active_cases_dir.exists(),
+            "cases_file_count": cases_file_count,
+        }
+        manifest_path = tmp_dir / "manifest.json"
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        tmp_archive = target_backups_dir / f".{filename}.tmp"
+        with tarfile.open(tmp_archive, mode="w:gz") as tar:
+            tar.add(dump_file, arcname="pg_dump.dump")
+            tar.add(manifest_path, arcname="manifest.json")
+            if active_cases_dir.exists() and active_cases_dir.is_dir():
+                tar.add(active_cases_dir, arcname="cases")
+        tmp_archive.replace(archive_path)
+
+    _rotate_backup_archives(target_backups_dir, max_keep)
+    stat = archive_path.stat()
+    return BackupRecordRead(
+        filename=filename,
+        size_bytes=int(stat.st_size),
+        created_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat(),
+    )
+
+
 def create_online_backup(
     *,
+    db: Session | None = None,
     database_url: str | None = None,
     cases_dir: Path | None = None,
     backups_dir: Path | None = None,
     keep_count: int | None = None,
     settings: Settings | None = None,
 ) -> BackupRecordRead:
-    """Create a zero-downtime SQLite online hot backup + cases/ snapshot tarball."""
+    """Create a zero-downtime online hot backup (SQLite backup or PG pg_dump/snapshot)."""
     active_settings = settings or get_settings()
-    db_path = _resolve_sqlite_db_path(database_url or active_settings.database_url)
-    if not db_path.is_file():
-        raise FileNotFoundError(f"SQLite database file does not exist: {db_path}")
-
+    raw_url = (database_url or active_settings.database_url).strip()
     target_backups_dir = (
         backups_dir.resolve() if backups_dir is not None else resolve_backups_dir(active_settings)
     )
@@ -179,6 +272,41 @@ def create_online_backup(
         cases_dir.resolve() if cases_dir is not None else Path(active_settings.cases_dir).resolve()
     )
     max_keep = active_settings.backup_keep_count if keep_count is None else max(1, int(keep_count))
+
+    normalized_url = normalize_database_url(raw_url)
+    if normalized_url.startswith("postgresql"):
+        if shutil.which("pg_dump"):
+            return _create_postgresql_pg_dump_backup(
+                database_url=normalized_url,
+                active_cases_dir=active_cases_dir,
+                target_backups_dir=target_backups_dir,
+                max_keep=max_keep,
+                active_settings=active_settings,
+            )
+        if db is not None:
+            return create_logical_snapshot_backup(
+                db,
+                cases_dir=active_cases_dir,
+                backups_dir=target_backups_dir,
+                keep_count=max_keep,
+                settings=active_settings,
+            )
+        engine = create_db_engine(normalized_url)
+        try:
+            with Session(engine, expire_on_commit=False) as temp_db:
+                return create_logical_snapshot_backup(
+                    temp_db,
+                    cases_dir=active_cases_dir,
+                    backups_dir=target_backups_dir,
+                    keep_count=max_keep,
+                    settings=active_settings,
+                )
+        finally:
+            engine.dispose()
+
+    db_path = _resolve_sqlite_db_path(raw_url)
+    if not db_path.is_file():
+        raise FileNotFoundError(f"SQLite database file does not exist: {db_path}")
 
     now = datetime.now(UTC)
     stamp = now.strftime("%Y%m%d-%H%M%S")
@@ -205,6 +333,7 @@ def create_online_backup(
         )
         manifest: dict[str, Any] = {
             "app_name": active_settings.app_name,
+            "backup_format": "sqlite",
             "created_at": now.isoformat(),
             "schema_version": HEAD_MIGRATION_VERSION,
             "source_db": db_path.name,
@@ -229,14 +358,7 @@ def create_online_backup(
                 tar.add(active_cases_dir, arcname="cases")
         tmp_archive.replace(archive_path)
 
-    # Rotate older archives beyond keep_count
-    archives = sorted(
-        target_backups_dir.glob("apipilot-backup-*.tar.gz"),
-        key=lambda p: (p.stat().st_mtime, p.name),
-        reverse=True,
-    )
-    for stale in archives[max_keep:]:
-        stale.unlink(missing_ok=True)
+    _rotate_backup_archives(target_backups_dir, max_keep)
 
     stat = archive_path.stat()
     return BackupRecordRead(
@@ -313,7 +435,7 @@ def _validate_tar_members_safe(tar: tarfile.TarFile) -> list[tarfile.TarInfo]:
 
 
 def verify_backup_archive(archive_path: Path) -> dict[str, Any]:
-    """校验备份归档完整性（tar 安全路径、manifest、DB SHA-256 与 SQLite integrity_check）。"""
+    """校验备份归档完整性（支持 SQLite、PostgreSQL pg_dump 与跨方言 logical_snapshot）。"""
     resolved = archive_path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"Backup archive not found: {resolved}")
@@ -323,9 +445,15 @@ def verify_backup_archive(archive_path: Path) -> dict[str, Any]:
         with tarfile.open(resolved, "r:gz") as tar:
             members = _validate_tar_members_safe(tar)
             names = {m.name for m in members}
-            if "api_pilot.db" not in names or "manifest.json" not in names:
+            if "manifest.json" not in names:
+                raise ValueError("Backup archive missing required 'manifest.json'")
+            has_sqlite = "api_pilot.db" in names
+            has_pg = "pg_dump.dump" in names
+            has_logical = "logical_snapshot.json" in names
+            if not (has_sqlite or has_pg or has_logical):
                 raise ValueError(
-                    "Backup archive missing required 'api_pilot.db' or 'manifest.json'"
+                    "Backup archive missing database payload "
+                    "('api_pilot.db', 'pg_dump.dump', or 'logical_snapshot.json')"
                 )
             tar.extractall(path=tmp_dir, members=members, filter="data")
 
@@ -333,22 +461,46 @@ def verify_backup_archive(archive_path: Path) -> dict[str, Any]:
         if not isinstance(manifest, dict):
             raise ValueError("Invalid manifest.json in backup archive")
 
-        db_file = tmp_dir / "api_pilot.db"
-        actual_sha256 = hashlib.sha256(db_file.read_bytes()).hexdigest()
-        expected_sha256 = manifest.get("db_sha256")
-        if expected_sha256 and actual_sha256 != str(expected_sha256):
-            raise ValueError(
-                f"Backup DB checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
-            )
-
-        conn = sqlite3.connect(str(db_file))
-        try:
-            row = conn.execute("PRAGMA integrity_check;").fetchone()
-            integrity = str(row[0]) if row else "failed"
-        finally:
-            conn.close()
-        if integrity.lower() != "ok":
-            raise ValueError(f"SQLite integrity_check failed: {integrity}")
+        backup_format = str(
+            manifest.get("backup_format")
+            or ("sqlite" if has_sqlite else ("pg_dump" if has_pg else "logical_snapshot"))
+        )
+        integrity = "ok"
+        if has_sqlite:
+            payload_file = tmp_dir / "api_pilot.db"
+            actual_sha256 = hashlib.sha256(payload_file.read_bytes()).hexdigest()
+            expected_sha256 = manifest.get("db_sha256")
+            if expected_sha256 and actual_sha256 != str(expected_sha256):
+                raise ValueError(
+                    f"Backup DB checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
+                )
+            conn = sqlite3.connect(str(payload_file))
+            try:
+                row = conn.execute("PRAGMA integrity_check;").fetchone()
+                integrity = str(row[0]) if row else "failed"
+            finally:
+                conn.close()
+            if integrity.lower() != "ok":
+                raise ValueError(f"SQLite integrity_check failed: {integrity}")
+        elif has_pg:
+            payload_file = tmp_dir / "pg_dump.dump"
+            actual_sha256 = hashlib.sha256(payload_file.read_bytes()).hexdigest()
+            expected_sha256 = manifest.get("db_sha256")
+            if expected_sha256 and actual_sha256 != str(expected_sha256):
+                raise ValueError(
+                    f"Backup DB checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
+                )
+        else:
+            payload_file = tmp_dir / "logical_snapshot.json"
+            actual_sha256 = hashlib.sha256(payload_file.read_bytes()).hexdigest()
+            expected_sha256 = manifest.get("db_sha256")
+            if expected_sha256 and actual_sha256 != str(expected_sha256):
+                raise ValueError(
+                    f"Backup DB checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
+                )
+            snap_obj = json.loads(payload_file.read_text(encoding="utf-8"))
+            if not isinstance(snap_obj, dict) or not isinstance(snap_obj.get("tables"), dict):
+                raise ValueError("Invalid logical_snapshot.json payload")
 
         cases_dir_in_bak = tmp_dir / "cases"
         restored_cases_count = (
@@ -360,11 +512,203 @@ def verify_backup_archive(archive_path: Path) -> dict[str, Any]:
     return {
         "ok": True,
         "archive": str(resolved),
+        "backup_format": backup_format,
         "schema_version": manifest.get("schema_version"),
         "created_at": manifest.get("created_at"),
         "db_sha256": actual_sha256,
         "cases_file_count": restored_cases_count,
         "integrity_check": integrity,
+    }
+
+
+def _json_safe_cell(val: Any) -> Any:
+    """将数据库列值转换为 JSON 可序列化的基础类型。"""
+    if isinstance(val, datetime):
+        return val.isoformat()
+    if isinstance(val, date):
+        return val.isoformat()
+    return val
+
+
+def create_logical_snapshot_backup(
+    db: Session,
+    *,
+    cases_dir: Path | None = None,
+    backups_dir: Path | None = None,
+    keep_count: int | None = None,
+    settings: Settings | None = None,
+) -> BackupRecordRead:
+    """创建跨数据库方言（SQLite / PostgreSQL 通用）的逻辑快照备份包。"""
+    active_settings = settings or get_settings()
+    target_backups_dir = (
+        backups_dir.resolve() if backups_dir is not None else resolve_backups_dir(active_settings)
+    )
+    target_backups_dir.mkdir(parents=True, exist_ok=True)
+    active_cases_dir = (
+        cases_dir.resolve() if cases_dir is not None else Path(active_settings.cases_dir).resolve()
+    )
+    max_keep = active_settings.backup_keep_count if keep_count is None else max(1, int(keep_count))
+
+    tables_payload: dict[str, list[dict[str, Any]]] = {}
+    table_counts: dict[str, int] = {}
+    for table in Base.metadata.sorted_tables:
+        rows = db.execute(select(table)).mappings().all()
+        serialized_rows = [
+            {col_name: _json_safe_cell(col_val) for col_name, col_val in dict(row).items()}
+            for row in rows
+        ]
+        tables_payload[table.name] = serialized_rows
+        table_counts[table.name] = len(serialized_rows)
+
+    now = datetime.now(UTC)
+    stamp = now.strftime("%Y%m%d-%H%M%S")
+    suffix = secrets.token_hex(3)
+    filename = f"apipilot-backup-{stamp}-{suffix}.tar.gz"
+    archive_path = target_backups_dir / filename
+    dialect_name = db.get_bind().dialect.name
+
+    with tempfile.TemporaryDirectory(prefix="apipilot-logical-backup-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        snapshot_path = tmp_dir / "logical_snapshot.json"
+        snapshot_doc = {
+            "format": "logical_snapshot",
+            "schema_version": HEAD_MIGRATION_VERSION,
+            "dialect": dialect_name,
+            "created_at": now.isoformat(),
+            "tables": tables_payload,
+        }
+        snapshot_path.write_text(
+            json.dumps(snapshot_doc, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        snap_sha256 = hashlib.sha256(snapshot_path.read_bytes()).hexdigest()
+        cases_file_count = (
+            sum(1 for p in active_cases_dir.rglob("*") if p.is_file())
+            if active_cases_dir.exists() and active_cases_dir.is_dir()
+            else 0
+        )
+        manifest = {
+            "app_name": active_settings.app_name,
+            "backup_format": "logical_snapshot",
+            "created_at": now.isoformat(),
+            "schema_version": HEAD_MIGRATION_VERSION,
+            "dialect": dialect_name,
+            "db_sha256": snap_sha256,
+            "table_counts": table_counts,
+            "includes_cases": active_cases_dir.exists(),
+            "cases_file_count": cases_file_count,
+        }
+        manifest_path = tmp_dir / "manifest.json"
+        manifest_path.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        tmp_archive = target_backups_dir / f".{filename}.tmp"
+        with tarfile.open(tmp_archive, mode="w:gz") as tar:
+            tar.add(snapshot_path, arcname="logical_snapshot.json")
+            tar.add(manifest_path, arcname="manifest.json")
+            if active_cases_dir.exists() and active_cases_dir.is_dir():
+                tar.add(active_cases_dir, arcname="cases")
+        tmp_archive.replace(archive_path)
+
+    _rotate_backup_archives(target_backups_dir, max_keep)
+    stat = archive_path.stat()
+    return BackupRecordRead(
+        filename=filename,
+        size_bytes=int(stat.st_size),
+        created_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat(),
+    )
+
+
+def restore_logical_snapshot_backup(
+    db: Session,
+    archive_path: Path,
+    *,
+    cases_dir: Path | None = None,
+    dry_run: bool = False,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """从跨方言 logical_snapshot.tar.gz 恢复全部数据表并自动对齐自增序列。"""
+    active_settings = settings or get_settings()
+    report = verify_backup_archive(archive_path)
+    if report.get("backup_format") != "logical_snapshot":
+        raise ValueError(
+            f"Archive is {report.get('backup_format')}, not logical_snapshot"
+        )
+    target_cases_dir = (
+        cases_dir.resolve() if cases_dir is not None else Path(active_settings.cases_dir).resolve()
+    )
+    if dry_run:
+        return {
+            **report,
+            "dry_run": True,
+            "restored": False,
+            "target_cases_dir": str(target_cases_dir),
+        }
+
+    restored_rows = 0
+    with tempfile.TemporaryDirectory(prefix="apipilot-logical-restore-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        with tarfile.open(archive_path.resolve(), "r:gz") as tar:
+            members = _validate_tar_members_safe(tar)
+            tar.extractall(path=tmp_dir, members=members, filter="data")
+
+        snap_doc = json.loads((tmp_dir / "logical_snapshot.json").read_text(encoding="utf-8"))
+        tables_data: dict[str, list[dict[str, Any]]] = dict(snap_doc.get("tables") or {})
+
+        for table in reversed(Base.metadata.sorted_tables):
+            db.execute(table.delete())
+
+        for table in Base.metadata.sorted_tables:
+            raw_rows = tables_data.get(table.name) or []
+            if not raw_rows:
+                continue
+            typed_rows: list[dict[str, Any]] = []
+            for raw_row in raw_rows:
+                parsed_row: dict[str, Any] = {}
+                for col in table.columns:
+                    if col.name not in raw_row:
+                        continue
+                    val = raw_row[col.name]
+                    if val is not None and isinstance(col.type, DateTime) and isinstance(val, str):
+                        dt = datetime.fromisoformat(val)
+                        if db.get_bind().dialect.name == "sqlite" and dt.tzinfo is not None:
+                            dt = dt.astimezone(UTC).replace(tzinfo=None)
+                        val = dt
+                    elif val is not None and isinstance(col.type, Date) and isinstance(val, str):
+                        val = date.fromisoformat(val)
+                    parsed_row[col.name] = val
+                typed_rows.append(parsed_row)
+            if typed_rows:
+                db.execute(table.insert(), typed_rows)
+                restored_rows += len(typed_rows)
+
+        if db.get_bind().dialect.name == "postgresql":
+            for table in Base.metadata.sorted_tables:
+                if "id" in table.c and table.c.id.autoincrement:
+                    db.execute(
+                        text(
+                            "SELECT setval(pg_get_serial_sequence(:tname, 'id'), "
+                            "COALESCE((SELECT MAX(id) FROM " + table.name + "), 1), true)"
+                        ),
+                        {"tname": table.name},
+                    )
+        db.commit()
+
+        extracted_cases = tmp_dir / "cases"
+        if extracted_cases.is_dir():
+            if target_cases_dir.exists():
+                shutil.rmtree(target_cases_dir, ignore_errors=True)
+            target_cases_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(extracted_cases, target_cases_dir)
+
+    return {
+        **report,
+        "dry_run": False,
+        "restored": True,
+        "restored_rows": restored_rows,
+        "target_cases_dir": str(target_cases_dir),
     }
 
 
@@ -376,13 +720,78 @@ def restore_from_backup(
     dry_run: bool = False,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """校验并从在线热备份归档恢复 SQLite 数据库与 cases/ 目录（自动生成 .pre-restore 回滚点）。"""
+    """校验并从在线热备份归档恢复数据库（SQLite/PG）与 cases/ 目录。"""
     active_settings = settings or get_settings()
     report = verify_backup_archive(archive_path)
-    target_db_path = _resolve_sqlite_db_path(database_url or active_settings.database_url)
+    raw_url = (database_url or active_settings.database_url).strip()
+    normalized_url = normalize_database_url(raw_url)
     target_cases_dir = (
         cases_dir.resolve() if cases_dir is not None else Path(active_settings.cases_dir).resolve()
     )
+
+    if report.get("backup_format") == "logical_snapshot":
+        engine = create_db_engine(normalized_url)
+        try:
+            with Session(engine, expire_on_commit=False) as restore_db:
+                return restore_logical_snapshot_backup(
+                    restore_db,
+                    archive_path,
+                    cases_dir=target_cases_dir,
+                    dry_run=dry_run,
+                    settings=active_settings,
+                )
+        finally:
+            engine.dispose()
+
+    if report.get("backup_format") == "pg_dump":
+        if not normalized_url.startswith("postgresql"):
+            raise ValueError("pg_dump archive requires a PostgreSQL database_url")
+        if dry_run:
+            return {
+                **report,
+                "dry_run": True,
+                "restored": False,
+                "target_db": normalized_url.split("@")[-1],
+                "target_cases_dir": str(target_cases_dir),
+            }
+        pg_restore_bin = shutil.which("pg_restore")
+        if not pg_restore_bin:
+            raise ValueError("pg_restore executable not found in PATH")
+        with tempfile.TemporaryDirectory(prefix="apipilot-pg-restore-") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            with tarfile.open(archive_path.resolve(), "r:gz") as tar:
+                members = _validate_tar_members_safe(tar)
+                tar.extractall(path=tmp_dir, members=members, filter="data")
+            dump_file = tmp_dir / "pg_dump.dump"
+            subprocess.run(
+                [
+                    pg_restore_bin,
+                    "--clean",
+                    "--if-exists",
+                    "--no-owner",
+                    "--no-privileges",
+                    f"--dbname={_pg_cli_url(normalized_url)}",
+                    str(dump_file),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            extracted_cases = tmp_dir / "cases"
+            if extracted_cases.is_dir():
+                if target_cases_dir.exists():
+                    shutil.rmtree(target_cases_dir, ignore_errors=True)
+                target_cases_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(extracted_cases, target_cases_dir)
+        return {
+            **report,
+            "dry_run": False,
+            "restored": True,
+            "target_db": normalized_url.split("@")[-1],
+            "target_cases_dir": str(target_cases_dir),
+        }
+
+    target_db_path = _resolve_sqlite_db_path(raw_url)
 
     if dry_run:
         return {

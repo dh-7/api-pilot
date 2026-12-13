@@ -124,3 +124,12 @@
   1. **协议与断言扩展（L3）**：`CaseType` 扩展为 6 类（新增 `performance`、`idempotency`）；`RequestSpec` 新增互斥字段 `raw_body`；`AssertionType` 扩展至 21 种，新增 `body_not_contains`、`header_exists`、`header_contains`、`repeat_statuses_eq`、`repeat_consistent_jsonpath`。
   2. **自动触发与零冲突矩阵分层**：未显式指定 `strategies` 时，`standard` 默认 4 类兼容既有调用，`exhaustive` 自动启用全部 6 类；安全 DDT 矩阵采用内联 `parameters` 承载（不额外生成第 3 个落盘 `data/*.yaml` 文件），在完整覆盖鉴权篡改/多类注入/Mass Assignment/防堆栈泄露的同时保持对 `data_files_created` 契约的 100% 向下兼容；动态唯一模板（`{{$random_str}}`/`{{$random_email}}`）同步适配 `minLength`/`maxLength` 避免唯一键碰撞。
   3. **覆盖率口径去水分与请求级业务上下文**：拆细 `performance:latency` 与 `performance:load`（单靠 `response_time_lt` 不再虚计并发压测），新增独立 `idempotency`（`replay`/`concurrent_race`）与协议异常点位，`evaluate_project_coverage` 按多端点资源域聚合 `flow` 覆盖率；在 `GenerateCasesRequest` / `GenerateFlowRequest` 增加可选 `business_rules` 与 `role_matrix`（零 DB 迁移），未传入时维持 `advisory` 人工提示。
+
+## ADR-021：企业级分布式架构、双方言底座与安全质量门禁升级（M1~M6）
+- **状态**：Accepted（2026-12-08）
+- **背景**：单机版本（`v0.8.0-single-node`）依赖 SQLite + 单容器 `--workers 1` + 磁盘 YAML 主存储 + 进程内信号量/限流器，无法高可用或水平扩展；同时存在长耗时批次回传丢失结果、AI 断言幻觉无审核拦截、开发态认证/内网策略默认放宽等问题。
+- **决策**：
+  1. **双方言数据库与 Alembic 迁移**：引入 `psycopg[binary]>=3.2.0` 与 `alembic>=1.14.0`，使用 `JsonVariant`（PostgreSQL 原生 `JSONB` + SQLite `JSON`）；生产推荐使用 PostgreSQL 16，同时完整保留 SQLite 离线单测能力，并通过 `alembic` 接管 `V007 -> V008` 演进。
+  2. **数据库唯一事实源**：新增 `project_data_files` 表存储 DDT 数据集，用例与数据文件一律以数据库为唯一真理源（取消隐式读取磁盘 YAML 覆盖 DB）；YAML 保留为导入/导出交换格式及 `run-yaml`/`run-bundle` 无头 GitOps 模式，并提供 `api-pilot import-legacy-cases` 迁移存量目录。
+  3. **Redis 协同与 PostgreSQL `SKIP LOCKED` 执行队列**：引入 `redis>=5.2.0` 与 `CoordinatorBackend`（未配置 `REDIS_URL` 时自动回退内存实现），使用 PostgreSQL 行锁队列 + 独立 `api-pilot worker` 进程池 + 租约心跳回收 + NDJSON 逐条流式落库 + `stdin` 凭据注入，消除节点崩溃丢结果与明文落盘风险。
+  4. **AI 审核门禁、反幻觉与企业安全基线**：AI 用例默认 `draft` 状态（定时/Webhook/CI 仅执行 `approved`）；新增未声明 4xx 错误体断言反幻觉清洗与 `api-pilot eval-llm` 评测套件；代码默认收紧 `AUTH_ENABLED=true` 与 `ALLOW_PRIVATE_NETWORK_URLS=false`（测试夹具与开发模板显式放宽），并新增标准 OIDC/OAuth2 + PKCE 单点登录。

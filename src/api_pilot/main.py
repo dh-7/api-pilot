@@ -29,6 +29,7 @@ from api_pilot.core.observability import (
     metrics_registry,
     request_id_ctx,
 )
+from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.core.security import parse_csv_list
 from api_pilot.models import User
 from api_pilot.services import recover_interrupted_runs
@@ -249,6 +250,23 @@ def readiness_check(
         checks["database"] = {"ok": False, "error": str(exc)}
         ready = False
 
+    coordinator = get_coordinator(settings)
+    if settings.redis_url.strip():
+        try:
+            ping_ok, latency_ms = coordinator.ping()
+            checks["redis"] = {
+                "ok": bool(ping_ok),
+                "mode": coordinator.mode,
+                "latency_ms": latency_ms,
+            }
+            if not ping_ok:
+                ready = False
+        except Exception as exc:
+            checks["redis"] = {"ok": False, "mode": "redis", "error": str(exc)}
+            ready = False
+    else:
+        checks["redis"] = {"ok": True, "mode": coordinator.mode}
+
     for label, raw_dir in (("runs_dir", settings.runs_dir), ("cases_dir", settings.cases_dir)):
         try:
             target = Path(raw_dir)
@@ -300,7 +318,17 @@ def prometheus_metrics(
                     detail="Forbidden: superadmin or metrics token required",
                 )
 
-    body = metrics_registry.render_prometheus(db, active_runs=get_active_run_count())
+    online_workers = 0
+    try:
+        online_workers = get_coordinator(settings).count_online_workers()
+    except Exception:
+        online_workers = 0
+
+    body = metrics_registry.render_prometheus(
+        db,
+        active_runs=get_active_run_count(),
+        online_workers=online_workers,
+    )
     return Response(
         content=body,
         media_type="text/plain; version=0.0.4; charset=utf-8",

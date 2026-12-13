@@ -3,11 +3,11 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api_pilot.core.db import Base
-from api_pilot.models.base import utc_now
+from api_pilot.models.base import JsonVariant, utc_now
 
 if TYPE_CHECKING:
     from api_pilot.models.project import Project
@@ -35,14 +35,14 @@ class ApiEndpoint(Base):
     method: Mapped[str] = mapped_column(String(16), nullable=False)
     path: Mapped[str] = mapped_column(String(500), nullable=False)
     summary: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    tags: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    tags: Mapped[list[str]] = mapped_column(JsonVariant, default=list, nullable=False)
     request_schema: Mapped[dict[str, Any]] = mapped_column(
-        JSON,
+        JsonVariant,
         default=dict,
         nullable=False,
     )
     response_schema: Mapped[dict[str, Any]] = mapped_column(
-        JSON,
+        JsonVariant,
         default=dict,
         nullable=False,
     )

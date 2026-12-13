@@ -9,6 +9,9 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
+
 from api_pilot.models import CaseResult, TestRun
 
 _HTML_CSS = """\
@@ -108,6 +111,23 @@ _HTML_CSS = """\
     overflow-x: auto; font-size: 12px; max-height: 320px;
   }
   .muted { color: var(--muted); font-size: 13px; }
+  .insight-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 12px; margin-top: 14px;
+  }
+  .insight-card {
+    background: #f8fafc; border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 14px;
+  }
+  .insight-title { font-size: 13px; font-weight: 700; margin-bottom: 8px; color: #1e293b; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .pill {
+    display: inline-block; padding: 2px 8px; border-radius: 6px;
+    font-size: 11px; background: #e2e8f0; color: #334155;
+  }
+  .pill-reg { background: var(--fail-bg); color: var(--fail-fg); }
+  .pill-fix { background: var(--pass-bg); color: var(--pass-fg); }
+  .pill-keep { background: var(--err-bg); color: var(--err-fg); }
   h4 { margin: 12px 0 6px; font-size: 13px; color: #334155; }"""
 
 _HTML_SCRIPT = """\
@@ -178,10 +198,145 @@ def _serialize_case_result_for_report(item: CaseResult) -> dict[str, Any]:
         "actual_request": dict(item.actual_request or {}),
         "actual_response": dict(item.actual_response or {}),
         "assertion_results": list(item.assertion_results or []),
+        "coverage_points": list(getattr(item, "coverage_points", []) or []),
         "attempts": int(getattr(item, "attempts", 1) or 1),
+        "dataset_row_index": getattr(item, "dataset_row_index", None),
         "error_msg": item.error_msg,
         "ai_diagnosis": item.ai_diagnosis,
     }
+
+
+def _case_diff_key(item: dict[str, Any]) -> tuple[Any, ...]:
+    """生成用于两次运行对比的稳定用例键（优先 case_id + 数据驱动行号）。"""
+    case_id = item.get("case_id")
+    row_idx = item.get("dataset_row_index")
+    if case_id is not None:
+        return ("id", int(case_id), row_idx)
+    return ("name", str(item.get("case_name") or ""), row_idx)
+
+
+def compute_run_regression_diff(
+    current_cases: Sequence[dict[str, Any]],
+    previous_cases: Sequence[dict[str, Any]],
+    *,
+    current_run_id: int = 0,
+    base_run_id: int | None = None,
+    current_duration_ms: int = 0,
+    previous_duration_ms: int = 0,
+) -> dict[str, Any]:
+    """对比当前运行与基准运行间用例的回归、修复、持续失败与新增状态变化。"""
+    if base_run_id is None:
+        return {
+            "current_run_id": current_run_id,
+            "base_run_id": None,
+            "duration_delta_ms": 0,
+            "regressed_count": 0,
+            "fixed_count": 0,
+            "persistent_failure_count": 0,
+            "new_case_count": 0,
+            "regressed": [],
+            "fixed": [],
+            "persistent_failures": [],
+            "new_cases": [],
+        }
+
+    prev_map = {_case_diff_key(item): item for item in previous_cases}
+    regressed: list[dict[str, Any]] = []
+    fixed: list[dict[str, Any]] = []
+    persistent_failures: list[dict[str, Any]] = []
+    new_cases: list[dict[str, Any]] = []
+
+    fail_statuses = {"failed", "error"}
+    for curr in current_cases:
+        key = _case_diff_key(curr)
+        curr_status = str(curr.get("status") or "error")
+        prev = prev_map.get(key)
+        entry = {
+            "case_id": curr.get("case_id"),
+            "case_name": str(curr.get("case_name") or ""),
+            "dataset_row_index": curr.get("dataset_row_index"),
+            "previous_status": str(prev.get("status")) if prev is not None else None,
+            "current_status": curr_status,
+        }
+        if prev is None:
+            new_cases.append(entry)
+            continue
+        prev_status = str(prev.get("status") or "error")
+        if prev_status == "passed" and curr_status in fail_statuses:
+            regressed.append(entry)
+        elif prev_status in fail_statuses and curr_status == "passed":
+            fixed.append(entry)
+        elif prev_status in fail_statuses and curr_status in fail_statuses:
+            persistent_failures.append(entry)
+
+    return {
+        "current_run_id": current_run_id,
+        "base_run_id": base_run_id,
+        "duration_delta_ms": int(current_duration_ms) - int(previous_duration_ms),
+        "regressed_count": len(regressed),
+        "fixed_count": len(fixed),
+        "persistent_failure_count": len(persistent_failures),
+        "new_case_count": len(new_cases),
+        "regressed": regressed,
+        "fixed": fixed,
+        "persistent_failures": persistent_failures,
+        "new_cases": new_cases,
+    }
+
+
+def build_run_comparison(
+    db: Session,
+    test_run: TestRun,
+    *,
+    base_run_id: int | None = None,
+) -> dict[str, Any]:
+    """查询同测试集的历史基准运行并计算回归差异。"""
+    if base_run_id is not None:
+        base_run = db.scalar(
+            select(TestRun)
+            .options(selectinload(TestRun.case_results))
+            .where(TestRun.id == base_run_id, TestRun.suite_id == test_run.suite_id)
+        )
+        if base_run is None:
+            raise ValueError(
+                f"Base test run {base_run_id} not found for suite {test_run.suite_id}"
+            )
+    else:
+        base_run = db.scalar(
+            select(TestRun)
+            .options(selectinload(TestRun.case_results))
+            .where(
+                TestRun.suite_id == test_run.suite_id,
+                TestRun.id < test_run.id,
+                TestRun.status.in_(("completed", "failed", "timed_out", "interrupted")),
+            )
+            .order_by(TestRun.id.desc())
+        )
+
+    curr_cases = [
+        _serialize_case_result_for_report(item)
+        for item in sorted(test_run.case_results, key=lambda r: r.id)
+    ]
+    if base_run is None:
+        return compute_run_regression_diff(
+            curr_cases,
+            [],
+            current_run_id=test_run.id,
+            base_run_id=None,
+        )
+
+    prev_cases = [
+        _serialize_case_result_for_report(item)
+        for item in sorted(base_run.case_results, key=lambda r: r.id)
+    ]
+    return compute_run_regression_diff(
+        curr_cases,
+        prev_cases,
+        current_run_id=test_run.id,
+        base_run_id=base_run.id,
+        current_duration_ms=int(test_run.duration_ms or 0),
+        previous_duration_ms=int(base_run.duration_ms or 0),
+    )
 
 
 def _format_failure_details(case_item: dict[str, Any]) -> str:
@@ -335,18 +490,91 @@ def _render_assertion_rows(assertions: Sequence[Any]) -> str:
             "</tr>"
         )
     if not rows:
-        return "<p class='muted'>No assertion details recorded.</p>"
+        return "<p class='muted'>暂无断言明细记录。</p>"
     return (
         "<table class='sub-table'><thead><tr>"
-        "<th>Type</th><th>Target</th><th>Expected</th>"
-        "<th>Actual</th><th>Result</th><th>Error</th>"
+        "<th>断言类型</th><th>目标路径</th><th>预期值</th>"
+        "<th>实际值</th><th>结果</th><th>错误信息</th>"
         "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
+    )
+
+
+def _render_coverage_card(coverage_summary: dict[str, Any] | None) -> str:
+    """渲染项目七态契约覆盖率汇总卡片。"""
+    if not coverage_summary:
+        return ""
+    total_points = int(coverage_summary.get("total_points", 0) or 0)
+    covered_points = int(coverage_summary.get("covered_points", 0) or 0)
+    design_rate = round(float(coverage_summary.get("design_coverage_rate", 0.0) or 0.0) * 100, 1)
+    verified_rate = round(
+        float(coverage_summary.get("verified_pass_rate", 0.0) or 0.0) * 100, 1
+    )
+    run_hit = int(coverage_summary.get("run_hit_points", 0) or 0)
+    return (
+        "<div class='insight-card'>"
+        "<div class='insight-title'>接口覆盖率与七态契约达成度</div>"
+        "<div class='meta'>"
+        f"<span>契约总覆盖点: <strong>{total_points}</strong></span>"
+        f"<span>已设计覆盖: <strong>{covered_points}</strong> ({design_rate}%)</span>"
+        f"<span>实测通过率: <strong>{verified_rate}%</strong></span>"
+        f"<span>本轮命中点数: <strong>{run_hit}</strong></span>"
+        "</div>"
+        "</div>"
+    )
+
+
+def _render_regression_card(regression_diff: dict[str, Any] | None) -> str:
+    """渲染相对上一终态批次的历史回归差异对比卡片。"""
+    if not regression_diff:
+        return ""
+    base_id = regression_diff.get("base_run_id")
+    if base_id is None:
+        return (
+            "<div class='insight-card'>"
+            "<div class='insight-title'>历史回归对比</div>"
+            "<div class='muted'>当前为首次记录或暂无可对比的历史终态运行批次。</div>"
+            "</div>"
+        )
+    delta_ms = int(regression_diff.get("duration_delta_ms", 0) or 0)
+    delta_sign = "+" if delta_ms > 0 else ""
+    reg_cnt = int(regression_diff.get("regressed_count", 0) or 0)
+    fix_cnt = int(regression_diff.get("fixed_count", 0) or 0)
+    keep_cnt = int(regression_diff.get("persistent_failure_count", 0) or 0)
+    new_cnt = int(regression_diff.get("new_case_count", 0) or 0)
+
+    pills: list[str] = []
+    for item in list(regression_diff.get("regressed") or [])[:5]:
+        name = html.escape(str(item.get("case_name") or ""))
+        pills.append(f"<span class='pill pill-reg'>回归失败: {name}</span>")
+    for item in list(regression_diff.get("fixed") or [])[:5]:
+        name = html.escape(str(item.get("case_name") or ""))
+        pills.append(f"<span class='pill pill-fix'>已修复: {name}</span>")
+    for item in list(regression_diff.get("persistent_failures") or [])[:3]:
+        name = html.escape(str(item.get("case_name") or ""))
+        pills.append(f"<span class='pill pill-keep'>持续失败: {name}</span>")
+
+    pills_html = f"<div class='pill-row'>{''.join(pills)}</div>" if pills else ""
+    return (
+        "<div class='insight-card'>"
+        f"<div class='insight-title'>历史回归对比（基准 Run #{html.escape(str(base_id))}）</div>"
+        "<div class='meta'>"
+        f"<span>新增回归失败: <strong>{reg_cnt}</strong></span>"
+        f"<span>已修复: <strong>{fix_cnt}</strong></span>"
+        f"<span>持续失败: <strong>{keep_cnt}</strong></span>"
+        f"<span>新增用例: <strong>{new_cnt}</strong></span>"
+        f"<span>耗时变化: <strong>{delta_sign}{delta_ms} ms</strong></span>"
+        "</div>"
+        f"{pills_html}"
+        "</div>"
     )
 
 
 def export_run_html_report(
     run_summary: dict[str, Any],
     case_results: Sequence[dict[str, Any]],
+    *,
+    coverage_summary: dict[str, Any] | None = None,
+    regression_diff: dict[str, Any] | None = None,
 ) -> str:
     """Render a zero-dependency standalone HTML5 test report with XSS escaping."""
     total = int(run_summary.get("total", len(case_results)))
@@ -412,7 +640,7 @@ def export_run_html_report(
 
         diag_raw = item.get("ai_diagnosis")
         diag_block = (
-            "<div class='diag-box'><strong>AI Root-Cause Diagnosis</strong>"
+            "<div class='diag-box'><strong>AI 根因诊断 (AI Root-Cause Diagnosis)</strong>"
             f"<pre>{html.escape(str(diag_raw))}</pre></div>"
             if diag_raw
             else ""
@@ -430,11 +658,11 @@ def export_run_html_report(
             "</summary>"
             "<div class='case-body'>"
             f"{err_block}{diag_block}"
-            "<h4>Assertions</h4>"
+            "<h4>断言结果明细</h4>"
             f"{assertions_table}"
             "<div class='io-grid'>"
-            f"<div><h4>Actual Request</h4><pre class='code-box'>{req_pretty}</pre></div>"
-            f"<div><h4>Actual Response</h4><pre class='code-box'>{resp_pretty}</pre></div>"
+            f"<div><h4>实际请求报文</h4><pre class='code-box'>{req_pretty}</pre></div>"
+            f"<div><h4>实际响应报文</h4><pre class='code-box'>{resp_pretty}</pre></div>"
             "</div>"
             "</div>"
             "</details>"
@@ -443,7 +671,14 @@ def export_run_html_report(
     cards_markup = (
         "\n".join(case_cards_html)
         if case_cards_html
-        else "<p class='muted'>No case results.</p>"
+        else "<p class='muted'>暂无用例执行结果。</p>"
+    )
+    cov_card = _render_coverage_card(coverage_summary)
+    reg_card = _render_regression_card(regression_diff)
+    insights_block = (
+        f'<div class="insight-grid">{cov_card}{reg_card}</div>'
+        if (cov_card or reg_card)
+        else ""
     )
 
     return (
@@ -452,7 +687,7 @@ def export_run_html_report(
         "<head>\n"
         '<meta charset="utf-8" />\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1.0" />\n'
-        f"<title>ApiPilot Report · Run #{run_id_str}</title>\n"
+        f"<title>ApiPilot 测试报告 · Run #{run_id_str}</title>\n"
         f"<style>\n{_HTML_CSS}\n"
         f"  .progress-bar {{ height: 100%; background: {bar_color}; width: {pass_rate}%; }}\n"
         "</style>\n"
@@ -460,43 +695,44 @@ def export_run_html_report(
         "<body>\n"
         '  <div class="container">\n'
         '    <div class="header">\n'
-        f"      <h1>ApiPilot Test Report · {suite_name} (Run #{run_id_str})</h1>\n"
+        f"      <h1>ApiPilot 自动化测试报告 · {suite_name} (Run #{run_id_str})</h1>\n"
         '      <div class="meta">\n'
-        f"        <span>Status: <strong>{status_str}</strong></span>\n"
-        f"        <span>Environment: <strong>{env_name}</strong></span>\n"
-        f"        <span>Started: {started_str}</span>\n"
-        f"        <span>Finished: {finished_str}</span>\n"
-        f"        <span>Generated: {generated_at}</span>\n"
+        f"        <span>执行状态: <strong>{status_str}</strong></span>\n"
+        f"        <span>目标环境: <strong>{env_name}</strong></span>\n"
+        f"        <span>开始时间: {started_str}</span>\n"
+        f"        <span>结束时间: {finished_str}</span>\n"
+        f"        <span>报告生成: {generated_at}</span>\n"
         "      </div>\n"
         '      <div class="kpis">\n'
-        '        <div class="kpi"><div class="kpi-label">Total</div>'
+        '        <div class="kpi"><div class="kpi-label">总用例数</div>'
         f'<div class="kpi-val">{total}</div></div>\n'
-        '        <div class="kpi"><div class="kpi-label">Passed</div>'
+        '        <div class="kpi"><div class="kpi-label">通过</div>'
         f'<div class="kpi-val" style="color: var(--pass-fg)">{passed}</div></div>\n'
-        '        <div class="kpi"><div class="kpi-label">Failed / Error</div>'
+        '        <div class="kpi"><div class="kpi-label">失败 / 异常</div>'
         f'<div class="kpi-val" style="color: var(--fail-fg)">{failed}</div></div>\n'
-        '        <div class="kpi"><div class="kpi-label">Skipped</div>'
+        '        <div class="kpi"><div class="kpi-label">跳过</div>'
         f'<div class="kpi-val" style="color: var(--muted)">{skipped}</div></div>\n'
-        '        <div class="kpi"><div class="kpi-label">Pass Rate</div>'
+        '        <div class="kpi"><div class="kpi-label">通过率</div>'
         f'<div class="kpi-val">{pass_rate}%</div></div>\n'
-        '        <div class="kpi"><div class="kpi-label">Duration</div>'
+        '        <div class="kpi"><div class="kpi-label">总耗时</div>'
         f'<div class="kpi-val">{duration_ms} ms</div></div>\n'
         "      </div>\n"
         '      <div class="progress-wrap"><div class="progress-bar"></div></div>\n'
+        f"      {insights_block}\n"
         "    </div>\n"
         '    <div class="toolbar">\n'
         '      <div class="filter-group">\n'
         f'        <button class="btn active" onclick="filterCases(\'all\', this)">'
-        f"All ({total})</button>\n"
+        f"全部 ({total})</button>\n"
         f'        <button class="btn" onclick="filterCases(\'failed\', this)">'
-        f"Failed / Error ({failed})</button>\n"
+        f"失败 / 异常 ({failed})</button>\n"
         f'        <button class="btn" onclick="filterCases(\'skipped\', this)">'
-        f"Skipped ({skipped})</button>\n"
+        f"跳过 Skipped ({skipped})</button>\n"
         f'        <button class="btn" onclick="filterCases(\'passed\', this)">'
-        f"Passed ({passed})</button>\n"
+        f"通过 ({passed})</button>\n"
         "      </div>\n"
         '      <input class="search" type="search" '
-        'placeholder="Filter by case name or path..." '
+        'placeholder="按用例名称或接口路径搜索..." '
         'oninput="searchCases(this.value)" />\n'
         "    </div>\n"
         f'    <div id="cases-list">\n{cards_markup}\n    </div>\n'

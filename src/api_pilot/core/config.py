@@ -12,8 +12,11 @@ class Settings(BaseSettings):
     app_name: str = "ApiPilot"
     app_env: str = "dev"
     database_url: str = "sqlite:///./api_pilot.db"
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
     runs_dir: str = "./runs"
     cases_dir: str = "./cases"
+    yaml_mirror_enabled: bool = True
     backups_dir: str = "./backups"
     frontend_dist_dir: str = "./frontend/dist"
 
@@ -29,21 +32,36 @@ class Settings(BaseSettings):
     webhook_secret: str = ""
 
     max_concurrent_runs: int = 4
+    run_dispatch_mode: Literal["embedded", "worker"] = "embedded"
+    max_run_timeout_seconds: int = 7200
+    worker_lease_seconds: int = 45
+    worker_heartbeat_interval_seconds: float = 10.0
+    redis_url: str = ""
     max_upload_bytes: int = 20 * 1024 * 1024
     max_executor_response_bytes: int = 10 * 1024 * 1024
-    allow_private_network_urls: bool = True
+    allow_private_network_urls: bool = False
     allowed_target_hosts: str = ""
     mask_request_headers: bool = True
     enable_scheduler: bool = False
 
-    # Phase 6: Production Auth, RBAC, Encryption & Retention
-    auth_enabled: bool = False
+    # Phase 6: Production Auth, RBAC, Encryption & Retention (Secure-by-Default)
+    auth_enabled: bool = True
     apipilot_secret_key: str = "apipilot-dev-secret-key-change-in-production-32bytes"
     apipilot_encryption_key: str = ""
     access_token_expire_minutes: int = 720
     initial_admin_username: str = "admin"
     initial_admin_password: str = "Admin@123456"
     initial_admin_email: str = "admin@example.com"
+
+    # Enterprise OIDC / OAuth2 SSO (optional)
+    oidc_enabled: bool = False
+    oidc_provider_name: str = "Enterprise SSO"
+    oidc_discovery_url: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret: str = ""
+    oidc_redirect_uri: str = ""
+    oidc_scopes: str = "openid profile email"
+    oidc_auto_create_user: bool = True
 
     # Phase 7: Production Hardening, Proxy Trust, Observability & Automated Maintenance
     trusted_proxy_ips: str = ""

@@ -10,9 +10,12 @@ import math
 import os
 import random
 import sys
+import threading
 import time
 import urllib.request
 from collections import Counter
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
@@ -946,8 +949,13 @@ def _execute_case_entry(
     allow_private_networks: bool = True,
     allowed_target_hosts: tuple[str, ...] = (),
     max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+    on_result: Callable[[dict[str, Any]], None] | None = None,
 ) -> str:
     """Execute or skip a single case (or expand its DDT rows) and return aggregate status."""
+    pre_skip = case_payload.get("pre_skip_reason")
+    effective_skip = skip_reason or (
+        str(pre_skip) if isinstance(pre_skip, str) and pre_skip.strip() else None
+    )
     raw_rows = case_payload.get("dataset_rows")
     dataset_rows = (
         [row for row in raw_rows if isinstance(row, dict)]
@@ -955,9 +963,11 @@ def _execute_case_entry(
         else []
     )
     if not dataset_rows:
-        if skip_reason is not None:
-            res = _make_skipped_result(case_payload, reason=skip_reason)
+        if effective_skip is not None:
+            res = _make_skipped_result(case_payload, reason=effective_skip)
             case_results.append(res)
+            if on_result is not None:
+                on_result(res)
             return "skipped"
         result = execute_single_case(
             client=client,
@@ -972,6 +982,8 @@ def _execute_case_entry(
             max_response_bytes=max_response_bytes,
         )
         case_results.append(result)
+        if on_result is not None:
+            on_result(result)
         return str(result["status"])
 
     base_name = str(case_payload.get("name", ""))
@@ -983,7 +995,7 @@ def _execute_case_entry(
             or row.get("name")
             or f"row#{idx + 1}"
         )
-        if skip_reason is not None:
+        if effective_skip is not None:
             pts = (
                 [str(row["probe_point"])]
                 if isinstance(row.get("probe_point"), str)
@@ -991,12 +1003,14 @@ def _execute_case_entry(
             )
             res = _make_skipped_result(
                 case_payload,
-                reason=skip_reason,
+                reason=effective_skip,
                 case_name_override=f"{base_name} [{row_label}]",
                 dataset_row_index=idx,
                 coverage_points=pts,
             )
             case_results.append(res)
+            if on_result is not None:
+                on_result(res)
             statuses.append("skipped")
             continue
 
@@ -1016,6 +1030,8 @@ def _execute_case_entry(
             max_response_bytes=max_response_bytes,
         )
         case_results.append(result)
+        if on_result is not None:
+            on_result(result)
         statuses.append(str(result["status"]))
 
     if any(s in {"failed", "error"} for s in statuses):
@@ -1025,7 +1041,33 @@ def _execute_case_entry(
     return "passed"
 
 
-def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
+def _is_stateless_independent(
+    case_payload: dict[str, Any],
+    extracted_vars: set[str],
+) -> bool:
+    """判定用例是否满足批次内并发安全条件：无上游依赖、不产出变量且不消费上游提取变量。"""
+    if case_payload.get("depends_on"):
+        return False
+    if case_payload.get("extract"):
+        return False
+    if not extracted_vars:
+        return True
+    blob = json.dumps(
+        {
+            "request": case_payload.get("request") or {},
+            "assertions": case_payload.get("assertions") or [],
+            "dataset_rows": case_payload.get("dataset_rows") or [],
+        },
+        ensure_ascii=False,
+    )
+    return not any(var in blob for var in extracted_vars)
+
+
+def execute_run(
+    input_payload: dict[str, Any],
+    *,
+    stream_path: Path | None = None,
+) -> dict[str, Any]:
     """Execute an ordered batch of cases (setup Fail-Fast -> main depends_on -> teardown)."""
     run_id = input_payload.get("run_id")
     base_url = str(input_payload.get("base_url", ""))
@@ -1043,10 +1085,33 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
         1024,
         int(input_payload.get("max_response_bytes") or _DEFAULT_MAX_RESPONSE_BYTES),
     )
+    parallelism = max(1, min(20, int(input_payload.get("parallelism") or 1)))
+
+    stream_lock = threading.Lock()
+    if stream_path is not None:
+        stream_path.parent.mkdir(parents=True, exist_ok=True)
+        stream_path.write_text("", encoding="utf-8")
+
+    def _emit_stream_result(item: dict[str, Any]) -> None:
+        if stream_path is None:
+            return
+        line = json.dumps(item, ensure_ascii=False) + "\n"
+        with stream_lock:
+            with stream_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
 
     setup_cases = [c for c in cases if str(c.get("phase") or "main") == "setup"]
     main_cases = [c for c in cases if str(c.get("phase") or "main") not in {"setup", "teardown"}]
     teardown_cases = [c for c in cases if str(c.get("phase") or "main") == "teardown"]
+
+    extracted_vars: set[str] = set()
+    for c_item in cases:
+        for rule in c_item.get("extract") or []:
+            if isinstance(rule, dict):
+                vname = str(rule.get("var_name") or "").strip()
+                if vname:
+                    extracted_vars.add(vname)
 
     context_vars: dict[str, Any] = {}
     sensitive_values: list[str] = [
@@ -1068,7 +1133,66 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
     setup_failed_name: str | None = None
     suite_started = time.perf_counter()
 
-    with httpx.Client(timeout=30.0) as client:
+    def _flush_parallel_batch(batch: list[dict[str, Any]]) -> None:
+        if not batch:
+            return
+        if len(batch) == 1 or parallelism <= 1:
+            for item in batch:
+                code = str(item.get("case_code") or "").strip()
+                agg = _execute_case_entry(
+                    client,
+                    base_url,
+                    item,
+                    global_vars,
+                    context_vars,
+                    case_results,
+                    mask_request_headers=mask_request_headers,
+                    sensitive_values=sensitive_values,
+                    allow_private_networks=allow_private_networks,
+                    allowed_target_hosts=allowed_target_hosts,
+                    max_response_bytes=max_response_bytes,
+                    on_result=_emit_stream_result,
+                )
+                if code:
+                    status_by_code[code] = agg
+            return
+
+        frozen_ctx = dict(context_vars)
+
+        def _worker_exec(item: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+            local_results: list[dict[str, Any]] = []
+            # 复用外层已禁用 Cookie 持久化的线程安全连接池，
+            # 避免每条用例重复初始化 SSLContext 与系统代理开销
+            agg = _execute_case_entry(
+                client,
+                base_url,
+                item,
+                global_vars,
+                dict(frozen_ctx),
+                local_results,
+                mask_request_headers=mask_request_headers,
+                sensitive_values=sensitive_values,
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+                max_response_bytes=max_response_bytes,
+                on_result=_emit_stream_result,
+            )
+            return agg, local_results
+
+        with ThreadPoolExecutor(max_workers=min(parallelism, len(batch))) as pool:
+            futures = [pool.submit(_worker_exec, item) for item in batch]
+            for item, fut in zip(batch, futures, strict=True):
+                agg, local_results = fut.result()
+                case_results.extend(local_results)
+                code = str(item.get("case_code") or "").strip()
+                if code:
+                    status_by_code[code] = agg
+
+    client_limits = httpx.Limits(
+        max_connections=max(20, parallelism * 4),
+        max_keepalive_connections=max(10, parallelism * 2),
+    )
+    with httpx.Client(timeout=30.0, limits=client_limits) as client:
         _disable_cookie_persistence(client)
         try:
             # 1. Setup phase (if a setup step fails, fail-fast remaining setup & main cases)
@@ -1092,14 +1216,28 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
                     allow_private_networks=allow_private_networks,
                     allowed_target_hosts=allowed_target_hosts,
                     max_response_bytes=max_response_bytes,
+                    on_result=_emit_stream_result,
                 )
                 if code:
                     status_by_code[code] = agg_status
                 if setup_failed_name is None and agg_status in {"failed", "error"}:
                     setup_failed_name = str(case_payload.get("name") or code or "setup")
 
-            # 2. Main phase (respect setup Fail-Fast and explicit depends_on)
+            # 2. Main phase (respect setup Fail-Fast, depends_on, and safe parallelism)
+            parallel_batch: list[dict[str, Any]] = []
             for case_payload in main_cases:
+                if (
+                    parallelism > 1
+                    and setup_failed_name is None
+                    and _is_stateless_independent(case_payload, extracted_vars)
+                ):
+                    parallel_batch.append(case_payload)
+                    continue
+
+                if parallel_batch:
+                    _flush_parallel_batch(parallel_batch)
+                    parallel_batch.clear()
+
                 code = str(case_payload.get("case_code") or "").strip()
                 skip_reason = None
                 if setup_failed_name is not None:
@@ -1131,9 +1269,14 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
                     allow_private_networks=allow_private_networks,
                     allowed_target_hosts=allowed_target_hosts,
                     max_response_bytes=max_response_bytes,
+                    on_result=_emit_stream_result,
                 )
                 if code:
                     status_by_code[code] = agg_status
+
+            if parallel_batch:
+                _flush_parallel_batch(parallel_batch)
+                parallel_batch.clear()
         finally:
             # 3. Teardown phase ALWAYS runs regardless of setup/main failures
             for case_payload in teardown_cases:
@@ -1150,23 +1293,24 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
                         allow_private_networks=allow_private_networks,
                         allowed_target_hosts=allowed_target_hosts,
                         max_response_bytes=max_response_bytes,
+                        on_result=_emit_stream_result,
                     )
                 except Exception as exc:
-                    case_results.append(
-                        {
-                            "case_id": case_payload.get("case_id"),
-                            "case_name": str(case_payload.get("name", "")),
-                            "status": "error",
-                            "duration_ms": 0,
-                            "actual_request": {},
-                            "actual_response": {},
-                            "assertion_results": [],
-                            "coverage_points": list(case_payload.get("coverage_points") or []),
-                            "attempts": 1,
-                            "dataset_row_index": None,
-                            "error_msg": f"Teardown execution failed: {exc}",
-                        }
-                    )
+                    err_item = {
+                        "case_id": case_payload.get("case_id"),
+                        "case_name": str(case_payload.get("name", "")),
+                        "status": "error",
+                        "duration_ms": 0,
+                        "actual_request": {},
+                        "actual_response": {},
+                        "assertion_results": [],
+                        "coverage_points": list(case_payload.get("coverage_points") or []),
+                        "attempts": 1,
+                        "dataset_row_index": None,
+                        "error_msg": f"Teardown execution failed: {exc}",
+                    }
+                    case_results.append(err_item)
+                    _emit_stream_result(err_item)
 
     total_duration_ms = max(0, int(round((time.perf_counter() - suite_started) * 1000)))
     passed_count = sum(1 for item in case_results if item["status"] == "passed")
@@ -1184,26 +1328,53 @@ def execute_run(input_payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def execute_run_from_files(input_path: Path, output_path: Path) -> dict[str, Any]:
-    """Read input JSON, execute the suite, and persist result JSON atomically."""
-    input_payload = json.loads(input_path.read_text(encoding="utf-8"))
-    result_payload = execute_run(input_payload)
+def execute_run_from_files(
+    input_path: Path | None,
+    output_path: Path,
+    *,
+    input_payload: dict[str, Any] | None = None,
+    stream_path: Path | None = None,
+) -> dict[str, Any]:
+    """Read input JSON (from file or memory), stream per-case NDJSON, and persist result JSON."""
+    if input_payload is None:
+        if input_path is None:
+            raise ValueError("Either input_path or input_payload must be provided")
+        loaded_payload = json.loads(input_path.read_text(encoding="utf-8"))
+    else:
+        loaded_payload = input_payload
+    result_payload = execute_run(loaded_payload, stream_path=stream_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
+    tmp_out = output_path.with_suffix(".json.tmp")
+    tmp_out.write_text(
         json.dumps(result_payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    tmp_out.replace(output_path)
     return result_payload
 
 
 def test_execute_suite() -> None:
-    """Pytest entrypoint invoked by runner_service in an isolated subprocess."""
+    """Pytest entrypoint invoked by runner/worker in an isolated subprocess."""
     input_env = os.environ.get("APIPILOT_RUN_INPUT")
     output_env = os.environ.get("APIPILOT_RUN_OUTPUT")
+    stream_env = os.environ.get("APIPILOT_RUN_STREAM")
     assert input_env, "APIPILOT_RUN_INPUT environment variable is required"
     assert output_env, "APIPILOT_RUN_OUTPUT environment variable is required"
 
-    execute_run_from_files(Path(input_env), Path(output_env))
+    stream_path = Path(stream_env) if stream_env else None
+    if input_env == "-":
+        stdin_stream = sys.__stdin__ if sys.__stdin__ is not None else sys.stdin
+        raw_stdin = stdin_stream.buffer.read().decode("utf-8")
+        payload = json.loads(raw_stdin)
+        execute_run_from_files(
+            None,
+            Path(output_env),
+            input_payload=payload,
+            stream_path=stream_path,
+        )
+        return
+
+    execute_run_from_files(Path(input_env), Path(output_env), stream_path=stream_path)
 
 
 if __name__ == "__main__":

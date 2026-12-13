@@ -370,6 +370,9 @@ class SlidingWindowRateLimiter:
             self._windows.clear()
             self._last_seen.clear()
             self._ops = 0
+        from api_pilot.core.redis_coord import reset_coordinator
+
+        reset_coordinator()
 
 
 rate_limiter = SlidingWindowRateLimiter()

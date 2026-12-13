@@ -17,6 +17,7 @@ from pydantic import (
 CaseType = Literal["positive", "boundary", "negative", "security", "performance", "idempotency"]
 CasePriority = Literal["P0", "P1", "P2", "P3"]
 CasePhase = Literal["setup", "main", "teardown"]
+CaseReviewStatus = Literal["draft", "approved", "rejected"]
 CoverageLevel = Literal["standard", "exhaustive"]
 FlowMode = Literal["functional", "security_idor", "resilience"]
 AssertionType = Literal[
@@ -438,6 +439,7 @@ class TestCaseCreate(TestCaseSpec):
 
     endpoint_id: int | None = None
     is_ai_generated: bool = False
+    review_status: CaseReviewStatus = "approved"
 
 
 class TestCaseUpdate(BaseModel):
@@ -465,6 +467,7 @@ class TestCaseUpdate(BaseModel):
     extract: list[ExtractRule] | None = None
     assertions: list[AssertionRule] | None = None
     is_ai_generated: bool | None = None
+    review_status: CaseReviewStatus | None = None
 
     @field_validator("data_file")
     @classmethod
@@ -502,7 +505,30 @@ class TestCaseRead(BaseModel):
     extract: list[ExtractRule] = Field(validation_alias=AliasChoices("extract", "extract_rules"))
     assertions: list[AssertionRule]
     is_ai_generated: bool
+    review_status: CaseReviewStatus = "approved"
+    reviewed_by: int | None = None
+    reviewed_at: datetime | None = None
     updated_at: datetime
+
+
+class TestCaseBatchReviewRequest(BaseModel):
+    """批量审批测试用例状态请求体。"""
+
+    __test__ = False
+
+    case_ids: list[int] = Field(min_length=1)
+    review_status: Literal["approved", "rejected"]
+    comment: str | None = Field(default=None, max_length=500)
+
+
+class TestCaseBatchReviewResponse(BaseModel):
+    """批量审批测试用例结果响应。"""
+
+    __test__ = False
+
+    updated: int
+    review_status: Literal["approved", "rejected"]
+    case_ids: list[int]
 
 
 class DataFileUpsert(BaseModel):

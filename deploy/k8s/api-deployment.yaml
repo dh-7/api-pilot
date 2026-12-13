@@ -1,0 +1,100 @@
+# ApiPilot 无状态 API 服务 Deployment（多副本 + 迁移 InitContainer + 双探针 + Service）
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apipilot-api
+  namespace: apipilot
+  labels:
+    app.kubernetes.io/name: apipilot
+    app.kubernetes.io/component: api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: apipilot
+      app.kubernetes.io/component: api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: apipilot
+        app.kubernetes.io/component: api
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 1000
+      initContainers:
+        - name: db-migrate
+          image: apipilot:latest
+          command: ["uv", "run", "--no-sync", "alembic", "upgrade", "head"]
+          envFrom:
+            - configMapRef:
+                name: apipilot-config
+            - secretRef:
+                name: apipilot-secrets
+      containers:
+        - name: api
+          image: apipilot:latest
+          command:
+            - uv
+            - run
+            - --no-sync
+            - uvicorn
+            - api_pilot.main:app
+            - --app-dir
+            - src
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8000"
+            - --workers
+            - "2"
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: apipilot-config
+            - secretRef:
+                name: apipilot-secrets
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: shared-storage
+              mountPath: /data
+      volumes:
+        - name: shared-storage
+          persistentVolumeClaim:
+            claimName: apipilot-shared-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: apipilot-api
+  namespace: apipilot
+spec:
+  selector:
+    app.kubernetes.io/name: apipilot
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

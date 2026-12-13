@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref } from 'vue';
+import { computed, h, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useQueryClient } from '@tanstack/vue-query';
 import {
@@ -24,7 +24,7 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui';
-import { ArrowLeft, Download, RefreshCw, Sparkles, Square } from 'lucide-vue-next';
+import { ArrowLeft, Download, RefreshCw, RotateCcw, Sparkles, Square } from 'lucide-vue-next';
 import { extractApiErrorMessage } from '@/api/client';
 import { listEnvironments } from '@/api/environments';
 import { listLlmConfigs } from '@/api/llmConfigs';
@@ -39,10 +39,12 @@ import {
 } from '@/api/repairs';
 import {
   cancelRun,
+  compareRun,
   diagnoseCaseResult,
   diagnoseRunFailedCases,
   fetchRunHtmlReport,
   fetchRunJunitXml,
+  rerunIncompleteRun,
 } from '@/api/runs';
 import type {
   AssertionResultItem,
@@ -51,6 +53,7 @@ import type {
   EnvironmentRead,
   LLMConfigRead,
   RepairProposalRead,
+  RunComparisonRead,
 } from '@/api/types';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import DiagnosisCard from '@/components/runs/DiagnosisCard.vue';
@@ -77,9 +80,11 @@ const llmConfigs = ref<LLMConfigRead[]>([]);
 const selectedLlmConfigId = ref<number | null>(null);
 const diagnosingId = ref<number | null>(null);
 const cancelling = ref(false);
+const rerunning = ref(false);
 const batchDiagnosing = ref(false);
 const exportingReport = ref<'junit' | 'html' | null>(null);
 const statusFilter = ref<'all' | 'failed' | 'skipped'>('all');
+const comparison = ref<RunComparisonRead | null>(null);
 
 const drawerVisible = ref(false);
 const selectedResultId = ref<number | null>(null);
@@ -263,6 +268,39 @@ const skippedCaseCount = computed<number>(
   () => (runDetail.value?.case_results ?? []).filter((item) => item.status === 'skipped').length,
 );
 
+const canRerunIncomplete = computed<boolean>(() => {
+  if (isPolling.value || !runDetail.value) return false;
+  return (
+    failedCaseCount.value > 0 ||
+    runDetail.value.status === 'timed_out' ||
+    runDetail.value.status === 'interrupted'
+  );
+});
+
+async function loadComparison(): Promise<void> {
+  if (!Number.isInteger(rid.value) || rid.value <= 0 || isPolling.value || !runDetail.value) {
+    return;
+  }
+  try {
+    comparison.value = await compareRun(rid.value);
+  } catch {
+    comparison.value = null;
+  }
+}
+
+async function handleRerunIncomplete(): Promise<void> {
+  rerunning.value = true;
+  try {
+    const res = await rerunIncompleteRun(rid.value);
+    message.success(`已创建增量重跑批次 #${res.run_id}`);
+    void router.push(`/projects/${pid.value}/runs/${res.run_id}`);
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    rerunning.value = false;
+  }
+}
+
 async function handleCancelRun(): Promise<void> {
   cancelling.value = true;
   try {
@@ -434,6 +472,16 @@ const assertionColumns: DataTableColumns<AssertionResultItem> = [
   },
 ];
 
+watch(
+  () => [rid.value, runDetail.value?.status],
+  () => {
+    if (!isPolling.value && runDetail.value) {
+      void loadComparison();
+    }
+  },
+  { immediate: true },
+);
+
 onMounted(async () => {
   try {
     const [llms, envs] = await Promise.all([
@@ -474,6 +522,17 @@ onMounted(async () => {
               中止运行
             </NButton>
             <NButton
+              v-if="canRerunIncomplete"
+              size="small"
+              type="warning"
+              secondary
+              :loading="rerunning"
+              @click="handleRerunIncomplete"
+            >
+              <template #icon><RotateCcw :size="14" /></template>
+              仅重跑未完成/失败用例
+            </NButton>
+            <NButton
               v-if="!isPolling && runDetail"
               size="small"
               secondary
@@ -505,7 +564,14 @@ onMounted(async () => {
         </template>
 
         <NAlert v-if="isPolling" type="info" style="margin-bottom: 16px">
-          测试集正在后台 Pytest 子进程隔离执行中，页面每 1.5 秒自动轮询刷新状态...
+          测试集正在后台 Pytest 子进程流式执行中，页面每 1.5 秒自动同步最新用例结果...
+        </NAlert>
+        <NAlert
+          v-else-if="runDetail?.status === 'timed_out' || runDetail?.status === 'interrupted'"
+          type="warning"
+          style="margin-bottom: 16px"
+        >
+          当前运行已{{ formatRunStatusLabel(runDetail.status) }}，中断前已完成用例结果均已实时保存，可点击上方「仅重跑未完成/失败用例」继续增量验证。
         </NAlert>
 
         <NGrid v-if="runDetail" cols="2 m:5" :x-gap="12" :y-gap="12" responsive="screen">
@@ -539,9 +605,38 @@ onMounted(async () => {
           <div class="run-meta">
             <span>Suite #{{ runDetail.suite_id }}</span>
             <span>Env {{ runDetail.env_id ? `#${runDetail.env_id}` : '-' }}</span>
+            <span v-if="runDetail.worker_id">Worker: {{ runDetail.worker_id }}</span>
             <span>开始: {{ formatDateTime(runDetail.started_at) }}</span>
             <span>结束: {{ formatDateTime(runDetail.finished_at) }}</span>
           </div>
+          <NAlert
+            v-if="comparison && comparison.base_run_id"
+            type="default"
+            :bordered="true"
+            style="margin-top: 12px"
+          >
+            <NSpace :size="16" wrap>
+              <span>历史对比基准: <strong>Run #{{ comparison.base_run_id }}</strong></span>
+              <span>
+                新增回归失败:
+                <NTag size="tiny" :type="comparison.regressed_count > 0 ? 'error' : 'default'">
+                  {{ comparison.regressed_count }}
+                </NTag>
+              </span>
+              <span>
+                已修复通过:
+                <NTag size="tiny" :type="comparison.fixed_count > 0 ? 'success' : 'default'">
+                  {{ comparison.fixed_count }}
+                </NTag>
+              </span>
+              <span>持续失败: <strong>{{ comparison.persistent_failure_count }}</strong></span>
+              <span>新增用例: <strong>{{ comparison.new_case_count }}</strong></span>
+              <span>
+                耗时变化:
+                <strong>{{ comparison.duration_delta_ms > 0 ? '+' : '' }}{{ comparison.duration_delta_ms }} ms</strong>
+              </span>
+            </NSpace>
+          </NAlert>
         </div>
       </NCard>
 

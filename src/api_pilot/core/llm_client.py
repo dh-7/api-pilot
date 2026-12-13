@@ -131,28 +131,42 @@ def _reserve_quota_if_needed(
 ) -> LLMUsageLog | None:
     """在互斥锁内校验每日配额并预占估算额度，消除并发场景下的配额竞态超支。"""
     quota = int(settings.llm_daily_token_quota or 0)
-    with _quota_lock:
-        check_daily_token_quota(db, project_id=project_id, settings=settings)
-        if quota <= 0:
-            return None
-        reserved = LLMUsageLog(
-            project_id=project_id,
-            user_id=user_id,
-            llm_config_id=resolved.config_id,
-            provider=resolved.provider,
-            model=resolved.model,
-            operation_type=operation_type,
-            prompt_tokens=max(0, int(estimated_prompt_tokens)),
-            completion_tokens=0,
-            total_tokens=max(0, int(estimated_prompt_tokens)),
-            latency_ms=0,
-            status="pending",
-            error_msg=None,
-        )
-        db.add(reserved)
-        db.commit()
-        db.refresh(reserved)
-        return reserved
+    if quota <= 0:
+        return None
+    from api_pilot.core.redis_coord import get_coordinator
+
+    coord = get_coordinator(settings)
+    lock_key = f"llm_quota:{project_id or 'global'}"
+    dist_token: str | None = None
+    for _ in range(20):
+        dist_token = coord.acquire_lock(lock_key, ttl_seconds=5)
+        if dist_token is not None:
+            break
+        time.sleep(0.02)
+    try:
+        with _quota_lock:
+            check_daily_token_quota(db, project_id=project_id, settings=settings)
+            reserved = LLMUsageLog(
+                project_id=project_id,
+                user_id=user_id,
+                llm_config_id=resolved.config_id,
+                provider=resolved.provider,
+                model=resolved.model,
+                operation_type=operation_type,
+                prompt_tokens=max(0, int(estimated_prompt_tokens)),
+                completion_tokens=0,
+                total_tokens=max(0, int(estimated_prompt_tokens)),
+                latency_ms=0,
+                status="pending",
+                error_msg=None,
+            )
+            db.add(reserved)
+            db.commit()
+            db.refresh(reserved)
+            return reserved
+    finally:
+        if dist_token is not None:
+            coord.release_lock(lock_key, dist_token)
 
 
 def check_daily_token_quota(
@@ -167,7 +181,10 @@ def check_daily_token_quota(
     if quota <= 0:
         return
     now_utc = datetime.now(UTC)
-    day_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0).replace(tzinfo=None)
+    day_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "sqlite":
+        day_start = day_start.replace(tzinfo=None)
     stmt = select(func.coalesce(func.sum(LLMUsageLog.total_tokens), 0)).where(
         LLMUsageLog.created_at >= day_start
     )

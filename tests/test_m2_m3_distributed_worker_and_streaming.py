@@ -1,0 +1,468 @@
+"""M2/M3 专项测试：分布式 Worker 互斥抢占、stdin 凭据注入、流式落库与安全并发。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import threading
+import time
+from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import uvicorn
+from fastapi import FastAPI
+from httpx import ASGITransport
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.db import create_db_engine, get_db, init_db
+from api_pilot.core.redis_coord import get_coordinator, reset_coordinator
+from api_pilot.engine.test_executor import execute_run
+from api_pilot.models import CaseResult, Environment, Project, TestCase, TestRun, TestSuite
+from api_pilot.models.base import utc_now
+from api_pilot.services.runner_service import _db_time, cancel_suite_run
+from api_pilot.services.worker_service import (
+    claim_next_pending_run,
+    execute_claimed_run,
+    reap_expired_leases,
+)
+
+
+def _start_slow_echo_server() -> tuple[str, uvicorn.Server, threading.Thread]:
+    srv_app = FastAPI()
+    state_lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+
+    @srv_app.get("/fast")
+    def fast_ep(idx: int = 0) -> dict[str, Any]:
+        return {"code": 0, "idx": idx}
+
+    @srv_app.get("/slow")
+    async def slow_ep(delay_ms: int = 120) -> dict[str, Any]:
+        with state_lock:
+            state["active"] += 1
+            if state["active"] > state["peak"]:
+                state["peak"] = state["active"]
+        try:
+            await asyncio.sleep(max(0.0, delay_ms / 1000.0))
+        finally:
+            with state_lock:
+                state["active"] -= 1
+        return {"code": 0, "delayed": delay_ms}
+
+    @srv_app.get("/slow-stats")
+    def slow_stats() -> dict[str, int]:
+        with state_lock:
+            return dict(state)
+
+    @srv_app.get("/fail")
+    def fail_ep() -> dict[str, Any]:
+        return {"code": 500, "msg": "boom"}
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    config = uvicorn.Config(srv_app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{port}"
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        try:
+            if httpx.get(f"{base_url}/fast", timeout=1.0).status_code == 200:
+                break
+        except httpx.HTTPError:
+            time.sleep(0.05)
+    return base_url, server, thread
+
+
+@pytest.fixture(scope="module")
+def slow_server_url() -> Iterator[str]:
+    base_url, server, thread = _start_slow_echo_server()
+    try:
+        yield base_url
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+
+@pytest.fixture
+def worker_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Session], Engine]]:
+    reset_coordinator()
+    db_file = tmp_path / "m2_m3.db"
+    engine = create_db_engine(f"sqlite:///{db_file}")
+    init_db(engine)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
+    settings = Settings(
+        database_url=f"sqlite:///{db_file}",
+        runs_dir=str(tmp_path / "runs"),
+        cases_dir=str(tmp_path / "cases"),
+        backups_dir=str(tmp_path / "backups"),
+        llm_mode="mock",
+        auth_enabled=False,
+        allow_private_network_urls=True,
+        run_dispatch_mode="worker",
+    )
+    yield settings, factory, engine
+    reset_coordinator()
+    engine.dispose()
+
+
+@pytest.fixture
+async def worker_client(
+    worker_env: tuple[Settings, sessionmaker[Session], Engine],
+) -> AsyncIterator[httpx.AsyncClient]:
+    from api_pilot.main import app
+
+    settings, factory, _engine = worker_env
+
+    def _override_db() -> Iterator[Session]:
+        db = factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_settings] = lambda: settings
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as ac:
+            yield ac
+    finally:
+        app.dependency_overrides.clear()
+        get_settings.cache_clear()
+
+
+async def test_worker_claim_stdin_secret_isolation_and_rerun_incomplete(
+    worker_client: httpx.AsyncClient,
+    worker_env: tuple[Settings, sessionmaker[Session], Engine],
+    slow_server_url: str,
+) -> None:
+    """验证 worker 模式入队、并发互斥抢占、stdin 零明文落盘与失败/跳过局部重跑。"""
+    settings, factory, _engine = worker_env
+    pid = (await worker_client.post("/api/v1/projects", json={"name": "WorkerQueue"})).json()["id"]
+    secret_val = "super-secret-worker-token-999"
+    env_id = (
+        await worker_client.post(
+            f"/api/v1/projects/{pid}/environments",
+            json={
+                "name": "local",
+                "base_url": slow_server_url,
+                "global_vars": {"env_tag": "ci"},
+                "secret_vars": {"API_SECRET": secret_val},
+            },
+        )
+    ).json()["id"]
+
+    setup_case = (
+        await worker_client.post(
+            f"/api/v1/projects/{pid}/cases",
+            json={
+                "case_code": "TC_SETUP_1",
+                "name": "前置初始化",
+                "case_type": "positive",
+                "phase": "setup",
+                "request": {"method": "GET", "path": "/fast?idx=1"},
+                "extract": [{"var_name": "init_idx", "jsonpath": "$.idx"}],
+                "assertions": [{"type": "status_code", "expected": 200}],
+            },
+        )
+    ).json()
+    pass_case = (
+        await worker_client.post(
+            f"/api/v1/projects/{pid}/cases",
+            json={
+                "case_code": "TC_PASS_1",
+                "name": "独立通过用例",
+                "case_type": "positive",
+                "request": {
+                    "method": "GET",
+                    "path": "/fast?idx={{init_idx}}",
+                    "headers": {"X-Token": "{{API_SECRET}}"},
+                },
+                "assertions": [{"type": "status_code", "expected": 200}],
+            },
+        )
+    ).json()
+    fail_case = (
+        await worker_client.post(
+            f"/api/v1/projects/{pid}/cases",
+            json={
+                "case_code": "TC_FAIL_1",
+                "name": "预期失败用例",
+                "case_type": "negative",
+                "depends_on": ["TC_PASS_1"],
+                "request": {"method": "GET", "path": "/fail"},
+                "assertions": [{"type": "jsonpath_eq", "target": "$.code", "expected": 0}],
+            },
+        )
+    ).json()
+
+    suite_id = (
+        await worker_client.post(
+            f"/api/v1/projects/{pid}/suites",
+            json={
+                "name": "Worker Suite",
+                "case_ids": [setup_case["id"], pass_case["id"], fail_case["id"]],
+            },
+        )
+    ).json()["id"]
+
+    # 1) worker 模式下触发运行，API 仅落库 pending，不创建 input.json
+    run_resp = await worker_client.post(
+        f"/api/v1/suites/{suite_id}/run",
+        json={"env_id": env_id},
+    )
+    assert run_resp.status_code == 202
+    rid = run_resp.json()["run_id"]
+    assert run_resp.json()["status"] == "pending"
+    assert not (Path(settings.runs_dir) / str(rid) / "input.json").exists()
+
+    # 2) 两个 Worker 线程并发抢占同一个 pending 批次，仅能有一个抢到
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(claim_next_pending_run, factory, worker_id="worker-a", lease_seconds=30)
+        f2 = pool.submit(claim_next_pending_run, factory, worker_id="worker-b", lease_seconds=30)
+        claims = [c for c in (f1.result(), f2.result()) if c is not None]
+    assert claims == [rid]
+
+    # 3) Worker 执行：通过 stdin 注入真实密钥，磁盘 input.json 全程脱敏
+    with factory() as db:
+        claimed_run = db.get(TestRun, rid)
+        assert claimed_run is not None
+        wid = str(claimed_run.worker_id)
+    await execute_claimed_run(factory, rid, worker_id=wid, settings=settings)
+
+    input_disk = (Path(settings.runs_dir) / str(rid) / "input.json").read_text(encoding="utf-8")
+    assert secret_val not in input_disk
+    assert json.loads(input_disk)["global_vars"]["API_SECRET"] == "***"
+    assert (Path(settings.runs_dir) / str(rid) / "stream.ndjson").is_file()
+
+    detail = (await worker_client.get(f"/api/v1/runs/{rid}")).json()
+    assert detail["status"] == "completed"
+    assert detail["passed"] == 2
+    assert detail["failed"] == 1
+
+    # 4) 调用 /rerun-incomplete：重跑失败项并自动纳入 setup 与 depends_on 前置用例
+    rerun_resp = await worker_client.post(f"/api/v1/runs/{rid}/rerun-incomplete")
+    assert rerun_resp.status_code == 202
+    rerun_id = rerun_resp.json()["run_id"]
+    with factory() as db:
+        rerun_row = db.get(TestRun, rerun_id)
+        assert rerun_row is not None
+        assert rerun_row.parent_run_id == rid
+        assert rerun_row.case_id_filter == [setup_case["id"], pass_case["id"], fail_case["id"]]
+
+
+async def test_streaming_timeout_preserves_partial_results_and_lease_reaper(
+    worker_env: tuple[Settings, sessionmaker[Session], Engine],
+    slow_server_url: str,
+) -> None:
+    """验证流式运行超时保留已完成用例结果（timed_out）及僵尸租约回收（interrupted）。"""
+    settings, factory, _engine = worker_env
+    with factory() as db:
+        proj = Project(name="PartialPreserve")
+        db.add(proj)
+        db.commit()
+        db.refresh(proj)
+        env = Environment(project_id=proj.id, name="local", base_url=slow_server_url)
+        c1 = TestCase(
+            project_id=proj.id,
+            case_code="TC_FAST",
+            name="快速通过用例",
+            case_type="positive",
+            request_data={"method": "GET", "path": "/fast"},
+            assertions=[{"type": "status_code", "expected": 200}],
+        )
+        c2 = TestCase(
+            project_id=proj.id,
+            case_code="TC_SLOW",
+            name="超时慢用例",
+            case_type="performance",
+            request_data={"method": "GET", "path": "/slow?delay_ms=15000"},
+            assertions=[{"type": "status_code", "expected": 200}],
+        )
+        db.add_all([env, c1, c2])
+        db.commit()
+        db.refresh(env)
+        db.refresh(c1)
+        db.refresh(c2)
+
+        suite = TestSuite(
+            project_id=proj.id,
+            name="Timeout Suite",
+            case_ids=[c1.id, c2.id],
+            timeout_seconds=4,
+        )
+        db.add(suite)
+        db.commit()
+        db.refresh(suite)
+
+        run_timeout = TestRun(
+            suite_id=suite.id,
+            env_id=env.id,
+            status="running",
+            total=2,
+            timeout_seconds=4,
+        )
+        db.add(run_timeout)
+        db.commit()
+        db.refresh(run_timeout)
+        tr_id = run_timeout.id
+
+    await execute_claimed_run(factory, tr_id, worker_id="w-timeout", settings=settings)
+
+    with factory() as db:
+        done_run = db.get(TestRun, tr_id)
+        assert done_run is not None
+        assert done_run.status == "timed_out"
+        assert done_run.total == 2
+        assert done_run.passed == 1
+        assert done_run.skipped == 1
+        rows = db.query(CaseResult).filter_by(run_id=tr_id).order_by(CaseResult.id).all()
+        assert [r.status for r in rows] == ["passed", "skipped"]
+        assert "timed out" in (rows[1].error_msg or "").lower()
+
+        # 模拟租约超时的僵尸运行批次（已流式入库 1 条结果）
+        stale_run = TestRun(
+            suite_id=suite.id,
+            env_id=env.id,
+            status="running",
+            worker_id="dead-worker",
+            total=2,
+            passed=1,
+            lease_expires_at=_db_time(db, utc_now() - timedelta(seconds=120)),
+        )
+        db.add(stale_run)
+        db.commit()
+        db.refresh(stale_run)
+        db.add(
+            CaseResult(
+                run_id=stale_run.id,
+                case_id=c1.id,
+                case_name=c1.name,
+                status="passed",
+                duration_ms=10,
+            )
+        )
+        db.commit()
+        stale_id = stale_run.id
+
+    reaped = await reap_expired_leases(factory, settings=settings)
+    assert reaped == 1
+    with factory() as db:
+        reaped_run = db.get(TestRun, stale_id)
+        assert reaped_run is not None
+        assert reaped_run.status == "interrupted"
+        assert reaped_run.passed == 1
+        assert reaped_run.skipped == 1
+
+
+def test_cross_node_cancel_signal_and_safe_parallelism(
+    worker_env: tuple[Settings, sessionmaker[Session], Engine],
+    slow_server_url: str,
+    tmp_path: Path,
+) -> None:
+    """验证跨节点取消信号广播，以及 parallelism=4 下独立用例并发与依赖拓扑保序。"""
+    settings, factory, _engine = worker_env
+    with factory() as db:
+        proj = Project(name="CancelProj")
+        db.add(proj)
+        db.commit()
+        db.refresh(proj)
+        env = Environment(project_id=proj.id, name="local", base_url=slow_server_url)
+        tc = TestCase(
+            project_id=proj.id,
+            name="C1",
+            case_type="positive",
+            request_data={"method": "GET", "path": "/fast"},
+        )
+        db.add_all([env, tc])
+        db.commit()
+        db.refresh(env)
+        db.refresh(tc)
+        suite = TestSuite(project_id=proj.id, name="CS", case_ids=[tc.id])
+        db.add(suite)
+        db.commit()
+        db.refresh(suite)
+        run_row = TestRun(suite_id=suite.id, env_id=env.id, status="running", total=1)
+        db.add(run_row)
+        db.commit()
+        db.refresh(run_row)
+        cancel_suite_run(db, run_row.id, settings=settings)
+        assert get_coordinator(settings).is_cancel_signaled(run_row.id) is True
+
+    # 验证批次内安全并发（4 条独立 200ms 请求在 parallelism=4 下显著快于串行 800ms，且依赖链保序）
+    stream_file = tmp_path / "parallel_stream.ndjson"
+    cases = [
+        {
+            "case_id": 1,
+            "case_code": "TC_SEED",
+            "name": "Seed",
+            "phase": "main",
+            "request": {"method": "GET", "path": "/fast?idx=77"},
+            "extract": [{"var_name": "seed_idx", "jsonpath": "$.idx"}],
+            "assertions": [{"type": "status_code", "expected": 200}],
+        },
+        *[
+            {
+                "case_id": i + 10,
+                "case_code": f"TC_PAR_{i}",
+                "name": f"Parallel-{i}",
+                "phase": "main",
+                "request": {"method": "GET", "path": "/slow?delay_ms=500"},
+                "extract": [],
+                "assertions": [{"type": "status_code", "expected": 200}],
+            }
+            for i in range(4)
+        ],
+        {
+            "case_id": 99,
+            "case_code": "TC_DEP",
+            "name": "Dependent",
+            "phase": "main",
+            "depends_on": ["TC_SEED"],
+            "request": {"method": "GET", "path": "/fast?idx={{seed_idx}}"},
+            "extract": [],
+            "assertions": [{"type": "jsonpath_eq", "target": "$.idx", "expected": 77}],
+        },
+    ]
+    t0 = time.perf_counter()
+    res = execute_run(
+        {
+            "run_id": 999,
+            "base_url": slow_server_url,
+            "global_vars": {},
+            "parallelism": 4,
+            "cases": cases,
+        },
+        stream_path=stream_file,
+    )
+    elapsed = time.perf_counter() - t0
+    assert res["passed"] == 6
+    assert res["failed"] == 0
+    stats = httpx.get(f"{slow_server_url}/slow-stats", timeout=2.0).json()
+    assert stats["peak"] >= 3
+    assert elapsed < 1.8
+    assert [c["case_name"] for c in res["case_results"]] == [
+        "Seed",
+        "Parallel-0",
+        "Parallel-1",
+        "Parallel-2",
+        "Parallel-3",
+        "Dependent",
+    ]
+    streamed_lines = [line for line in stream_file.read_text(encoding="utf-8").splitlines() if line]
+    assert len(streamed_lines) == 6

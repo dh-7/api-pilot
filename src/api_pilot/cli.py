@@ -29,9 +29,11 @@ from api_pilot.services.ai_diagnoser import diagnose_run_failed_cases
 from api_pilot.services.case_storage import (
     CaseYamlError,
     _parse_dataset_rows,
+    import_legacy_cases_directory,
     load_case_execution_payload,
     load_case_spec_from_yaml,
 )
+from api_pilot.services.llm_eval_service import run_llm_golden_evaluation
 from api_pilot.services.maintenance_service import (
     restore_from_backup,
     rotate_encrypted_secrets,
@@ -41,6 +43,7 @@ from api_pilot.services.report_exporter import (
     export_run_html_report,
     export_run_junit_xml,
 )
+from api_pilot.services.worker_service import run_worker_loop
 
 # 统一退出码规范：0 全通过 | 1 用例失败/异常 | 2 参数/配置/文件错误 | 3 超时/中止
 EXIT_SUCCESS = 0
@@ -236,16 +239,25 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
                     ep.id: dict(ep.response_schema or {}) for ep in eps if ep.response_schema
                 }
 
-            execution_cases = [
-                load_case_execution_payload(
+            include_draft = bool(getattr(args, "include_draft", False))
+            execution_cases = []
+            for tc in ordered_cases:
+                item = load_case_execution_payload(
                     tc,
+                    db=db,
                     cases_dir=cases_dir,
                     endpoint_response_schema=(
                         schemas_by_ep.get(tc.endpoint_id) if tc.endpoint_id is not None else None
                     ),
                 )
-                for tc in ordered_cases
-            ]
+                r_status = getattr(tc, "review_status", "approved") or "approved"
+                if r_status == "rejected":
+                    item["pre_skip_reason"] = "Skipped: case review_status is 'rejected'"
+                elif not include_draft and r_status != "approved":
+                    item["pre_skip_reason"] = (
+                        f"Skipped: case review_status is '{r_status}' (requires approval)"
+                    )
+                execution_cases.append(item)
 
             run = TestRun(
                 suite_id=suite.id,
@@ -843,6 +855,94 @@ def _cmd_rotate_key(args: argparse.Namespace) -> int:
     return EXIT_SUCCESS
 
 
+def _cmd_import_legacy_cases(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    db_url = args.database_url or settings.database_url
+    cases_dir = Path(args.cases_dir or settings.cases_dir).resolve()
+    engine = create_db_engine(db_url)
+    init_db(engine)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
+    try:
+        with factory() as db:
+            summary = import_legacy_cases_directory(
+                db,
+                cases_dir=cases_dir,
+                project_id=args.project_id,
+            )
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+    finally:
+        engine.dispose()
+    print(json.dumps({"imported": True, **summary}, ensure_ascii=False, indent=2))
+    return EXIT_SUCCESS
+
+
+def _cmd_worker(args: argparse.Namespace) -> int:
+    import signal
+
+    base_settings = get_settings()
+    update_fields: dict[str, Any] = {}
+    if args.database_url:
+        update_fields["database_url"] = str(args.database_url)
+    if args.redis_url:
+        update_fields["redis_url"] = str(args.redis_url)
+    if args.enable_scheduler:
+        update_fields["enable_scheduler"] = True
+    active_settings = (
+        base_settings.model_copy(update=update_fields) if update_fields else base_settings
+    )
+
+    engine = create_db_engine(active_settings.database_url)
+    init_db(engine)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
+
+    async def _run() -> None:
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                signal.signal(sig, lambda *_a: loop.call_soon_threadsafe(stop_event.set))
+        await run_worker_loop(
+            factory,
+            concurrency=int(args.concurrency),
+            poll_interval=float(args.poll_interval),
+            settings=active_settings,
+            stop_event=stop_event,
+        )
+
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        pass
+    finally:
+        engine.dispose()
+    return EXIT_SUCCESS
+
+
+def _cmd_eval_llm(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    report = asyncio.run(
+        run_llm_golden_evaluation(
+            llm_mode=args.llm_mode,
+            llm_config_id=args.llm_config_id,
+            settings=settings,
+        )
+    )
+    rendered = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.report_out:
+        out_path = Path(args.report_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    min_score = float(args.min_score)
+    if float(report["overall_score"]) < min_score:
+        return EXIT_TEST_FAILED
+    return EXIT_SUCCESS
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level ArgumentParser for api-pilot headless CLI."""
     parser = argparse.ArgumentParser(
@@ -867,6 +967,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--json-out", type=str, default=None)
     run_p.add_argument("--diagnose-failed", action="store_true")
     run_p.add_argument("--llm-config-id", type=int, default=None)
+    run_p.add_argument("--include-draft", action="store_true")
 
     yaml_p = sub.add_parser(
         "run-yaml",
@@ -936,6 +1037,33 @@ def build_parser() -> argparse.ArgumentParser:
     rotate_p.add_argument("--new-key", required=True, type=str)
     rotate_p.add_argument("--database-url", type=str, default=None)
 
+    imp_legacy_p = sub.add_parser(
+        "import-legacy-cases",
+        help="Import legacy disk cases/ and data/ YAML files into DB single source of truth",
+    )
+    imp_legacy_p.add_argument("--cases-dir", type=str, default=None)
+    imp_legacy_p.add_argument("--project-id", type=int, default=None)
+    imp_legacy_p.add_argument("--database-url", type=str, default=None)
+
+    worker_p = sub.add_parser(
+        "worker",
+        help="Start a distributed ApiPilot execution & scheduler worker process",
+    )
+    worker_p.add_argument("--concurrency", type=int, default=4)
+    worker_p.add_argument("--poll-interval", type=float, default=0.5)
+    worker_p.add_argument("--database-url", type=str, default=None)
+    worker_p.add_argument("--redis-url", type=str, default=None)
+    worker_p.add_argument("--enable-scheduler", action="store_true")
+
+    eval_p = sub.add_parser(
+        "eval-llm",
+        help="Run golden benchmark evaluation for AI case generation and diagnosis quality",
+    )
+    eval_p.add_argument("--llm-mode", choices=["mock", "openai_compatible"], default=None)
+    eval_p.add_argument("--llm-config-id", type=int, default=None)
+    eval_p.add_argument("--min-score", type=float, default=0.8)
+    eval_p.add_argument("--report-out", type=str, default=None)
+
     return parser
 
 
@@ -955,6 +1083,12 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_restore_backup(args)
     if args.command == "rotate-key":
         return _cmd_rotate_key(args)
+    if args.command == "import-legacy-cases":
+        return _cmd_import_legacy_cases(args)
+    if args.command == "worker":
+        return _cmd_worker(args)
+    if args.command == "eval-llm":
+        return _cmd_eval_llm(args)
     return EXIT_CONFIG_ERROR
 
 

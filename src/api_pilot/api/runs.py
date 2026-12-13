@@ -1,6 +1,6 @@
 """REST API endpoints for querying test execution runs and diagnosing case results."""
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import func, select
@@ -20,14 +20,17 @@ from api_pilot.core.llm_client import (
     LLMConfigNotFoundError,
     LLMQuotaExceededError,
 )
-from api_pilot.models import CaseResult, Environment, TestRun, TestSuite
+from api_pilot.models import CaseResult, Environment, Project, TestCase, TestRun, TestSuite
 from api_pilot.schemas import (
     CaseResultRead,
     DiagnoseFailedRequest,
     DiagnoseRequest,
     RunBatchDiagnoseResponse,
+    RunComparisonRead,
     TestRunDetailRead,
     TestRunRead,
+    TestRunStatus,
+    TestSuiteRunResponse,
 )
 from api_pilot.schemas.auth import ProjectRole
 from api_pilot.schemas.schedule import ProjectFlakyReport, ProjectTrendsReport
@@ -36,16 +39,21 @@ from api_pilot.services import (
     InvalidCaseDiagnosisStateError,
     InvalidRunCancelStateError,
     RunNotDiagnosableStateError,
+    SuiteRunValidationError,
     TestRunNotFoundError,
     build_report_payload_from_run,
     cancel_suite_run,
+    create_and_schedule_suite_run,
     diagnose_case_result,
     diagnose_run_failed_cases,
+    evaluate_project_coverage,
     export_run_html_report,
     export_run_junit_xml,
+    resolve_cases_dir,
 )
 from api_pilot.services.analytics_service import get_project_flaky_cases, get_project_trends
-from api_pilot.services.auth_service import AuthPrincipal
+from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
+from api_pilot.services.report_exporter import build_run_comparison
 
 router = APIRouter(tags=["runs"])
 
@@ -149,6 +157,7 @@ def get_project_analytics_flaky(
 def cancel_run(
     rid: int,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestRun:
     """Cancel a pending or running test suite execution batch (maintainer+)."""
@@ -156,7 +165,7 @@ def cancel_run(
     if test_run is not None:
         _assert_run_project_access(db, principal, test_run, min_role="maintainer")
     try:
-        return cancel_suite_run(db, rid)
+        return cancel_suite_run(db, rid, settings=settings)
     except TestRunNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -167,6 +176,117 @@ def cancel_run(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+
+@router.post(
+    "/runs/{rid}/rerun-incomplete",
+    response_model=TestSuiteRunResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def rerun_incomplete_run(
+    rid: int,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> TestSuiteRunResponse:
+    """仅重跑指定批次中失败/异常/跳过的用例，并自动补齐所需 setup 与 depends_on 前置用例。"""
+    source_run = db.scalar(
+        select(TestRun).options(selectinload(TestRun.case_results)).where(TestRun.id == rid)
+    )
+    if source_run is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Test run {rid} not found",
+        )
+    _assert_run_project_access(db, principal, source_run, min_role="maintainer")
+    if source_run.status in {"pending", "running"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Test run {rid} is still '{source_run.status}'",
+        )
+
+    incomplete_case_ids = {
+        cr.case_id
+        for cr in source_run.case_results
+        if cr.case_id is not None and cr.status in {"failed", "error", "skipped"}
+    }
+    if not incomplete_case_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No failed, error, or skipped test cases found to rerun",
+        )
+
+    suite = db.get(TestSuite, source_run.suite_id)
+    env = db.get(Environment, source_run.env_id) if source_run.env_id is not None else None
+    if suite is None or env is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Original suite or environment no longer exists",
+        )
+
+    suite_cases = list(
+        db.scalars(select(TestCase).where(TestCase.id.in_(set(suite.case_ids or [])))).all()
+    )
+    by_id = {tc.id: tc for tc in suite_cases}
+    by_code = {tc.case_code: tc.id for tc in suite_cases if tc.case_code}
+
+    selected_ids: set[int] = set(incomplete_case_ids)
+    for tc in suite_cases:
+        if (tc.phase or "main") == "setup":
+            selected_ids.add(tc.id)
+
+    queue = list(selected_ids)
+    while queue:
+        cid = queue.pop(0)
+        tc_obj = by_id.get(cid)
+        if tc_obj is None:
+            continue
+        for dep_code in tc_obj.depends_on or []:
+            dep_id = by_code.get(str(dep_code).strip())
+            if dep_id is not None and dep_id not in selected_ids:
+                selected_ids.add(dep_id)
+                queue.append(dep_id)
+
+    ordered_filter = [cid for cid in suite.case_ids if cid in selected_ids]
+    from pathlib import Path
+    from typing import cast
+
+    runs_dir = Path(settings.runs_dir).resolve()
+    try:
+        new_run = create_and_schedule_suite_run(
+            db,
+            suite,
+            env,
+            runs_dir=runs_dir,
+            cases_dir=resolve_cases_dir(settings),
+            max_concurrent_runs=settings.max_concurrent_runs,
+            mask_request_headers=settings.mask_request_headers,
+            allow_private_network_urls=settings.allow_private_network_urls,
+            allow_draft=bool(source_run.allow_draft),
+            case_id_filter=ordered_filter,
+            parent_run_id=source_run.id,
+            settings=settings,
+        )
+    except SuiteRunValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    record_audit_log(
+        db,
+        action="run.rerun_incomplete",
+        resource_type="test_run",
+        resource_id=new_run.id,
+        project_id=suite.project_id,
+        principal=principal,
+        detail={"parent_run_id": source_run.id, "case_ids": ordered_filter},
+        request=request,
+    )
+    return TestSuiteRunResponse(
+        run_id=new_run.id,
+        suite_id=new_run.suite_id,
+        env_id=env.id,
+        status=cast(TestRunStatus, new_run.status),
+    )
 
 
 @router.post("/runs/{rid}/diagnose-failed", response_model=RunBatchDiagnoseResponse)
@@ -273,10 +393,35 @@ def export_run_junit_report(
     )
 
 
+@router.get("/runs/{rid}/compare", response_model=RunComparisonRead)
+def compare_run_with_baseline(
+    rid: int,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    base_run_id: Annotated[int | None, Query()] = None,
+) -> RunComparisonRead:
+    """对比当前运行批次与同测试集上一终态批次（或指定 base_run_id）的回归差异。"""
+    test_run = db.scalar(
+        select(TestRun).options(selectinload(TestRun.case_results)).where(TestRun.id == rid)
+    )
+    if test_run is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Test run {rid} not found",
+        )
+    _assert_run_project_access(db, principal, test_run, min_role="viewer")
+    try:
+        diff = build_run_comparison(db, test_run, base_run_id=base_run_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return RunComparisonRead.model_validate(diff)
+
+
 @router.get("/runs/{rid}/report/html")
 def export_run_html_report_route(
     rid: int,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     download: Annotated[bool, Query()] = False,
 ) -> Response:
@@ -287,7 +432,36 @@ def export_run_html_report_route(
         suite_name=suite_name,
         env_name=env_name,
     )
-    html_content = export_run_html_report(summary, cases)
+    suite = db.get(TestSuite, test_run.suite_id)
+    coverage_summary: dict[str, Any] | None = None
+    if suite is not None:
+        proj = db.get(Project, suite.project_id)
+        if proj is not None:
+            proj_cov = evaluate_project_coverage(
+                db,
+                proj.id,
+                cases_dir=resolve_cases_dir(settings),
+            )
+            hit_points = {
+                str(pt)
+                for c in cases
+                for pt in (c.get("coverage_points") or [])
+                if isinstance(pt, str) and pt
+            }
+            coverage_summary = {
+                "total_points": proj_cov.total_points,
+                "covered_points": proj_cov.covered_points,
+                "design_coverage_rate": proj_cov.design_coverage_rate,
+                "verified_pass_rate": proj_cov.verified_pass_rate,
+                "run_hit_points": len(hit_points),
+            }
+    regression_diff = build_run_comparison(db, test_run)
+    html_content = export_run_html_report(
+        summary,
+        cases,
+        coverage_summary=coverage_summary,
+        regression_diff=regression_diff,
+    )
     headers = (
         {"Content-Disposition": f'attachment; filename="run_{rid}_report.html"'}
         if download

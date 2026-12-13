@@ -127,6 +127,10 @@ Rules:
     "required": false, "default": null, "sensitive": false}.
 - If Response Schema contains "error_responses" or "error_codes" (4xx/5xx), generate negative or
   security cases covering those documented error codes and response formats.
+- Anti-hallucination rule for error bodies: When the OpenAPI Response Schema does NOT explicitly
+  define an "error_responses" JSON object schema ("properties") for a 4xx/5xx status code, NEVER
+  fabricate JSONPath assertions on guessed error body keys such as $.status, $.message, $.code, or
+  $.detail; assert ONLY HTTP "status_code" and safety assertions like "body_not_contains".
 - Request body options (use at most one of json_body, form_body, multipart_body, raw_body;
   optional timeout_ms): "json_body" (JSON), "form_body" (x-www-form-urlencoded dict),
   "multipart_body" (dict), "raw_body" (raw string for malformed JSON or text/plain probes),
@@ -532,6 +536,84 @@ def _match_endpoint_for_spec(
     return None
 
 
+def _extract_top_jsonpath_key(target: str) -> str | None:
+    cleaned = (target or "").strip()
+    if not cleaned.startswith("$"):
+        return None
+    rest = cleaned[1:]
+    if rest.startswith("."):
+        rest = rest[1:]
+        key = re.split(r"[.\[\]]", rest, maxsplit=1)[0].strip()
+        return key or None
+    if rest.startswith("['") or rest.startswith('["'):
+        m = re.match(r"^\[['\"]([^'\"]+)['\"]\]", rest)
+        return m.group(1) if m else None
+    return None
+
+
+def sanitize_ungrounded_error_assertions(
+    specs: list[TestCaseSpec],
+    endpoint: ApiEndpoint | None,
+) -> list[TestCaseSpec]:
+    """剥离 4xx/5xx 用例中未在 OpenAPI error_responses 契约中声明的响应体 JSONPath 臆测断言。"""
+    if not specs:
+        return specs
+    resp_schema = dict(endpoint.response_schema or {}) if endpoint is not None else {}
+    error_responses = resp_schema.get("error_responses")
+    err_map = error_responses if isinstance(error_responses, dict) else {}
+
+    cleaned_specs: list[TestCaseSpec] = []
+    for spec in specs:
+        expected_codes: list[int] = []
+        for rule in spec.assertions:
+            if rule.type == "status_code":
+                if isinstance(rule.expected, int) and not isinstance(rule.expected, bool):
+                    expected_codes.append(rule.expected)
+                elif isinstance(rule.expected, list):
+                    expected_codes.extend(
+                        int(c)
+                        for c in rule.expected
+                        if isinstance(c, int) and not isinstance(c, bool)
+                    )
+
+        if not expected_codes or not all(code >= 400 for code in expected_codes):
+            cleaned_specs.append(spec)
+            continue
+
+        prop_sets: list[set[str]] = []
+        all_documented = True
+        for code in expected_codes:
+            doc_schema = err_map.get(str(code))
+            props = doc_schema.get("properties") if isinstance(doc_schema, dict) else None
+            if isinstance(props, dict) and props:
+                prop_sets.append({str(k) for k in props})
+            else:
+                all_documented = False
+                break
+
+        documented_props = set.intersection(*prop_sets) if all_documented and prop_sets else set()
+        filtered_assertions = []
+        for rule in spec.assertions:
+            if rule.type in {"jsonpath_eq", "jsonpath_contains", "jsonpath_exists"}:
+                top_key = _extract_top_jsonpath_key(rule.target)
+                if not documented_props or (
+                    top_key is not None and top_key not in documented_props
+                ):
+                    continue
+            filtered_assertions.append(rule)
+
+        if not filtered_assertions:
+            filtered_assertions = [
+                r for r in spec.assertions if r.type == "status_code"
+            ] or list(spec.assertions[:1])
+
+        if len(filtered_assertions) != len(spec.assertions):
+            spec = spec.model_copy(update={"assertions": filtered_assertions})
+        cleaned_specs.append(spec)
+
+    return cleaned_specs
+
+
 def _persist_generated_cases(
     db: Session,
     project_id: int,
@@ -540,11 +622,12 @@ def _persist_generated_cases(
     *,
     cases_dir: Path | None = None,
 ) -> list[TestCase]:
-    """Persist validated TestCaseSpec items into DB and YAML files on disk."""
+    """Persist validated TestCaseSpec items into DB (default draft) and YAML mirror."""
     rows: list[TestCase] = []
     for spec, ep_id in zip(specs, endpoint_ids, strict=True):
         row = TestCase(project_id=project_id, endpoint_id=ep_id)
         apply_spec_to_case(row, spec, is_ai_generated=True)
+        row.review_status = "draft"
         rows.append(row)
 
     save_cases_yaml_batch(db, rows, cases_dir=cases_dir)
@@ -662,6 +745,7 @@ async def generate_test_cases_for_endpoint(
                     endpoint.project_id,
                     matrix.filename,
                     matrix.rows,
+                    db=db,
                     cases_dir=cases_dir,
                 )
                 data_files_created.append(matrix.data_file)
@@ -704,6 +788,8 @@ async def generate_test_cases_for_endpoint(
                 continue
             specs.append(extra)
             existing_points.update(extra.coverage_points)
+
+    specs = sanitize_ungrounded_error_assertions(specs, endpoint)
 
     saved_cases: list[TestCase] = []
     if save:
@@ -853,12 +939,19 @@ async def generate_flow_for_endpoints(
         user_id=user_id,
     )
 
+    matched_ep_ids = [
+        _match_endpoint_for_spec(spec, ordered_eps, idx) for idx, spec in enumerate(specs)
+    ]
+    ep_by_id = {ep.id: ep for ep in ordered_eps}
+    sanitized_flow_specs: list[TestCaseSpec] = []
+    for spec, ep_id in zip(specs, matched_ep_ids, strict=True):
+        ep_obj = ep_by_id.get(ep_id) if ep_id is not None else None
+        sanitized_flow_specs.extend(sanitize_ungrounded_error_assertions([spec], ep_obj))
+    specs = sanitized_flow_specs
+
     saved_cases: list[TestCase] = []
     suite_id: int | None = None
     if save:
-        matched_ep_ids = [
-            _match_endpoint_for_spec(spec, ordered_eps, idx) for idx, spec in enumerate(specs)
-        ]
         saved_cases = _persist_generated_cases(
             db,
             project_id,

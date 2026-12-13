@@ -6,11 +6,16 @@ import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
+from alembic.config import Config as AlembicConfig
 from sqlalchemy import Connection, Engine, inspect, text
 
+from alembic import command as alembic_command
 from api_pilot.core.security import encrypt_secret_value, is_encrypted_secret
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 
 @dataclass(slots=True, frozen=True)
@@ -182,6 +187,134 @@ def _v007_production_security_hardening_and_indexes(target_engine: Engine) -> No
                 )
 
 
+def _ensure_column_cross_dialect(
+    target_engine: Engine,
+    table_name: str,
+    col_name: str,
+    sqlite_ddl: str,
+    pg_ddl: str | None = None,
+) -> None:
+    inspector = inspect(target_engine)
+    if not inspector.has_table(table_name):
+        return
+    existing = {col["name"] for col in inspector.get_columns(table_name)}
+    if col_name in existing:
+        return
+    ddl = pg_ddl if (target_engine.dialect.name == "postgresql" and pg_ddl) else sqlite_ddl
+    with target_engine.begin() as conn:
+        conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {ddl}"))
+
+
+def _v008_enterprise_distributed_and_governance(target_engine: Engine) -> None:
+    """V008: 创建 project_data_files 表并补齐分布式队列、审核状态机与 OIDC 字段。"""
+    from api_pilot.core.db import Base
+    from api_pilot.models.data_file import ProjectDataFile
+
+    inspector = inspect(target_engine)
+    if not inspector.has_table(ProjectDataFile.__tablename__):
+        Base.metadata.create_all(
+            bind=target_engine,
+            tables=[Base.metadata.tables[ProjectDataFile.__tablename__]],
+        )
+
+    _ensure_column_cross_dialect(
+        target_engine,
+        "projects",
+        "auto_approve_on_trial_pass",
+        "BOOLEAN NOT NULL DEFAULT 0",
+        "BOOLEAN NOT NULL DEFAULT FALSE",
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "test_cases",
+        "review_status",
+        "VARCHAR(32) NOT NULL DEFAULT 'approved'",
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "test_cases",
+        "reviewed_by",
+        "INTEGER REFERENCES users(id) ON DELETE SET NULL",
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "test_cases",
+        "reviewed_at",
+        "DATETIME",
+        "TIMESTAMPTZ",
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "test_suites",
+        "parallelism",
+        "INTEGER NOT NULL DEFAULT 1",
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "test_suites",
+        "timeout_seconds",
+        "INTEGER",
+    )
+    _ensure_column_cross_dialect(target_engine, "test_runs", "worker_id", "VARCHAR(128)")
+    _ensure_column_cross_dialect(
+        target_engine, "test_runs", "claimed_at", "DATETIME", "TIMESTAMPTZ"
+    )
+    _ensure_column_cross_dialect(
+        target_engine, "test_runs", "heartbeat_at", "DATETIME", "TIMESTAMPTZ"
+    )
+    _ensure_column_cross_dialect(
+        target_engine, "test_runs", "lease_expires_at", "DATETIME", "TIMESTAMPTZ"
+    )
+    _ensure_column_cross_dialect(
+        target_engine, "test_runs", "timeout_seconds", "INTEGER NOT NULL DEFAULT 7200"
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "test_runs",
+        "allow_draft",
+        "BOOLEAN NOT NULL DEFAULT 0",
+        "BOOLEAN NOT NULL DEFAULT FALSE",
+    )
+    _ensure_column_cross_dialect(
+        target_engine, "test_runs", "case_id_filter", "JSON", "JSONB"
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "test_runs",
+        "parent_run_id",
+        "INTEGER REFERENCES test_runs(id) ON DELETE SET NULL",
+    )
+    _ensure_column_cross_dialect(target_engine, "test_runs", "callback_url", "VARCHAR(1000)")
+    _ensure_column_cross_dialect(
+        target_engine, "test_runs", "callback_meta", "JSON", "JSONB"
+    )
+    _ensure_column_cross_dialect(
+        target_engine, "users", "auth_provider", "VARCHAR(32) NOT NULL DEFAULT 'local'"
+    )
+    _ensure_column_cross_dialect(
+        target_engine, "users", "external_subject", "VARCHAR(255)"
+    )
+
+    inspector = inspect(target_engine)
+    index_defs = (
+        ("test_cases", "ix_test_cases_review_status", "review_status", False),
+        ("test_runs", "ix_test_runs_worker_id", "worker_id", False),
+        ("test_runs", "ix_test_runs_lease_expires_at", "lease_expires_at", False),
+        ("test_runs", "ix_test_runs_parent_run_id", "parent_run_id", False),
+        ("users", "uq_users_provider_subject", "auth_provider, external_subject", True),
+    )
+    with target_engine.begin() as conn:
+        for table_name, index_name, cols, unique in index_defs:
+            if inspector.has_table(table_name):
+                uniq_kw = "UNIQUE " if unique else ""
+                conn.execute(
+                    text(
+                        f"CREATE {uniq_kw}INDEX IF NOT EXISTS {index_name} "
+                        f"ON {table_name} ({cols})"
+                    )
+                )
+
+
 MIGRATIONS: tuple[MigrationSpec, ...] = (
     MigrationSpec(
         version="V001",
@@ -229,6 +362,14 @@ MIGRATIONS: tuple[MigrationSpec, ...] = (
         ),
         upgrade_fn=_v007_production_security_hardening_and_indexes,
     ),
+    MigrationSpec(
+        version="V008",
+        name="enterprise_distributed_and_governance",
+        description=(
+            "Add project_data_files table, worker lease queue columns, case review gate, and OIDC"
+        ),
+        upgrade_fn=_v008_enterprise_distributed_and_governance,
+    ),
 )
 
 HEAD_MIGRATION_VERSION = MIGRATIONS[-1].version
@@ -250,6 +391,74 @@ def _ensure_migrations_table(target_engine: Engine) -> None:
         )
 
 
+def sync_schema_migrations_ledger(conn: Connection) -> None:
+    """确保 schema_migrations 账本记录 V001~V008 完整（供 Alembic CLI 直接建库后同步）。"""
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version VARCHAR(32) PRIMARY KEY,
+                name VARCHAR(200) NOT NULL,
+                checksum VARCHAR(64) NOT NULL,
+                applied_at VARCHAR(64) NOT NULL
+            )
+            """
+        )
+    )
+    existing = {
+        str(row[0])
+        for row in conn.execute(text("SELECT version FROM schema_migrations")).fetchall()
+    }
+    now_iso = datetime.now(UTC).isoformat()
+    for spec in MIGRATIONS:
+        if spec.version not in existing:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO schema_migrations
+                    (version, name, checksum, applied_at)
+                    VALUES (:version, :name, :checksum, :applied_at)
+                    """
+                ),
+                {
+                    "version": spec.version,
+                    "name": spec.name,
+                    "checksum": spec.checksum,
+                    "applied_at": now_iso,
+                },
+            )
+            existing.add(spec.version)
+
+
+def _sync_alembic_head(target_engine: Engine, *, had_v007_before: bool) -> None:
+    """保持 alembic_version 与 schema_migrations 账本版本一致。"""
+    alembic_ini = _PROJECT_ROOT / "alembic.ini"
+    alembic_dir = _PROJECT_ROOT / "alembic"
+    if not alembic_ini.is_file() or not alembic_dir.is_dir():
+        return
+
+    inspector = inspect(target_engine)
+    current_rev: str | None = None
+    if inspector.has_table("alembic_version"):
+        with target_engine.begin() as conn:
+            row = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).fetchone()
+            if row is not None:
+                current_rev = str(row[0])
+
+    if current_rev == HEAD_MIGRATION_VERSION:
+        return
+
+    cfg = AlembicConfig(str(alembic_ini))
+    cfg.set_main_option("script_location", str(alembic_dir))
+    cfg.attributes["skip_logging_config"] = True
+    with target_engine.connect() as conn:
+        cfg.attributes["connection"] = conn
+        if current_rev is None and had_v007_before:
+            alembic_command.stamp(cfg, "V007")
+        alembic_command.upgrade(cfg, "head")
+        conn.commit()
+
+
 def run_migrations(target_engine: Engine) -> list[str]:
     """Apply all pending versioned migrations in order and return newly applied version codes."""
     _ensure_migrations_table(target_engine)
@@ -259,6 +468,7 @@ def run_migrations(target_engine: Engine) -> list[str]:
             for row in conn.execute(text("SELECT version FROM schema_migrations")).fetchall()
         }
 
+    had_v007_before = "V007" in existing
     newly_applied: list[str] = []
     for spec in MIGRATIONS:
         # Always execute idempotent column backfill on SQLite to heal partial legacy schemas
@@ -266,22 +476,33 @@ def run_migrations(target_engine: Engine) -> list[str]:
         if spec.version not in existing:
             now_iso = datetime.now(UTC).isoformat()
             with target_engine.begin() as conn:
-                conn.execute(
-                    text(
-                        """
-                        INSERT OR IGNORE INTO schema_migrations
-                        (version, name, checksum, applied_at)
-                        VALUES (:version, :name, :checksum, :applied_at)
-                        """
-                    ),
-                    {
-                        "version": spec.version,
-                        "name": spec.name,
-                        "checksum": spec.checksum,
-                        "applied_at": now_iso,
-                    },
+                still_missing = (
+                    conn.execute(
+                        text("SELECT 1 FROM schema_migrations WHERE version = :version"),
+                        {"version": spec.version},
+                    ).fetchone()
+                    is None
                 )
+                if still_missing:
+                    conn.execute(
+                        text(
+                            """
+                            INSERT INTO schema_migrations
+                            (version, name, checksum, applied_at)
+                            VALUES (:version, :name, :checksum, :applied_at)
+                            """
+                        ),
+                        {
+                            "version": spec.version,
+                            "name": spec.name,
+                            "checksum": spec.checksum,
+                            "applied_at": now_iso,
+                        },
+                    )
+            existing.add(spec.version)
             newly_applied.append(spec.version)
+
+    _sync_alembic_head(target_engine, had_v007_before=had_v007_before)
     return newly_applied
 
 

@@ -1,11 +1,11 @@
 $ErrorActionPreference = "Stop"
 
 Write-Host "==> [1/4] Running ruff lint check..." -ForegroundColor Cyan
-uv run ruff check src tests
+uv run ruff check src tests alembic
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "==> [2/4] Running mypy type check..." -ForegroundColor Cyan
-uv run mypy src
+uv run mypy src alembic
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "==> [3/4] Running pytest suite..." -ForegroundColor Cyan

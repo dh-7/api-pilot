@@ -4,7 +4,7 @@
 
 ## 1. 环境与技术栈铁律
 - **操作系统 / 包管理**：Windows + `uv` + Python 3.12（所有 Python 命令必须通过 `uv run ...` 执行）。
-- **核心框架**：FastAPI + Pydantic v2 + SQLAlchemy 2.0 + Pytest + `httpx` + `openai` SDK。
+- **核心框架**：FastAPI + Pydantic v2 + SQLAlchemy 2.0 + Alembic + PostgreSQL 16 / SQLite 3 + Redis 7 + Pytest + `httpx` + `openai` SDK。
 - **质量工具**：`ruff`（Lint）、`mypy`（类型检查）、`pytest`（单测与集成冒烟）。
 - **安全与执行边界**：
   - 严禁使用 `exec()` 或 `eval()` 运行大模型生成的内容。
@@ -21,9 +21,9 @@
   - 新增第三方 Python 依赖到 `pyproject.toml`。
   - 调整内部 Service 层函数签名或模块拆分。
 - **L3（必须暂停并向人类确认）**：
-  - 修改 `docs/SPEC.md` 中的标准化用例 JSON Schema 或核心数据库表结构。
+  - 修改 `docs/SPEC.md` 中的标准化用例 JSON Schema 或核心数据库表结构（未经 Alembic 迁移审批）。
   - 删除已有测试用例或放宽断言条件。
-  - 引入前端框架（如 Vue/React）或重型中间件（如 Redis/Celery/MySQL）。
+  - 引入前端重构型框架或未纳入规划的新基础设施组件。
 
 ## 3. 熔断条件（Circuit Breaker）
 - **连续失败熔断**：针对同一问题或同一项验证报错，连续修改 **3 次** 仍未通过 `scripts/verify.ps1`，**立即停止修改代码**。

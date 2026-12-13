@@ -17,14 +17,64 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
       - name: Ruff lint
-        run: uv run ruff check src tests
+        run: uv run ruff check src tests alembic
       - name: Mypy typecheck
-        run: uv run mypy src
+        run: uv run mypy src alembic
       - name: Pytest suite (offline mock mode)
         env:
           LLM_MODE: mock
           AUTH_ENABLED: "false"
         run: uv run pytest -q
+
+  postgres-redis-enterprise:
+    name: Enterprise PG16 + Redis7 Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: apipilot_test
+          POSTGRES_USER: apipilot
+          POSTGRES_PASSWORD: apipilot_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Alembic upgrade head on PostgreSQL 16
+        env:
+          DATABASE_URL: postgresql+psycopg://apipilot:apipilot_ci_password@127.0.0.1:5432/apipilot_test
+        run: uv run alembic upgrade head
+      - name: Run enterprise M1-M6 tests with PostgreSQL & Redis
+        env:
+          DATABASE_URL: postgresql+psycopg://apipilot:apipilot_ci_password@127.0.0.1:5432/apipilot_test
+          REDIS_URL: redis://127.0.0.1:6379/0
+          LLM_MODE: mock
+        run: >-
+          uv run pytest
+          tests/test_m1_db_ssot_and_alembic.py
+          tests/test_m2_m3_distributed_worker_and_streaming.py
+          tests/test_m4_case_review_gate_and_anti_hallucination.py
+          tests/test_m5_m6_oidc_reports_and_ops.py
+          -q
 
   frontend:
     name: Frontend Lint, Typecheck, Tests & Build

@@ -8,11 +8,13 @@ import {
   formatEndpointSummary,
   formatJsonPretty,
   formatModuleLabel,
+  formatReviewStatusLabel,
   formatRunStatusLabel,
   formatTagLabel,
   getCaseTypeTagType,
   getHttpMethodTagType,
   getPriorityTagType,
+  getReviewStatusTagType,
   getRunStatusTagType,
 } from '@/utils/format';
 import { analyzeSuiteDependencies, extractReferencedVars } from '@/utils/templateVars';
@@ -211,5 +213,15 @@ describe('API error extraction and format helpers', () => {
     expect(formatRunStatusLabel('completed')).toBe('已完成');
     expect(formatRunStatusLabel('cancelled')).toBe('已取消');
     expect(getRunStatusTagType('cancelled')).toBe('default');
+    expect(formatRunStatusLabel('timed_out')).toBe('已超时');
+    expect(formatRunStatusLabel('interrupted')).toBe('已中断');
+    expect(getRunStatusTagType('timed_out')).toBe('error');
+    expect(getRunStatusTagType('interrupted')).toBe('warning');
+    expect(formatReviewStatusLabel('draft')).toBe('待审核草稿');
+    expect(formatReviewStatusLabel('approved')).toBe('已通过');
+    expect(formatReviewStatusLabel('rejected')).toBe('已驳回');
+    expect(getReviewStatusTagType('draft')).toBe('warning');
+    expect(getReviewStatusTagType('approved')).toBe('success');
+    expect(getReviewStatusTagType('rejected')).toBe('error');
   });
 });

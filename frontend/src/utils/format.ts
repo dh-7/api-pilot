@@ -136,6 +136,14 @@ const RUN_STATUS_LABEL_MAP: Record<string, string> = {
   error: '异常',
   skipped: '已跳过',
   cancelled: '已取消',
+  timed_out: '已超时',
+  interrupted: '已中断',
+};
+
+const REVIEW_STATUS_LABEL_MAP: Record<string, string> = {
+  draft: '待审核草稿',
+  approved: '已通过',
+  rejected: '已驳回',
 };
 
 export function formatCaseTypeLabel(caseType: string): string {
@@ -189,14 +197,38 @@ export function getRunStatusTagType(
       return 'success';
     case 'failed':
     case 'error':
+    case 'timed_out':
       return 'error';
     case 'running':
       return 'info';
     case 'pending':
+    case 'interrupted':
       return 'warning';
     case 'cancelled':
       return 'default';
     default:
       return 'default';
+  }
+}
+
+export function formatReviewStatusLabel(status: string | null | undefined): string {
+  if (!status) {
+    return '已通过';
+  }
+  return REVIEW_STATUS_LABEL_MAP[status] ?? status;
+}
+
+export function getReviewStatusTagType(
+  status: string | null | undefined,
+): 'success' | 'warning' | 'error' | 'default' {
+  switch (status) {
+    case 'approved':
+      return 'success';
+    case 'rejected':
+      return 'error';
+    case 'draft':
+      return 'warning';
+    default:
+      return 'success';
   }
 }

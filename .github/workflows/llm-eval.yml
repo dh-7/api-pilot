@@ -1,0 +1,41 @@
+name: ApiPilot Real LLM Golden Evaluation
+
+on:
+  workflow_dispatch:
+    inputs:
+      min_score:
+        description: Minimum acceptable overall evaluation score (0.0 ~ 1.0)
+        required: false
+        default: "0.80"
+  schedule:
+    - cron: "0 2 * * 0"
+
+jobs:
+  llm-golden-eval:
+    name: Real LLM Quality Gate (Target App Golden Benchmark)
+    runs-on: ubuntu-latest
+    if: ${{ secrets.LLM_API_KEY != '' || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Run Golden LLM Evaluation
+        env:
+          LLM_MODE: ${{ secrets.LLM_API_KEY != '' && 'openai_compatible' || 'mock' }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'deepseek' }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL || 'https://api.deepseek.com/v1' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || 'deepseek-chat' }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY || 'sk-mock' }}
+        run: |
+          uv run api-pilot eval-llm \
+            --min-score "${{ github.event.inputs.min_score || '0.80' }}" \
+            --report-out reports/llm_eval_report.json
+      - name: Upload Evaluation Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: llm-eval-report
+          path: reports/llm_eval_report.json

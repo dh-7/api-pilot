@@ -33,8 +33,16 @@ export type AssertionType =
   | 'repeat_statuses_eq'
   | 'repeat_consistent_jsonpath';
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS';
-export type TestRunStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type TestRunStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'timed_out'
+  | 'interrupted';
 export type CaseResultStatus = 'passed' | 'failed' | 'error' | 'skipped';
+export type CaseReviewStatus = 'draft' | 'approved' | 'rejected';
 
 export interface HealthResponse {
   status: string;
@@ -51,17 +59,20 @@ export interface DeleteResponse {
 export interface ProjectCreate {
   name: string;
   description?: string | null;
+  auto_approve_on_trial_pass?: boolean;
 }
 
 export interface ProjectUpdate {
   name?: string | null;
   description?: string | null;
+  auto_approve_on_trial_pass?: boolean | null;
 }
 
 export interface ProjectRead {
   id: number;
   name: string;
   description: string | null;
+  auto_approve_on_trial_pass?: boolean;
   created_at: string;
 }
 
@@ -350,6 +361,7 @@ export interface TestCaseCreate extends Omit<TestCaseSpec, 'case_code' | 'module
   assertions?: AssertionRule[];
   endpoint_id?: number | null;
   is_ai_generated?: boolean;
+  review_status?: CaseReviewStatus;
 }
 
 export interface TestCaseUpdate {
@@ -371,6 +383,7 @@ export interface TestCaseUpdate {
   extract?: ExtractRule[] | null;
   assertions?: AssertionRule[] | null;
   is_ai_generated?: boolean | null;
+  review_status?: CaseReviewStatus | null;
 }
 
 export interface TestCaseRead {
@@ -395,7 +408,22 @@ export interface TestCaseRead {
   extract: ExtractRule[];
   assertions: AssertionRule[];
   is_ai_generated: boolean;
+  review_status?: CaseReviewStatus;
+  reviewed_by?: number | null;
+  reviewed_at?: string | null;
   updated_at: string;
+}
+
+export interface TestCaseBatchReviewRequest {
+  case_ids: number[];
+  review_status: CaseReviewStatus;
+  comment?: string | null;
+}
+
+export interface TestCaseBatchReviewResponse {
+  updated: number;
+  review_status: CaseReviewStatus;
+  case_ids: number[];
 }
 
 export interface TestCaseYamlImportResult {
@@ -554,11 +582,15 @@ export interface GenerateFlowResponse {
 export interface TestSuiteCreate {
   name: string;
   case_ids?: number[];
+  parallelism?: number;
+  timeout_seconds?: number | null;
 }
 
 export interface TestSuiteUpdate {
   name?: string | null;
   case_ids?: number[] | null;
+  parallelism?: number | null;
+  timeout_seconds?: number | null;
 }
 
 export interface TestSuiteRead {
@@ -566,6 +598,8 @@ export interface TestSuiteRead {
   project_id: number;
   name: string;
   case_ids: number[];
+  parallelism?: number;
+  timeout_seconds?: number | null;
   created_at: string;
 }
 
@@ -579,6 +613,7 @@ export interface TestSuiteYamlImportResult {
 
 export interface TestSuiteRunRequest {
   env_id: number;
+  include_draft?: boolean;
 }
 
 export interface TestSuiteRunResponse {
@@ -791,12 +826,38 @@ export interface TestRunRead {
   failed: number;
   skipped?: number;
   duration_ms: number;
+  worker_id?: string | null;
+  timeout_seconds?: number;
+  allow_draft?: boolean;
+  parent_run_id?: number | null;
   started_at: string | null;
   finished_at: string | null;
 }
 
 export interface TestRunDetailRead extends TestRunRead {
   case_results: CaseResultRead[];
+}
+
+export interface RunComparisonItem {
+  case_id: number | null;
+  case_name: string;
+  dataset_row_index?: number | null;
+  previous_status?: string | null;
+  current_status: string;
+}
+
+export interface RunComparisonRead {
+  current_run_id: number;
+  base_run_id: number | null;
+  duration_delta_ms: number;
+  regressed_count: number;
+  fixed_count: number;
+  persistent_failure_count: number;
+  new_case_count: number;
+  regressed: RunComparisonItem[];
+  fixed: RunComparisonItem[];
+  persistent_failures: RunComparisonItem[];
+  new_cases: RunComparisonItem[];
 }
 
 // Phase 6: Auth, Project RBAC, CI API Tokens, Audit, LLM Usage & Admin Ops
@@ -817,6 +878,8 @@ export interface AuthStatusResponse {
   auth_enabled: boolean;
   authenticated: boolean;
   user: UserRead | null;
+  oidc_enabled?: boolean;
+  oidc_provider_name?: string;
 }
 
 export interface LoginResponse {

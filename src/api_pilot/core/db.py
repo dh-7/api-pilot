@@ -25,16 +25,38 @@ def _configure_sqlite(db_engine: Engine) -> None:
         cursor.close()
 
 
+def normalize_database_url(url: str) -> str:
+    """将常见 postgresql:// 连接串规范化为 psycopg v3 驱动前缀。"""
+    stripped = url.strip()
+    if stripped.startswith("postgresql://"):
+        return "postgresql+psycopg://" + stripped[len("postgresql://") :]
+    if stripped.startswith("postgres://"):
+        return "postgresql+psycopg://" + stripped[len("postgres://") :]
+    return stripped
+
+
 def create_db_engine(database_url: str | None = None) -> Engine:
     """Create a configured SQLAlchemy engine for the specified or default URL."""
-    url = database_url or get_settings().database_url
+    settings = get_settings()
+    url = normalize_database_url(database_url or settings.database_url)
     is_sqlite = url.startswith("sqlite")
-    connect_args: dict[str, Any] = (
-        {"check_same_thread": False, "timeout": 30} if is_sqlite else {}
-    )
-    db_engine = create_engine(url, connect_args=connect_args, future=True)
     if is_sqlite:
+        db_engine = create_engine(
+            url,
+            connect_args={"check_same_thread": False, "timeout": 30},
+            future=True,
+        )
         _configure_sqlite(db_engine)
+        return db_engine
+
+    db_engine = create_engine(
+        url,
+        pool_size=max(1, int(settings.db_pool_size)),
+        max_overflow=max(0, int(settings.db_max_overflow)),
+        pool_pre_ping=True,
+        pool_recycle=1800,
+        future=True,
+    )
     return db_engine
 
 

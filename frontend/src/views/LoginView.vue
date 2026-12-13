@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue';
+import { onMounted, reactive, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NAlert,
   NButton,
   NCard,
+  NDivider,
   NForm,
   NFormItem,
   NInput,
@@ -13,6 +14,7 @@ import {
   useMessage,
 } from 'naive-ui';
 import { Lock, Rocket } from 'lucide-vue-next';
+import { getOidcAuthorizeUrl } from '@/api/auth';
 import { extractApiErrorMessage } from '@/api/client';
 import { useAuthStore } from '@/stores/auth';
 import { useProjectStore } from '@/stores/project';
@@ -49,6 +51,31 @@ async function handleSubmit(): Promise<void> {
     submitting.value = false;
   }
 }
+
+function handleSsoLogin(): void {
+  window.location.assign(getOidcAuthorizeUrl());
+}
+
+onMounted(async () => {
+  await authStore.bootstrap();
+  const rawOidcToken =
+    typeof route.query.oidc_token === 'string' ? route.query.oidc_token.trim() : '';
+  if (!rawOidcToken) {
+    return;
+  }
+  submitting.value = true;
+  errorText.value = '';
+  try {
+    const user = await authStore.loginWithToken(rawOidcToken);
+    message.success(`SSO 登录成功，欢迎 ${user.username}`);
+    void projectStore.loadProjects();
+    await router.replace('/projects');
+  } catch (err) {
+    errorText.value = extractApiErrorMessage(err);
+  } finally {
+    submitting.value = false;
+  }
+});
 </script>
 
 <template>
@@ -90,6 +117,12 @@ async function handleSubmit(): Promise<void> {
             <template #icon><Lock :size="16" /></template>
             登录工作台
           </NButton>
+          <template v-if="authStore.oidcEnabled">
+            <NDivider style="margin: 6px 0">或使用企业单点登录</NDivider>
+            <NButton secondary block size="large" :disabled="submitting" @click="handleSsoLogin">
+              使用 {{ authStore.oidcProviderName }} 登录 (OIDC)
+            </NButton>
+          </template>
         </NSpace>
       </NForm>
     </NCard>

@@ -129,6 +129,8 @@ def create_suite(
         project_id=pid,
         name=payload.name,
         case_ids=payload.case_ids,
+        parallelism=payload.parallelism,
+        timeout_seconds=payload.timeout_seconds,
     )
     db.add(suite)
     db.commit()
@@ -219,6 +221,10 @@ def update_suite(
 
     if "name" in updates and payload.name is not None:
         suite.name = payload.name
+    if "parallelism" in updates and payload.parallelism is not None:
+        suite.parallelism = payload.parallelism
+    if "timeout_seconds" in updates:
+        suite.timeout_seconds = payload.timeout_seconds
 
     db.commit()
     db.refresh(suite)
@@ -290,6 +296,8 @@ async def run_suite(
             max_concurrent_runs=settings.max_concurrent_runs,
             mask_request_headers=settings.mask_request_headers,
             allow_private_network_urls=settings.allow_private_network_urls,
+            allow_draft=payload.include_draft,
+            settings=settings,
         )
     except SuiteRunValidationError as exc:
         raise HTTPException(

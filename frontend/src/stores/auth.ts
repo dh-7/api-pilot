@@ -1,13 +1,15 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
 import { AUTH_TOKEN_STORAGE_KEY } from '@/api/client';
-import { fetchAuthStatus, loginWithPassword, logoutSession } from '@/api/auth';
+import { fetchAuthStatus, fetchCurrentUser, loginWithPassword, logoutSession } from '@/api/auth';
 import type { UserRead } from '@/api/types';
 
 export const useAuthStore = defineStore('auth', () => {
   const initialized = ref(false);
   const authEnabled = ref(false);
   const authenticated = ref(false);
+  const oidcEnabled = ref(false);
+  const oidcProviderName = ref('Enterprise SSO');
   const user = ref<UserRead | null>(null);
   const token = ref<string>(
     typeof window !== 'undefined' ? (window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY) ?? '') : '',
@@ -23,6 +25,8 @@ export const useAuthStore = defineStore('auth', () => {
       const status = await fetchAuthStatus();
       authEnabled.value = status.auth_enabled;
       authenticated.value = status.authenticated;
+      oidcEnabled.value = Boolean(status.oidc_enabled);
+      oidcProviderName.value = status.oidc_provider_name || 'Enterprise SSO';
       user.value = status.user;
     } catch {
       authEnabled.value = false;
@@ -42,6 +46,22 @@ export const useAuthStore = defineStore('auth', () => {
     user.value = res.user;
     initialized.value = true;
     return res.user;
+  }
+
+  async function loginWithToken(nextToken: string): Promise<UserRead> {
+    setToken(nextToken);
+    try {
+      const current = await fetchCurrentUser();
+      authenticated.value = true;
+      user.value = current;
+      initialized.value = true;
+      return current;
+    } catch (err) {
+      setToken('');
+      authenticated.value = false;
+      user.value = null;
+      throw err;
+    }
   }
 
   function setToken(nextToken: string): void {
@@ -71,11 +91,14 @@ export const useAuthStore = defineStore('auth', () => {
     initialized,
     authEnabled,
     authenticated,
+    oidcEnabled,
+    oidcProviderName,
     user,
     token,
     isSuperadmin,
     bootstrap,
     login,
+    loginWithToken,
     setToken,
     logout,
   };

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import socket
 import threading
 import time
@@ -203,9 +202,8 @@ def test_openapi_cookie_params_alt_content_types_and_contract_metadata() -> None
 async def test_atomic_yaml_warning_update_case_clean_and_case_code_disambiguation(
     client: httpx.AsyncClient,
     tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """T11: atomic writes leave no tmp, broken YAML logs warning, update_case omits null keys."""
+    """T11: atomic writes leave no tmp, DB SSOT ignores broken YAML, clean update_case YAML."""
     sample_file = tmp_path / "atomic_dir" / "sample.yaml"
     atomic_write_text(sample_file, "key: value\n")
     assert sample_file.read_text(encoding="utf-8") == "key: value\n"
@@ -232,9 +230,9 @@ async def test_atomic_yaml_warning_update_case_clean_and_case_code_disambiguatio
         extract_rules=[],
         assertions=[],
     )
-    with caplog.at_level(logging.WARNING):
-        hydrate_case_from_yaml(dummy_case)
-    assert any("Failed to hydrate TestCase #99" in rec.message for rec in caplog.records)
+    hydrated = hydrate_case_from_yaml(dummy_case)
+    assert hydrated.name == "broken"
+    assert hydrated.request_data["path"] == "/ok"
 
     proj = (await client.post("/api/v1/projects", json={"name": "T11 Proj"})).json()
     pid = proj["id"]

@@ -1,31 +1,89 @@
+# ApiPilot 企业级多容器生产编排：PostgreSQL 16 + Redis 7 + Migrate + 多实例 API + 独立 Worker
 services:
-  apipilot:
+  postgres:
+    image: postgres:16-alpine
+    container_name: apipilot-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-apipilot}
+      POSTGRES_USER: ${POSTGRES_USER:-apipilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_POSTGRES_PASSWORD}
+    volumes:
+      - apipilot_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-apipilot} -d ${POSTGRES_DB:-apipilot}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: apipilot-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - apipilot_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  migrate:
     build:
       context: .
       dockerfile: Dockerfile
     image: apipilot:latest
-    container_name: apipilot
+    container_name: apipilot-migrate
+    restart: "no"
+    env_file:
+      - .env.production
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://apipilot:CHANGE_ME_POSTGRES_PASSWORD@postgres:5432/apipilot}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+    command: ["uv", "run", "--no-sync", "alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: apipilot:latest
+    container_name: apipilot-api
     restart: unless-stopped
     ports:
-      # 建议仅绑定本机回环并通过前置 Caddy/Nginx 提供 HTTPS（见 deploy/）：127.0.0.1:8000:8000
+      # 建议仅绑定回环并通过前置 Caddy/Nginx 提供 HTTPS（见 deploy/）
       - "${APIPILOT_PORT:-8000}:8000"
     env_file:
       - .env.production
     environment:
       APP_ENV: prod
-      DATABASE_URL: sqlite:////data/db/api_pilot.db
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://apipilot:CHANGE_ME_POSTGRES_PASSWORD@postgres:5432/apipilot}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      RUN_DISPATCH_MODE: worker
+      ENABLE_SCHEDULER: "false"
       CASES_DIR: /data/cases
       RUNS_DIR: /data/runs
       BACKUPS_DIR: /data/backups
       FRONTEND_DIST_DIR: /app/frontend/dist
-    # 单机容器资源配额基线（按机器规格调优，防止并发压测耗尽宿主机内存）
+    command: ["uv", "run", "--no-sync", "uvicorn", "api_pilot.main:app", "--app-dir", "src", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
     mem_limit: 2g
     cpus: "2.0"
     volumes:
-      - apipilot_db:/data/db
       - apipilot_cases:/data/cases
       - apipilot_runs:/data/runs
       - apipilot_backups:/data/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
       interval: 30s
@@ -33,8 +91,40 @@ services:
       retries: 3
       start_period: 15s
 
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: apipilot:latest
+    restart: unless-stopped
+    env_file:
+      - .env.production
+    environment:
+      APP_ENV: prod
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://apipilot:CHANGE_ME_POSTGRES_PASSWORD@postgres:5432/apipilot}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      RUN_DISPATCH_MODE: worker
+      CASES_DIR: /data/cases
+      RUNS_DIR: /data/runs
+      BACKUPS_DIR: /data/backups
+    command: ["uv", "run", "--no-sync", "api-pilot", "worker", "--concurrency", "4", "--enable-scheduler"]
+    mem_limit: 2g
+    cpus: "2.0"
+    volumes:
+      - apipilot_cases:/data/cases
+      - apipilot_runs:/data/runs
+      - apipilot_backups:/data/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
 volumes:
-  apipilot_db:
+  apipilot_pgdata:
+  apipilot_redis:
   apipilot_cases:
   apipilot_runs:
   apipilot_backups:

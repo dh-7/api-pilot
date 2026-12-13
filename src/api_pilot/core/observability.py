@@ -14,7 +14,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from api_pilot.models import LLMUsageLog, TestRun
+from api_pilot.models import LLMUsageLog, TestCase, TestRun
 
 request_id_ctx: ContextVar[str | None] = ContextVar("apipilot_request_id", default=None)
 
@@ -67,7 +67,7 @@ class MetricsRegistry:
         self._max_series = max(50, int(max_series))
         self._db_cache_ttl_seconds = max(0.0, float(db_cache_ttl_seconds))
         self._cached_db_at: float = 0.0
-        self._cached_db_stats: tuple[list[tuple[str, int]], int, int] | None = None
+        self._cached_db_stats: tuple[list[tuple[str, int]], int, int, int] | None = None
 
     def record_http_request(
         self,
@@ -104,7 +104,7 @@ class MetricsRegistry:
         db: Session,
         *,
         bypass_cache: bool = False,
-    ) -> tuple[list[tuple[str, int]], int, int]:
+    ) -> tuple[list[tuple[str, int]], int, int, int]:
         now = time.monotonic()
         with self._lock:
             if (
@@ -125,7 +125,18 @@ class MetricsRegistry:
             db.scalar(select(func.coalesce(func.sum(LLMUsageLog.total_tokens), 0))) or 0
         )
         total_llm_calls = int(db.scalar(select(func.count(LLMUsageLog.id))) or 0)
-        stats = (sorted(run_rows, key=lambda r: r[0]), total_tokens, total_llm_calls)
+        draft_cases_count = int(
+            db.scalar(
+                select(func.count(TestCase.id)).where(TestCase.review_status == "draft")
+            )
+            or 0
+        )
+        stats = (
+            sorted(run_rows, key=lambda r: r[0]),
+            total_tokens,
+            total_llm_calls,
+            draft_cases_count,
+        )
         with self._lock:
             self._cached_db_at = now
             self._cached_db_stats = stats
@@ -136,6 +147,7 @@ class MetricsRegistry:
         db: Session,
         *,
         active_runs: int = 0,
+        online_workers: int = 0,
         bypass_cache: bool = False,
     ) -> str:
         """Render Prometheus text exposition format (0.0.4) combining HTTP, run, and LLM metrics."""
@@ -171,15 +183,28 @@ class MetricsRegistry:
             ]
         )
 
-        run_rows, total_tokens, total_llm_calls = self._get_db_stats(
+        run_rows, total_tokens, total_llm_calls, draft_cases_count = self._get_db_stats(
             db,
             bypass_cache=bypass_cache,
         )
+        run_status_map = dict(run_rows)
         for run_status, count in run_rows:
             lines.append(f'apipilot_test_runs_total{{status="{run_status}"}} {count}')
 
         lines.extend(
             [
+                "# HELP apipilot_queued_runs Queued test runs waiting for worker claim.",
+                "# TYPE apipilot_queued_runs gauge",
+                f"apipilot_queued_runs {run_status_map.get('pending', 0)}",
+                "# HELP apipilot_running_runs Currently running test runs in DB.",
+                "# TYPE apipilot_running_runs gauge",
+                f"apipilot_running_runs {run_status_map.get('running', 0)}",
+                "# HELP apipilot_online_workers Active background worker nodes.",
+                "# TYPE apipilot_online_workers gauge",
+                f"apipilot_online_workers {max(0, int(online_workers))}",
+                "# HELP apipilot_draft_cases_total Test cases awaiting human review.",
+                "# TYPE apipilot_draft_cases_total gauge",
+                f"apipilot_draft_cases_total {draft_cases_count}",
                 "# HELP apipilot_llm_calls_total Total recorded LLM calls.",
                 "# TYPE apipilot_llm_calls_total counter",
                 f"apipilot_llm_calls_total {total_llm_calls}",

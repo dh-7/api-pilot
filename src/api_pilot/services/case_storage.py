@@ -15,10 +15,10 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.models import TestCase
+from api_pilot.models import ProjectDataFile, TestCase
 from api_pilot.schemas.test_case import (
     CasePriority,
     TestCaseCreate,
@@ -202,14 +202,23 @@ def save_case_yaml(
     case: TestCase,
     *,
     cases_dir: Path | None = None,
+    write_yaml_mirror: bool | None = None,
 ) -> Path:
-    """Write a TestCase to its YAML file on disk and persist case_code/yaml_path."""
+    """将用例持久化到数据库（唯一事实源），并按配置同步写入本地 YAML 镜像。"""
     if case.id is None:
         db.flush()
 
     case.case_code = _ensure_unique_case_code(db, case)
     root_dir = cases_dir or resolve_cases_dir()
-    target_path = _write_case_yaml_file(case, root_dir=root_dir)
+    mirror_enabled = (
+        get_settings().yaml_mirror_enabled if write_yaml_mirror is None else write_yaml_mirror
+    )
+    if mirror_enabled:
+        target_path = _write_case_yaml_file(case, root_dir=root_dir)
+    else:
+        safe_code = _sanitize_slug(case.case_code, fallback=f"CASE_{case.id}")
+        target_path = root_dir / f"project_{case.project_id}" / f"{safe_code}_{case.id}.yaml"
+        case.yaml_path = None
     db.add(case)
     db.commit()
     db.refresh(case)
@@ -221,8 +230,9 @@ def save_cases_yaml_batch(
     cases: Sequence[TestCase],
     *,
     cases_dir: Path | None = None,
+    write_yaml_mirror: bool | None = None,
 ) -> list[Path]:
-    """Persist a batch of TestCase rows and their YAML files in one transaction."""
+    """在一个事务内批量持久化用例到数据库，并按配置同步写入本地 YAML 镜像。"""
     if not cases:
         return []
     db.add_all(cases)
@@ -241,6 +251,9 @@ def save_cases_yaml_batch(
         }
 
     root_dir = cases_dir or resolve_cases_dir()
+    mirror_enabled = (
+        get_settings().yaml_mirror_enabled if write_yaml_mirror is None else write_yaml_mirror
+    )
     paths: list[Path] = []
     for case in cases:
         case.case_code = _ensure_unique_case_code(
@@ -248,7 +261,12 @@ def save_cases_yaml_batch(
             case,
             reserved_codes=reserved_by_project[case.project_id],
         )
-        paths.append(_write_case_yaml_file(case, root_dir=root_dir))
+        if mirror_enabled:
+            paths.append(_write_case_yaml_file(case, root_dir=root_dir))
+        else:
+            safe_code = _sanitize_slug(case.case_code, fallback=f"CASE_{case.id}")
+            case.yaml_path = None
+            paths.append(root_dir / f"project_{case.project_id}" / f"{safe_code}_{case.id}.yaml")
     db.commit()
     for case in cases:
         db.refresh(case)
@@ -274,43 +292,7 @@ def load_case_spec_from_yaml(yaml_path: str | Path) -> TestCaseSpec:
 
 
 def hydrate_case_from_yaml(case: TestCase) -> TestCase:
-    """Sync in-memory TestCase fields from its YAML file when present on disk."""
-    if not case.yaml_path:
-        return case
-    path = Path(case.yaml_path)
-    if not path.is_file():
-        return case
-    try:
-        spec = load_case_spec_from_yaml(path)
-    except CaseYamlError as exc:
-        logger.warning(
-            "Failed to hydrate TestCase #%s from YAML '%s'; falling back to DB index: %s",
-            case.id,
-            path,
-            exc,
-        )
-        return case
-
-    if spec.case_code:
-        case.case_code = spec.case_code
-    case.module = spec.module
-    case.name = spec.name
-    case.case_type = spec.case_type
-    if spec.priority is not None:
-        case.priority = spec.priority
-    case.phase = spec.phase
-    case.preconditions = list(spec.preconditions)
-    case.steps = list(spec.steps)
-    case.test_data = dict(spec.test_data)
-    case.expected_result = spec.expected_result
-    case.parameters = [dict(row) for row in spec.parameters]
-    case.data_file = spec.data_file
-    case.load_profile = spec.load_profile.model_dump() if spec.load_profile else None
-    case.coverage_points = list(spec.coverage_points)
-    case.depends_on = list(spec.depends_on)
-    case.request_data = dump_request_spec(spec.request)
-    case.extract_rules = [dump_extract_rule(rule) for rule in spec.extract]
-    case.assertions = [rule.model_dump() for rule in spec.assertions]
+    """保留兼容签名：企业版以数据库为唯一事实源，不再读取磁盘 YAML 覆盖 ORM 记录。"""
     return case
 
 
@@ -377,9 +359,27 @@ def _parse_dataset_rows(loaded: Any, *, source_label: str) -> list[dict[str, Any
 def list_project_data_files(
     project_id: int,
     *,
+    db: Session | None = None,
     cases_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """List all DDT YAML data files stored under project_{pid}/data/."""
+    """列出项目下的 DDT 参数化数据集（优先从数据库读取唯一事实源）。"""
+    if db is not None:
+        rows = list(
+            db.scalars(
+                select(ProjectDataFile)
+                .where(ProjectDataFile.project_id == project_id)
+                .order_by(ProjectDataFile.filename.asc())
+            ).all()
+        )
+        return [
+            {
+                "filename": item.filename,
+                "data_file": f"data/{item.filename}",
+                "row_count": len(item.rows_json or []),
+            }
+            for item in rows
+        ]
+
     data_dir = resolve_project_data_dir(project_id, cases_dir=cases_dir)
     if not data_dir.is_dir():
         return []
@@ -387,12 +387,12 @@ def list_project_data_files(
     for path in sorted(data_dir.iterdir()):
         if not path.is_file() or path.suffix.lower() not in {".yaml", ".yml"}:
             continue
-        rows = read_project_data_file(project_id, path.name, cases_dir=cases_dir)
+        rows_data = read_project_data_file(project_id, path.name, cases_dir=cases_dir)
         summaries.append(
             {
                 "filename": path.name,
                 "data_file": f"data/{path.name}",
-                "row_count": len(rows),
+                "row_count": len(rows_data),
             }
         )
     return summaries
@@ -402,14 +402,26 @@ def read_project_data_file(
     project_id: int,
     filename_or_relpath: str,
     *,
+    db: Session | None = None,
     cases_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Load and validate rows from a project's DDT YAML file."""
+    """读取并校验项目 DDT 数据集行（传入 db 时以数据库为准）。"""
     filename, path = resolve_project_data_file_path(
         project_id,
         filename_or_relpath,
         cases_dir=cases_dir,
     )
+    if db is not None:
+        record = db.scalars(
+            select(ProjectDataFile).where(
+                ProjectDataFile.project_id == project_id,
+                ProjectDataFile.filename == filename,
+            )
+        ).first()
+        if record is None:
+            raise CaseYamlError(f"Data file 'data/{filename}' not found in project {project_id}")
+        return _parse_dataset_rows(list(record.rows_json or []), source_label=f"data/{filename}")
+
     if not path.is_file():
         raise CaseYamlError(f"Data file 'data/{filename}' not found in project {project_id}")
     try:
@@ -424,24 +436,49 @@ def save_project_data_file(
     filename_or_relpath: str,
     rows: Sequence[dict[str, Any]],
     *,
+    db: Session | None = None,
     cases_dir: Path | None = None,
+    write_yaml_mirror: bool | None = None,
 ) -> dict[str, Any]:
-    """Validate and save DDT rows into project_{pid}/data/{filename}."""
+    """校验并保存 DDT 数据集到数据库，同时按配置镜像写入本地 YAML 文件。"""
     normalized_rows = _parse_dataset_rows(list(rows), source_label=filename_or_relpath)
     filename, path = resolve_project_data_file_path(
         project_id,
         filename_or_relpath,
         cases_dir=cases_dir,
     )
-    yaml_text = str(
-        yaml.safe_dump(
-            {"rows": normalized_rows},
-            allow_unicode=True,
-            sort_keys=False,
-            default_flow_style=False,
-        )
+    if db is not None:
+        record = db.scalars(
+            select(ProjectDataFile).where(
+                ProjectDataFile.project_id == project_id,
+                ProjectDataFile.filename == filename,
+            )
+        ).first()
+        if record is None:
+            record = ProjectDataFile(
+                project_id=project_id,
+                filename=filename,
+                rows_json=normalized_rows,
+            )
+            db.add(record)
+        else:
+            record.rows_json = normalized_rows
+        db.commit()
+
+    mirror_enabled = (
+        get_settings().yaml_mirror_enabled if write_yaml_mirror is None else write_yaml_mirror
     )
-    atomic_write_text(path, yaml_text)
+    if mirror_enabled or db is None:
+        yaml_text = str(
+            yaml.safe_dump(
+                {"rows": normalized_rows},
+                allow_unicode=True,
+                sort_keys=False,
+                default_flow_style=False,
+            )
+        )
+        atomic_write_text(path, yaml_text)
+
     return {
         "filename": filename,
         "data_file": f"data/{filename}",
@@ -454,32 +491,49 @@ def delete_project_data_file(
     project_id: int,
     filename_or_relpath: str,
     *,
+    db: Session | None = None,
     cases_dir: Path | None = None,
 ) -> bool:
-    """Delete a project DDT YAML data file if present; return True if deleted."""
-    _filename, path = resolve_project_data_file_path(
+    """删除项目 DDT 数据集（同步清理数据库记录与本地 YAML 镜像）。"""
+    filename, path = resolve_project_data_file_path(
         project_id,
         filename_or_relpath,
         cases_dir=cases_dir,
     )
-    if not path.is_file():
-        return False
-    path.unlink()
-    return True
+    deleted = False
+    if db is not None:
+        record = db.scalars(
+            select(ProjectDataFile).where(
+                ProjectDataFile.project_id == project_id,
+                ProjectDataFile.filename == filename,
+            )
+        ).first()
+        if record is not None:
+            db.delete(record)
+            db.commit()
+            deleted = True
+    if path.is_file():
+        path.unlink()
+        if db is None:
+            deleted = True
+    return deleted
 
 
 def load_case_dataset_rows(
     case: TestCase,
     *,
+    db: Session | None = None,
     cases_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Combine data_file rows (if configured) and inline parameters for DDT execution."""
+    active_db = db or object_session(case)
     rows: list[dict[str, Any]] = []
     if case.data_file:
         rows.extend(
             read_project_data_file(
                 case.project_id,
                 case.data_file,
+                db=active_db,
                 cases_dir=cases_dir,
             )
         )
@@ -493,31 +547,33 @@ def load_case_dataset_rows(
 def load_case_execution_payload(
     case: TestCase,
     *,
+    db: Session | None = None,
     cases_dir: Path | None = None,
     endpoint_response_schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Load the latest executable payload for a TestCase (preferring disk YAML)."""
-    hydrated = hydrate_case_from_yaml(case)
-    dataset_rows = load_case_dataset_rows(hydrated, cases_dir=cases_dir)
+    """从数据库唯一事实源组装标准化可执行用例载荷。"""
+    active_db = db or object_session(case)
+    dataset_rows = load_case_dataset_rows(case, db=active_db, cases_dir=cases_dir)
     payload: dict[str, Any] = {
-        "case_id": hydrated.id,
-        "case_code": ensure_case_code(hydrated),
-        "module": hydrated.module,
-        "name": hydrated.name,
-        "case_type": hydrated.case_type,
-        "priority": hydrated.priority,
-        "phase": hydrated.phase or "main",
+        "case_id": case.id,
+        "case_code": ensure_case_code(case),
+        "module": case.module,
+        "name": case.name,
+        "case_type": case.case_type,
+        "priority": case.priority,
+        "phase": case.phase or "main",
+        "review_status": getattr(case, "review_status", "approved") or "approved",
         "dataset_rows": dataset_rows,
-        "request": hydrated.request_data,
-        "extract": hydrated.extract_rules,
-        "assertions": hydrated.assertions,
+        "request": case.request_data,
+        "extract": case.extract_rules,
+        "assertions": case.assertions,
     }
-    if hydrated.load_profile:
-        payload["load_profile"] = dict(hydrated.load_profile)
-    if hydrated.coverage_points:
-        payload["coverage_points"] = list(hydrated.coverage_points)
-    if hydrated.depends_on:
-        payload["depends_on"] = list(hydrated.depends_on)
+    if case.load_profile:
+        payload["load_profile"] = dict(case.load_profile)
+    if case.coverage_points:
+        payload["coverage_points"] = list(case.coverage_points)
+    if case.depends_on:
+        payload["depends_on"] = list(case.depends_on)
     if endpoint_response_schema:
         payload["endpoint_response_schema"] = dict(endpoint_response_schema)
     return payload
@@ -637,3 +693,99 @@ def apply_spec_to_case(
     case.assertions = [rule.model_dump() for rule in spec.assertions]
     if is_ai_generated is not None:
         case.is_ai_generated = is_ai_generated
+
+
+def import_legacy_cases_directory(
+    db: Session,
+    *,
+    cases_dir: Path,
+    project_id: int | None = None,
+) -> dict[str, int]:
+    """将存量磁盘 cases/project_{pid} 下的 YAML 用例与 data/*.yaml 幂等导入数据库唯一事实源。"""
+    from api_pilot.models import Project
+
+    if not cases_dir.is_dir():
+        raise CaseYamlError(f"Legacy cases directory does not exist: {cases_dir}")
+
+    dirs: list[tuple[int, Path]] = []
+    if project_id is not None:
+        pdir = cases_dir / f"project_{project_id}"
+        if pdir.is_dir():
+            dirs.append((project_id, pdir))
+    else:
+        for child in sorted(cases_dir.iterdir()):
+            if child.is_dir() and child.name.startswith("project_"):
+                raw_pid = child.name[len("project_") :]
+                if raw_pid.isdigit():
+                    dirs.append((int(raw_pid), child))
+
+    data_files_imported = 0
+    cases_created = 0
+    cases_updated = 0
+    ignored_files = {"environments.yaml", "suites.yaml", "contracts.yaml"}
+
+    for pid, pdir in dirs:
+        if db.get(Project, pid) is None:
+            continue
+        data_dir = pdir / "data"
+        if data_dir.is_dir():
+            for df_path in sorted(data_dir.iterdir()):
+                if not df_path.is_file() or df_path.suffix.lower() not in {".yaml", ".yml"}:
+                    continue
+                rows = read_project_data_file(pid, df_path.name, cases_dir=cases_dir)
+                save_project_data_file(
+                    pid,
+                    df_path.name,
+                    rows,
+                    db=db,
+                    cases_dir=cases_dir,
+                    write_yaml_mirror=False,
+                )
+                data_files_imported += 1
+
+        existing_cases = list(
+            db.scalars(select(TestCase).where(TestCase.project_id == pid)).all()
+        )
+        by_code = {tc.case_code: tc for tc in existing_cases if tc.case_code}
+        for yaml_path in sorted(pdir.iterdir()):
+            if (
+                not yaml_path.is_file()
+                or yaml_path.suffix.lower() not in {".yaml", ".yml"}
+                or yaml_path.name in ignored_files
+            ):
+                continue
+            raw_doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_doc, dict):
+                continue
+            spec = TestCaseSpec.model_validate(raw_doc)
+            target = by_code.get(spec.case_code) if spec.case_code else None
+            if target is None:
+                raw_id = raw_doc.get("id")
+                if isinstance(raw_id, int):
+                    candidate = db.get(TestCase, raw_id)
+                    if candidate is not None and candidate.project_id == pid:
+                        target = candidate
+            if target is None:
+                target = TestCase(project_id=pid, endpoint_id=None)
+                apply_spec_to_case(
+                    target,
+                    spec,
+                    is_ai_generated=bool(raw_doc.get("is_ai_generated", False)),
+                )
+                target.review_status = "approved"
+                db.add(target)
+                db.flush()
+                if target.case_code:
+                    by_code[target.case_code] = target
+                cases_created += 1
+            else:
+                apply_spec_to_case(target, spec)
+                cases_updated += 1
+        db.commit()
+
+    return {
+        "projects_scanned": len(dirs),
+        "data_files_imported": data_files_imported,
+        "cases_created": cases_created,
+        "cases_updated": cases_updated,
+    }

@@ -3,11 +3,11 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api_pilot.core.db import Base
-from api_pilot.models.base import utc_now
+from api_pilot.models.base import JsonVariant, utc_now
 
 if TYPE_CHECKING:
     from api_pilot.models.project import Project
@@ -37,34 +37,52 @@ class TestCase(Base):
     case_type: Mapped[str] = mapped_column(String(32), default="positive", nullable=False)
     priority: Mapped[str] = mapped_column(String(16), default="P1", nullable=False)
     phase: Mapped[str] = mapped_column(String(16), default="main", nullable=False)
-    preconditions: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
-    steps: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
-    test_data: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    preconditions: Mapped[list[str]] = mapped_column(JsonVariant, default=list, nullable=False)
+    steps: Mapped[list[str]] = mapped_column(JsonVariant, default=list, nullable=False)
+    test_data: Mapped[dict[str, Any]] = mapped_column(JsonVariant, default=dict, nullable=False)
     expected_result: Mapped[str] = mapped_column(Text, default="", nullable=False)
-    parameters: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    parameters: Mapped[list[dict[str, Any]]] = mapped_column(
+        JsonVariant,
+        default=list,
+        nullable=False,
+    )
     data_file: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    load_profile: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
-    coverage_points: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
-    depends_on: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    load_profile: Mapped[dict[str, Any] | None] = mapped_column(JsonVariant, nullable=True)
+    coverage_points: Mapped[list[str]] = mapped_column(JsonVariant, default=list, nullable=False)
+    depends_on: Mapped[list[str]] = mapped_column(JsonVariant, default=list, nullable=False)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     contract_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     yaml_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     request_data: Mapped[dict[str, Any]] = mapped_column(
-        JSON,
+        JsonVariant,
         default=dict,
         nullable=False,
     )
     extract_rules: Mapped[list[dict[str, Any]]] = mapped_column(
-        JSON,
+        JsonVariant,
         default=list,
         nullable=False,
     )
     assertions: Mapped[list[dict[str, Any]]] = mapped_column(
-        JSON,
+        JsonVariant,
         default=list,
         nullable=False,
     )
     is_ai_generated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    review_status: Mapped[str] = mapped_column(
+        String(32),
+        default="approved",
+        nullable=False,
+        index=True,
+    )
+    reviewed_by: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,
@@ -88,7 +106,9 @@ class TestSuite(Base):
         index=True,
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
-    case_ids: Mapped[list[int]] = mapped_column(JSON, default=list, nullable=False)
+    case_ids: Mapped[list[int]] = mapped_column(JsonVariant, default=list, nullable=False)
+    parallelism: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,

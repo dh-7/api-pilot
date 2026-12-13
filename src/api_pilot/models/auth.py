@@ -4,7 +4,6 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
-    JSON,
     Boolean,
     DateTime,
     ForeignKey,
@@ -16,18 +15,23 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from api_pilot.core.db import Base
-from api_pilot.models.base import utc_now
+from api_pilot.models.base import JsonVariant, utc_now
 
 
 class User(Base):
     """Platform user account supporting password login and superadmin privileges."""
 
     __tablename__ = "users"
+    __table_args__ = (
+        UniqueConstraint("auth_provider", "external_subject", name="uq_users_provider_subject"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     username: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
     email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     password_hash: Mapped[str] = mapped_column(String(500), nullable=False)
+    auth_provider: Mapped[str] = mapped_column(String(32), default="local", nullable=False)
+    external_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_superadmin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     token_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
@@ -119,7 +123,7 @@ class AuditLog(Base):
     action: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     resource_type: Mapped[str] = mapped_column(String(64), nullable=False)
     resource_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    detail: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    detail: Mapped[dict[str, Any]] = mapped_column(JsonVariant, default=dict, nullable=False)
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(

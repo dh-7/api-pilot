@@ -161,7 +161,23 @@ assertions:
   - 执行器强制逐跳 SSRF 校验与流式响应体上限（`MAX_EXECUTOR_RESPONSE_BYTES`），支持 `ALLOWED_TARGET_HOSTS` 白名单，子进程仅继承最小白名单环境变量；核心列表路由（`cases`/`runs`/`endpoints`/`suites`/`users`）支持可选 `limit`/`offset` 分页与 `X-Total-Count`。
   - 新增 `api-pilot restore-backup <archive.tar.gz> [--dry-run]` 校验并恢复数据库与 `cases/`，支持 `AUTO_BACKUP_CRON`/`AUTO_RETENTION_CRON` 定时自动运维与审计/LLM 日志过期清理。
 
-## 5. Non-Goals（当前轻量单机生产阶段明确不做）
-- 不引入重型分布式中间件（Celery/Redis/MySQL/PostgreSQL/Kafka），生产部署坚持单容器单 Worker（`--workers 1`）+ SQLite WAL。
-- 不包含外部企业 IdP/SSO（LDAP/SAML/OAuth2）与 UI 自动化（Playwright/Selenium）。
-- 严禁让大模型直接生成 Python 代码并 `eval`/`exec`。
+### 4.5 企业级生产集群演进契约（M0~M6，ADR-021）
+- **数据库双引擎、DB 单一事实源与 Alembic `V008` 迁移体系**：
+  - 支持 PostgreSQL 16（`psycopg[binary]>=3.2.0`、`JsonVariant` 自动映射 `JSONB`）与 SQLite 3.x 双引擎，`alembic/versions/0002_v008_enterprise.py` 增量引入 `project_data_files`（DDT 数据集表）、`projects.auto_approve_on_trial_pass`、`test_cases.review_status`/`reviewed_by`/`reviewed_at`、`test_suites.parallelism`/`timeout_seconds`、`test_runs.trigger_source`/`schedule_id`/`worker_id`/`lease_expires_at`/`timeout_seconds`/`allow_draft`/`parent_run_id`、`users.auth_provider`/`external_subject`。
+  - 测试用例与 DDT 数据文件以数据库为唯一事实源（DB SSOT），移除隐式磁盘覆盖；YAML 仅作为 GitOps / CLI 无头执行与显式导入导出载体（含 `api-pilot import-legacy-cases` 历史迁移命令）。
+- **分布式队列、Worker 租约心跳、NDJSON 流式上报与安全并发**：
+  - `RUN_DISPATCH_MODE=worker` 下 API 仅持久化 `pending` 任务；独立 `api-pilot worker` 进程通过 PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED`（或 SQLite 原子条件 `UPDATE`）抢占任务并定期续约租约（`lease_expires_at`），超时孤儿任务由收割器标记 `interrupted`。
+  - 基于 Redis 7 Lua 原子滑动窗口限流、分布式锁（防跨节点定时重复触发）、取消信号 Pub/Sub 与在线 Worker 心跳（无 Redis 配置时自动回退进程内协同器）。
+  - 执行器输入通过脱敏 `stdin`（`APIPILOT_RUN_INPUT="-"`）注入且磁盘 `input.json` 预先擦除密钥；`APIPILOT_RUN_STREAM` NDJSON 流式增量入库并完整保留超时（`timed_out`）/中断（`interrupted`）前已完成结果；支持 `POST /api/v1/runs/{rid}/rerun-incomplete` 增量重跑与无状态独立用例安全并发（`TestSuite.parallelism`）。
+- **AI 质量门禁、反幻觉护栏与回归评测集**：
+  - AI 生成用例默认 `review_status="draft"`，定时回归、Webhook 与无头 CLI（默认 `allow_draft=False`）自动跳过未批准草稿；支持 `POST /api/v1/projects/{pid}/cases/batch-review` 批量审核及项目级试跑通过自动转正（`auto_approve_on_trial_pass`）；4xx/5xx 失败响应屏蔽未契约验证的深层 JSONPath 幻觉断言。
+  - 新增 `api-pilot eval-llm` 黄金评测基准命令与 `.github/workflows/llm-eval.yml`。
+- **企业认证、增强中文报告与集群运维**：
+  - 核心配置默认强制安全边界（`auth_enabled=True`、`allow_private_network_urls=False`）；支持可选 OIDC/OAuth2 + PKCE + RS256 JWKS 单点登录（`/api/v1/auth/oidc/authorize`、`/api/v1/auth/oidc/callback`）。
+  - 新增 `GET /api/v1/runs/{rid}/compare` 历史回归差异对比与升级版中文 HTML 交互报告（含七态契约覆盖率卡片与回归变化明细）。
+  - `/health/ready` 增加 Redis 探活与降级 503；`/metrics` 新增 `apipilot_queued_runs`、`apipilot_running_runs`、`apipilot_online_workers`、`apipilot_draft_cases_total`；备份体系兼容 SQLite、`pg_dump`/`pg_restore` 与跨方言逻辑快照（`logical_snapshot.json`），并提供 `docker-compose.yml` 全栈编排与 `deploy/k8s/` 参考清单。
+
+## 5. Non-Goals 与安全边界
+- 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。
+- 不包含前端 UI 自动化（Playwright / Selenium / Appium）。
+- SAML / 企业 AD-LDAP 若无 OIDC 网关暂不直接原生内置，推荐通过 Keycloak / Dex / Auth0 暴露标准 OIDC Discovery 接入。

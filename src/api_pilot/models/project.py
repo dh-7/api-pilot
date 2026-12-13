@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, event
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, event
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api_pilot.core.db import Base
@@ -12,7 +12,7 @@ from api_pilot.core.security import (
     encrypt_secret_dict,
     mask_secret_dict,
 )
-from api_pilot.models.base import utc_now
+from api_pilot.models.base import JsonVariant, utc_now
 
 if TYPE_CHECKING:
     from api_pilot.models.endpoint import ApiEndpoint
@@ -27,6 +27,11 @@ class Project(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    auto_approve_on_trial_pass: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,
@@ -69,12 +74,12 @@ class Environment(Base):
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     base_url: Mapped[str] = mapped_column(String(500), nullable=False)
     global_vars: Mapped[dict[str, Any]] = mapped_column(
-        JSON,
+        JsonVariant,
         default=dict,
         nullable=False,
     )
     secret_vars: Mapped[dict[str, Any]] = mapped_column(
-        JSON,
+        JsonVariant,
         default=dict,
         nullable=False,
     )

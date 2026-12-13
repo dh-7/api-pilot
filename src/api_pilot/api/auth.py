@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from typing import Annotated, Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -15,7 +17,8 @@ from api_pilot.api.deps import (
 )
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
-from api_pilot.core.security import hash_password, parse_csv_list, rate_limiter, verify_password
+from api_pilot.core.redis_coord import get_coordinator
+from api_pilot.core.security import hash_password, parse_csv_list, verify_password
 from api_pilot.models import ApiToken, AuditLog, ProjectMember, User
 from api_pilot.schemas import (
     ApiTokenCreate,
@@ -44,6 +47,11 @@ from api_pilot.services.auth_service import (
     issue_project_api_token,
     record_audit_log,
     resolve_bearer_principal,
+)
+from api_pilot.services.oidc_service import (
+    OIDCAuthError,
+    build_oidc_authorization_url,
+    complete_oidc_callback,
 )
 
 router = APIRouter(tags=["auth"])
@@ -76,12 +84,16 @@ def get_auth_status(
             return AuthStatusResponse(
                 auth_enabled=settings.auth_enabled,
                 authenticated=False,
+                oidc_enabled=settings.oidc_enabled,
+                oidc_provider_name=settings.oidc_provider_name,
                 user=None,
             )
         user = db.get(User, principal.user_id) if principal.user_id is not None else None
         return AuthStatusResponse(
             auth_enabled=settings.auth_enabled,
             authenticated=True,
+            oidc_enabled=settings.oidc_enabled,
+            oidc_provider_name=settings.oidc_provider_name,
             user=UserRead.model_validate(user) if user is not None else None,
         )
 
@@ -90,13 +102,80 @@ def get_auth_status(
         return AuthStatusResponse(
             auth_enabled=False,
             authenticated=True,
+            oidc_enabled=settings.oidc_enabled,
+            oidc_provider_name=settings.oidc_provider_name,
             user=UserRead.model_validate(admin),
         )
 
     return AuthStatusResponse(
         auth_enabled=True,
         authenticated=False,
+        oidc_enabled=settings.oidc_enabled,
+        oidc_provider_name=settings.oidc_provider_name,
         user=None,
+    )
+
+
+@router.get("/auth/oidc/authorize")
+async def oidc_authorize(
+    settings: Annotated[Settings, Depends(get_settings)],
+    redirect_uri: Annotated[str | None, Query()] = None,
+) -> dict[str, str]:
+    """生成企业 OIDC 单点登录授权跳转 URL 与一次性 state。"""
+    try:
+        return await build_oidc_authorization_url(settings, redirect_uri=redirect_uri)
+    except OIDCAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@router.get("/auth/oidc/callback", response_model=None)
+async def oidc_callback(
+    code: Annotated[str, Query(min_length=1)],
+    state: Annotated[str, Query(min_length=1)],
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    format: Annotated[str | None, Query()] = None,
+) -> Response | LoginResponse:
+    """处理 OIDC 回调：换取并验签 ID Token，自动建号或匹配本地账号并签发平台 JWT。"""
+    try:
+        user, token, ttl_seconds = await complete_oidc_callback(
+            db,
+            code=code,
+            state=state,
+            settings=settings,
+        )
+    except OIDCAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    principal = AuthPrincipal(
+        user_id=user.id,
+        username=user.username,
+        is_superadmin=bool(user.is_superadmin),
+        auth_method="jwt",
+    )
+    record_audit_log(
+        db,
+        action="auth.oidc_login",
+        resource_type="user",
+        resource_id=user.id,
+        principal=principal,
+        detail={"username": user.username, "provider": user.auth_provider},
+        request=request,
+    )
+
+    accept = request.headers.get("accept", "")
+    if format == "json" or "application/json" in accept:
+        body = LoginResponse(
+            access_token=token,
+            expires_in_seconds=ttl_seconds,
+            user=UserRead.model_validate(user),
+        )
+        return JSONResponse(content=body.model_dump(mode="json"))
+
+    return RedirectResponse(
+        url=f"/login?oidc_token={quote(token)}",
+        status_code=status.HTTP_302_FOUND,
     )
 
 
@@ -112,7 +191,7 @@ def login(
         get_client_ip(request, trusted_proxies=parse_csv_list(settings.trusted_proxy_ips))
         or "local"
     )
-    rate_limiter.check(
+    get_coordinator(settings).check_rate_limit(
         "login",
         f"{client_ip}:{payload.username.strip().lower()}",
         limit_per_minute=settings.rate_limit_login_per_minute,

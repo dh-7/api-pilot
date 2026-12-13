@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hmac
-from typing import Annotated, Literal, cast
+from typing import Annotated, cast
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
@@ -16,7 +16,7 @@ from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.security import SSRFBlockedError, validate_outbound_url
 from api_pilot.models import Environment, TestSuite
-from api_pilot.schemas import WebhookTriggerRequest, WebhookTriggerResponse
+from api_pilot.schemas import TestRunStatus, WebhookTriggerRequest, WebhookTriggerResponse
 from api_pilot.services import (
     SuiteRunValidationError,
     create_and_schedule_suite_run,
@@ -171,6 +171,8 @@ async def trigger_suite_webhook(
             mask_request_headers=settings.mask_request_headers,
             allow_private_network_urls=settings.allow_private_network_urls,
             trigger_source="webhook",
+            allow_draft=False,
+            settings=settings,
         )
     except SuiteRunValidationError as exc:
         raise HTTPException(
@@ -195,7 +197,7 @@ async def trigger_suite_webhook(
             suite_id=test_run.suite_id,
             env_id=env.id,
             status=cast(
-                Literal["pending", "running", "completed", "failed", "cancelled"],
+                TestRunStatus,
                 test_run.status,
             ),
             total=test_run.total,
@@ -229,7 +231,7 @@ async def trigger_suite_webhook(
         suite_id=target.suite_id,
         env_id=env.id,
         status=cast(
-            Literal["pending", "running", "completed", "failed", "cancelled"],
+            TestRunStatus,
             target.status,
         ),
         total=target.total,

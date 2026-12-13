@@ -17,6 +17,10 @@ export async function fetchAuthStatus(): Promise<AuthStatusResponse> {
   return data;
 }
 
+export function getOidcAuthorizeUrl(): string {
+  return '/api/v1/auth/oidc/authorize';
+}
+
 export async function loginWithPassword(
   username: string,
   password: string,

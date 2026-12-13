@@ -198,6 +198,7 @@ def apply_repair_proposal_route(
             pid,
             force=req.force,
             operator=operator,
+            operator_user_id=principal.user_id,
             note=req.note,
             cases_dir=resolve_cases_dir(settings),
         )

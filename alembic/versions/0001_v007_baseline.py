@@ -1,0 +1,30 @@
+"""V007 基线：对齐既有 16 张核心业务与安全运维表结构。
+
+Revision ID: V007
+Revises:
+Create Date: 2026-12-08 00:00:00+00:00
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import api_pilot.models  # noqa: F401
+from alembic import op
+from api_pilot.core.db import Base
+
+revision: str = "V007"
+down_revision: str | Sequence[str] | None = None
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+
+def upgrade() -> None:
+    """确保基线 ORM 表结构存在（幂等建表，兼容从空库起步）。"""
+    bind = op.get_bind()
+    Base.metadata.create_all(bind=bind)
+
+
+def downgrade() -> None:
+    """基线版本不支持自动降级删表，防止误删核心业务数据。"""
+    return None

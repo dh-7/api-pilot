@@ -10,6 +10,7 @@ class ProjectCreate(BaseModel):
 
     name: str = Field(min_length=1, max_length=200)
     description: str | None = None
+    auto_approve_on_trial_pass: bool = False
 
 
 class ProjectUpdate(BaseModel):
@@ -17,6 +18,7 @@ class ProjectUpdate(BaseModel):
 
     name: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = None
+    auto_approve_on_trial_pass: bool | None = None
 
 
 class ProjectRead(BaseModel):
@@ -27,6 +29,7 @@ class ProjectRead(BaseModel):
     id: int
     name: str
     description: str | None
+    auto_approve_on_trial_pass: bool = False
     created_at: datetime
 
 

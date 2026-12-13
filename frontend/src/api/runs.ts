@@ -4,8 +4,10 @@ import type {
   DiagnoseFailedRequest,
   DiagnoseRequest,
   RunBatchDiagnoseResponse,
+  RunComparisonRead,
   TestRunDetailRead,
   TestRunRead,
+  TestSuiteRunResponse,
 } from './types';
 
 export async function listProjectRuns(pid: number): Promise<TestRunRead[]> {
@@ -20,6 +22,21 @@ export async function getRunDetail(rid: number): Promise<TestRunDetailRead> {
 
 export async function cancelRun(rid: number): Promise<TestRunRead> {
   const { data } = await apiClient.post<TestRunRead>(`/api/v1/runs/${rid}/cancel`);
+  return data;
+}
+
+export async function rerunIncompleteRun(rid: number): Promise<TestSuiteRunResponse> {
+  const { data } = await apiClient.post<TestSuiteRunResponse>(
+    `/api/v1/runs/${rid}/rerun-incomplete`,
+  );
+  return data;
+}
+
+export async function compareRun(rid: number, baseRunId?: number): Promise<RunComparisonRead> {
+  const params = baseRunId ? { base_run_id: baseRunId } : undefined;
+  const { data } = await apiClient.get<RunComparisonRead>(`/api/v1/runs/${rid}/compare`, {
+    params,
+  });
   return data;
 }
 

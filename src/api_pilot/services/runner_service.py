@@ -1,4 +1,4 @@
-"""Asynchronous suite runner service delegating execution to isolated Pytest subprocesses."""
+"""异步测试集执行调度服务：隔离 Pytest 子进程、NDJSON 流式入库、stdin 凭据注入与并发控制。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ import subprocess
 import sys
 import time
 import weakref
+from contextlib import suppress
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,12 +20,23 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.core.security import (
     SSRFBlockedError,
     parse_csv_list,
     post_json_with_safe_redirects,
 )
-from api_pilot.models import ApiEndpoint, CaseResult, Environment, TestCase, TestRun, TestSuite
+from api_pilot.models import (
+    ApiEndpoint,
+    AuditLog,
+    CaseResult,
+    Environment,
+    Project,
+    TestCase,
+    TestRun,
+    TestSuite,
+)
 from api_pilot.models.base import utc_now
 from api_pilot.services.case_storage import CaseYamlError, load_case_execution_payload
 
@@ -32,7 +45,9 @@ SRC_ROOT = Path(__file__).resolve().parent.parent.parent
 PROJECT_ROOT = SRC_ROOT.parent
 
 _SUBPROCESS_TIMEOUT_SECONDS = 120.0
-_TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled"})
+_TERMINAL_RUN_STATUSES = frozenset(
+    {"completed", "failed", "cancelled", "timed_out", "interrupted"}
+)
 _background_tasks: set[asyncio.Task[None]] = set()
 logger = logging.getLogger(__name__)
 
@@ -71,8 +86,6 @@ class _ActiveRunHandle:
                 self.sync_proc.kill()
             except OSError:
                 pass
-        # If the task is still waiting on the concurrency semaphore before spawning a process,
-        # cancel the coroutine immediately so queued runs terminate promptly.
         if (
             self.task is not None
             and not self.task.done()
@@ -101,14 +114,57 @@ def _get_run_semaphore(max_concurrent_runs: int) -> asyncio.Semaphore:
     return sem
 
 
-def _mark_run_running(session_factory: sessionmaker[Session], run_id: int) -> bool:
-    """Transition a TestRun record to running unless already cancelled."""
+def _db_time(session: Session, dt: Any) -> Any:
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "sqlite" and getattr(dt, "tzinfo", None):
+        return dt.replace(tzinfo=None)
+    return dt
+
+
+def _mark_run_running(
+    session_factory: sessionmaker[Session],
+    run_id: int,
+    *,
+    worker_id: str | None = None,
+    lease_seconds: int = 45,
+) -> bool:
+    """Transition a TestRun record to running unless already cancelled or terminal."""
+    now = utc_now()
+    lease_exp = now + timedelta(seconds=max(10, int(lease_seconds)))
+    with session_factory() as session:
+        run = session.get(TestRun, run_id)
+        if run is None or run.status in _TERMINAL_RUN_STATUSES:
+            return False
+        run.status = "running"
+        if run.started_at is None:
+            run.started_at = _db_time(session, now)
+        if run.claimed_at is None:
+            run.claimed_at = _db_time(session, now)
+        run.heartbeat_at = _db_time(session, now)
+        run.lease_expires_at = _db_time(session, lease_exp)
+        if worker_id and not run.worker_id:
+            run.worker_id = worker_id
+        session.commit()
+        return True
+
+
+def _renew_run_lease(
+    session_factory: sessionmaker[Session],
+    run_id: int,
+    *,
+    lease_seconds: int = 45,
+) -> bool:
+    """续约运行租约并检查远端是否已发出取消指令（返回 False 表示已取消）。"""
+    now = utc_now()
+    lease_exp = now + timedelta(seconds=max(10, int(lease_seconds)))
     with session_factory() as session:
         run = session.get(TestRun, run_id)
         if run is None or run.status == "cancelled":
             return False
-        run.status = "running"
-        run.started_at = utc_now()
+        if run.status in _TERMINAL_RUN_STATUSES:
+            return False
+        run.heartbeat_at = _db_time(session, now)
+        run.lease_expires_at = _db_time(session, lease_exp)
         session.commit()
         return True
 
@@ -119,10 +175,12 @@ def _mark_run_failed(session_factory: sessionmaker[Session], run_id: int) -> Non
         run = session.get(TestRun, run_id)
         if run is None or run.status == "cancelled":
             return
+        now = _db_time(session, utc_now())
         if run.started_at is None:
-            run.started_at = utc_now()
+            run.started_at = now
         run.status = "failed"
-        run.finished_at = utc_now()
+        run.lease_expires_at = None
+        run.finished_at = now
         session.commit()
 
 
@@ -132,12 +190,249 @@ def _mark_run_cancelled(session_factory: sessionmaker[Session], run_id: int) -> 
         run = session.get(TestRun, run_id)
         if run is None:
             return
-        now = utc_now()
+        now = _db_time(session, utc_now())
         if run.started_at is None:
             run.started_at = now
         run.status = "cancelled"
+        run.lease_expires_at = None
         if run.finished_at is None:
             run.finished_at = now
+        session.commit()
+
+
+def _build_case_result_model(
+    run_id: int,
+    item: dict[str, Any],
+    valid_case_ids: set[int],
+) -> CaseResult:
+    raw_case_id = item.get("case_id")
+    case_id = (
+        raw_case_id
+        if isinstance(raw_case_id, int) and raw_case_id in valid_case_ids
+        else None
+    )
+    status_val = str(item.get("status", "error"))
+    if status_val not in {"passed", "failed", "error", "skipped"}:
+        status_val = "error"
+
+    return CaseResult(
+        run_id=run_id,
+        case_id=case_id,
+        case_name=str(item.get("case_name", "")),
+        status=status_val,
+        duration_ms=int(item.get("duration_ms", 0)),
+        actual_request=dict(item.get("actual_request") or {}),
+        actual_response=dict(item.get("actual_response") or {}),
+        assertion_results=list(item.get("assertion_results") or []),
+        coverage_points=list(item.get("coverage_points") or []),
+        attempts=int(item.get("attempts", 1)),
+        dataset_row_index=item.get("dataset_row_index"),
+        error_msg=item.get("error_msg"),
+    )
+
+
+def _ingest_stream_items(
+    session_factory: sessionmaker[Session],
+    run_id: int,
+    items: list[dict[str, Any]],
+) -> int:
+    """将子进程流式刷盘的 CaseExecutionResult 增量写入数据库并刷新批次实时计数。"""
+    if not items:
+        return 0
+    with session_factory() as session:
+        run = session.get(TestRun, run_id)
+        if run is None:
+            return 0
+        candidate_ids = {
+            item.get("case_id")
+            for item in items
+            if isinstance(item, dict) and isinstance(item.get("case_id"), int)
+        }
+        valid_case_ids: set[int] = set()
+        if candidate_ids:
+            valid_case_ids = set(
+                session.scalars(
+                    select(TestCase.id).where(TestCase.id.in_(candidate_ids))
+                ).all()
+            )
+        inserted = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cr = _build_case_result_model(run_id, item, valid_case_ids)
+            session.add(cr)
+            if cr.status == "passed":
+                run.passed = int(run.passed or 0) + 1
+            elif cr.status == "skipped":
+                run.skipped = int(run.skipped or 0) + 1
+            else:
+                run.failed = int(run.failed or 0) + 1
+            run.duration_ms = int(run.duration_ms or 0) + int(cr.duration_ms or 0)
+            inserted += 1
+        session.commit()
+        return inserted
+
+
+def _recompute_run_counts(session: Session, run: TestRun) -> None:
+    session.flush()
+    rows = list(
+        session.scalars(select(CaseResult).where(CaseResult.run_id == run.id)).all()
+    )
+    passed = sum(1 for r in rows if r.status == "passed")
+    skipped = sum(1 for r in rows if r.status == "skipped")
+    failed = sum(1 for r in rows if r.status in {"failed", "error"})
+    run.passed = passed
+    run.skipped = skipped
+    run.failed = failed
+    run.total = passed + skipped + failed
+
+
+def finalize_incomplete_run(
+    session_factory: sessionmaker[Session],
+    run_id: int,
+    *,
+    terminal_status: str,
+    skip_reason_msg: str,
+    planned_items: list[dict[str, Any]] | None = None,
+) -> None:
+    """在超时、崩溃或租约过期后保留已落库用例结果，并将剩余计划项补记为 skipped。"""
+    with session_factory() as session:
+        run = session.get(TestRun, run_id)
+        if run is None:
+            return
+        existing = list(
+            session.scalars(
+                select(CaseResult)
+                .where(CaseResult.run_id == run_id)
+                .order_by(CaseResult.id.asc())
+            ).all()
+        )
+        if planned_items:
+            recorded_keys: set[tuple[int | None, int | None, str]] = {
+                (r.case_id, r.dataset_row_index, r.case_name) for r in existing
+            }
+            candidate_ids = {
+                p.get("case_id")
+                for p in planned_items
+                if isinstance(p.get("case_id"), int)
+            }
+            valid_case_ids: set[int] = set()
+            if candidate_ids:
+                valid_case_ids = set(
+                    session.scalars(
+                        select(TestCase.id).where(TestCase.id.in_(candidate_ids))
+                    ).all()
+                )
+            for p in planned_items:
+                key = (p.get("case_id"), p.get("dataset_row_index"), str(p.get("case_name", "")))
+                if key in recorded_keys:
+                    continue
+                raw_cid = p.get("case_id")
+                cid = raw_cid if isinstance(raw_cid, int) and raw_cid in valid_case_ids else None
+                session.add(
+                    CaseResult(
+                        run_id=run_id,
+                        case_id=cid,
+                        case_name=str(p.get("case_name", "")),
+                        status="skipped",
+                        duration_ms=0,
+                        actual_request={},
+                        actual_response={},
+                        assertion_results=[],
+                        coverage_points=list(p.get("coverage_points") or []),
+                        attempts=1,
+                        dataset_row_index=p.get("dataset_row_index"),
+                        error_msg=skip_reason_msg,
+                    )
+                )
+                recorded_keys.add(key)
+
+        _recompute_run_counts(session, run)
+        now = _db_time(session, utc_now())
+        if run.started_at is None:
+            run.started_at = now
+        if run.status != "cancelled":
+            run.status = terminal_status
+        run.lease_expires_at = None
+        run.finished_at = now
+        session.commit()
+
+
+def _auto_approve_trial_cases_in_session(session: Session, run: TestRun) -> int:
+    """在批次完成同一事务内将试跑全通过的草稿用例晋升为 approved，避免完成态可见性竞态。"""
+    if not run.allow_draft or run.status != "completed":
+        return 0
+    suite = session.get(TestSuite, run.suite_id)
+    if suite is None:
+        return 0
+    project = session.get(Project, suite.project_id)
+    if project is None or not project.auto_approve_on_trial_pass:
+        return 0
+
+    results = list(
+        session.scalars(select(CaseResult).where(CaseResult.run_id == run.id)).all()
+    )
+    statuses_by_case: dict[int, list[str]] = {}
+    for cr in results:
+        if cr.case_id is not None:
+            statuses_by_case.setdefault(cr.case_id, []).append(cr.status)
+
+    now = _db_time(session, utc_now())
+    promoted = 0
+    for cid, statuses in statuses_by_case.items():
+        if not statuses or not all(st == "passed" for st in statuses):
+            continue
+        tc = session.get(TestCase, cid)
+        if tc is not None and tc.review_status == "draft":
+            tc.review_status = "approved"
+            tc.reviewed_at = now
+            session.add(
+                AuditLog(
+                    project_id=project.id,
+                    actor_user_id=None,
+                    actor_username="system",
+                    action="case.auto_approve_trial",
+                    resource_type="test_case",
+                    resource_id=str(tc.id),
+                    detail={"run_id": run.id, "case_code": tc.case_code},
+                )
+            )
+            promoted += 1
+    return promoted
+
+
+def _maybe_auto_approve_trial_cases(
+    session_factory: sessionmaker[Session],
+    run_id: int,
+) -> None:
+    """当试运行允许草稿且项目开启 auto_approve_on_trial_pass 时，将全通过草稿晋升为 approved。"""
+    with session_factory() as session:
+        run = session.get(TestRun, run_id)
+        if run is None:
+            return
+        if _auto_approve_trial_cases_in_session(session, run) > 0:
+            session.commit()
+
+
+def _finalize_streamed_run(
+    session_factory: sessionmaker[Session],
+    run_id: int,
+    *,
+    result_payload: dict[str, Any] | None,
+) -> None:
+    with session_factory() as session:
+        run = session.get(TestRun, run_id)
+        if run is None or run.status == "cancelled":
+            return
+        _recompute_run_counts(session, run)
+        if isinstance(result_payload, dict) and isinstance(result_payload.get("duration_ms"), int):
+            run.duration_ms = int(result_payload["duration_ms"])
+        run.status = "completed"
+        run.lease_expires_at = None
+        if run.started_at is None:
+            run.started_at = _db_time(session, utc_now())
+        run.finished_at = _db_time(session, utc_now())
+        _auto_approve_trial_cases_in_session(session, run)
         session.commit()
 
 
@@ -152,14 +447,15 @@ def _persist_run_result(
         if run is None or run.status == "cancelled":
             return
         if run.started_at is None:
-            run.started_at = utc_now()
+            run.started_at = _db_time(session, utc_now())
 
         if (
             not isinstance(result_payload, dict)
             or not isinstance(result_payload.get("case_results"), list)
         ):
             run.status = "failed"
-            run.finished_at = utc_now()
+            run.lease_expires_at = None
+            run.finished_at = _db_time(session, utc_now())
             session.commit()
             return
 
@@ -180,31 +476,7 @@ def _persist_run_result(
         for item in case_items:
             if not isinstance(item, dict):
                 continue
-            raw_case_id = item.get("case_id")
-            case_id = (
-                raw_case_id
-                if isinstance(raw_case_id, int) and raw_case_id in valid_case_ids
-                else None
-            )
-            status_val = str(item.get("status", "error"))
-            if status_val not in {"passed", "failed", "error", "skipped"}:
-                status_val = "error"
-
-            case_result = CaseResult(
-                run_id=run_id,
-                case_id=case_id,
-                case_name=str(item.get("case_name", "")),
-                status=status_val,
-                duration_ms=int(item.get("duration_ms", 0)),
-                actual_request=dict(item.get("actual_request") or {}),
-                actual_response=dict(item.get("actual_response") or {}),
-                assertion_results=list(item.get("assertion_results") or []),
-                coverage_points=list(item.get("coverage_points") or []),
-                attempts=int(item.get("attempts", 1)),
-                dataset_row_index=item.get("dataset_row_index"),
-                error_msg=item.get("error_msg"),
-            )
-            session.add(case_result)
+            session.add(_build_case_result_model(run_id, item, valid_case_ids))
 
         run.status = "completed"
         run.total = int(result_payload.get("total", len(case_items)))
@@ -212,7 +484,10 @@ def _persist_run_result(
         run.failed = int(result_payload.get("failed", 0))
         run.skipped = int(result_payload.get("skipped", 0))
         run.duration_ms = int(result_payload.get("duration_ms", 0))
-        run.finished_at = utc_now()
+        run.lease_expires_at = None
+        run.finished_at = _db_time(session, utc_now())
+        session.flush()
+        _auto_approve_trial_cases_in_session(session, run)
         session.commit()
 
 
@@ -248,14 +523,25 @@ _SUBPROCESS_ENV_ALLOWLIST = frozenset(
 )
 
 
-def _build_subprocess_env(input_path: Path, output_path: Path) -> dict[str, str]:
+def _build_subprocess_env(
+    input_path: Path | None,
+    output_path: Path,
+    *,
+    use_stdin: bool = False,
+    stream_path: Path | None = None,
+) -> dict[str, str]:
     """仅透传白名单必需系统环境变量，杜绝主进程密钥泄露给 Pytest 子进程。"""
     proc_env: dict[str, str] = {}
     for key, value in os.environ.items():
         if key.upper() in _SUBPROCESS_ENV_ALLOWLIST:
             proc_env[key] = value
-    proc_env["APIPILOT_RUN_INPUT"] = str(input_path.resolve())
+    if use_stdin:
+        proc_env["APIPILOT_RUN_INPUT"] = "-"
+    elif input_path is not None:
+        proc_env["APIPILOT_RUN_INPUT"] = str(input_path.resolve())
     proc_env["APIPILOT_RUN_OUTPUT"] = str(output_path.resolve())
+    if stream_path is not None:
+        proc_env["APIPILOT_RUN_STREAM"] = str(stream_path.resolve())
 
     existing_pythonpath = os.environ.get("PYTHONPATH", "")
     src_str = str(SRC_ROOT)
@@ -290,12 +576,15 @@ def _run_pytest_subprocess_sync(
     proc_env: dict[str, str],
     handle: _ActiveRunHandle,
     timeout_seconds: float,
+    *,
+    stdin_text: str | None = None,
 ) -> tuple[int, str, str]:
     """Run Pytest in an interruptible Popen subprocess (SelectorEventLoop fallback)."""
     proc = subprocess.Popen(
         cmd,
         cwd=str(PROJECT_ROOT),
         env=proc_env,
+        stdin=subprocess.PIPE if stdin_text is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -307,12 +596,42 @@ def _run_pytest_subprocess_sync(
         handle.request_cancel()
 
     try:
-        stdout_text, stderr_text = proc.communicate(timeout=timeout_seconds)
+        stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.communicate()
         raise
     return proc.returncode, stdout_text, stderr_text
+
+
+def _read_new_stream_lines(
+    stream_path: Path | None,
+    consumed_lines: int,
+) -> tuple[list[dict[str, Any]], int]:
+    if stream_path is None or not stream_path.is_file():
+        return [], consumed_lines
+    try:
+        raw_lines = stream_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return [], consumed_lines
+    if len(raw_lines) <= consumed_lines:
+        return [], consumed_lines
+    parsed: list[dict[str, Any]] = []
+    idx = consumed_lines
+    while idx < len(raw_lines):
+        line = raw_lines[idx].strip()
+        if not line:
+            idx += 1
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            # 若最后一行仍在刷写，暂不推进偏移，等待下次读取完整行
+            break
+        if isinstance(obj, dict):
+            parsed.append(obj)
+        idx += 1
+    return parsed, idx
 
 
 async def _dispatch_run_callback(
@@ -369,9 +688,9 @@ async def _dispatch_run_callback(
         logger.warning("Webhook callback failed for run %s: %s", run_id, exc)
 
 
-def _sanitize_run_input_file(input_path: Path, secret_keys: tuple[str, ...]) -> None:
+def _sanitize_run_input_file(input_path: Path | None, secret_keys: tuple[str, ...]) -> None:
     """Erase decrypted environment secrets from runs/{rid}/input.json after run finishes."""
-    if not input_path.is_file():
+    if input_path is None or not input_path.is_file():
         return
     try:
         loaded = json.loads(input_path.read_text(encoding="utf-8"))
@@ -400,7 +719,7 @@ def _sanitize_run_input_file(input_path: Path, secret_keys: tuple[str, ...]) -> 
 
 async def _execute_run_in_background(
     run_id: int,
-    input_path: Path,
+    input_path: Path | None,
     output_path: Path,
     session_factory: sessionmaker[Session],
     *,
@@ -411,93 +730,170 @@ async def _execute_run_in_background(
     max_concurrent_runs: int = 4,
     allow_private_network_urls: bool = True,
     secret_keys: tuple[str, ...] = (),
+    stdin_payload_json: str | None = None,
+    stream_path: Path | None = None,
+    planned_items: list[dict[str, Any]] | None = None,
+    worker_id: str | None = None,
+    lease_seconds: int = 45,
+    heartbeat_interval_seconds: float = 10.0,
+    settings: Settings | None = None,
 ) -> None:
-    """Run Pytest in an isolated subprocess bounded by loop-scoped concurrency semaphore."""
+    """Run Pytest subprocess with NDJSON streaming, lease heartbeat, and cancel watch."""
     active_handle = handle or _ActiveRunHandle(run_id=run_id)
+    active_settings = settings or get_settings()
+    coord = get_coordinator(active_settings)
     sem = _get_run_semaphore(max_concurrent_runs)
+    consumed_lines = 0
+
+    async def _drain_stream() -> int:
+        nonlocal consumed_lines
+        items, new_idx = await asyncio.to_thread(
+            _read_new_stream_lines,
+            stream_path,
+            consumed_lines,
+        )
+        if items:
+            await asyncio.to_thread(_ingest_stream_items, session_factory, run_id, items)
+            consumed_lines = new_idx
+        return len(items)
+
+    async def _monitor_loop() -> None:
+        last_hb = time.monotonic()
+        hb_interval = max(1.0, float(heartbeat_interval_seconds))
+        while True:
+            await asyncio.sleep(0.15)
+            await _drain_stream()
+            if coord.is_cancel_signaled(run_id):
+                active_handle.request_cancel()
+                return
+            now_mono = time.monotonic()
+            if now_mono - last_hb >= hb_interval:
+                still_ok = await asyncio.to_thread(
+                    _renew_run_lease,
+                    session_factory,
+                    run_id,
+                    lease_seconds=lease_seconds,
+                )
+                if not still_ok:
+                    active_handle.request_cancel()
+                    return
+                last_hb = now_mono
+
     try:
         async with sem:
-            if active_handle.cancel_requested:
+            if active_handle.cancel_requested or coord.is_cancel_signaled(run_id):
                 await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
                 return
 
-            should_continue = await asyncio.to_thread(_mark_run_running, session_factory, run_id)
+            should_continue = await asyncio.to_thread(
+                _mark_run_running,
+                session_factory,
+                run_id,
+                worker_id=worker_id,
+                lease_seconds=lease_seconds,
+            )
             if not should_continue or active_handle.cancel_requested:
                 await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
                 return
 
-            proc_env = _build_subprocess_env(input_path, output_path)
+            use_stdin = stdin_payload_json is not None
+            proc_env = _build_subprocess_env(
+                input_path,
+                output_path,
+                use_stdin=use_stdin,
+                stream_path=stream_path,
+            )
             cmd = [
                 sys.executable,
                 "-m",
                 "pytest",
                 str(EXECUTOR_PATH),
+                *(["-s"] if use_stdin else []),
                 "-q",
                 "--tb=short",
             ]
 
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    cwd=str(PROJECT_ROOT),
-                    env=proc_env,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                active_handle.async_proc = proc
-                if active_handle.cancel_requested:
-                    active_handle.request_cancel()
-            except NotImplementedError:
-                # Windows SelectorEventLoop (e.g. uvicorn --reload) raises NotImplementedError
-                # for create_subprocess_exec; delegate interruptible Popen to a thread.
-                try:
-                    returncode, stdout_text, stderr_text = await asyncio.to_thread(
-                        _run_pytest_subprocess_sync,
-                        cmd,
-                        proc_env,
-                        active_handle,
-                        timeout_seconds,
-                    )
-                except subprocess.TimeoutExpired:
-                    if active_handle.cancel_requested:
-                        await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
-                    else:
-                        logger.warning(
-                            "Suite run %s timed out after %ss",
-                            run_id,
-                            timeout_seconds,
-                        )
-                        await asyncio.to_thread(_mark_run_failed, session_factory, run_id)
-                    return
-            else:
-                try:
-                    stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                        proc.communicate(),
-                        timeout=timeout_seconds,
-                    )
-                except TimeoutError:
-                    proc.kill()
-                    await proc.communicate()
-                    if active_handle.cancel_requested:
-                        await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
-                    else:
-                        logger.warning(
-                            "Suite run %s timed out after %ss",
-                            run_id,
-                            timeout_seconds,
-                        )
-                        await asyncio.to_thread(_mark_run_failed, session_factory, run_id)
-                    return
-                finally:
-                    _close_async_subprocess_transport(proc)
-                    active_handle.async_proc = None
-                    await asyncio.sleep(0)
-                returncode = proc.returncode if proc.returncode is not None else -1
-                stdout_text = stdout_bytes.decode("utf-8", errors="replace")
-                stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+            monitor_task: asyncio.Task[None] | None = asyncio.create_task(_monitor_loop())
+            returncode = -1
+            stdout_text = ""
+            stderr_text = ""
+            timed_out = False
 
-            if active_handle.cancel_requested:
+            try:
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        cwd=str(PROJECT_ROOT),
+                        env=proc_env,
+                        stdin=asyncio.subprocess.PIPE if use_stdin else None,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    active_handle.async_proc = proc
+                    if active_handle.cancel_requested:
+                        active_handle.request_cancel()
+                except NotImplementedError:
+                    try:
+                        returncode, stdout_text, stderr_text = await asyncio.to_thread(
+                            _run_pytest_subprocess_sync,
+                            cmd,
+                            proc_env,
+                            active_handle,
+                            timeout_seconds,
+                            stdin_text=stdin_payload_json,
+                        )
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                else:
+                    try:
+                        stdin_bytes = (
+                            stdin_payload_json.encode("utf-8")
+                            if stdin_payload_json is not None
+                            else None
+                        )
+                        stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                            proc.communicate(input=stdin_bytes),
+                            timeout=timeout_seconds,
+                        )
+                        returncode = proc.returncode if proc.returncode is not None else -1
+                        stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+                        stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+                    except TimeoutError:
+                        timed_out = True
+                        proc.kill()
+                        with suppress(Exception):
+                            await proc.communicate()
+                    finally:
+                        _close_async_subprocess_transport(proc)
+                        active_handle.async_proc = None
+                        await asyncio.sleep(0)
+            finally:
+                if monitor_task is not None:
+                    monitor_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await monitor_task
+
+            await _drain_stream()
+
+            if active_handle.cancel_requested or coord.is_cancel_signaled(run_id):
                 await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+                return
+
+            if timed_out:
+                logger.warning(
+                    "Suite run %s timed out after %ss (preserved %d streamed case results)",
+                    run_id,
+                    timeout_seconds,
+                    consumed_lines,
+                )
+                await asyncio.to_thread(
+                    finalize_incomplete_run,
+                    session_factory,
+                    run_id,
+                    terminal_status="timed_out",
+                    skip_reason_msg=f"Skipped: run timed out after {int(timeout_seconds)}s",
+                    planned_items=planned_items,
+                )
                 return
 
             result_payload: dict[str, Any] | None = None
@@ -509,7 +905,7 @@ async def _execute_run_in_background(
                 except (OSError, json.JSONDecodeError) as exc:
                     logger.warning("Suite run %s failed to parse result.json: %s", run_id, exc)
                     result_payload = None
-            else:
+            elif consumed_lines == 0:
                 logger.warning(
                     "Suite run %s subprocess exited (%s) without result.json; stderr=%s stdout=%s",
                     run_id,
@@ -518,11 +914,33 @@ async def _execute_run_in_background(
                     stdout_text[-500:],
                 )
 
-            await asyncio.to_thread(_persist_run_result, session_factory, run_id, result_payload)
+            if consumed_lines > 0:
+                if result_payload is None and planned_items and consumed_lines < len(planned_items):
+                    await asyncio.to_thread(
+                        finalize_incomplete_run,
+                        session_factory,
+                        run_id,
+                        terminal_status="interrupted",
+                        skip_reason_msg=(
+                            f"Skipped: execution interrupted (executor exited {returncode})"
+                        ),
+                        planned_items=planned_items,
+                    )
+                else:
+                    await asyncio.to_thread(
+                        _finalize_streamed_run,
+                        session_factory,
+                        run_id,
+                        result_payload=result_payload,
+                    )
+            else:
+                await asyncio.to_thread(
+                    _persist_run_result, session_factory, run_id, result_payload
+                )
     except asyncio.CancelledError:
         await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
     except Exception:
-        if active_handle.cancel_requested:
+        if active_handle.cancel_requested or coord.is_cancel_signaled(run_id):
             await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
             return
         logger.exception("Background suite run %s failed unexpectedly", run_id)
@@ -531,6 +949,7 @@ async def _execute_run_in_background(
         _close_async_subprocess_transport(active_handle.async_proc)
         active_handle.async_proc = None
         _active_runs.pop(run_id, None)
+        coord.clear_cancel_signal(run_id)
         await asyncio.sleep(0)
         await asyncio.to_thread(_sanitize_run_input_file, input_path, secret_keys)
         if callback_url:
@@ -564,7 +983,11 @@ async def wait_for_run_completion(
         await asyncio.sleep(0.15)
 
 
-def _compute_subprocess_timeout(execution_cases: list[dict[str, Any]]) -> float:
+def _compute_subprocess_timeout(
+    execution_cases: list[dict[str, Any]],
+    *,
+    max_timeout_seconds: int = 7200,
+) -> float:
     """Compute a generous subprocess timeout considering repeat, load_profile, and DDT rows."""
     total_case_timeout_s = 0.0
     for item in execution_cases:
@@ -593,11 +1016,173 @@ def _compute_subprocess_timeout(execution_cases: list[dict[str, Any]]) -> float:
             per_exec_s = max(per_exec_s, float(load_profile.get("timeout_seconds", 30.0)) + 15.0)
         row_count = max(1, len(item.get("dataset_rows") or []))
         total_case_timeout_s += per_exec_s * row_count
-    return max(_SUBPROCESS_TIMEOUT_SECONDS, min(total_case_timeout_s + 30.0, 1800.0))
+    cap = max(120.0, float(max_timeout_seconds))
+    return max(_SUBPROCESS_TIMEOUT_SECONDS, min(total_case_timeout_s + 30.0, cap))
 
 
-def cancel_suite_run(db: Session, run_id: int) -> TestRun:
-    """Cancel an in-flight (pending or running) test run and kill its subprocess."""
+def build_planned_items(execution_cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """展开测试集执行计划项（与 test_executor 逐条产出行一一对应），用于中断补全。"""
+    planned: list[dict[str, Any]] = []
+    for case_payload in execution_cases:
+        base_name = str(case_payload.get("name", ""))
+        case_id = case_payload.get("case_id")
+        raw_rows = case_payload.get("dataset_rows")
+        dataset_rows = (
+            [row for row in raw_rows if isinstance(row, dict)]
+            if isinstance(raw_rows, list)
+            else []
+        )
+        if not dataset_rows:
+            planned.append(
+                {
+                    "case_id": case_id,
+                    "case_name": base_name,
+                    "coverage_points": list(case_payload.get("coverage_points") or []),
+                    "dataset_row_index": None,
+                }
+            )
+            continue
+        for idx, row in enumerate(dataset_rows):
+            row_label = str(
+                row.get("row_name")
+                or row.get("case_title")
+                or row.get("name")
+                or f"row#{idx + 1}"
+            )
+            pts = (
+                [str(row["probe_point"])]
+                if isinstance(row.get("probe_point"), str)
+                else list(case_payload.get("coverage_points") or [])
+            )
+            planned.append(
+                {
+                    "case_id": case_id,
+                    "case_name": f"{base_name} [{row_label}]",
+                    "coverage_points": pts,
+                    "dataset_row_index": idx,
+                }
+            )
+    return planned
+
+
+def build_run_execution_context(
+    db: Session,
+    suite: TestSuite,
+    env: Environment,
+    *,
+    run_id: int,
+    cases_dir: Path | None = None,
+    mask_request_headers: bool = True,
+    allow_private_network_urls: bool = True,
+    allow_draft: bool = True,
+    case_id_filter: list[int] | None = None,
+    settings: Settings | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], tuple[str, ...]]:
+    """从数据库唯一事实源构建执行载荷（内存明文载荷 + 磁盘脱敏快照 + 计划项清单）。"""
+    if not suite.case_ids:
+        raise SuiteRunValidationError("Test suite contains no test cases to run")
+
+    target_case_ids = list(suite.case_ids)
+    if case_id_filter:
+        filter_set = set(case_id_filter)
+        target_case_ids = [cid for cid in target_case_ids if cid in filter_set]
+        if not target_case_ids:
+            raise SuiteRunValidationError("Selected case filter matches no cases in suite")
+
+    rows = list(
+        db.scalars(
+            select(TestCase).where(
+                TestCase.project_id == suite.project_id,
+                TestCase.id.in_(set(target_case_ids)),
+            )
+        ).all()
+    )
+    cases_by_id = {case.id: case for case in rows}
+    missing_ids = [cid for cid in target_case_ids if cid not in cases_by_id]
+    if missing_ids:
+        raise SuiteRunValidationError(
+            f"Test suite references missing or cross-project test cases: {missing_ids}"
+        )
+
+    ordered_cases = [cases_by_id[cid] for cid in target_case_ids]
+    endpoint_ids = {tc.endpoint_id for tc in ordered_cases if tc.endpoint_id is not None}
+    response_schemas_by_endpoint: dict[int, dict[str, Any]] = {}
+    if endpoint_ids:
+        endpoints = list(
+            db.scalars(select(ApiEndpoint).where(ApiEndpoint.id.in_(endpoint_ids))).all()
+        )
+        response_schemas_by_endpoint = {
+            ep.id: dict(ep.response_schema or {}) for ep in endpoints if ep.response_schema
+        }
+
+    try:
+        execution_cases: list[dict[str, Any]] = []
+        for tc in ordered_cases:
+            item = load_case_execution_payload(
+                tc,
+                db=db,
+                cases_dir=cases_dir,
+                endpoint_response_schema=(
+                    response_schemas_by_endpoint.get(tc.endpoint_id)
+                    if tc.endpoint_id is not None
+                    else None
+                ),
+            )
+            r_status = getattr(tc, "review_status", "approved") or "approved"
+            if r_status == "rejected":
+                item["pre_skip_reason"] = "Skipped: case review_status is 'rejected'"
+            elif not allow_draft and r_status != "approved":
+                item["pre_skip_reason"] = (
+                    f"Skipped: case review_status is '{r_status}' (requires approval)"
+                )
+            execution_cases.append(item)
+    except CaseYamlError as exc:
+        raise SuiteRunValidationError(str(exc)) from exc
+
+    runtime_settings = settings or get_settings()
+    decrypted_secrets = env.decrypted_secret_vars
+    secret_keys_tuple = tuple(sorted(decrypted_secrets.keys()))
+    effective_global = env.effective_global_vars
+    parallelism = max(1, min(20, int(getattr(suite, "parallelism", 1) or 1)))
+
+    input_payload: dict[str, Any] = {
+        "run_id": run_id,
+        "suite_id": suite.id,
+        "env_id": env.id,
+        "base_url": env.base_url,
+        "global_vars": effective_global,
+        "secret_keys": list(secret_keys_tuple),
+        "sensitive_values": [v for v in decrypted_secrets.values() if v],
+        "mask_request_headers": mask_request_headers,
+        "allow_private_network_urls": allow_private_network_urls,
+        "allowed_target_hosts": list(parse_csv_list(runtime_settings.allowed_target_hosts)),
+        "max_response_bytes": runtime_settings.max_executor_response_bytes,
+        "max_load_concurrency_limit": runtime_settings.max_load_concurrency_limit,
+        "max_load_requests_limit": runtime_settings.max_load_requests_limit,
+        "parallelism": parallelism,
+        "cases": execution_cases,
+    }
+
+    sanitized_gvars = dict(effective_global)
+    for sk in secret_keys_tuple:
+        if sk in sanitized_gvars:
+            sanitized_gvars[sk] = "***"
+    sanitized_payload = {
+        **input_payload,
+        "global_vars": sanitized_gvars,
+        "sensitive_values": [],
+    }
+    planned_items = build_planned_items(execution_cases)
+    return input_payload, sanitized_payload, planned_items, secret_keys_tuple
+
+
+def cancel_suite_run(
+    db: Session,
+    run_id: int,
+    *,
+    settings: Settings | None = None,
+) -> TestRun:
+    """Cancel an in-flight (pending or running) test run and broadcast cross-node signal."""
     run = db.get(TestRun, run_id)
     if run is None:
         raise TestRunNotFoundError(f"Test run {run_id} not found")
@@ -606,14 +1191,16 @@ def cancel_suite_run(db: Session, run_id: int) -> TestRun:
             f"Test run {run_id} is already in terminal state '{run.status}'"
         )
 
+    get_coordinator(settings).publish_run_cancel(run_id)
     handle = _active_runs.get(run_id)
     if handle is not None:
         handle.request_cancel()
 
-    now = utc_now()
+    now = _db_time(db, utc_now())
     if run.started_at is None:
         run.started_at = now
     run.status = "cancelled"
+    run.lease_expires_at = None
     run.finished_at = now
     db.commit()
     db.refresh(run)
@@ -634,101 +1221,71 @@ def create_and_schedule_suite_run(
     allow_private_network_urls: bool = True,
     trigger_source: str = "manual",
     schedule_id: int | None = None,
+    allow_draft: bool = True,
+    case_id_filter: list[int] | None = None,
+    parent_run_id: int | None = None,
+    timeout_seconds: int | None = None,
+    settings: Settings | None = None,
 ) -> TestRun:
-    """Create a pending TestRun, write input.json, and schedule async Pytest subprocess."""
-    if not suite.case_ids:
-        raise SuiteRunValidationError("Test suite contains no test cases to run")
-
-    rows = list(
-        db.scalars(
-            select(TestCase).where(
-                TestCase.project_id == suite.project_id,
-                TestCase.id.in_(set(suite.case_ids)),
-            )
-        ).all()
-    )
-    cases_by_id = {case.id: case for case in rows}
-    missing_ids = [cid for cid in suite.case_ids if cid not in cases_by_id]
-    if missing_ids:
-        raise SuiteRunValidationError(
-            f"Test suite references missing or cross-project test cases: {missing_ids}"
+    """创建 pending 执行批次：worker 模式纯事务入队，embedded 模式附带内存级异步执行。"""
+    runtime_settings = settings or get_settings()
+    input_payload, sanitized_payload, planned_items, secret_keys_tuple = (
+        build_run_execution_context(
+            db,
+            suite,
+            env,
+            run_id=0,
+            cases_dir=cases_dir,
+            mask_request_headers=mask_request_headers,
+            allow_private_network_urls=allow_private_network_urls,
+            allow_draft=allow_draft,
+            case_id_filter=case_id_filter,
+            settings=runtime_settings,
         )
-
-    ordered_cases = [cases_by_id[cid] for cid in suite.case_ids]
-    endpoint_ids = {tc.endpoint_id for tc in ordered_cases if tc.endpoint_id is not None}
-    response_schemas_by_endpoint: dict[int, dict[str, Any]] = {}
-    if endpoint_ids:
-        endpoints = list(
-            db.scalars(select(ApiEndpoint).where(ApiEndpoint.id.in_(endpoint_ids))).all()
-        )
-        response_schemas_by_endpoint = {
-            ep.id: dict(ep.response_schema or {}) for ep in endpoints if ep.response_schema
-        }
-
-    try:
-        execution_cases = [
-            load_case_execution_payload(
-                tc,
-                cases_dir=cases_dir,
-                endpoint_response_schema=(
-                    response_schemas_by_endpoint.get(tc.endpoint_id)
-                    if tc.endpoint_id is not None
-                    else None
-                ),
-            )
-            for tc in ordered_cases
-        ]
-    except CaseYamlError as exc:
-        raise SuiteRunValidationError(str(exc)) from exc
-
-    expanded_total = sum(
-        max(1, len(item.get("dataset_rows") or [])) for item in execution_cases
     )
+    computed_timeout = _compute_subprocess_timeout(
+        input_payload["cases"],
+        max_timeout_seconds=runtime_settings.max_run_timeout_seconds,
+    )
+    effective_timeout = int(suite.timeout_seconds or timeout_seconds or computed_timeout)
+    max_cap = max(120, runtime_settings.max_run_timeout_seconds)
+    effective_timeout = max(10, min(effective_timeout, max_cap))
 
     test_run = TestRun(
         suite_id=suite.id,
         env_id=env.id,
         status="pending",
-        total=expanded_total,
+        total=len(planned_items),
         passed=0,
         failed=0,
         skipped=0,
         duration_ms=0,
         trigger_source=trigger_source,
         schedule_id=schedule_id,
+        timeout_seconds=effective_timeout,
+        allow_draft=allow_draft,
+        case_id_filter=list(case_id_filter) if case_id_filter else None,
+        parent_run_id=parent_run_id,
+        callback_url=callback_url,
+        callback_meta=callback_meta,
     )
     db.add(test_run)
     db.commit()
     db.refresh(test_run)
 
+    input_payload["run_id"] = test_run.id
+    sanitized_payload["run_id"] = test_run.id
+
+    if runtime_settings.run_dispatch_mode == "worker":
+        return test_run
+
     run_dir = runs_dir / str(test_run.id)
     run_dir.mkdir(parents=True, exist_ok=True)
     input_path = run_dir / "input.json"
     output_path = run_dir / "result.json"
-
-    from api_pilot.core.config import get_settings as _get_runtime_settings
-
-    runtime_settings = _get_runtime_settings()
-    decrypted_secrets = env.decrypted_secret_vars
-    secret_keys_tuple = tuple(sorted(decrypted_secrets.keys()))
-    input_payload = {
-        "run_id": test_run.id,
-        "suite_id": suite.id,
-        "env_id": env.id,
-        "base_url": env.base_url,
-        "global_vars": env.effective_global_vars,
-        "secret_keys": list(secret_keys_tuple),
-        "sensitive_values": [v for v in decrypted_secrets.values() if v],
-        "mask_request_headers": mask_request_headers,
-        "allow_private_network_urls": allow_private_network_urls,
-        "allowed_target_hosts": list(parse_csv_list(runtime_settings.allowed_target_hosts)),
-        "max_response_bytes": runtime_settings.max_executor_response_bytes,
-        "max_load_concurrency_limit": runtime_settings.max_load_concurrency_limit,
-        "max_load_requests_limit": runtime_settings.max_load_requests_limit,
-        "cases": execution_cases,
-    }
+    stream_path = run_dir / "stream.ndjson"
     input_path.write_text(
-        json.dumps(input_payload, ensure_ascii=False, indent=2),
+        json.dumps(sanitized_payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
@@ -740,7 +1297,7 @@ def create_and_schedule_suite_run(
     )
     handle = _ActiveRunHandle(run_id=test_run.id)
     _active_runs[test_run.id] = handle
-    timeout_seconds = _compute_subprocess_timeout(execution_cases)
+    stdin_json = json.dumps(input_payload, ensure_ascii=False)
     task = asyncio.create_task(
         _execute_run_in_background(
             run_id=test_run.id,
@@ -748,12 +1305,19 @@ def create_and_schedule_suite_run(
             output_path=output_path,
             session_factory=session_factory,
             handle=handle,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=float(effective_timeout),
             callback_url=callback_url,
             callback_meta=callback_meta,
             max_concurrent_runs=max_concurrent_runs,
             allow_private_network_urls=allow_private_network_urls,
             secret_keys=secret_keys_tuple,
+            stdin_payload_json=stdin_json,
+            stream_path=stream_path,
+            planned_items=planned_items,
+            worker_id="embedded",
+            lease_seconds=runtime_settings.worker_lease_seconds,
+            heartbeat_interval_seconds=runtime_settings.worker_heartbeat_interval_seconds,
+            settings=runtime_settings,
         )
     )
     handle.task = task
@@ -804,11 +1368,10 @@ def recover_interrupted_runs(
     *,
     runs_dir: Path | None = None,
 ) -> int:
-    """Mark leftover pending/running TestRun records as failed on application startup."""
-    from api_pilot.core.config import get_settings as _get_runtime_settings
+    """Mark leftover pending/running TestRun records as failed on embedded single-node startup."""
     from api_pilot.core.db import SessionLocal
 
-    active_runs_dir = (runs_dir or Path(_get_runtime_settings().runs_dir)).resolve()
+    active_runs_dir = (runs_dir or Path(get_settings().runs_dir)).resolve()
     sanitized_count = sanitize_stale_run_inputs(active_runs_dir)
     if sanitized_count > 0:
         logger.warning(
@@ -826,17 +1389,20 @@ def recover_interrupted_runs(
         )
         if not interrupted:
             return 0
+        db_now = _db_time(session, now)
         for run in interrupted:
             if run.started_at is None:
-                run.started_at = now
+                run.started_at = db_now
             run.status = "failed"
-            run.finished_at = now
+            run.lease_expires_at = None
+            run.finished_at = db_now
         session.commit()
         logger.warning(
             "Recovered %d interrupted test run(s) left in pending/running state",
             len(interrupted),
         )
         return len(interrupted)
+
 
 def get_active_run_count() -> int:
     """Return the number of currently active/queued suite runs in this process."""

@@ -11,6 +11,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.core.security import validate_outbound_url
 from api_pilot.models import Environment, RegressionSchedule, TestRun, TestSuite
 from api_pilot.models.base import utc_now
@@ -205,6 +206,8 @@ def trigger_schedule_now(
         allow_private_network_urls=active_settings.allow_private_network_urls,
         trigger_source="schedule",
         schedule_id=sched.id,
+        allow_draft=False,
+        settings=active_settings,
     )
     sched.last_run_id = run.id
     sched.last_triggered_at = utc_now()
@@ -219,18 +222,39 @@ def dispatch_due_schedules(
     now: datetime | None = None,
     settings: Settings | None = None,
 ) -> list[int]:
-    """扫描到期调度并通过 SQLite 原子条件 UPDATE 防重入触发回归，返回本次启动的 run_id 列表。"""
+    """扫描到期调度并通过分布式锁与原子条件 UPDATE 防重入触发回归，返回本次启动的 run_id 列表。"""
     active_settings = settings or get_settings()
+    coord = get_coordinator(active_settings)
+    lock_token = coord.acquire_lock("scheduler:dispatch", ttl_seconds=30)
+    if lock_token is None:
+        return []
+    try:
+        return _dispatch_due_schedules_locked(
+            session_factory,
+            now=now,
+            active_settings=active_settings,
+        )
+    finally:
+        coord.release_lock("scheduler:dispatch", lock_token)
+
+
+def _dispatch_due_schedules_locked(
+    session_factory: sessionmaker[Session],
+    *,
+    now: datetime | None = None,
+    active_settings: Settings,
+) -> list[int]:
     current_time = now if now is not None else utc_now()
     if current_time.tzinfo is None:
         current_time = current_time.replace(tzinfo=UTC)
     else:
         current_time = current_time.astimezone(UTC)
-    # SQLite 将 DateTime 存储为无时区字符串，统一按 UTC naive 比较确保 SQL 比较精准无偏移
-    db_now = current_time.replace(tzinfo=None)
 
     triggered_run_ids: list[int] = []
     with session_factory() as db:
+        is_sqlite = db.get_bind() is not None and db.get_bind().dialect.name == "sqlite"
+        # SQLite 将 DateTime 存储为无时区字符串，统一按 UTC naive 比较；PostgreSQL 保留 aware UTC
+        db_now = current_time.replace(tzinfo=None) if is_sqlite else current_time
         candidates = list(
             db.scalars(
                 select(RegressionSchedule)
@@ -244,7 +268,8 @@ def dispatch_due_schedules(
         )
         for sched in candidates:
             try:
-                upcoming = next_run_time(sched.cron_expr, after=current_time).replace(tzinfo=None)
+                upcoming_dt = next_run_time(sched.cron_expr, after=current_time)
+                upcoming = upcoming_dt.replace(tzinfo=None) if is_sqlite else upcoming_dt
             except ValueError as exc:
                 logger.warning("Disabling schedule %s with invalid cron: %s", sched.id, exc)
                 sched.enabled = False
@@ -307,6 +332,8 @@ def dispatch_due_schedules(
                     allow_private_network_urls=active_settings.allow_private_network_urls,
                     trigger_source="schedule",
                     schedule_id=sched.id,
+                    allow_draft=False,
+                    settings=active_settings,
                 )
                 refreshed = db.get(RegressionSchedule, sched.id)
                 if refreshed is not None:
@@ -355,28 +382,38 @@ class MaintenanceTicker:
 
         if self.next_backup_at is not None and current >= self.next_backup_at:
             self.next_backup_at = self._init_next(self._settings.auto_backup_cron, current)
-            try:
-                record = create_online_backup(settings=self._settings)
-                logger.info("Scheduled online backup created: %s", record.filename)
-                ran["backup"] = True
-            except Exception:
-                logger.exception("Scheduled online backup failed")
+            coord = get_coordinator(self._settings)
+            lock_token = coord.acquire_lock("maintenance:backup", ttl_seconds=120)
+            if lock_token is not None:
+                try:
+                    record = create_online_backup(settings=self._settings)
+                    logger.info("Scheduled online backup created: %s", record.filename)
+                    ran["backup"] = True
+                except Exception:
+                    logger.exception("Scheduled online backup failed")
+                finally:
+                    coord.release_lock("maintenance:backup", lock_token)
 
         if self.next_retention_at is not None and current >= self.next_retention_at:
             self.next_retention_at = self._init_next(self._settings.auto_retention_cron, current)
-            try:
-                with session_factory() as db:
-                    res = cleanup_expired_runs(db, settings=self._settings)
-                logger.info(
-                    "Scheduled retention cleanup finished: runs=%d dirs=%d audit=%d llm=%d",
-                    res.deleted_runs,
-                    res.deleted_run_dirs,
-                    res.deleted_audit_logs,
-                    res.deleted_llm_usage_logs,
-                )
-                ran["retention"] = True
-            except Exception:
-                logger.exception("Scheduled retention cleanup failed")
+            coord = get_coordinator(self._settings)
+            lock_token = coord.acquire_lock("maintenance:retention", ttl_seconds=120)
+            if lock_token is not None:
+                try:
+                    with session_factory() as db:
+                        res = cleanup_expired_runs(db, settings=self._settings)
+                    logger.info(
+                        "Scheduled retention cleanup finished: runs=%d dirs=%d audit=%d llm=%d",
+                        res.deleted_runs,
+                        res.deleted_run_dirs,
+                        res.deleted_audit_logs,
+                        res.deleted_llm_usage_logs,
+                    )
+                    ran["retention"] = True
+                except Exception:
+                    logger.exception("Scheduled retention cleanup failed")
+                finally:
+                    coord.release_lock("maintenance:retention", lock_token)
 
         return ran
 

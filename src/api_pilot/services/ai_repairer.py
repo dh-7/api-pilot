@@ -246,7 +246,12 @@ async def generate_repair_proposal(
     target_data_row: dict[str, Any] | None = None
     if hydrated_case.data_file and case_result.dataset_row_index is not None:
         fname = _normalize_data_filename(hydrated_case.data_file)
-        rows = read_project_data_file(hydrated_case.project_id, fname, cases_dir=active_cases_dir)
+        rows = read_project_data_file(
+            hydrated_case.project_id,
+            fname,
+            db=db,
+            cases_dir=active_cases_dir,
+        )
         idx = int(case_result.dataset_row_index)
         if 0 <= idx < len(rows):
             target_scope = "data_file"
@@ -489,6 +494,7 @@ async def verify_repair_proposal(
     execution_cases: list[dict[str, Any]] = [
         load_case_execution_payload(
             pre_tc,
+            db=db,
             cases_dir=active_cases_dir,
             endpoint_response_schema=(
                 schemas_by_ep.get(pre_tc.endpoint_id) if pre_tc.endpoint_id is not None else None
@@ -500,6 +506,7 @@ async def verify_repair_proposal(
     # 构造内存态补丁后的目标用例载荷（不碰 DB / 文件系统）
     target_payload = load_case_execution_payload(
         test_case,
+        db=db,
         cases_dir=active_cases_dir,
         endpoint_response_schema=(
             schemas_by_ep.get(test_case.endpoint_id)
@@ -578,6 +585,7 @@ def apply_repair_proposal(
     *,
     force: bool = False,
     operator: str = "user",
+    operator_user_id: int | None = None,
     note: str = "",
     cases_dir: Path | None = None,
 ) -> CaseRepairProposal:
@@ -616,7 +624,12 @@ def apply_repair_proposal(
         if not hydrated_case.data_file or proposal.dataset_row_index is None:
             raise RepairNotAllowedError("Invalid data_file scope metadata on proposal")
         fname = _normalize_data_filename(hydrated_case.data_file)
-        rows = read_project_data_file(hydrated_case.project_id, fname, cases_dir=active_cases_dir)
+        rows = read_project_data_file(
+            hydrated_case.project_id,
+            fname,
+            db=db,
+            cases_dir=active_cases_dir,
+        )
         idx = int(proposal.dataset_row_index)
         if not (0 <= idx < len(rows)):
             raise RepairNotAllowedError(
@@ -635,7 +648,13 @@ def apply_repair_proposal(
             )
         new_row = dict(proposal.patch_json.get("dataset_row_patch") or {})
         rows[idx] = new_row
-        save_project_data_file(hydrated_case.project_id, fname, rows, cases_dir=active_cases_dir)
+        save_project_data_file(
+            hydrated_case.project_id,
+            fname,
+            rows,
+            db=db,
+            cases_dir=active_cases_dir,
+        )
         hydrated_case.version = current_version + 1
         db.add(hydrated_case)
         _create_revision_snapshot(
@@ -679,6 +698,11 @@ def apply_repair_proposal(
         )
 
     proposal.status = "applied"
+    hydrated_case.review_status = "approved"
+    hydrated_case.reviewed_at = utc_now()
+    if operator_user_id is not None:
+        hydrated_case.reviewed_by = operator_user_id
+    db.add(hydrated_case)
     audit = list(proposal.audit_log or [])
     audit.append(
         {
@@ -797,11 +821,22 @@ def rollback_case_to_version(
         and isinstance(snapshot.get("dataset_row"), dict)
     ):
         fname = _normalize_data_filename(snapshot["data_file"])
-        rows = read_project_data_file(test_case.project_id, fname, cases_dir=active_cases_dir)
+        rows = read_project_data_file(
+            test_case.project_id,
+            fname,
+            db=db,
+            cases_dir=active_cases_dir,
+        )
         idx = int(snapshot["dataset_row_index"])
         if 0 <= idx < len(rows):
             rows[idx] = dict(snapshot["dataset_row"])
-            save_project_data_file(test_case.project_id, fname, rows, cases_dir=active_cases_dir)
+            save_project_data_file(
+                test_case.project_id,
+                fname,
+                rows,
+                db=db,
+                cases_dir=active_cases_dir,
+            )
             restored_row = dict(snapshot["dataset_row"])
             restored_idx = idx
 

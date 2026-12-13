@@ -8,10 +8,12 @@ import {
   NForm,
   NFormItem,
   NInput,
+  NInputNumber,
   NModal,
   NPopconfirm,
   NSelect,
   NSpace,
+  NSwitch,
   NTag,
   NUpload,
   useMessage,
@@ -52,12 +54,14 @@ const editingSuiteId = ref<number | null>(null);
 const suiteForm = reactive({
   name: '',
   case_ids: [] as number[],
+  parallelism: 1,
 });
 
 const runModalVisible = ref(false);
 const runningSuite = ref(false);
 const targetRunSuite = ref<TestSuiteRead | null>(null);
 const selectedEnvId = ref<number | null>(null);
+const includeDraft = ref(true);
 
 const isEditMode = computed(() => editingSuiteId.value !== null);
 
@@ -101,6 +105,7 @@ function openCreateModal(): void {
   editingSuiteId.value = null;
   suiteForm.name = '';
   suiteForm.case_ids = [];
+  suiteForm.parallelism = 1;
   modalVisible.value = true;
 }
 
@@ -108,6 +113,7 @@ function openEditModal(row: TestSuiteRead): void {
   editingSuiteId.value = row.id;
   suiteForm.name = row.name;
   suiteForm.case_ids = [...row.case_ids];
+  suiteForm.parallelism = row.parallelism ?? 1;
   modalVisible.value = true;
 }
 
@@ -122,12 +128,14 @@ async function handleSaveSuite(): Promise<void> {
       await updateSuite(editingSuiteId.value, {
         name: suiteForm.name.trim(),
         case_ids: suiteForm.case_ids,
+        parallelism: suiteForm.parallelism,
       });
       message.success('测试集已更新');
     } else {
       await createSuite(pid.value, {
         name: suiteForm.name.trim(),
         case_ids: suiteForm.case_ids,
+        parallelism: suiteForm.parallelism,
       });
       message.success('测试集已创建');
     }
@@ -153,6 +161,7 @@ async function handleDeleteSuite(row: TestSuiteRead): Promise<void> {
 function openRunModal(row: TestSuiteRead): void {
   targetRunSuite.value = row;
   selectedEnvId.value = environments.value[0]?.id ?? null;
+  includeDraft.value = true;
   runModalVisible.value = true;
 }
 
@@ -163,7 +172,10 @@ async function handleTriggerRun(): Promise<void> {
   }
   runningSuite.value = true;
   try {
-    const res = await runSuite(targetRunSuite.value.id, { env_id: selectedEnvId.value });
+    const res = await runSuite(targetRunSuite.value.id, {
+      env_id: selectedEnvId.value,
+      include_draft: includeDraft.value,
+    });
     message.success(`已提交执行批次 #${res.run_id}`);
     runModalVisible.value = false;
     void router.push(`/projects/${pid.value}/runs/${res.run_id}`);
@@ -317,6 +329,9 @@ onMounted(() => {
         <NFormItem label="测试集名称" required>
           <NInput v-model:value="suiteForm.name" placeholder="例如：电商下单回归套件" />
         </NFormItem>
+        <NFormItem label="无状态独立用例并发度（1 为严格串行，>1 对无依赖 main 用例并发执行）">
+          <NInputNumber v-model:value="suiteForm.parallelism" :min="1" :max="20" style="width: 180px" />
+        </NFormItem>
         <NFormItem label="用例顺序与变量依赖校验">
           <SuiteCaseSorter
             v-model="suiteForm.case_ids"
@@ -346,6 +361,9 @@ onMounted(() => {
             :options="envOptions"
             placeholder="请先在环境配置中创建环境"
           />
+        </NFormItem>
+        <NFormItem label="允许试跑待审核草稿用例（定时/Webhook 默认仅执行已通过用例）">
+          <NSwitch v-model:value="includeDraft" />
         </NFormItem>
       </NForm>
       <template #footer>

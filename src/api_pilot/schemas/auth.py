@@ -13,6 +13,8 @@ class AuthStatusResponse(BaseModel):
 
     auth_enabled: bool
     authenticated: bool
+    oidc_enabled: bool = False
+    oidc_provider_name: str = "Enterprise SSO"
     user: "UserRead | None" = None
 
 

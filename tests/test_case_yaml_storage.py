@@ -230,7 +230,7 @@ async def test_manual_yaml_edit_syncs_api_read_and_suite_execution(
     client: httpx.AsyncClient,
     live_target_base_url: str,
 ) -> None:
-    """Verify manual edits to the stored YAML file take effect on GET /cases and suite runs."""
+    """Verify DB is SSOT (disk edit ignored until explicitly imported via /import-yaml)."""
     proj = (await client.post("/api/v1/projects", json={"name": "YAML Sync Exec"})).json()
     pid = proj["id"]
     env = (
@@ -260,26 +260,32 @@ async def test_manual_yaml_edit_syncs_api_read_and_suite_execution(
     yaml_path = Path(case_data["yaml_path"])
     assert yaml_path.is_file()
 
-    # Hand-edit YAML file on disk to change title, priority, and make assertion fail (expect 404)
+    # Hand-edit YAML on disk -> DB single source of truth ignores stale disk YAML
     doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    orig_name = case_data["name"]
     doc["name"] = "手工编辑YAML标题"
     doc["priority"] = "P3"
     doc["assertions"] = [{"type": "status_code", "target": "", "expected": 404}]
-    yaml_path.write_text(
-        yaml.safe_dump(doc, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
+    edited_bytes = yaml.safe_dump(doc, allow_unicode=True, sort_keys=False).encode("utf-8")
+    yaml_path.write_bytes(edited_bytes)
 
-    # GET /cases reflects edited YAML immediately
     listed = (await client.get(f"/api/v1/projects/{pid}/cases")).json()
-    assert listed[0]["name"] == "手工编辑YAML标题"
-    assert listed[0]["priority"] == "P3"
+    assert listed[0]["name"] == orig_name
 
-    # Running suite executes edited YAML (gets 200 vs expected 404 -> fails)
+    # Explicitly import edited YAML -> DB & Suite run reflect the imported case
+    imp_yaml_resp = await client.post(
+        f"/api/v1/projects/{pid}/cases/import-yaml",
+        files={"file": ("edited.yaml", edited_bytes, "text/yaml")},
+    )
+    assert imp_yaml_resp.status_code == 201
+    imported_case = imp_yaml_resp.json()["cases"][0]
+    assert imported_case["name"] == "手工编辑YAML标题"
+    assert imported_case["priority"] == "P3"
+
     suite = (
         await client.post(
             f"/api/v1/projects/{pid}/suites",
-            json={"name": "YAML Edited Suite", "case_ids": [case_data["id"]]},
+            json={"name": "YAML Edited Suite", "case_ids": [imported_case["id"]]},
         )
     ).json()
     run_id = (

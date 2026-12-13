@@ -25,6 +25,7 @@ import {
 } from 'naive-ui';
 import { Download, Plus, RefreshCw, Upload } from 'lucide-vue-next';
 import {
+  batchReviewCases,
   deleteCase,
   exportProjectCasesYaml,
   getCaseYaml,
@@ -34,7 +35,7 @@ import {
 import { extractApiErrorMessage } from '@/api/client';
 import { listDataFiles } from '@/api/dataFiles';
 import { listEndpoints } from '@/api/endpoints';
-import type { DataFileSummary, EndpointRead, TestCaseRead } from '@/api/types';
+import type { CaseReviewStatus, DataFileSummary, EndpointRead, TestCaseRead } from '@/api/types';
 import CaseFormDrawer from '@/components/cases/CaseFormDrawer.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import {
@@ -43,9 +44,11 @@ import {
   formatDateTime,
   formatJsonPretty,
   formatModuleLabel,
+  formatReviewStatusLabel,
   getCaseTypeTagType,
   getHttpMethodTagType,
   getPriorityTagType,
+  getReviewStatusTagType,
 } from '@/utils/format';
 
 const route = useRoute();
@@ -59,7 +62,10 @@ const dataFiles = ref<DataFileSummary[]>([]);
 
 const filterEndpointId = ref<number | null>(null);
 const filterCaseType = ref<string | null>(null);
+const filterReviewStatus = ref<CaseReviewStatus | null>(null);
 const filterKeyword = ref('');
+const checkedRowKeys = ref<number[]>([]);
+const reviewing = ref(false);
 
 const formDrawerVisible = ref(false);
 const editingCase = ref<TestCaseRead | null>(null);
@@ -85,6 +91,12 @@ const caseTypeOptions: SelectOption[] = [
   { label: '幂等', value: 'idempotency' },
 ];
 
+const reviewStatusOptions: SelectOption[] = [
+  { label: '待审核草稿', value: 'draft' },
+  { label: '已通过', value: 'approved' },
+  { label: '已驳回', value: 'rejected' },
+];
+
 const filteredCases = computed(() => {
   const kw = filterKeyword.value.trim().toLowerCase();
   return cases.value.filter((item) => {
@@ -108,13 +120,14 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   try {
     const [caseList, epList, fileList] = await Promise.all([
-      listCases(pid.value, filterEndpointId.value),
+      listCases(pid.value, filterEndpointId.value, filterReviewStatus.value),
       listEndpoints(pid.value),
       listDataFiles(pid.value),
     ]);
     cases.value = caseList;
     endpoints.value = epList;
     dataFiles.value = fileList;
+    checkedRowKeys.value = [];
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {
@@ -143,6 +156,25 @@ async function openDetailDrawer(row: TestCaseRead): Promise<void> {
     message.error(extractApiErrorMessage(error));
   } finally {
     detailYamlLoading.value = false;
+  }
+}
+
+async function handleBatchReview(targetStatus: CaseReviewStatus): Promise<void> {
+  if (checkedRowKeys.value.length === 0) {
+    return;
+  }
+  reviewing.value = true;
+  try {
+    const res = await batchReviewCases(pid.value, {
+      case_ids: checkedRowKeys.value,
+      review_status: targetStatus,
+    });
+    message.success(`已完成 ${res.updated} 条用例审核：${formatReviewStatusLabel(res.review_status)}`);
+    await loadAll();
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    reviewing.value = false;
   }
 }
 
@@ -184,6 +216,7 @@ async function handleImportCasesYaml(options: UploadCustomRequestOptions): Promi
 }
 
 const columns = computed<DataTableColumns<TestCaseRead>>(() => [
+  { type: 'selection' },
   {
     title: '编号',
     key: 'case_code',
@@ -242,6 +275,17 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
       row.is_ai_generated
         ? h(NTag, { type: 'info', size: 'tiny', bordered: false }, () => 'AI')
         : h(NTag, { size: 'tiny', bordered: false }, () => '手工'),
+  },
+  {
+    title: '审核状态',
+    key: 'review_status',
+    width: 105,
+    render: (row) =>
+      h(
+        NTag,
+        { type: getReviewStatusTagType(row.review_status), size: 'small', bordered: false },
+        () => formatReviewStatusLabel(row.review_status),
+      ),
   },
   {
     title: '更新时间',
@@ -324,20 +368,49 @@ onMounted(() => {
           clearable
           style="width: 150px"
         />
+        <NSelect
+          v-model:value="filterReviewStatus"
+          :options="reviewStatusOptions"
+          placeholder="按审核状态过滤"
+          clearable
+          style="width: 150px"
+          @update:value="loadAll"
+        />
         <NInput
           v-model:value="filterKeyword"
           placeholder="搜索编号 / 模块 / 标题 / 路径"
           clearable
           style="width: 240px"
         />
+        <NButton
+          v-if="checkedRowKeys.length > 0"
+          size="small"
+          type="success"
+          secondary
+          :loading="reviewing"
+          @click="handleBatchReview('approved')"
+        >
+          批量审核通过 ({{ checkedRowKeys.length }})
+        </NButton>
+        <NButton
+          v-if="checkedRowKeys.length > 0"
+          size="small"
+          type="error"
+          secondary
+          :loading="reviewing"
+          @click="handleBatchReview('rejected')"
+        >
+          批量驳回 ({{ checkedRowKeys.length }})
+        </NButton>
       </NSpace>
 
       <NDataTable
+        v-model:checked-row-keys="checkedRowKeys"
         :columns="columns"
         :data="filteredCases"
         :loading="loading"
         :row-key="(row: TestCaseRead) => row.id"
-        :scroll-x="1140"
+        :scroll-x="1260"
       />
     </NCard>
 

@@ -1,17 +1,41 @@
 import { apiClient } from './client';
 import type {
+  CaseReviewStatus,
   DeleteResponse,
+  TestCaseBatchReviewRequest,
+  TestCaseBatchReviewResponse,
   TestCaseCreate,
   TestCaseRead,
   TestCaseUpdate,
   TestCaseYamlImportResult,
 } from './types';
 
-export async function listCases(pid: number, endpointId?: number | null): Promise<TestCaseRead[]> {
-  const params = endpointId ? { endpoint_id: endpointId } : undefined;
+export async function listCases(
+  pid: number,
+  endpointId?: number | null,
+  reviewStatus?: CaseReviewStatus | null,
+): Promise<TestCaseRead[]> {
+  const params: Record<string, unknown> = {};
+  if (endpointId) {
+    params.endpoint_id = endpointId;
+  }
+  if (reviewStatus) {
+    params.review_status = reviewStatus;
+  }
   const { data } = await apiClient.get<TestCaseRead[]>(`/api/v1/projects/${pid}/cases`, {
-    params,
+    params: Object.keys(params).length > 0 ? params : undefined,
   });
+  return data;
+}
+
+export async function batchReviewCases(
+  pid: number,
+  payload: TestCaseBatchReviewRequest,
+): Promise<TestCaseBatchReviewResponse> {
+  const { data } = await apiClient.post<TestCaseBatchReviewResponse>(
+    `/api/v1/projects/${pid}/cases/batch-review`,
+    payload,
+  );
   return data;
 }
 

@@ -21,11 +21,15 @@ from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.security import read_upload_bytes_limited
 from api_pilot.models import ApiEndpoint, TestCase
+from api_pilot.models.base import utc_now
 from api_pilot.schemas import (
+    CaseReviewStatus,
     DataFileRead,
     DataFileSummary,
     DataFileUpsert,
     DeleteResponse,
+    TestCaseBatchReviewRequest,
+    TestCaseBatchReviewResponse,
     TestCaseCreate,
     TestCaseRead,
     TestCaseUpdate,
@@ -81,6 +85,10 @@ def list_cases(
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     endpoint_id: Annotated[int | None, Query(description="Filter by endpoint ID")] = None,
+    review_status: Annotated[
+        CaseReviewStatus | None,
+        Query(description="Filter by AI review status (draft | approved | rejected)"),
+    ] = None,
     limit: Annotated[int | None, Query(ge=1, le=500, description="Page size")] = None,
     offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
     hydrate_yaml: Annotated[
@@ -92,6 +100,8 @@ def list_cases(
     base_where = [TestCase.project_id == pid]
     if endpoint_id is not None:
         base_where.append(TestCase.endpoint_id == endpoint_id)
+    if review_status is not None:
+        base_where.append(TestCase.review_status == review_status)
 
     total_count = int(
         db.scalar(select(func.count(TestCase.id)).where(*base_where)) or 0
@@ -107,6 +117,61 @@ def list_cases(
     if not hydrate_yaml:
         return cases
     return [hydrate_case_from_yaml(case) for case in cases]
+
+
+@router.post(
+    "/projects/{pid}/cases/batch-review",
+    response_model=TestCaseBatchReviewResponse,
+)
+def batch_review_cases(
+    pid: int,
+    payload: TestCaseBatchReviewRequest,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> TestCaseBatchReviewResponse:
+    """批量审批或驳回测试用例（需项目 maintainer+ 权限并写入审计日志）。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    unique_ids = list(dict.fromkeys(payload.case_ids))
+    rows = list(
+        db.scalars(
+            select(TestCase).where(TestCase.project_id == pid, TestCase.id.in_(unique_ids))
+        ).all()
+    )
+    if len(rows) != len(unique_ids):
+        found_ids = {r.id for r in rows}
+        missing = [cid for cid in unique_ids if cid not in found_ids]
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Test case(s) {missing} not found in project {pid}",
+        )
+
+    now = utc_now()
+    for tc in rows:
+        tc.review_status = payload.review_status
+        tc.reviewed_by = principal.user_id
+        tc.reviewed_at = now
+    db.commit()
+
+    record_audit_log(
+        db,
+        action="case.batch_review",
+        resource_type="test_case",
+        resource_id=",".join(str(i) for i in unique_ids[:20]),
+        project_id=pid,
+        principal=principal,
+        detail={
+            "case_ids": unique_ids,
+            "review_status": payload.review_status,
+            "comment": payload.comment,
+        },
+        request=request,
+    )
+    return TestCaseBatchReviewResponse(
+        updated=len(rows),
+        review_status=payload.review_status,
+        case_ids=unique_ids,
+    )
 
 
 @router.post(
@@ -128,6 +193,7 @@ def create_case(
 
     test_case = TestCase(project_id=pid, endpoint_id=payload.endpoint_id)
     apply_spec_to_case(test_case, payload, is_ai_generated=payload.is_ai_generated)
+    test_case.review_status = payload.review_status
     db.add(test_case)
     save_case_yaml(db, test_case, cases_dir=resolve_cases_dir(settings))
     return test_case
@@ -275,6 +341,10 @@ def update_case(
         test_case.assertions = [rule.model_dump() for rule in payload.assertions]
     if "is_ai_generated" in updates and payload.is_ai_generated is not None:
         test_case.is_ai_generated = payload.is_ai_generated
+    if "review_status" in updates and payload.review_status is not None:
+        test_case.review_status = payload.review_status
+        test_case.reviewed_by = principal.user_id
+        test_case.reviewed_at = utc_now()
 
     save_case_yaml(db, test_case, cases_dir=resolve_cases_dir(settings))
     return test_case
@@ -290,7 +360,7 @@ def list_data_files(
     """List DDT YAML data files under a project's data/ directory (viewer+)."""
     require_project_access(db, principal, pid, min_role="viewer")
     try:
-        items = list_project_data_files(pid, cases_dir=resolve_cases_dir(settings))
+        items = list_project_data_files(pid, db=db, cases_dir=resolve_cases_dir(settings))
     except CaseYamlError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -310,7 +380,12 @@ def get_data_file(
     """Read rows of a project's DDT YAML data file (viewer+)."""
     require_project_access(db, principal, pid, min_role="viewer")
     try:
-        rows = read_project_data_file(pid, filename, cases_dir=resolve_cases_dir(settings))
+        rows = read_project_data_file(
+            pid,
+            filename,
+            db=db,
+            cases_dir=resolve_cases_dir(settings),
+        )
     except CaseYamlError as exc:
         code = (
             status.HTTP_404_NOT_FOUND
@@ -342,6 +417,7 @@ def upsert_data_file(
             pid,
             filename,
             payload.rows,
+            db=db,
             cases_dir=resolve_cases_dir(settings),
         )
     except CaseYamlError as exc:
@@ -366,6 +442,7 @@ def remove_data_file(
         deleted = delete_project_data_file(
             pid,
             filename,
+            db=db,
             cases_dir=resolve_cases_dir(settings),
         )
     except CaseYamlError as exc:

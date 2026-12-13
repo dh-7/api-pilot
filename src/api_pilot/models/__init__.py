@@ -2,6 +2,7 @@
 
 from api_pilot.models.auth import ApiToken, AuditLog, ProjectMember, User
 from api_pilot.models.case_repair import CaseRepairProposal, CaseRevision
+from api_pilot.models.data_file import ProjectDataFile
 from api_pilot.models.endpoint import ApiEndpoint
 from api_pilot.models.llm_config import LLMConfig, mask_api_key
 from api_pilot.models.llm_usage import LLMUsageLog
@@ -21,6 +22,7 @@ __all__ = [
     "LLMConfig",
     "LLMUsageLog",
     "Project",
+    "ProjectDataFile",
     "ProjectMember",
     "RegressionSchedule",
     "TestCase",

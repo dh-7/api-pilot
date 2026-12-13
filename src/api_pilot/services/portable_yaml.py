@@ -467,8 +467,13 @@ def export_project_bundle_yaml(
     )
 
     data_files_payload: list[dict[str, Any]] = []
-    for summary in list_project_data_files(project.id, cases_dir=cases_dir):
-        rows = read_project_data_file(project.id, summary["filename"], cases_dir=cases_dir)
+    for summary in list_project_data_files(project.id, db=db, cases_dir=cases_dir):
+        rows = read_project_data_file(
+            project.id,
+            summary["filename"],
+            db=db,
+            cases_dir=cases_dir,
+        )
         data_files_payload.append({"filename": summary["filename"], "rows": rows})
 
     portable_cases: list[dict[str, Any]] = []
@@ -609,7 +614,13 @@ def import_project_bundle_yaml(
                     f"data_files[{idx}] requires 'filename' and 'rows' list"
                 )
             try:
-                save_project_data_file(project.id, filename, rows, cases_dir=cases_dir)
+                save_project_data_file(
+                    project.id,
+                    filename,
+                    rows,
+                    db=db,
+                    cases_dir=cases_dir,
+                )
             except CaseYamlError as exc:
                 raise PortableYamlError(f"data_files[{idx}] invalid: {exc}") from exc
             data_files_count += 1
