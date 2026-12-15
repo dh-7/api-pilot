@@ -20,6 +20,11 @@ from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.models import Environment, TestRun, TestSuite
 from api_pilot.models.base import utc_now
+from api_pilot.services.ai_job_service import (
+    claim_next_pending_ai_job,
+    execute_ai_generation_job,
+    reap_expired_ai_job_leases,
+)
 from api_pilot.services.case_storage import resolve_cases_dir
 from api_pilot.services.runner_service import (
     SuiteRunValidationError,
@@ -274,6 +279,7 @@ async def run_worker_loop(
     session_factory: sessionmaker[Session],
     *,
     concurrency: int = 4,
+    ai_concurrency: int | None = None,
     poll_interval: float = 0.5,
     worker_id: str | None = None,
     settings: Settings | None = None,
@@ -284,7 +290,12 @@ async def run_worker_loop(
     wid = worker_id or default_worker_id()
     coord = get_coordinator(active_settings)
     max_slots = max(1, int(concurrency))
+    resolved_ai_conc = (
+        ai_concurrency if ai_concurrency is not None else active_settings.max_concurrent_ai_jobs
+    )
+    max_ai_slots = max(1, int(resolved_ai_conc))
     in_flight: set[asyncio.Task[None]] = set()
+    ai_in_flight: set[asyncio.Task[None]] = set()
     maintenance_ticker = (
         MaintenanceTicker(active_settings) if active_settings.enable_scheduler else None
     )
@@ -292,7 +303,13 @@ async def run_worker_loop(
     last_sched_at = 0.0
     poll_s = max(0.1, float(poll_interval))
 
-    logger.info("ApiPilot worker %s started (concurrency=%d, coord=%s)", wid, max_slots, coord.mode)
+    logger.info(
+        "ApiPilot worker %s started (concurrency=%d, ai_concurrency=%d, coord=%s)",
+        wid,
+        max_slots,
+        max_ai_slots,
+        coord.mode,
+    )
     try:
         while stop_event is None or not stop_event.is_set():
             coord.heartbeat_worker(
@@ -304,6 +321,8 @@ async def run_worker_loop(
             if now_mono - last_reap_at >= 10.0:
                 with suppress(Exception):
                     await reap_expired_leases(session_factory, settings=active_settings)
+                with suppress(Exception):
+                    await reap_expired_ai_job_leases(session_factory, settings=active_settings)
                 last_reap_at = now_mono
 
             if active_settings.enable_scheduler and now_mono - last_sched_at >= 15.0:
@@ -337,13 +356,34 @@ async def run_worker_loop(
                 in_flight.add(task)
                 task.add_done_callback(in_flight.discard)
 
+            while len(ai_in_flight) < max_ai_slots:
+                claimed_ai_id = await asyncio.to_thread(
+                    claim_next_pending_ai_job,
+                    session_factory,
+                    worker_id=wid,
+                    lease_seconds=active_settings.ai_job_lease_seconds,
+                )
+                if claimed_ai_id is None:
+                    break
+                ai_task = asyncio.create_task(
+                    execute_ai_generation_job(
+                        session_factory,
+                        claimed_ai_id,
+                        worker_id=wid,
+                        settings=active_settings,
+                    )
+                )
+                ai_in_flight.add(ai_task)
+                ai_task.add_done_callback(ai_in_flight.discard)
+
             await asyncio.sleep(poll_s)
     finally:
-        if in_flight:
-            await asyncio.wait(in_flight, timeout=active_settings.graceful_shutdown_timeout_seconds)
-            for t in list(in_flight):
+        all_tasks = in_flight | ai_in_flight
+        if all_tasks:
+            await asyncio.wait(all_tasks, timeout=active_settings.graceful_shutdown_timeout_seconds)
+            for t in list(all_tasks):
                 if not t.done():
                     t.cancel()
-            await asyncio.gather(*in_flight, return_exceptions=True)
+            await asyncio.gather(*all_tasks, return_exceptions=True)
         coord.remove_worker(wid)
         logger.info("ApiPilot worker %s stopped cleanly", wid)

@@ -1,8 +1,11 @@
 """Pydantic schemas for dynamic LLM configuration resources."""
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+ReasoningEffort = Literal["none", "low", "medium", "high"]
 
 
 class LLMConfigCreate(BaseModel):
@@ -14,6 +17,10 @@ class LLMConfigCreate(BaseModel):
     api_key: str = Field(min_length=1, max_length=500)
     model: str = Field(min_length=1, max_length=200)
     is_default: bool = False
+    timeout_seconds: int | None = Field(default=None, ge=10, le=600)
+    reasoning_effort: ReasoningEffort | None = None
+    max_tokens: int | None = Field(default=None, ge=256, le=65536)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
 
 
 class LLMConfigUpdate(BaseModel):
@@ -25,6 +32,10 @@ class LLMConfigUpdate(BaseModel):
     api_key: str | None = Field(default=None, max_length=500)
     model: str | None = Field(default=None, min_length=1, max_length=200)
     is_default: bool | None = None
+    timeout_seconds: int | None = Field(default=None, ge=10, le=600)
+    reasoning_effort: ReasoningEffort | None = None
+    max_tokens: int | None = Field(default=None, ge=256, le=65536)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
 
 
 class LLMConfigRead(BaseModel):
@@ -39,6 +50,10 @@ class LLMConfigRead(BaseModel):
     api_key_masked: str
     model: str
     is_default: bool
+    timeout_seconds: int | None = None
+    reasoning_effort: ReasoningEffort | None = None
+    max_tokens: int | None = None
+    temperature: float | None = None
     created_at: datetime
 
 

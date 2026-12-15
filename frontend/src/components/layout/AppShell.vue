@@ -1,8 +1,18 @@
 <script setup lang="ts">
-import { computed, h, onBeforeUnmount, onMounted, reactive, ref, type Component } from 'vue';
+import {
+  computed,
+  h,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+  watch,
+  type Component,
+} from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NAlert,
+  NBadge,
   NBreadcrumb,
   NBreadcrumbItem,
   NButton,
@@ -43,14 +53,17 @@ import {
   RefreshCw,
   Rocket,
   Shield,
+  Sparkles,
   Sun,
   Table2,
   UserCircle,
   Wrench,
 } from 'lucide-vue-next';
+import AiGenerationJobsDrawer from '@/components/ai/AiGenerationJobsDrawer.vue';
 import { useAppStore } from '@/stores/app';
 import { changeOwnPassword } from '@/api/auth';
 import { extractApiErrorMessage } from '@/api/client';
+import { useAiJobsStore } from '@/stores/aiJobs';
 import { useAuthStore } from '@/stores/auth';
 import { useProjectStore } from '@/stores/project';
 
@@ -59,6 +72,7 @@ const router = useRouter();
 const appStore = useAppStore();
 const projectStore = useProjectStore();
 const authStore = useAuthStore();
+const aiJobsStore = useAiJobsStore();
 const message = useMessage();
 const pwdModalOpen = ref(false);
 const pwdSaving = ref(false);
@@ -212,6 +226,7 @@ function handleUserMenuSelect(key: string): void {
     return;
   }
   if (key === 'logout') {
+    aiJobsStore.clear();
     authStore.logout();
     void router.replace('/login');
   }
@@ -239,6 +254,14 @@ async function handleChangePassword(): Promise<void> {
     pwdSaving.value = false;
   }
 }
+
+watch(
+  currentPid,
+  (pid) => {
+    aiJobsStore.bindProject(pid ?? null);
+  },
+  { immediate: true },
+);
 
 onMounted(() => {
   window.addEventListener('resize', onResize);
@@ -365,6 +388,27 @@ onBeforeUnmount(() => {
           </NButton>
         </NDropdown>
 
+        <NBadge
+          v-if="currentPid"
+          :value="aiJobsStore.badgeCount"
+          :show="aiJobsStore.badgeCount > 0"
+          :type="aiJobsStore.activeCount > 0 ? 'info' : 'success'"
+        >
+          <NButton
+            size="small"
+            quaternary
+            :circle="isCompactHeader"
+            :type="aiJobsStore.activeCount > 0 ? 'primary' : 'default'"
+            aria-label="AI 任务中心"
+            @click="aiJobsStore.openDrawer()"
+          >
+            <template #icon>
+              <Sparkles :size="16" :class="{ spin: aiJobsStore.activeCount > 0 }" />
+            </template>
+            <span v-if="!isCompactHeader">AI 任务</span>
+          </NButton>
+        </NBadge>
+
         <NButton size="small" quaternary circle aria-label="切换主题" @click="appStore.toggleTheme()">
           <template #icon>
             <Sun v-if="appStore.isDark" :size="16" />
@@ -456,6 +500,7 @@ onBeforeUnmount(() => {
         </NSpace>
       </NForm>
     </NModal>
+    <AiGenerationJobsDrawer />
   </NLayout>
 </template>
 

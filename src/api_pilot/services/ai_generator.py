@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,6 +41,7 @@ from api_pilot.services.coverage_planner import (
     format_coverage_plan_for_prompt,
     plan_endpoint_coverage,
     recommend_flow_order,
+    select_fast_coverage_points,
     synthesize_ddt_matrices,
     synthesize_protocol_and_non_functional_cases,
 )
@@ -411,12 +414,133 @@ def format_baseline_request_for_prompt(baseline: dict[str, Any] | None) -> str |
     return rendered[:2000] + "\n...(truncated)" if len(rendered) > 2000 else rendered
 
 
+ProgressCallback = Callable[[str, str], Awaitable[None]]
+CancelCheck = Callable[[], bool]
+
+_PRIORITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+_TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+
+
+def _raise_if_cancelled(cancel_check: CancelCheck | None) -> None:
+    if cancel_check is not None and cancel_check():
+        raise asyncio.CancelledError("AI generation cancelled by user")
+
+
+async def _notify_progress(
+    progress_callback: ProgressCallback | None,
+    stage: str,
+    message: str,
+) -> None:
+    if progress_callback is not None:
+        await progress_callback(stage, message)
+
+
+def enforce_single_endpoint_case_budget(
+    specs: list[TestCaseSpec],
+    strategies: Sequence[CaseType],
+    budget: int,
+) -> list[TestCaseSpec]:
+    """按策略代表性 + 优先级对单接口生成用例做确定性裁剪，不超标且保留每类代表用例。"""
+    if budget <= 0 or len(specs) <= budget:
+        return specs
+
+    chosen_indices: set[int] = set()
+
+    def _rank(idx: int) -> tuple[int, int]:
+        prio = str(specs[idx].priority or "P1")
+        return (_PRIORITY_RANK.get(prio, 2), idx)
+
+    # 第一轮：按请求的 strategies 为每种策略保底保留优先级最高的 1 条用例
+    for strat in strategies:
+        if len(chosen_indices) >= budget:
+            break
+        candidates = [
+            idx
+            for idx, s in enumerate(specs)
+            if s.case_type == strat and idx not in chosen_indices
+        ]
+        if candidates:
+            best_idx = min(candidates, key=_rank)
+            chosen_indices.add(best_idx)
+
+    # 第二轮：其余用例按优先级从高到低、原始顺序从前到后补齐至 budget
+    remaining = [idx for idx in range(len(specs)) if idx not in chosen_indices]
+    remaining.sort(key=_rank)
+    for idx in remaining:
+        if len(chosen_indices) >= budget:
+            break
+        chosen_indices.add(idx)
+
+    return [specs[idx] for idx in sorted(chosen_indices)]
+
+
+def enforce_flow_case_budget(
+    specs: list[TestCaseSpec],
+    max_cases: int,
+) -> list[TestCaseSpec]:
+    """按 max_cases 裁剪串联流用例，强制保护 setup/teardown、正向链与下游被引用变量步骤。"""
+    if max_cases <= 0 or len(specs) <= max_cases:
+        return specs
+
+    # 统计每个变量被步骤引用的最大索引位置
+    max_ref_idx: dict[str, int] = {}
+    for idx, spec in enumerate(specs):
+        raw_blob = json.dumps(
+            {
+                "request": dump_request_spec(spec.request),
+                "assertions": [a.model_dump() for a in spec.assertions],
+            },
+            ensure_ascii=False,
+        )
+        for var_name in _TEMPLATE_VAR_RE.findall(raw_blob):
+            prev = max_ref_idx.get(var_name, -1)
+            if idx > prev:
+                max_ref_idx[var_name] = idx
+
+    protected: set[int] = set()
+    code_to_idx: dict[str, int] = {}
+    for idx, spec in enumerate(specs):
+        if spec.case_code:
+            code_to_idx[spec.case_code] = idx
+        if spec.phase in {"setup", "teardown"} or spec.case_type == "positive":
+            protected.add(idx)
+        for ext in spec.extract:
+            if max_ref_idx.get(ext.var_name, -1) > idx:
+                protected.add(idx)
+                break
+
+    # 传递保护 depends_on 上游节点
+    changed = True
+    while changed:
+        changed = False
+        for idx in list(protected):
+            for dep_code in specs[idx].depends_on:
+                dep_idx = code_to_idx.get(dep_code)
+                if dep_idx is not None and dep_idx not in protected:
+                    protected.add(dep_idx)
+                    changed = True
+
+    if len(protected) >= max_cases:
+        return [specs[idx] for idx in sorted(protected)]
+
+    # 保留全部受保护步骤，剩余名额优先保留非受保护的高优先级探测步骤
+    optional_indices = [idx for idx in range(len(specs)) if idx not in protected]
+    optional_indices.sort(
+        key=lambda idx: (_PRIORITY_RANK.get(str(specs[idx].priority or "P2"), 2), idx)
+    )
+    for idx in optional_indices[: max_cases - len(protected)]:
+        protected.add(idx)
+
+    return [specs[idx] for idx in sorted(protected)]
+
+
 def build_generation_messages(
     endpoint: ApiEndpoint,
     strategies: Sequence[CaseType],
     *,
     available_vars: Sequence[str] | None = None,
     coverage_level: CoverageLevel = "standard",
+    max_cases: int | None = None,
     coverage_plan_text: str | None = None,
     load_profile: LoadProfile | None = None,
     business_rules: Sequence[str] | None = None,
@@ -475,12 +599,37 @@ def build_generation_messages(
     )
     probe_section = f"\n{probe_context_text}\n" if probe_context_text else ""
     checklist_section = f"\n{coverage_plan_text}\n" if coverage_plan_text else ""
-    depth_instruction = (
-        "Cover ALL requested strategies AND every applicable error code, required/typed field, "
-        "boundary constraint, security, performance, and idempotency rule from the checklist above."
-        if coverage_level == "exhaustive"
-        else "Cover each requested strategy with at least one test case"
-    )
+    if coverage_level == "exhaustive":
+        budget_note = (
+            f" Keep total generated cases within {max_cases} cases while prioritizing P0/P1 items."
+            if max_cases is not None
+            else ""
+        )
+        depth_instruction = (
+            "Cover ALL requested strategies AND every applicable error code, required/typed field, "
+            "boundary constraint, security, performance, and idempotency rule from the checklist "
+            f"above.{budget_note}"
+        )
+    elif coverage_level == "fast":
+        fast_budget = max_cases if max_cases is not None else min(8, max(4, len(strategies) * 2))
+        depth_instruction = (
+            f"FAST & CONCISE MODE: Strictly generate NO MORE THAN {fast_budget} high-value test "
+            "cases total (1-2 representative cases per requested strategy; merge equivalent "
+            "negative/boundary checks; skip redundant per-field null/type repetitions; keep "
+            "steps/preconditions concise)"
+        )
+    else:
+        if max_cases is not None:
+            depth_instruction = (
+                f"Cover each requested strategy and strictly generate NO MORE THAN {max_cases} "
+                "test cases total"
+            )
+        else:
+            depth_instruction = (
+                "Cover each requested strategy with at least one test case (aim for <= 14 cases "
+                "total; avoid generating more than 2 near-identical negative variants for the same "
+                "validation rule)"
+            )
 
     user_content = (
         "Generate API test cases for the following OpenAPI endpoint:\n"
@@ -519,6 +668,7 @@ def build_flow_generation_messages(
     scenario: str | None = None,
     flow_mode: FlowMode = "functional",
     include_defect_probes: bool = False,
+    max_cases: int | None = None,
     business_rules: Sequence[str] | None = None,
     role_matrix: Sequence[str] | None = None,
     available_vars: Sequence[str] | None = None,
@@ -604,6 +754,13 @@ def build_flow_generation_messages(
         else ""
     )
 
+    budget_line = (
+        f"- Case Budget: Strictly generate NO MORE THAN {max_cases} cases total while keeping "
+        "all core positive chain steps and variable extractions intact.\n"
+        if max_cases is not None
+        else ""
+    )
+
     user_content = (
         "Generate an ordered, executable multi-step API test flow across these endpoints:\n\n"
         f"{scenario_line}"
@@ -624,6 +781,7 @@ def build_flow_generation_messages(
         f"{rules_block}"
         f"{roles_block}"
         f"{mode_rules}"
+        f"{budget_line}"
         f"- {probe_instruction}\n"
         '- Return ONLY a JSON object formatted as {"cases": [<TestCaseSpec>, ...]}.'
     )
@@ -691,6 +849,8 @@ async def _run_generation_with_repair(
     project_id: int | None = None,
     user_id: int | None = None,
     allow_partial: bool = False,
+    progress_callback: ProgressCallback | None = None,
+    cancel_check: CancelCheck | None = None,
 ) -> tuple[list[TestCaseSpec], int, LLMCompletionResult, list[dict[str, Any]]]:
     """Invoke LLMClient and retry with validation feedback up to max_retries."""
     if max_retries < 0:
@@ -703,6 +863,19 @@ async def _run_generation_with_repair(
     last_failed_items: list[FailedCaseItem] = []
 
     for attempt in range(max_retries + 1):
+        _raise_if_cancelled(cancel_check)
+        if attempt == 0:
+            await _notify_progress(
+                progress_callback,
+                "generating",
+                "正在调用大模型生成测试用例...",
+            )
+        else:
+            await _notify_progress(
+                progress_callback,
+                "validating",
+                f"正在执行第 {attempt} 轮结构化校验与局部修复...",
+            )
         completion = await llm_client.chat_completion(
             db,
             messages,
@@ -1084,6 +1257,7 @@ async def generate_test_cases_for_endpoint(
     strategies: Sequence[CaseType] | None = None,
     available_vars: Sequence[str] | None = None,
     coverage_level: CoverageLevel = "standard",
+    max_cases: int | None = None,
     use_ddt_matrix: bool = True,
     load_profile: LoadProfile | None = None,
     business_rules: Sequence[str] | None = None,
@@ -1099,8 +1273,12 @@ async def generate_test_cases_for_endpoint(
     cases_dir: Path | None = None,
     require_eight_elements: bool | None = None,
     user_id: int | None = None,
+    progress_callback: ProgressCallback | None = None,
+    cancel_check: CancelCheck | None = None,
+    persist_lock: asyncio.Lock | None = None,
 ) -> AIGenerationResult:
     """Generate, validate, self-repair (up to max_retries), and optionally persist cases."""
+    _raise_if_cancelled(cancel_check)
     if strategies is not None:
         active_strategies: list[CaseType] = list(dict.fromkeys(strategies))
     elif coverage_level == "exhaustive":
@@ -1119,19 +1297,6 @@ async def generate_test_cases_for_endpoint(
     env_context_text, env_var_names = format_environment_context(target_env)
     merged_available_vars = list(dict.fromkeys([*(available_vars or []), *env_var_names]))
 
-    probe_obs: ProbeObservation | None = None
-    probe_observations_summary: list[dict[str, Any]] = []
-    if target_env is not None and probe:
-        obs_map = await probe_endpoints(
-            [endpoint],
-            target_env,
-            allow_unsafe=probe_unsafe_methods,
-            settings=settings,
-        )
-        probe_obs = obs_map.get(endpoint.id)
-        if probe_obs is not None:
-            probe_observations_summary.append(probe_obs.to_summary_dict())
-
     sibling_methods = [
         str(m).upper()
         for m in db.scalars(
@@ -1144,6 +1309,29 @@ async def generate_test_cases_for_endpoint(
         ).all()
     ] or [endpoint.method.upper()]
 
+    # 进入长耗时异步探测与 LLM 调用前提交释放只读事务，归还连接池连接
+    if db.in_transaction():
+        db.commit()
+
+    probe_obs: ProbeObservation | None = None
+    probe_observations_summary: list[dict[str, Any]] = []
+    if target_env is not None and probe:
+        _raise_if_cancelled(cancel_check)
+        await _notify_progress(
+            progress_callback,
+            "probing",
+            f"正在探测目标环境响应结构 ({endpoint.method.upper()} {endpoint.path})...",
+        )
+        obs_map = await probe_endpoints(
+            [endpoint],
+            target_env,
+            allow_unsafe=probe_unsafe_methods,
+            settings=settings,
+        )
+        probe_obs = obs_map.get(endpoint.id)
+        if probe_obs is not None:
+            probe_observations_summary.append(probe_obs.to_summary_dict())
+
     clean_rules = [str(r).strip() for r in (business_rules or []) if str(r).strip()]
     clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
 
@@ -1155,21 +1343,30 @@ async def generate_test_cases_for_endpoint(
         business_rules=clean_rules,
         role_matrix=clean_roles,
     )
-    need_checklist = (
-        coverage_level == "exhaustive"
-        or bool((endpoint.response_schema or {}).get("error_codes"))
-        or bool(clean_rules)
-        or bool(clean_roles)
-        or "performance" in active_strategies
-        or "idempotency" in active_strategies
-    )
-    coverage_plan_text = format_coverage_plan_for_prompt(planned_points) if need_checklist else None
+    if coverage_level == "fast":
+        fast_points = select_fast_coverage_points(planned_points, active_strategies)
+        coverage_plan_text: str | None = (
+            format_coverage_plan_for_prompt(fast_points) if fast_points else None
+        )
+    else:
+        need_checklist = (
+            coverage_level == "exhaustive"
+            or bool((endpoint.response_schema or {}).get("error_codes"))
+            or bool(clean_rules)
+            or bool(clean_roles)
+            or "performance" in active_strategies
+            or "idempotency" in active_strategies
+        )
+        coverage_plan_text = (
+            format_coverage_plan_for_prompt(planned_points) if need_checklist else None
+        )
     probe_prompt_text = format_probe_observation_for_prompt(probe_obs)
     messages = build_generation_messages(
         endpoint,
         active_strategies,
         available_vars=merged_available_vars or None,
         coverage_level=coverage_level,
+        max_cases=max_cases,
         coverage_plan_text=coverage_plan_text,
         load_profile=load_profile,
         business_rules=clean_rules,
@@ -1194,6 +1391,7 @@ async def generate_test_cases_for_endpoint(
         "strategies": active_strategies,
         "available_vars": merged_available_vars,
         "coverage_level": coverage_level,
+        "max_cases": max_cases,
         "load_profile": load_profile.model_dump() if load_profile else None,
         "business_rules": clean_rules,
         "role_matrix": clean_roles,
@@ -1212,21 +1410,24 @@ async def generate_test_cases_for_endpoint(
         project_id=endpoint.project_id,
         user_id=user_id,
         allow_partial=True,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
     )
 
+    _raise_if_cancelled(cancel_check)
+    await _notify_progress(
+        progress_callback,
+        "validating",
+        "正在执行反幻觉断言清洗与用例卫生检查...",
+    )
+
+    pending_matrices: list[Any] = []
     data_files_created: list[str] = []
     if coverage_level == "exhaustive" and use_ddt_matrix:
         matrices = synthesize_ddt_matrices(endpoint, strategies=active_strategies)
         for matrix in matrices:
             if save:
-                save_project_data_file(
-                    endpoint.project_id,
-                    matrix.filename,
-                    matrix.rows,
-                    db=db,
-                    cases_dir=cases_dir,
-                )
-                data_files_created.append(matrix.data_file)
+                pending_matrices.append(matrix)
             else:
                 matrix.case_spec.data_file = None
                 matrix.case_spec.parameters = matrix.rows
@@ -1276,20 +1477,47 @@ async def generate_test_cases_for_endpoint(
         observation=probe_obs,
         mode="single",
     )
+    if max_cases is not None or coverage_level == "fast":
+        budget = (
+            max_cases
+            if max_cases is not None
+            else min(8, max(4, len(active_strategies) * 2))
+        )
+        specs = enforce_single_endpoint_case_budget(specs, active_strategies, budget)
+
     quality_warnings: list[dict[str, Any]] = [
         *success_warnings,
         *[w.to_dict() for w in hygiene_warnings],
     ]
 
+    _raise_if_cancelled(cancel_check)
+    await _notify_progress(
+        progress_callback,
+        "hygiene_and_saving",
+        f"正在保存 {len(specs)} 条用例并计算覆盖率...",
+    )
+
     saved_cases: list[TestCase] = []
     if save:
-        saved_cases = _persist_generated_cases(
-            db,
-            endpoint.project_id,
-            [endpoint.id] * len(specs),
-            specs,
-            cases_dir=cases_dir,
-        )
+        async with AsyncExitStack() as stack:
+            if persist_lock is not None:
+                await stack.enter_async_context(persist_lock)
+            for matrix in pending_matrices:
+                save_project_data_file(
+                    endpoint.project_id,
+                    matrix.filename,
+                    matrix.rows,
+                    db=db,
+                    cases_dir=cases_dir,
+                )
+                data_files_created.append(matrix.data_file)
+            saved_cases = _persist_generated_cases(
+                db,
+                endpoint.project_id,
+                [endpoint.id] * len(specs),
+                specs,
+                cases_dir=cases_dir,
+            )
         coverage_rep = evaluate_endpoint_coverage(
             db,
             endpoint,
@@ -1368,6 +1596,7 @@ async def generate_flow_for_endpoints(
     flow_mode: FlowMode = "functional",
     auto_order: bool = False,
     include_defect_probes: bool = False,
+    max_cases: int | None = None,
     business_rules: Sequence[str] | None = None,
     role_matrix: Sequence[str] | None = None,
     env_id: int | None = None,
@@ -1383,8 +1612,12 @@ async def generate_flow_for_endpoints(
     cases_dir: Path | None = None,
     require_eight_elements: bool | None = None,
     user_id: int | None = None,
+    progress_callback: ProgressCallback | None = None,
+    cancel_check: CancelCheck | None = None,
+    persist_lock: asyncio.Lock | None = None,
 ) -> AIFlowGenerationResult:
     """Generate an ordered variable-chained test flow across multiple endpoints."""
+    _raise_if_cancelled(cancel_check)
     if not endpoints:
         raise ValueError("endpoints must not be empty")
 
@@ -1399,10 +1632,19 @@ async def generate_flow_for_endpoints(
     clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
     env_context_text, env_var_names = format_environment_context(target_env)
 
+    if db.in_transaction():
+        db.commit()
+
     obs_map: dict[int, ProbeObservation] = {}
     probe_contexts_by_ep: dict[int, str] = {}
     probe_observations_summary: list[dict[str, Any]] = []
     if target_env is not None and probe:
+        _raise_if_cancelled(cancel_check)
+        await _notify_progress(
+            progress_callback,
+            "probing",
+            f"正在对 {len(ordered_eps)} 个串联接口执行实测响应探测...",
+        )
         obs_map = await probe_endpoints(
             ordered_eps,
             target_env,
@@ -1423,6 +1665,7 @@ async def generate_flow_for_endpoints(
         scenario=scenario,
         flow_mode=flow_mode,
         include_defect_probes=include_defect_probes,
+        max_cases=max_cases,
         business_rules=clean_rules,
         role_matrix=clean_roles,
         available_vars=env_var_names or None,
@@ -1435,6 +1678,7 @@ async def generate_flow_for_endpoints(
         "scenario": scenario,
         "flow_mode": flow_mode,
         "include_defect_probes": include_defect_probes,
+        "max_cases": max_cases,
         "business_rules": clean_rules,
         "role_matrix": clean_roles,
         "endpoints": [
@@ -1465,6 +1709,15 @@ async def generate_flow_for_endpoints(
         project_id=project_id,
         user_id=user_id,
         allow_partial=False,
+        progress_callback=progress_callback,
+        cancel_check=cancel_check,
+    )
+
+    _raise_if_cancelled(cancel_check)
+    await _notify_progress(
+        progress_callback,
+        "validating",
+        "正在执行串联流断言清洗与用例卫生检查...",
     )
 
     matched_ep_ids = [
@@ -1488,33 +1741,48 @@ async def generate_flow_for_endpoints(
         quality_warnings.extend(s_warns)
         quality_warnings.extend(w.to_dict() for w in h_warns)
     specs = sanitized_flow_specs
+    if max_cases is not None:
+        specs = enforce_flow_case_budget(specs, max_cases)
+        matched_ep_ids = [
+            _match_endpoint_for_spec(spec, ordered_eps, idx) for idx, spec in enumerate(specs)
+        ]
+
+    _raise_if_cancelled(cancel_check)
+    await _notify_progress(
+        progress_callback,
+        "hygiene_and_saving",
+        f"正在保存 {len(specs)} 条串联流用例与测试集...",
+    )
 
     saved_cases: list[TestCase] = []
     suite_id: int | None = None
     if save:
-        saved_cases = _persist_generated_cases(
-            db,
-            project_id,
-            matched_ep_ids,
-            specs,
-            cases_dir=cases_dir,
-        )
-        if create_suite and saved_cases:
-            resolved_suite_name = suite_name or (
-                f"AI Flow ({flow_mode}): {scenario[:60]}"
-                if scenario
-                else f"AI Chained Flow Suite ({flow_mode})"
+        async with AsyncExitStack() as stack:
+            if persist_lock is not None:
+                await stack.enter_async_context(persist_lock)
+            saved_cases = _persist_generated_cases(
+                db,
+                project_id,
+                matched_ep_ids,
+                specs,
+                cases_dir=cases_dir,
             )
-            suite = TestSuite(
-                project_id=project_id,
-                name=resolved_suite_name,
-                case_ids=[tc.id for tc in saved_cases],
-            )
-            db.add(suite)
-            db.commit()
-            db.refresh(suite)
-            suite_id = suite.id
-            sync_project_suites_yaml(db, project_id, cases_dir=cases_dir)
+            if create_suite and saved_cases:
+                resolved_suite_name = suite_name or (
+                    f"AI Flow ({flow_mode}): {scenario[:60]}"
+                    if scenario
+                    else f"AI Chained Flow Suite ({flow_mode})"
+                )
+                suite = TestSuite(
+                    project_id=project_id,
+                    name=resolved_suite_name,
+                    case_ids=[tc.id for tc in saved_cases],
+                )
+                db.add(suite)
+                db.commit()
+                db.refresh(suite)
+                suite_id = suite.id
+                sync_project_suites_yaml(db, project_id, cases_dir=cases_dir)
 
     return AIFlowGenerationResult(
         project_id=project_id,

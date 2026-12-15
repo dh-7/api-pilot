@@ -22,10 +22,17 @@ from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import Base, create_db_engine, normalize_database_url
 from api_pilot.core.migrations import HEAD_MIGRATION_VERSION
 from api_pilot.core.security import decrypt_secret_value, encrypt_secret_value
-from api_pilot.models import AuditLog, Environment, LLMConfig, LLMUsageLog, TestRun
+from api_pilot.models import AiGenerationJob, AuditLog, Environment, LLMConfig, LLMUsageLog, TestRun
 from api_pilot.schemas.auth import BackupRecordRead, RetentionCleanupResponse
 
 _TERMINAL_STATUSES = ("completed", "failed", "cancelled", "timed_out", "interrupted")
+_AI_JOB_TERMINAL_STATUSES = (
+    "completed",
+    "partial_completed",
+    "failed",
+    "cancelled",
+    "interrupted",
+)
 
 
 def _resolve_sqlite_db_path(database_url: str) -> Path:
@@ -146,7 +153,24 @@ def cleanup_expired_runs(
         res_llm = db.execute(delete(LLMUsageLog).where(LLMUsageLog.created_at < llm_cutoff))
         deleted_llm_logs = int(getattr(res_llm, "rowcount", 0) or 0)
 
-    if deleted_audit_logs > 0 or deleted_llm_logs > 0:
+    deleted_ai_jobs = 0
+    if cutoff_utc is not None:
+        bind = db.get_bind()
+        job_cutoff = (
+            cutoff_utc.replace(tzinfo=None)
+            if (bind and bind.dialect.name == "sqlite")
+            else cutoff_utc
+        )
+        res_jobs = db.execute(
+            delete(AiGenerationJob).where(
+                AiGenerationJob.status.in_(_AI_JOB_TERMINAL_STATUSES),
+                AiGenerationJob.finished_at.is_not(None),
+                AiGenerationJob.finished_at < job_cutoff,
+            )
+        )
+        deleted_ai_jobs = int(getattr(res_jobs, "rowcount", 0) or 0)
+
+    if deleted_audit_logs > 0 or deleted_llm_logs > 0 or deleted_ai_jobs > 0:
         db.commit()
 
     return RetentionCleanupResponse(
@@ -154,6 +178,7 @@ def cleanup_expired_runs(
         deleted_run_dirs=deleted_dirs,
         deleted_audit_logs=deleted_audit_logs,
         deleted_llm_usage_logs=deleted_llm_logs,
+        deleted_ai_jobs=deleted_ai_jobs,
         max_days=effective_max_days,
         max_runs_per_suite=effective_max_per_suite,
     )

@@ -38,6 +38,7 @@ import { listEndpoints } from '@/api/endpoints';
 import type { CaseReviewStatus, DataFileSummary, EndpointRead, TestCaseRead } from '@/api/types';
 import CaseFormDrawer from '@/components/cases/CaseFormDrawer.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
+import { useAiJobsStore } from '@/stores/aiJobs';
 import {
   downloadTextFile,
   formatCaseTypeLabel,
@@ -53,6 +54,7 @@ import {
 
 const route = useRoute();
 const message = useMessage();
+const aiJobsStore = useAiJobsStore();
 
 const pid = computed(() => Number(route.params.pid));
 const loading = ref(false);
@@ -318,6 +320,15 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
 watch(pid, () => {
   void loadAll();
 });
+
+watch(
+  () => aiJobsStore.lastCompletedStamp,
+  () => {
+    if (aiJobsStore.activeProjectId === pid.value) {
+      void loadAll();
+    }
+  },
+);
 
 onMounted(() => {
   const rawEid = Number(route.query.endpoint_id);

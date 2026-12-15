@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import random
 import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -70,6 +72,9 @@ class ResolvedLLMConfig:
     model: str
     timeout_seconds: int
     source: ConfigSource
+    reasoning_effort: str | None = None
+    max_tokens: int | None = None
+    temperature: float | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -112,6 +117,7 @@ _OPENCODE_DEFAULT_USER_AGENT = "ApiPilot/0.2.0"
 # OpenCode Go 要求携带稳定会话 ID 以维持路由一致性与提示词缓存命中
 _OPENCODE_SESSION_ID = f"ses_apipilot_{uuid.uuid4().hex[:16]}"
 _quota_lock = threading.Lock()
+logger = logging.getLogger(__name__)
 
 
 def build_openai_default_headers(
@@ -306,8 +312,11 @@ def resolve_llm_config(
             base_url=cfg.base_url,
             api_key=cfg.decrypted_api_key,
             model=cfg.model,
-            timeout_seconds=active_settings.llm_timeout_seconds,
+            timeout_seconds=int(cfg.timeout_seconds or active_settings.llm_timeout_seconds),
             source="explicit",
+            reasoning_effort=cfg.reasoning_effort,
+            max_tokens=cfg.max_tokens,
+            temperature=cfg.temperature,
         )
 
     default_cfg = db.scalars(
@@ -321,8 +330,13 @@ def resolve_llm_config(
             base_url=default_cfg.base_url,
             api_key=default_cfg.decrypted_api_key,
             model=default_cfg.model,
-            timeout_seconds=active_settings.llm_timeout_seconds,
+            timeout_seconds=int(
+                default_cfg.timeout_seconds or active_settings.llm_timeout_seconds
+            ),
             source="db_default",
+            reasoning_effort=default_cfg.reasoning_effort,
+            max_tokens=default_cfg.max_tokens,
+            temperature=default_cfg.temperature,
         )
 
     return ResolvedLLMConfig(
@@ -388,6 +402,9 @@ class LLMClient:
             estimated_prompt_tokens=est_prompt,
             settings=active_settings,
         )
+        # 在进入长耗时 LLM 网络请求前释放只读隐式事务，归还连接池连接
+        if reserved_row is None and db.in_transaction():
+            db.commit()
         started = time.perf_counter()
         try:
             result = await self.complete_with_config(
@@ -397,6 +414,21 @@ class LLMClient:
                 max_tokens=max_tokens,
                 mock_context=mock_context,
             )
+        except asyncio.CancelledError:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            if reserved_row is not None:
+                try:
+                    reserved_row.prompt_tokens = 0
+                    reserved_row.completion_tokens = 0
+                    reserved_row.total_tokens = 0
+                    reserved_row.latency_ms = max(0, elapsed_ms)
+                    reserved_row.status = "cancelled"
+                    reserved_row.error_msg = "Cancelled by user"
+                    db.commit()
+                except Exception:
+                    with suppress(Exception):
+                        db.rollback()
+            raise
         except Exception as exc:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             if reserved_row is not None:
@@ -542,29 +574,72 @@ class LLMClient:
             )
             created_client = True
 
+        effective_temp = resolved.temperature if resolved.temperature is not None else temperature
+        effective_max_tokens = max_tokens if max_tokens is not None else resolved.max_tokens
         kwargs: dict[str, Any] = {
             "model": resolved.model,
             "messages": messages,
-            "temperature": temperature,
+            "temperature": effective_temp,
         }
-        if max_tokens is not None:
-            kwargs["max_tokens"] = max_tokens
+        if effective_max_tokens is not None:
+            kwargs["max_tokens"] = effective_max_tokens
+        if resolved.reasoning_effort:
+            kwargs["reasoning_effort"] = resolved.reasoning_effort
 
         response: Any = None
         last_exc: Exception | None = None
         try:
             for attempt in range(max_retries + 1):
-                try:
-                    response = await client.chat.completions.create(**kwargs)
-                    last_exc = None
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    if not _is_retryable_llm_error(exc) or attempt >= max_retries:
+                downgraded_reasoning = False
+                downgraded_temp = False
+                while True:
+                    try:
+                        response = await client.chat.completions.create(**kwargs)
+                        last_exc = None
                         break
-                    delay_s = backoff_base_s * (2**attempt)
-                    jitter_s = random.uniform(0.0, min(0.05, delay_s * 0.1))
-                    await asyncio.sleep(delay_s + jitter_s)
+                    except (BadRequestError, UnprocessableEntityError, TypeError) as exc:
+                        err_text = str(exc).lower()
+                        if (
+                            "reasoning_effort" in kwargs
+                            and "temperature" in kwargs
+                            and "temperature" in err_text
+                            and not downgraded_temp
+                        ):
+                            logger.warning(
+                                "Model %s/%s rejected temperature with reasoning_effort; "
+                                "retrying without temperature (%s)",
+                                resolved.provider,
+                                resolved.model,
+                                exc,
+                            )
+                            kwargs.pop("temperature", None)
+                            downgraded_temp = True
+                            continue
+                        if "reasoning_effort" in kwargs and not downgraded_reasoning:
+                            logger.warning(
+                                "Provider/model %s/%s rejected reasoning_effort=%r; "
+                                "retrying without reasoning_effort (%s)",
+                                resolved.provider,
+                                resolved.model,
+                                kwargs.get("reasoning_effort"),
+                                exc,
+                            )
+                            kwargs.pop("reasoning_effort", None)
+                            downgraded_reasoning = True
+                            continue
+                        last_exc = exc
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        break
+
+                if last_exc is None:
+                    break
+                if not _is_retryable_llm_error(last_exc) or attempt >= max_retries:
+                    break
+                delay_s = backoff_base_s * (2**attempt)
+                jitter_s = random.uniform(0.0, min(0.05, delay_s * 0.1))
+                await asyncio.sleep(delay_s + jitter_s)
             if last_exc is not None:
                 raise LLMInvocationError(
                     f"LLM completion failed ({resolved.provider}/{resolved.model}): {last_exc}"
@@ -573,7 +648,14 @@ class LLMClient:
             if created_client and hasattr(client, "close") and callable(client.close):
                 close_res = client.close()
                 if inspect.isawaitable(close_res):
-                    await close_res
+                    try:
+                        await asyncio.shield(close_res)
+                    except asyncio.CancelledError:
+                        with suppress(BaseException):
+                            await close_res
+                        raise
+                    except Exception:
+                        pass
 
         choices = getattr(response, "choices", None)
         if not choices:

@@ -79,12 +79,13 @@ def test_init_db_upgrades_v007_database_to_v008_and_syncs_alembic(tmp_path: Path
     try:
         init_db(engine)
         status_info = get_migration_status(engine)
-        assert status_info["head_version"] == HEAD_MIGRATION_VERSION == "V009"
-        assert status_info["current_version"] == "V009"
+        assert status_info["head_version"] == HEAD_MIGRATION_VERSION == "V010"
+        assert status_info["current_version"] == "V010"
         assert status_info["up_to_date"] is True
 
         insp = inspect(engine)
         assert insp.has_table("project_data_files")
+        assert insp.has_table("ai_generation_jobs")
         assert insp.has_table("alembic_version")
         case_cols = {c["name"] for c in insp.get_columns("test_cases")}
         assert {"review_status", "reviewed_by", "reviewed_at"}.issubset(case_cols)
@@ -97,7 +98,7 @@ def test_init_db_upgrades_v007_database_to_v008_and_syncs_alembic(tmp_path: Path
             alembic_rev = sa_conn.execute(
                 text("SELECT version_num FROM alembic_version LIMIT 1")
             ).scalar()
-            assert alembic_rev == "V009"
+            assert alembic_rev == "V010"
             review_status = sa_conn.execute(
                 text("SELECT review_status FROM test_cases WHERE id = 1")
             ).scalar()

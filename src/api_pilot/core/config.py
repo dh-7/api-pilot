@@ -36,6 +36,12 @@ class Settings(BaseSettings):
     max_run_timeout_seconds: int = 7200
     worker_lease_seconds: int = 45
     worker_heartbeat_interval_seconds: float = 10.0
+    max_concurrent_ai_jobs: int = 2
+    ai_batch_endpoint_concurrency: int = 2
+    ai_batch_max_endpoints: int = 20
+    ai_project_max_active_jobs: int = 10
+    ai_job_lease_seconds: int = 90
+    ai_job_heartbeat_interval_seconds: float = 15.0
     redis_url: str = ""
     max_upload_bytes: int = 20 * 1024 * 1024
     max_executor_response_bytes: int = 10 * 1024 * 1024

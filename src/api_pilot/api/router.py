@@ -3,6 +3,7 @@
 from fastapi import APIRouter
 
 from api_pilot.api.admin import router as admin_router
+from api_pilot.api.ai_jobs import router as ai_jobs_router
 from api_pilot.api.auth import router as auth_router
 from api_pilot.api.cases import router as cases_router
 from api_pilot.api.endpoints import endpoint_actions_router
@@ -24,6 +25,7 @@ api_router.include_router(environments_router)
 api_router.include_router(llm_configs_router)
 api_router.include_router(endpoints_router)
 api_router.include_router(endpoint_actions_router)
+api_router.include_router(ai_jobs_router)
 api_router.include_router(cases_router)
 api_router.include_router(suites_router)
 api_router.include_router(runs_router)

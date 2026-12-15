@@ -33,6 +33,11 @@ from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.core.security import parse_csv_list
 from api_pilot.models import User
 from api_pilot.services import recover_interrupted_runs
+from api_pilot.services.ai_job_service import (
+    get_active_ai_job_count,
+    recover_interrupted_ai_jobs,
+    shutdown_active_ai_jobs,
+)
 from api_pilot.services.auth_service import ensure_initial_admin, resolve_bearer_principal
 from api_pilot.services.runner_service import get_active_run_count, shutdown_active_runs
 from api_pilot.services.scheduler_service import scheduler_loop
@@ -101,6 +106,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         validate_production_baseline(settings, db_has_superadmin=has_superadmin)
         ensure_initial_admin(bootstrap_db, settings=settings)
     recover_interrupted_runs(runs_dir=Path(settings.runs_dir))
+    recover_interrupted_ai_jobs(SessionLocal, settings=settings)
 
     sched_task: asyncio.Task[None] | None = None
     if settings.enable_scheduler:
@@ -122,6 +128,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             logger.warning(
                 "Graceful shutdown terminated %d still-running Pytest subprocess(es)",
                 terminated,
+            )
+        terminated_ai = await shutdown_active_ai_jobs(
+            timeout_seconds=settings.graceful_shutdown_timeout_seconds
+        )
+        if terminated_ai > 0:
+            logger.warning(
+                "Graceful shutdown cancelled %d still-running AI generation job(s)",
+                terminated_ai,
             )
 
 
@@ -284,6 +298,7 @@ def readiness_check(
         "app": settings.app_name,
         "env": settings.app_env,
         "active_runs": get_active_run_count(),
+        "active_ai_jobs": get_active_ai_job_count(),
         "checks": checks,
     }
     return JSONResponse(

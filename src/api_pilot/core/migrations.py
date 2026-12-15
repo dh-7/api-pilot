@@ -1,4 +1,4 @@
-"""Versioned database schema migration manager (V001 ~ V009) with checksum tracking."""
+"""Versioned database schema migration manager (V001 ~ V010) with checksum tracking."""
 
 from __future__ import annotations
 
@@ -320,6 +320,45 @@ def _v009_endpoint_description(target_engine: Engine) -> None:
     _ensure_column_cross_dialect(target_engine, "api_endpoints", "description", "TEXT")
 
 
+def _v010_async_ai_jobs_and_llm_tuning(target_engine: Engine) -> None:
+    """V010: 创建 ai_generation_jobs 表并向 llm_configs 增补模型级调优列。"""
+    from api_pilot.core.db import Base
+    from api_pilot.models.ai_generation_job import AiGenerationJob
+
+    inspector = inspect(target_engine)
+    if not inspector.has_table(AiGenerationJob.__tablename__):
+        Base.metadata.create_all(
+            bind=target_engine,
+            tables=[Base.metadata.tables[AiGenerationJob.__tablename__]],
+        )
+
+    _ensure_column_cross_dialect(target_engine, "llm_configs", "timeout_seconds", "INTEGER")
+    _ensure_column_cross_dialect(target_engine, "llm_configs", "reasoning_effort", "VARCHAR(32)")
+    _ensure_column_cross_dialect(target_engine, "llm_configs", "max_tokens", "INTEGER")
+    _ensure_column_cross_dialect(
+        target_engine,
+        "llm_configs",
+        "temperature",
+        "REAL",
+        "DOUBLE PRECISION",
+    )
+
+    inspector = inspect(target_engine)
+    if inspector.has_table(AiGenerationJob.__tablename__):
+        index_defs = (
+            ("ix_ai_jobs_project_created_at", "project_id, created_at"),
+            ("ix_ai_jobs_status_lease", "status, lease_expires_at"),
+        )
+        with target_engine.begin() as conn:
+            for index_name, cols in index_defs:
+                conn.execute(
+                    text(
+                        f"CREATE INDEX IF NOT EXISTS {index_name} "
+                        f"ON {AiGenerationJob.__tablename__} ({cols})"
+                    )
+                )
+
+
 MIGRATIONS: tuple[MigrationSpec, ...] = (
     MigrationSpec(
         version="V001",
@@ -381,6 +420,14 @@ MIGRATIONS: tuple[MigrationSpec, ...] = (
         description="Add nullable description TEXT column to api_endpoints for richer AI context",
         upgrade_fn=_v009_endpoint_description,
     ),
+    MigrationSpec(
+        version="V010",
+        name="async_ai_jobs_and_llm_tuning",
+        description=(
+            "Create ai_generation_jobs table and add nullable LLM tuning columns to llm_configs"
+        ),
+        upgrade_fn=_v010_async_ai_jobs_and_llm_tuning,
+    ),
 )
 
 HEAD_MIGRATION_VERSION = MIGRATIONS[-1].version
@@ -403,7 +450,7 @@ def _ensure_migrations_table(target_engine: Engine) -> None:
 
 
 def sync_schema_migrations_ledger(conn: Connection) -> None:
-    """确保 schema_migrations 账本记录 V001~V008 完整（供 Alembic CLI 直接建库后同步）。"""
+    """确保 schema_migrations 账本记录 V001~V010 完整（供 Alembic CLI 直接建库后同步）。"""
     conn.execute(
         text(
             """

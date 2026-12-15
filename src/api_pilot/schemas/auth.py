@@ -222,5 +222,6 @@ class RetentionCleanupResponse(BaseModel):
     deleted_run_dirs: int
     deleted_audit_logs: int = 0
     deleted_llm_usage_logs: int = 0
+    deleted_ai_jobs: int = 0
     max_days: int
     max_runs_per_suite: int

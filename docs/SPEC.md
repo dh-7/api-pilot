@@ -195,6 +195,18 @@ assertions:
 - **双版本差分评测基准（`eval-llm`）**：
   - 内置靶场 `target_app` 去除 OpenAPI 文档中的缺陷剧透文案并新增 `defects_enabled` 开关（默认 `True`）；`eval-llm` 在“已修复版”与“有缺陷版”上各跑一轮，精确区分不可执行、误报（`false_positive_rate`）、真实检出（`defect_recall` / `true_detection_cases`）与双向诊断精确率（`diagnosis_real_bug_precision`、`diagnosis_false_positive_rejection`），并支持 `--report-md` 导出中文 Markdown 实验报告。
 
+### 4.7 Phase 11 生产级异步 AI 生成引擎、控量提速与模型治理契约（`V010`，ADR-023）
+- **持久化异步任务与模型调优列（`V010` + Alembic `0004`）**：
+  - 新增 `ai_generation_jobs` 表（`id`、`project_id` FK CASCADE、`created_by` FK SET NULL、`job_type`（`endpoint | flow | batch_endpoints`）、`title`、`status`（`pending | running | completed | partial_completed | failed | cancelled | interrupted`）、`current_stage`（`queued | probing | generating | validating | hygiene_and_saving | done`）、`stage_message`、`progress_completed`/`progress_total`、脱敏 `request_payload`、`result_summary`、`error_msg`、分布式 `worker_id`/`claimed_at`/`heartbeat_at`/`lease_expires_at`/`cancel_requested_at` 及复合索引 `ix_ai_jobs_project_created_at`、`ix_ai_jobs_status_lease`）。
+  - `llm_configs` 新增 4 个可空治理列：`timeout_seconds`（10~600）、`reasoning_effort`（`none | low | medium | high`）、`max_tokens`（256~65536）、`temperature`（0.0~2.0）；更新接口显式传 `null` 可清空重置。
+- **异步任务调度、即时取消与并发隔离**：
+  - 新增 6 个端点：`POST /api/v1/endpoints/{eid}/generate-cases/async`（`202`）、`POST /api/v1/projects/{pid}/generate-flow/async`（`202`）、`POST /api/v1/projects/{pid}/ai-jobs/batch-generate`（`202`）、`GET /api/v1/projects/{pid}/ai-jobs`（分页 + `X-Total-Count`）、`GET /api/v1/ai-jobs/{jid}`（非项目成员返回 `404`）、`POST /api/v1/ai-jobs/{jid}/cancel`。
+  - 支持 `embedded` 进程内信号量并发与 `worker` 独立 `api-pilot worker --ai-concurrency` 队列抢占（`SKIP LOCKED` / SQLite 条件原子 `UPDATE` + 90s 租约心跳回收 + `recover_interrupted_ai_jobs` 仅作用于 `embedded` 模式）。
+  - 批量任务内部受控并发（封顶 `ai_batch_endpoint_concurrency`），单接口异常隔离记入 `items` 并将部分成功终态置为 `partial_completed`；落库阶段加项目级持久化互斥锁防 `case_code` 并发冲突；取消支持通过 `CoordinatorBackend` 广播与本地句柄即时 `task.cancel()` 中断在途 LLM 请求并清理未消耗配额预占行。
+- **控量提速与模型降级**：
+  - `CoverageLevel` 扩展为 `fast | standard | exhaustive`；`GenerateCasesRequest` / `GenerateFlowRequest` 兼容新增可选 `max_cases`；`fast` 跳过重型 DDT 并通过 `select_fast_coverage_points` 精选核心点位，配合确定性裁剪（`enforce_single_endpoint_case_budget` / `enforce_flow_case_budget`，后者强制保护 `setup`/`teardown`/正向链与被引用 `extract` 步骤）。
+  - `LLMClient` 携带 `reasoning_effort` 遇上游 `400`/`422`/`TypeError` 时自动记录 `WARNING` 并剥离原地重试一次。
+
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。
 - 不包含前端 UI 自动化（Playwright / Selenium / Appium）。

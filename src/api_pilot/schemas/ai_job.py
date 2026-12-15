@@ -1,0 +1,116 @@
+"""异步 AI 用例生成任务的 Pydantic 请求与响应契约模型。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from api_pilot.schemas.test_case import CaseType, CoverageLevel, LoadProfile
+
+AiJobType = Literal["endpoint", "flow", "batch_endpoints"]
+AiJobStatus = Literal[
+    "pending",
+    "running",
+    "completed",
+    "partial_completed",
+    "failed",
+    "cancelled",
+    "interrupted",
+]
+AiJobStage = Literal[
+    "queued",
+    "probing",
+    "generating",
+    "validating",
+    "hygiene_and_saving",
+    "done",
+]
+
+
+class BatchGenerateEndpointsRequest(BaseModel):
+    """多选接口受控并发异步批量生成请求载荷。"""
+
+    endpoint_ids: list[int] = Field(min_length=1)
+    strategies: list[CaseType] | None = None
+    available_vars: list[str] = Field(default_factory=list)
+    coverage_level: CoverageLevel = "standard"
+    max_cases: int | None = Field(default=None, ge=1, le=50)
+    use_ddt_matrix: bool = True
+    load_profile: LoadProfile | None = None
+    business_rules: list[str] = Field(default_factory=list)
+    role_matrix: list[str] = Field(default_factory=list)
+    env_id: int | None = None
+    probe: bool = True
+    probe_unsafe_methods: bool = False
+    llm_config_id: int | None = None
+    save: bool = True
+    concurrency: int | None = Field(default=None, ge=1, le=10)
+    create_suite: bool = False
+    suite_name: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("strategies")
+    @classmethod
+    def _deduplicate_strategies(cls, value: list[CaseType] | None) -> list[CaseType] | None:
+        if value is None:
+            return None
+        deduped = list(dict.fromkeys(value))
+        if not deduped:
+            raise ValueError("strategies must not be empty when explicitly provided")
+        return deduped
+
+    @field_validator("business_rules", "role_matrix", mode="before")
+    @classmethod
+    def _normalize_optional_text_list(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return [cleaned] if cleaned else []
+        if isinstance(value, list):
+            return [str(item).strip() for item in value if str(item).strip()]
+        raise ValueError("must be a list of strings")
+
+
+class AiGenerationJobItemSummary(BaseModel):
+    """批量任务中单个接口的生成明细摘要。"""
+
+    endpoint_id: int
+    method: str
+    path: str
+    status: Literal["completed", "failed", "cancelled"]
+    cases_count: int = 0
+    saved_case_ids: list[int] = Field(default_factory=list)
+    dropped_count: int = 0
+    warnings_count: int = 0
+    error_msg: str | None = None
+
+
+class AiGenerationJobRead(BaseModel):
+    """持久化异步 AI 生成任务完整响应模型。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    project_id: int
+    created_by: int | None = None
+    job_type: AiJobType
+    title: str
+    status: AiJobStatus
+    current_stage: AiJobStage
+    stage_message: str
+    progress_completed: int
+    progress_total: int
+    request_payload: dict[str, Any]
+    result_summary: dict[str, Any]
+    error_msg: str | None = None
+    worker_id: str | None = None
+    claimed_at: datetime | None = None
+    heartbeat_at: datetime | None = None
+    lease_expires_at: datetime | None = None
+    cancel_requested_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime

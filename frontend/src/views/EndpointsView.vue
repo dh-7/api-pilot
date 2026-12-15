@@ -30,12 +30,10 @@ import {
   type SelectOption,
   type UploadCustomRequestOptions,
 } from 'naive-ui';
-import { GitBranch, Link2, RefreshCw, ShieldCheck, Sparkles, Upload } from 'lucide-vue-next';
-import { createCase } from '@/api/cases';
+import { GitBranch, Layers, Link2, RefreshCw, ShieldCheck, Sparkles, Upload } from 'lucide-vue-next';
 import { extractApiErrorMessage } from '@/api/client';
 import {
   diffOpenApiUrl,
-  generateCasesForEndpoint,
   getEndpointCoveragePreview,
   getProjectCoverage,
   importCurlCommand,
@@ -49,19 +47,16 @@ import { listLlmConfigs } from '@/api/llmConfigs';
 import type {
   CaseType,
   CoverageLevel,
-  DroppedCaseInfo,
   EndpointCoverageReport,
   EndpointRead,
   EnvironmentRead,
   LLMConfigRead,
   OpenAPIDiffResult,
-  ProbeObservationInfo,
   ProjectCoverageReport,
-  QualityWarningInfo,
-  TestCaseSpec,
 } from '@/api/types';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import GenerateFlowWizard from '@/components/endpoints/GenerateFlowWizard.vue';
+import { useAiJobsStore } from '@/stores/aiJobs';
 import {
   formatCoverageCategoryLabel,
   formatEndpointSummary,
@@ -73,11 +68,13 @@ import {
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
+const aiJobsStore = useAiJobsStore();
 
 const pid = computed(() => Number(route.params.pid));
 const loading = ref(false);
 const importing = ref(false);
 const endpoints = ref<EndpointRead[]>([]);
+const checkedRowKeys = ref<number[]>([]);
 const llmConfigs = ref<LLMConfigRead[]>([]);
 const environments = ref<EnvironmentRead[]>([]);
 
@@ -90,13 +87,10 @@ const selectedEndpoint = ref<EndpointRead | null>(null);
 
 const genModalVisible = ref(false);
 const generating = ref(false);
-const savingPreview = ref(false);
 const genTargetEndpoint = ref<EndpointRead | null>(null);
-const previewSpecs = ref<TestCaseSpec[]>([]);
-const genMeta = ref('');
-const genDroppedCases = ref<DroppedCaseInfo[]>([]);
-const genQualityWarnings = ref<QualityWarningInfo[]>([]);
-const genProbeObservations = ref<ProbeObservationInfo[]>([]);
+
+const batchModalVisible = ref(false);
+const batchGenerating = ref(false);
 
 const STANDARD_STRATEGIES: CaseType[] = ['positive', 'boundary', 'negative', 'security'];
 const ALL_STRATEGIES: CaseType[] = [
@@ -109,9 +103,10 @@ const ALL_STRATEGIES: CaseType[] = [
 ];
 
 const genForm = reactive({
-  strategies: [...ALL_STRATEGIES] as CaseType[],
+  strategies: [...STANDARD_STRATEGIES] as CaseType[],
   available_vars: [] as string[],
-  coverage_level: 'exhaustive' as CoverageLevel,
+  coverage_level: 'standard' as CoverageLevel,
+  max_cases: null as number | null,
   use_ddt_matrix: true,
   customLoadEnabled: false,
   loadConcurrency: 5,
@@ -125,10 +120,32 @@ const genForm = reactive({
   save: true,
 });
 
+const batchForm = reactive({
+  strategies: [...STANDARD_STRATEGIES] as CaseType[],
+  coverage_level: 'fast' as CoverageLevel,
+  max_cases: null as number | null,
+  use_ddt_matrix: false,
+  env_id: null as number | null,
+  probe: true,
+  probe_unsafe_methods: false,
+  llm_config_id: null as number | null,
+  save: true,
+  concurrency: 2,
+  create_suite: false,
+  suite_name: '',
+});
+
 watch(
   () => genForm.coverage_level,
   (level) => {
     genForm.strategies = level === 'exhaustive' ? [...ALL_STRATEGIES] : [...STANDARD_STRATEGIES];
+  },
+);
+
+watch(
+  () => batchForm.coverage_level,
+  (level) => {
+    batchForm.strategies = level === 'exhaustive' ? [...ALL_STRATEGIES] : [...STANDARD_STRATEGIES];
   },
 );
 
@@ -183,18 +200,6 @@ const envOptions = computed<SelectOption[]>(() =>
   })),
 );
 
-const groupedGenWarnings = computed(() => {
-  const map = new Map<string, QualityWarningInfo[]>();
-  for (const w of genQualityWarnings.value) {
-    const list = map.get(w.rule) ?? [];
-    list.push(w);
-    map.set(w.rule, list);
-  }
-  return Array.from(map.entries()).map(([rule, items]) => ({ rule, items }));
-});
-
-const previewJson = computed(() => formatJsonPretty(previewSpecs.value));
-
 async function loadEndpointsData(): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) {
     return;
@@ -206,6 +211,8 @@ async function loadEndpointsData(): Promise<void> {
       tag: filterTag.value || undefined,
       keyword: filterKeyword.value || undefined,
     });
+    const validIds = new Set(endpoints.value.map((e) => e.id));
+    checkedRowKeys.value = checkedRowKeys.value.filter((id) => validIds.has(id));
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {
@@ -260,14 +267,10 @@ function openDetailDrawer(ep: EndpointRead): void {
 
 function openGenerateModal(ep: EndpointRead): void {
   genTargetEndpoint.value = ep;
-  previewSpecs.value = [];
-  genMeta.value = '';
-  genDroppedCases.value = [];
-  genQualityWarnings.value = [];
-  genProbeObservations.value = [];
   endpointCoveragePreview.value = null;
-  genForm.coverage_level = 'exhaustive';
-  genForm.strategies = [...ALL_STRATEGIES];
+  genForm.coverage_level = 'standard';
+  genForm.strategies = [...STANDARD_STRATEGIES];
+  genForm.max_cases = null;
   genForm.available_vars = [];
   genForm.use_ddt_matrix = true;
   genForm.customLoadEnabled = false;
@@ -288,6 +291,26 @@ function openGenerateModal(ep: EndpointRead): void {
     .catch(() => {
       endpointCoveragePreview.value = null;
     });
+}
+
+function openBatchModal(): void {
+  if (checkedRowKeys.value.length === 0) {
+    message.warning('请先勾选至少一个接口');
+    return;
+  }
+  batchForm.coverage_level = 'fast';
+  batchForm.strategies = [...STANDARD_STRATEGIES];
+  batchForm.max_cases = null;
+  batchForm.use_ddt_matrix = false;
+  batchForm.env_id = null;
+  batchForm.probe = true;
+  batchForm.probe_unsafe_methods = false;
+  batchForm.llm_config_id = null;
+  batchForm.save = true;
+  batchForm.concurrency = 2;
+  batchForm.create_suite = false;
+  batchForm.suite_name = '';
+  batchModalVisible.value = true;
 }
 
 async function openProjectCoverageModal(): Promise<void> {
@@ -311,16 +334,12 @@ async function handleGenerateCases(): Promise<void> {
     return;
   }
   generating.value = true;
-  previewSpecs.value = [];
-  genMeta.value = '';
-  genDroppedCases.value = [];
-  genQualityWarnings.value = [];
-  genProbeObservations.value = [];
   try {
-    const res = await generateCasesForEndpoint(genTargetEndpoint.value.id, {
+    const job = await aiJobsStore.submitEndpointJob(genTargetEndpoint.value.id, {
       strategies: genForm.strategies,
       available_vars: genForm.available_vars,
       coverage_level: genForm.coverage_level,
+      max_cases: genForm.max_cases,
       use_ddt_matrix: genForm.use_ddt_matrix,
       ...(genForm.customLoadEnabled
         ? {
@@ -340,30 +359,8 @@ async function handleGenerateCases(): Promise<void> {
       llm_config_id: genForm.llm_config_id,
       save: genForm.save,
     });
-    genDroppedCases.value = res.dropped_cases ?? [];
-    genQualityWarnings.value = res.quality_warnings ?? [];
-    genProbeObservations.value = res.probe_observations ?? [];
-    const ddtNote =
-      res.data_files_created && res.data_files_created.length > 0
-        ? ` | DDT 矩阵: ${res.data_files_created.join(', ')}`
-        : '';
-    const covNote = res.coverage_summary
-      ? ` | 契约覆盖率: ${res.coverage_summary.coverage_rate}% (${res.coverage_summary.covered_points}/${res.coverage_summary.total_points})`
-      : '';
-    genMeta.value = `模式: ${res.llm_mode} | 模型: ${res.llm_model} | 自修复重试: ${res.retries} 次 | 生成: ${res.total} 条${ddtNote}${covNote}`;
-    const hasQualityNotes =
-      genDroppedCases.value.length > 0 ||
-      genQualityWarnings.value.length > 0 ||
-      genProbeObservations.value.length > 0;
-    if (res.saved) {
-      message.success(`已生成并保存 ${res.total} 条用例${covNote}`);
-      if (!hasQualityNotes) {
-        genModalVisible.value = false;
-      }
-    } else {
-      previewSpecs.value = res.cases as TestCaseSpec[];
-      message.info(`预览生成 ${res.total} 条用例，确认后可点击保存`);
-    }
+    message.success(`已提交异步生成任务 #${job.id}，可在任务中心实时查看进度`);
+    genModalVisible.value = false;
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {
@@ -371,25 +368,42 @@ async function handleGenerateCases(): Promise<void> {
   }
 }
 
-async function handleSavePreviewCases(): Promise<void> {
-  if (!genTargetEndpoint.value || previewSpecs.value.length === 0) {
+async function handleBatchGenerateCases(): Promise<void> {
+  if (checkedRowKeys.value.length === 0) {
+    message.warning('请先勾选至少一个接口');
     return;
   }
-  savingPreview.value = true;
+  if (batchForm.strategies.length === 0) {
+    message.warning('请至少选择一种生成策略');
+    return;
+  }
+  batchGenerating.value = true;
   try {
-    for (const spec of previewSpecs.value) {
-      await createCase(pid.value, {
-        ...spec,
-        endpoint_id: genTargetEndpoint.value.id,
-        is_ai_generated: true,
-      });
-    }
-    message.success(`已将 ${previewSpecs.value.length} 条预览用例保存至用例库`);
-    genModalVisible.value = false;
+    const job = await aiJobsStore.submitBatchJob(pid.value, {
+      endpoint_ids: [...checkedRowKeys.value],
+      strategies: batchForm.strategies,
+      coverage_level: batchForm.coverage_level,
+      max_cases: batchForm.max_cases,
+      use_ddt_matrix: batchForm.use_ddt_matrix,
+      env_id: batchForm.env_id,
+      probe: batchForm.env_id !== null ? batchForm.probe : false,
+      probe_unsafe_methods:
+        batchForm.env_id !== null && batchForm.probe ? batchForm.probe_unsafe_methods : false,
+      llm_config_id: batchForm.llm_config_id,
+      save: batchForm.save,
+      concurrency: batchForm.concurrency,
+      create_suite: batchForm.save ? batchForm.create_suite : false,
+      suite_name: batchForm.suite_name.trim() || null,
+    });
+    message.success(
+      `已提交批量生成任务 #${job.id}（共 ${checkedRowKeys.value.length} 个接口）`,
+    );
+    batchModalVisible.value = false;
+    checkedRowKeys.value = [];
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {
-    savingPreview.value = false;
+    batchGenerating.value = false;
   }
 }
 
@@ -487,6 +501,7 @@ async function handlePostmanUpload(options: UploadCustomRequestOptions): Promise
 }
 
 const columns = computed<DataTableColumns<EndpointRead>>(() => [
+  { type: 'selection' },
   { title: '编号', key: 'id', width: 64 },
   {
     title: '请求方法',
@@ -549,6 +564,7 @@ const columns = computed<DataTableColumns<EndpointRead>>(() => [
 ]);
 
 watch(pid, () => {
+  checkedRowKeys.value = [];
   void loadEndpointsData();
   void loadEnvironmentsData();
 });
@@ -586,6 +602,16 @@ onMounted(() => {
           >
             <template #icon><Link2 :size="14" /></template>
             URL / cURL / Postman
+          </NButton>
+          <NButton
+            size="small"
+            type="primary"
+            secondary
+            :disabled="checkedRowKeys.length === 0"
+            @click="openBatchModal"
+          >
+            <template #icon><Layers :size="14" /></template>
+            批量异步生成 ({{ checkedRowKeys.length }})
           </NButton>
           <NButton
             size="small"
@@ -641,11 +667,12 @@ onMounted(() => {
       </NSpace>
 
       <NDataTable
+        v-model:checked-row-keys="checkedRowKeys"
         :columns="columns"
         :data="endpoints"
         :loading="loading"
         :row-key="(row: EndpointRead) => row.id"
-        :scroll-x="960"
+        :scroll-x="1000"
       />
     </NCard>
 
@@ -720,18 +747,29 @@ onMounted(() => {
             <NSelect
               v-model:value="genForm.coverage_level"
               :options="[
-                { label: '深度覆盖（6类全维度 + DDT 参数/边界/安全矩阵）', value: 'exhaustive' },
+                { label: '精简快速（核心路径 + 高价值约束，大幅提速）', value: 'fast' },
                 { label: '标准覆盖（默认4类策略代表性用例）', value: 'standard' },
+                { label: '深度覆盖（6类全维度 + DDT 参数/边界/安全矩阵）', value: 'exhaustive' },
               ]"
             />
           </NFormItem>
-          <NFormItem label="自动收拢参数/边界为 DDT 数据文件">
-            <NSwitch
-              v-model:value="genForm.use_ddt_matrix"
-              :disabled="genForm.coverage_level !== 'exhaustive'"
+          <NFormItem label="最大用例数上限 (max_cases，可选)">
+            <NInputNumber
+              v-model:value="genForm.max_cases"
+              :min="1"
+              :max="50"
+              clearable
+              placeholder="留空按档位自动控量"
+              style="width: 100%"
             />
           </NFormItem>
         </div>
+        <NFormItem label="自动收拢参数/边界为 DDT 数据文件">
+          <NSwitch
+            v-model:value="genForm.use_ddt_matrix"
+            :disabled="genForm.coverage_level !== 'exhaustive'"
+          />
+        </NFormItem>
         <NCollapse style="margin-bottom: 12px">
           <NCollapseItem title="高级选项：自定义压测基线、业务规则与角色矩阵" name="advanced">
             <NSpace vertical :size="8">
@@ -805,72 +843,115 @@ onMounted(() => {
         待补充 {{ endpointCoveragePreview.missing_points.length }} 项
       </NAlert>
 
-      <NAlert v-if="genMeta" type="info" style="margin-bottom: 12px">{{ genMeta }}</NAlert>
-
-      <NAlert
-        v-if="genProbeObservations.length > 0"
-        :type="genProbeObservations.some((o) => o.status === 'error') ? 'warning' : 'info'"
-        title="实测响应探测状态"
-        style="margin-bottom: 12px"
-      >
-        <div v-for="obs in genProbeObservations" :key="`${obs.endpoint_id}-${obs.path}`">
-          <strong>{{ obs.method }} {{ obs.path }}</strong>：
-          <template v-if="obs.status === 'ok'">
-            HTTP {{ obs.status_code }} · 采集 {{ obs.skeleton_keys_count ?? 0 }} 条响应路径
-            <span v-if="obs.schema_conformance === true">（符合 OpenAPI 契约）</span>
-            <span v-else-if="obs.schema_conformance === false">（与 OpenAPI 契约存在差异）</span>
-          </template>
-          <template v-else>
-            {{ obs.status === 'skipped' ? '已跳过' : '探测失败' }}（{{ obs.reason || '无详情' }}）
-          </template>
-        </div>
+      <NAlert type="info" :bordered="false" style="margin-bottom: 12px">
+        点击提交后将立即创建持久化后台任务并打开「AI 生成任务中心」，生成用例默认以【草稿】态安全入库，可继续浏览或操作其他接口。
       </NAlert>
-
-      <NAlert
-        v-if="genDroppedCases.length > 0"
-        type="warning"
-        :title="`局部校验丢弃 ${genDroppedCases.length} 条不合格用例（其余合格用例已保留）`"
-        style="margin-bottom: 12px"
-      >
-        <div v-for="item in genDroppedCases" :key="`drop-${item.index}`">
-          [{{ item.case_code || `#${item.index + 1}` }}] {{ item.errors.join('；') }}
-        </div>
-      </NAlert>
-
-      <NAlert
-        v-if="groupedGenWarnings.length > 0"
-        type="warning"
-        :title="`用例质量与卫生提示（共 ${genQualityWarnings.length} 条）`"
-        style="margin-bottom: 12px"
-      >
-        <div v-for="grp in groupedGenWarnings" :key="grp.rule" style="margin-bottom: 4px">
-          <strong>{{ grp.rule }} ({{ grp.items.length }})</strong>：
-          {{ grp.items.map((w) => `[${w.case_code || w.case_name}] ${w.message}`).join('；') }}
-        </div>
-      </NAlert>
-
-      <CodeEditor
-        v-if="previewSpecs.length > 0"
-        :model-value="previewJson"
-        language="json"
-        readonly
-        max-height="260px"
-      />
 
       <template #footer>
         <NSpace justify="end">
           <NButton @click="genModalVisible = false">关闭</NButton>
-          <NButton
-            v-if="previewSpecs.length > 0"
-            type="success"
-            :loading="savingPreview"
-            @click="handleSavePreviewCases"
-          >
-            保存 {{ previewSpecs.length }} 条预览用例
-          </NButton>
           <NButton type="primary" :loading="generating" @click="handleGenerateCases">
             <template #icon><Sparkles :size="14" /></template>
-            开始生成
+            提交异步生成
+          </NButton>
+        </NSpace>
+      </template>
+    </NModal>
+
+    <NModal
+      v-model:show="batchModalVisible"
+      preset="card"
+      :title="`批量异步生成 · 已选 ${checkedRowKeys.length} 个接口`"
+      style="width: 720px; max-width: 95vw"
+    >
+      <NForm label-placement="top" size="small">
+        <NFormItem label="生成策略">
+          <NCheckboxGroup v-model:value="batchForm.strategies">
+            <NSpace wrap>
+              <NCheckbox value="positive" label="正向" />
+              <NCheckbox value="boundary" label="边界" />
+              <NCheckbox value="negative" label="异常" />
+              <NCheckbox value="security" label="安全" />
+              <NCheckbox value="performance" label="性能压测" />
+              <NCheckbox value="idempotency" label="幂等重放" />
+            </NSpace>
+          </NCheckboxGroup>
+        </NFormItem>
+        <div class="grid-2">
+          <NFormItem label="覆盖深度 (coverage_level)">
+            <NSelect
+              v-model:value="batchForm.coverage_level"
+              :options="[
+                { label: '精简快速（推荐批量提速）', value: 'fast' },
+                { label: '标准覆盖', value: 'standard' },
+                { label: '深度覆盖（含 DDT 矩阵）', value: 'exhaustive' },
+              ]"
+            />
+          </NFormItem>
+          <NFormItem label="单接口最大用例数 (max_cases，可选)">
+            <NInputNumber
+              v-model:value="batchForm.max_cases"
+              :min="1"
+              :max="50"
+              clearable
+              placeholder="留空按档位自动控量"
+              style="width: 100%"
+            />
+          </NFormItem>
+        </div>
+        <div class="grid-2">
+          <NFormItem label="接口并行数 (受服务端上限约束)">
+            <NInputNumber v-model:value="batchForm.concurrency" :min="1" :max="4" style="width: 100%" />
+          </NFormItem>
+          <NFormItem label="指定 LLM 配置（可选）">
+            <NSelect v-model:value="batchForm.llm_config_id" :options="llmOptions" clearable />
+          </NFormItem>
+        </div>
+        <div class="grid-2">
+          <NFormItem label="目标测试环境（可选）">
+            <NSelect
+              v-model:value="batchForm.env_id"
+              :options="envOptions"
+              clearable
+              placeholder="不选则仅基于契约生成"
+            />
+          </NFormItem>
+          <NFormItem label="生成前实测探测">
+            <NSpace align="center" :size="12" wrap>
+              <NSwitch v-model:value="batchForm.probe" :disabled="batchForm.env_id === null" />
+              <span>探测只读响应</span>
+              <NSwitch
+                v-model:value="batchForm.probe_unsafe_methods"
+                :disabled="batchForm.env_id === null || !batchForm.probe"
+              />
+              <span>允许写探测</span>
+            </NSpace>
+          </NFormItem>
+        </div>
+        <div class="grid-2">
+          <NFormItem label="立即入库并自动建测试集">
+            <NSpace align="center" :size="12" wrap>
+              <NSwitch v-model:value="batchForm.save" />
+              <span>存为草稿用例</span>
+              <NSwitch v-model:value="batchForm.create_suite" :disabled="!batchForm.save" />
+              <span>汇总创建测试集</span>
+            </NSpace>
+          </NFormItem>
+          <NFormItem label="测试集名称（可选）">
+            <NInput
+              v-model:value="batchForm.suite_name"
+              :disabled="!batchForm.save || !batchForm.create_suite"
+              placeholder="留空自动生成名称"
+            />
+          </NFormItem>
+        </div>
+      </NForm>
+      <template #footer>
+        <NSpace justify="end">
+          <NButton @click="batchModalVisible = false">取消</NButton>
+          <NButton type="primary" :loading="batchGenerating" @click="handleBatchGenerateCases">
+            <template #icon><Layers :size="14" /></template>
+            提交批量异步生成
           </NButton>
         </NSpace>
       </template>

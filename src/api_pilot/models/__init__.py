@@ -1,5 +1,6 @@
 """ORM model registry exporting all database tables."""
 
+from api_pilot.models.ai_generation_job import AiGenerationJob
 from api_pilot.models.auth import ApiToken, AuditLog, ProjectMember, User
 from api_pilot.models.case_repair import CaseRepairProposal, CaseRevision
 from api_pilot.models.data_file import ProjectDataFile
@@ -12,6 +13,7 @@ from api_pilot.models.test_case import TestCase, TestSuite
 from api_pilot.models.test_run import CaseResult, TestRun
 
 __all__ = [
+    "AiGenerationJob",
     "ApiEndpoint",
     "ApiToken",
     "AuditLog",

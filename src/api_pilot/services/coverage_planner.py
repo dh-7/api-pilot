@@ -2639,6 +2639,66 @@ def synthesize_protocol_and_non_functional_cases(
     return extra_cases
 
 
+def select_fast_coverage_points(
+    points: Sequence[PlannedCoveragePoint],
+    strategies: Sequence[CaseType],
+) -> list[PlannedCoveragePoint]:
+    """针对 fast 精简档位筛选高价值 P0/P1 核心检查点，抑制低价值字段穷举膨胀。"""
+    strategy_set = set(strategies)
+    budget = min(8, max(4, len(strategies) * 2))
+    selected: list[PlannedCoveragePoint] = []
+    seen: set[str] = set()
+
+    def _pick(pt: PlannedCoveragePoint) -> None:
+        if pt.key not in seen and len(selected) < budget:
+            seen.add(pt.key)
+            selected.append(pt)
+
+    # 1) 必选正向主流程
+    for pt in points:
+        if pt.key == "positive:valid":
+            _pick(pt)
+
+    # 2) 按策略分别挑选 1~2 条最具代表性的检查点
+    if "security" in strategy_set:
+        sec_count = 0
+        for pt in points:
+            if pt.category == "security" and sec_count < 2:
+                _pick(pt)
+                sec_count += 1
+
+    if "negative" in strategy_set:
+        neg_count = 0
+        for pt in points:
+            if (
+                pt.category in {"param_validation", "error_code"}
+                or pt.key.startswith("business:")
+            ) and neg_count < 2:
+                _pick(pt)
+                neg_count += 1
+
+    if "boundary" in strategy_set:
+        bnd_count = 0
+        for pt in points:
+            if pt.category == "boundary" and bnd_count < 2:
+                _pick(pt)
+                bnd_count += 1
+
+    if "performance" in strategy_set:
+        for pt in points:
+            if pt.key == "performance:load":
+                _pick(pt)
+                break
+
+    if "idempotency" in strategy_set:
+        for pt in points:
+            if pt.key == "idempotency:replay":
+                _pick(pt)
+                break
+
+    return selected
+
+
 def format_coverage_plan_for_prompt(points: Sequence[PlannedCoveragePoint]) -> str:
     """Format planned coverage points into a compact prompt section for LLM guidance."""
     lines = ["Derived Contract Coverage Checklist (aim to cover these points):"]

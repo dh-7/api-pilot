@@ -18,7 +18,7 @@ CaseType = Literal["positive", "boundary", "negative", "security", "performance"
 CasePriority = Literal["P0", "P1", "P2", "P3"]
 CasePhase = Literal["setup", "main", "teardown"]
 CaseReviewStatus = Literal["draft", "approved", "rejected"]
-CoverageLevel = Literal["standard", "exhaustive"]
+CoverageLevel = Literal["fast", "standard", "exhaustive"]
 FlowMode = Literal["functional", "security_idor", "resilience"]
 AssertionType = Literal[
     "status_code",
@@ -596,6 +596,7 @@ class GenerateCasesRequest(BaseModel):
     strategies: list[CaseType] | None = None
     available_vars: list[str] = Field(default_factory=list)
     coverage_level: CoverageLevel = "standard"
+    max_cases: int | None = Field(default=None, ge=1, le=50)
     use_ddt_matrix: bool = True
     load_profile: LoadProfile | None = None
     business_rules: list[str] = Field(default_factory=list)
@@ -656,6 +657,7 @@ class GenerateFlowRequest(BaseModel):
     flow_mode: FlowMode = "functional"
     auto_order: bool = False
     include_defect_probes: bool = False
+    max_cases: int | None = Field(default=None, ge=2, le=60)
     business_rules: list[str] = Field(default_factory=list)
     role_matrix: list[str] = Field(default_factory=list)
     env_id: int | None = None

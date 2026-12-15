@@ -11,6 +11,7 @@ import {
   NForm,
   NFormItem,
   NInput,
+  NInputNumber,
   NList,
   NListItem,
   NModal,
@@ -26,7 +27,7 @@ import {
 import { ArrowDown, ArrowRight, ArrowUp, Plus, Sparkles, Trash2 } from 'lucide-vue-next';
 import { createCase } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
-import { generateFlowForProject } from '@/api/endpoints';
+import { useAiJobsStore } from '@/stores/aiJobs';
 import type {
   DroppedCaseInfo,
   EndpointRead,
@@ -62,6 +63,7 @@ const emit = defineEmits<{
 
 const router = useRouter();
 const message = useMessage();
+const aiJobsStore = useAiJobsStore();
 
 const currentStep = ref(1);
 const searchKeyword = ref('');
@@ -74,6 +76,7 @@ const form = reactive({
   flow_mode: 'functional' as FlowMode,
   auto_order: true,
   include_defect_probes: false,
+  max_cases: null as number | null,
   business_rules: [] as string[],
   role_matrix: [] as string[],
   env_id: null as number | null,
@@ -146,6 +149,7 @@ watch(
     form.flow_mode = 'functional';
     form.auto_order = true;
     form.include_defect_probes = false;
+    form.max_cases = null;
     form.business_rules = [];
     form.role_matrix = [];
     form.env_id = null;
@@ -189,12 +193,13 @@ async function handleGenerate(): Promise<void> {
   }
   generating.value = true;
   try {
-    const res = await generateFlowForProject(props.projectId, {
+    const job = await aiJobsStore.submitFlowJob(props.projectId, {
       endpoint_ids: form.endpoint_ids,
       scenario: form.scenario.trim() || null,
       flow_mode: form.flow_mode,
       auto_order: form.auto_order,
       include_defect_probes: form.include_defect_probes,
+      max_cases: form.max_cases,
       business_rules: form.business_rules,
       role_matrix: form.role_matrix,
       env_id: form.env_id,
@@ -206,18 +211,8 @@ async function handleGenerate(): Promise<void> {
       create_suite: form.save ? form.create_suite : false,
       suite_name: form.suite_name.trim() || null,
     });
-    resultCases.value = res.cases;
-    resultSuiteId.value = res.suite_id;
-    resultSaved.value = res.saved;
-    resultDropped.value = res.dropped_cases ?? [];
-    resultWarnings.value = res.quality_warnings ?? [];
-    resultProbes.value = res.probe_observations ?? [];
-    resultMeta.value = `模式: ${res.llm_mode} | 模型: ${res.llm_model} | 自修复重试: ${res.retries} 次 | 生成用例: ${res.total} 条`;
-    currentStep.value = 3;
-    if (res.saved) {
-      emit('completed');
-    }
-    message.success('多接口串联用例生成成功');
+    message.success(`已提交串联流后台任务 #${job.id}，可在任务中心查看进度`);
+    emit('update:show', false);
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {
@@ -383,14 +378,24 @@ async function handleSavePreview(): Promise<void> {
           <NFormItem label="指定 LLM 配置（可选，默认使用全局默认配置）">
             <NSelect v-model:value="form.llm_config_id" :options="llmOptions" clearable />
           </NFormItem>
-          <NFormItem label="自动创建测试集名称（可选）">
-            <NInput
-              v-model:value="form.suite_name"
-              :disabled="!form.save || !form.create_suite"
-              placeholder="留空自动生成名称"
+          <NFormItem label="最大用例数上限 (max_cases，可选)">
+            <NInputNumber
+              v-model:value="form.max_cases"
+              :min="2"
+              :max="60"
+              clearable
+              placeholder="留空不限制（保留全部串联与探测步骤）"
+              style="width: 100%"
             />
           </NFormItem>
         </div>
+        <NFormItem label="自动创建测试集名称（可选）">
+          <NInput
+            v-model:value="form.suite_name"
+            :disabled="!form.save || !form.create_suite"
+            placeholder="留空自动生成名称"
+          />
+        </NFormItem>
         <NSpace :size="24">
           <NCheckbox v-model:checked="form.include_defect_probes">
             追加异常/边界缺陷探测用例

@@ -1548,6 +1548,9 @@ def generate_mock_completion(
             flow_mode=flow_mode,
             include_defect_probes=include_probes,
         )
+        raw_flow_max = mock_context.get("max_cases")
+        if isinstance(raw_flow_max, int) and raw_flow_max > 0 and len(flow_cases) > raw_flow_max:
+            flow_cases = flow_cases[:raw_flow_max]
         return json.dumps(
             {"cases": _enrich_mock_eight_elements(flow_cases)},
             ensure_ascii=False,
@@ -1555,6 +1558,7 @@ def generate_mock_completion(
 
     endpoint_tags: Sequence[str] | None = None
     coverage_level = "standard"
+    requested_max_cases: int | None = None
     load_profile: dict[str, Any] | None = None
     business_rules: list[str] = []
     role_matrix: list[str] = []
@@ -1567,6 +1571,9 @@ def generate_mock_completion(
         request_schema = dict(endpoint_info.get("request_schema") or {})
         response_schema = dict(endpoint_info.get("response_schema") or {})
         coverage_level = str(mock_context.get("coverage_level") or "standard")
+        raw_mc = mock_context.get("max_cases")
+        if isinstance(raw_mc, int) and raw_mc > 0:
+            requested_max_cases = raw_mc
         raw_lp = mock_context.get("load_profile")
         load_profile = dict(raw_lp) if isinstance(raw_lp, dict) else None
         business_rules = [
@@ -1681,6 +1688,12 @@ def generate_mock_completion(
                     ],
                 }
             )
+
+    effective_cap = requested_max_cases
+    if effective_cap is None and coverage_level == "fast":
+        effective_cap = min(8, max(4, len(strategies) * 2))
+    if effective_cap is not None and effective_cap > 0 and len(cases) > effective_cap:
+        cases = cases[:effective_cap]
 
     return json.dumps(
         {"cases": _enrich_mock_eight_elements(cases, tags=endpoint_tags)},

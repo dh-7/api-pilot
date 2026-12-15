@@ -1,5 +1,13 @@
 """Pydantic schema exports for API request/response validation."""
 
+from api_pilot.schemas.ai_job import (
+    AiGenerationJobItemSummary,
+    AiGenerationJobRead,
+    AiJobStage,
+    AiJobStatus,
+    AiJobType,
+    BatchGenerateEndpointsRequest,
+)
 from api_pilot.schemas.auth import (
     ApiTokenCreate,
     ApiTokenIssuedResponse,
@@ -106,6 +114,11 @@ from api_pilot.schemas.test_suite import (
 )
 
 __all__ = [
+    "AiGenerationJobItemSummary",
+    "AiGenerationJobRead",
+    "AiJobStage",
+    "AiJobStatus",
+    "AiJobType",
     "ApiTokenCreate",
     "ApiTokenIssuedResponse",
     "ApiTokenRead",
@@ -114,6 +127,7 @@ __all__ = [
     "AuditLogRead",
     "AuthStatusResponse",
     "BackupRecordRead",
+    "BatchGenerateEndpointsRequest",
     "CasePhase",
     "CasePriority",
     "CaseResultRead",

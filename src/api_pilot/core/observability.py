@@ -14,7 +14,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from api_pilot.models import LLMUsageLog, TestCase, TestRun
+from api_pilot.models import AiGenerationJob, LLMUsageLog, TestCase, TestRun
 
 request_id_ctx: ContextVar[str | None] = ContextVar("apipilot_request_id", default=None)
 
@@ -67,7 +67,9 @@ class MetricsRegistry:
         self._max_series = max(50, int(max_series))
         self._db_cache_ttl_seconds = max(0.0, float(db_cache_ttl_seconds))
         self._cached_db_at: float = 0.0
-        self._cached_db_stats: tuple[list[tuple[str, int]], int, int, int] | None = None
+        self._cached_db_stats: (
+            tuple[list[tuple[str, int]], int, int, int, list[tuple[str, int]]] | None
+        ) = None
 
     def record_http_request(
         self,
@@ -104,7 +106,7 @@ class MetricsRegistry:
         db: Session,
         *,
         bypass_cache: bool = False,
-    ) -> tuple[list[tuple[str, int]], int, int, int]:
+    ) -> tuple[list[tuple[str, int]], int, int, int, list[tuple[str, int]]]:
         now = time.monotonic()
         with self._lock:
             if (
@@ -119,6 +121,14 @@ class MetricsRegistry:
             (str(run_status), int(count))
             for run_status, count in db.execute(
                 select(TestRun.status, func.count(TestRun.id)).group_by(TestRun.status)
+            ).all()
+        ]
+        ai_job_rows = [
+            (str(job_status), int(count))
+            for job_status, count in db.execute(
+                select(AiGenerationJob.status, func.count(AiGenerationJob.id)).group_by(
+                    AiGenerationJob.status
+                )
             ).all()
         ]
         total_tokens = int(
@@ -136,6 +146,7 @@ class MetricsRegistry:
             total_tokens,
             total_llm_calls,
             draft_cases_count,
+            sorted(ai_job_rows, key=lambda r: r[0]),
         )
         with self._lock:
             self._cached_db_at = now
@@ -183,13 +194,28 @@ class MetricsRegistry:
             ]
         )
 
-        run_rows, total_tokens, total_llm_calls, draft_cases_count = self._get_db_stats(
+        (
+            run_rows,
+            total_tokens,
+            total_llm_calls,
+            draft_cases_count,
+            ai_job_rows,
+        ) = self._get_db_stats(
             db,
             bypass_cache=bypass_cache,
         )
         run_status_map = dict(run_rows)
         for run_status, count in run_rows:
             lines.append(f'apipilot_test_runs_total{{status="{run_status}"}} {count}')
+
+        lines.extend(
+            [
+                "# HELP apipilot_ai_jobs_total Total async AI generation jobs grouped by status.",
+                "# TYPE apipilot_ai_jobs_total gauge",
+            ]
+        )
+        for job_status, count in ai_job_rows:
+            lines.append(f'apipilot_ai_jobs_total{{status="{job_status}"}} {count}')
 
         lines.extend(
             [

@@ -143,3 +143,10 @@
   4. **双版本差分评测口径替代旧启发式口径**：`target_app` 移除 OpenAPI 泄题描述并支持有缺陷/已修复模式切换；`eval-llm` 以“已修复版判误报、有缺陷版判真实检出、双向评估诊断”建立客观实验指标，并支持 `--report-md` 输出中文 Markdown 报告。
   5. **推迟 Q6 超大模块机械拆分**：优先收口主链路质量与可量化指标，待本阶段稳定后再另行拆分 `coverage_planner.py` 与 `mock_llm.py`；外部靶场（VAmPI/Petstore）留作真实 LLM 手工对比验证而非强绑定离线 CI。
   6. **附带根因修复**：将 `runner_service.py` 中流式入库后台监控协程的取消机制改为事件优雅退出 + `asyncio.shield` + `asyncio.Lock`，根治子进程退出与流式刷库并发造成的偶发重复落库问题。
+
+## ADR-023：Phase 11 持久化异步 AI 生成引擎、控量提速与模型治理（V010，经人类 L3 审批）
+- **背景**：真实大模型深度推理场景下，单接口生成常耗时 `52s~155s` 易触发反代网关 `504` 超时与刷新丢失；默认 `standard` 档位产出 `15~23` 条冗长用例缺乏快速控量与批量并发能力；全局单一超时参数无法按模型精细治理。
+- **决策**：
+  1. **持久化双模式异步任务（`V010` + Alembic `0004`）**：新增 `ai_generation_jobs` 表与 6 个 REST 端点，完全复用 `TestRun` 已验证的 `embedded`/`worker` 双模式架构（PostgreSQL `SKIP LOCKED` / SQLite 条件原子 `UPDATE`、`CoordinatorBackend` 跨节点取消广播与租约心跳回收）；`recover_interrupted_ai_jobs` 严格限定仅在 `embedded` 启动时执行，避免 API 重启误杀集群队列。
+  2. **同步 Session 并发隔离与即时取消配额回滚**：后台协程与并发子接口严格使用独立短事务 `Session`，长耗时 `await` 前提前提交释放连接池，仅在毫秒级落库阶段获取按项目隔离的 `asyncio.Lock` 杜绝同项目 `case_code` 重名冲突；取消时直接对执行子任务调用 `.cancel()` 即时掐断在途网络连接，并在 `LLMClient.chat_completion` 捕获 `asyncio.CancelledError` 将预占配额日志标记为 `cancelled` 归零释放额度。
+  3. **控量提速（`fast` + `max_cases`）与模型级参数自动降级**：扩展 `CoverageLevel="fast"` 与可选 `max_cases`，并在后置增加确定性预算裁剪（串联流强制保护 `setup`/`teardown` 及含下游引用 `extract` 变量的步骤）；`llm_configs` 新增 4 个可空治理列，携带 `reasoning_effort` 遇上游 `400`/`422`/`TypeError` 时自动剥离（或兼容处理 `temperature` 冲突）原地重试一次。

@@ -67,6 +67,12 @@ class CoordinatorBackend(Protocol):
 
     def clear_cancel_signal(self, run_id: int) -> None: ...
 
+    def publish_ai_job_cancel(self, job_id: int, *, ttl_seconds: int = 3600) -> None: ...
+
+    def is_ai_job_cancel_signaled(self, job_id: int) -> bool: ...
+
+    def clear_ai_job_cancel_signal(self, job_id: int) -> None: ...
+
     def set_ephemeral(
         self,
         namespace: str,
@@ -102,6 +108,7 @@ class InMemoryCoordinator:
         self._ops = 0
         self._locks: dict[str, tuple[str, float]] = {}
         self._cancels: dict[int, float] = {}
+        self._ai_job_cancels: dict[int, float] = {}
         self._ephemeral: dict[tuple[str, str], tuple[dict[str, Any], float]] = {}
         self._workers: dict[str, float] = {}
 
@@ -180,6 +187,25 @@ class InMemoryCoordinator:
         with self._lock:
             self._cancels.pop(run_id, None)
 
+    def publish_ai_job_cancel(self, job_id: int, *, ttl_seconds: int = 3600) -> None:
+        with self._lock:
+            self._ai_job_cancels[job_id] = time.monotonic() + max(10, int(ttl_seconds))
+
+    def is_ai_job_cancel_signaled(self, job_id: int) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            exp = self._ai_job_cancels.get(job_id)
+            if exp is None:
+                return False
+            if exp <= now:
+                self._ai_job_cancels.pop(job_id, None)
+                return False
+            return True
+
+    def clear_ai_job_cancel_signal(self, job_id: int) -> None:
+        with self._lock:
+            self._ai_job_cancels.pop(job_id, None)
+
     def set_ephemeral(
         self,
         namespace: str,
@@ -231,6 +257,7 @@ class InMemoryCoordinator:
             self._ops = 0
             self._locks.clear()
             self._cancels.clear()
+            self._ai_job_cancels.clear()
             self._ephemeral.clear()
             self._workers.clear()
 
@@ -314,6 +341,20 @@ class RedisCoordinator:
     def clear_cancel_signal(self, run_id: int) -> None:
         self._client.delete(f"apipilot:run:cancel:{run_id}")
 
+    def publish_ai_job_cancel(self, job_id: int, *, ttl_seconds: int = 3600) -> None:
+        key = f"apipilot:ai_job:cancel:{job_id}"
+        self._client.set(key, "1", ex=max(10, int(ttl_seconds)))
+        try:
+            self._client.publish("apipilot:ai_job:cancel", str(job_id))
+        except Exception:
+            logger.debug("Redis pubsub publish failed for ai job %s", job_id)
+
+    def is_ai_job_cancel_signaled(self, job_id: int) -> bool:
+        return bool(self._client.exists(f"apipilot:ai_job:cancel:{job_id}"))
+
+    def clear_ai_job_cancel_signal(self, job_id: int) -> None:
+        self._client.delete(f"apipilot:ai_job:cancel:{job_id}")
+
     def set_ephemeral(
         self,
         namespace: str,
@@ -362,6 +403,7 @@ class RedisCoordinator:
             "apipilot:lock:*",
             "apipilot:eph:*",
             "apipilot:run:cancel:*",
+            "apipilot:ai_job:cancel:*",
         )
         for prefix in prefixes:
             keys = list(self._client.scan_iter(match=prefix, count=200))

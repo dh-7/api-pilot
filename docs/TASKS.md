@@ -265,3 +265,21 @@
 - [x] **Q5: 双版本差分黄金评测、中文 Markdown 报告、前端联动、专项测试与文档验收**
   - **Scope**: `src/api_pilot/services/llm_eval_service.py`、`src/api_pilot/cli.py`、`frontend/src/*`、`tests/test_phase10_quality_hardening.py`、`docs/*`、`README.md`
   - **Acceptance Criteria**: `eval-llm` 双版本差分口径与 `--report-md` 落地；前端支持环境选择、探测开关与质量告警展示；`test_phase10_quality_hardening.py` 与 `scripts/verify.ps1` 前后端全绿。
+
+## Phase 11 生产级异步 AI 生成引擎、控量提速与模型治理（P0，ADR-023）
+
+- [x] **P11-1: `V010` 数据库迁移、`AiGenerationJob`、`LLMConfig` 调优字段与协同扩展**
+  - **Scope**: `src/api_pilot/models/ai_generation_job.py`、`models/llm_config.py`、`schemas/llm_config.py`、`api/llm_configs.py`、`core/migrations.py`、`alembic/versions/0004_v010_async_ai_jobs_and_llm_tuning.py`、`core/config.py`、`core/redis_coord.py`
+  - **Acceptance Criteria**: `ai_generation_jobs` 与 `llm_configs` 4 列幂等升级至 `V010`；同步更新 3 处迁移版本测试断言。
+- [x] **P11-2: LLM 模型级参数透传、`reasoning_effort` 自动降级与取消配额回滚**
+  - **Scope**: `src/api_pilot/core/llm_client.py`
+  - **Acceptance Criteria**: 支持模型级 `timeout_seconds`/`reasoning_effort`/`max_tokens`/`temperature` 透传、400/422 原地降级重试及 `CancelledError` 配额清理。
+- [x] **P11-3: `fast` 控量提速、`max_cases` 保底裁剪与阶段/取消回调**
+  - **Scope**: `src/api_pilot/schemas/test_case.py`、`services/coverage_planner.py`、`services/ai_generator.py`、`core/mock_llm.py`、`api/endpoints.py`
+  - **Acceptance Criteria**: 同步端点 100% 向后兼容；`fast` 档位与 `max_cases` 裁剪生效（串联流不断链保护），支持阶段进度回调与取消钩子。
+- [x] **P11-4: 持久化异步任务调度服务、REST API 与 Worker/运维集成**
+  - **Scope**: `src/api_pilot/schemas/ai_job.py`、`services/ai_job_service.py`、`api/ai_jobs.py`、`api/router.py`、`services/worker_service.py`、`main.py`、`cli.py`、`core/observability.py`、`services/maintenance_service.py`
+  - **Acceptance Criteria**: 6 个异步任务端点、双模式并发/取消/租约回收/项目落库锁、Worker 独立 AI 槽位、保留清理与指标全部落地。
+- [x] **P11-5: 前端「AI 生成任务中心」、控量选项与模型调优 UI 及全量门禁验收**
+  - **Scope**: `frontend/src/*`、`tests/test_phase11_async_ai_jobs.py`、`docs/*`
+  - **Acceptance Criteria**: 完成 Pinia 任务中心轮询抽屉、批量生成多选、模型调优表单与专项测试，`scripts/verify.ps1` 前后端全绿。

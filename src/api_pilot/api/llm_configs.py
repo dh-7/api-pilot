@@ -76,6 +76,10 @@ def create_llm_config(
         api_key=payload.api_key,
         model=payload.model,
         is_default=payload.is_default,
+        timeout_seconds=payload.timeout_seconds,
+        reasoning_effort=payload.reasoning_effort,
+        max_tokens=payload.max_tokens,
+        temperature=payload.temperature,
     )
     db.add(cfg)
     db.commit()
@@ -207,14 +211,14 @@ async def test_llm_config(
     client = create_async_openai_client(
         api_key=cfg.decrypted_api_key,
         base_url=validated_url,
-        timeout=settings.llm_timeout_seconds,
+        timeout=cfg.timeout_seconds or settings.llm_timeout_seconds,
         provider=cfg.provider,
     )
     try:
         await client.chat.completions.create(
             model=cfg.model,
             messages=[{"role": "user", "content": "ping"}],
-            max_tokens=5,
+            max_tokens=32,
         )
     except Exception as exc:
         raise HTTPException(

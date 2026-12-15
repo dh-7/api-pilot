@@ -914,6 +914,7 @@ def _cmd_worker(args: argparse.Namespace) -> int:
         await run_worker_loop(
             factory,
             concurrency=int(args.concurrency),
+            ai_concurrency=args.ai_concurrency,
             poll_interval=float(args.poll_interval),
             settings=active_settings,
             stop_event=stop_event,
@@ -1115,6 +1116,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Start a distributed ApiPilot execution & scheduler worker process",
     )
     worker_p.add_argument("--concurrency", type=int, default=4)
+    worker_p.add_argument("--ai-concurrency", type=int, default=None)
     worker_p.add_argument("--poll-interval", type=float, default=0.5)
     worker_p.add_argument("--database-url", type=str, default=None)
     worker_p.add_argument("--redis-url", type=str, default=None)

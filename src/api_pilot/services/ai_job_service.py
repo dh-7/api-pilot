@@ -1,0 +1,1486 @@
+"""持久化异步 AI 用例生成任务调度服务：Embedded/Worker 双模式、并发槽位、心跳租约与即时取消。"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import weakref
+from collections.abc import Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session, sessionmaker
+
+from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.llm_client import (
+    LLMClient,
+    LLMConfigNotFoundError,
+    check_daily_token_quota,
+)
+from api_pilot.core.redis_coord import get_coordinator
+from api_pilot.models import (
+    AiGenerationJob,
+    ApiEndpoint,
+    Environment,
+    LLMConfig,
+    TestSuite,
+)
+from api_pilot.models.base import utc_now
+from api_pilot.schemas.ai_job import BatchGenerateEndpointsRequest
+from api_pilot.schemas.test_case import (
+    ALL_CASE_STRATEGIES,
+    DEFAULT_CASE_STRATEGIES,
+    GenerateCasesRequest,
+    GenerateFlowRequest,
+)
+from api_pilot.services.ai_generator import (
+    generate_flow_for_endpoints,
+    generate_test_cases_for_endpoint,
+)
+from api_pilot.services.case_storage import resolve_cases_dir
+from api_pilot.services.portable_yaml import sync_project_suites_yaml
+from api_pilot.services.runner_service import _db_time
+
+logger = logging.getLogger(__name__)
+
+_TERMINAL_AI_JOB_STATUSES = frozenset(
+    {"completed", "partial_completed", "failed", "cancelled", "interrupted"}
+)
+_ACTIVE_AI_JOB_STATUSES = ("pending", "running")
+_LEVEL_LABELS: dict[str, str] = {
+    "fast": "精简生成",
+    "standard": "标准生成",
+    "exhaustive": "全维度生成",
+}
+
+
+class AiJobNotFoundError(LookupError):
+    """目标 AI 生成任务不存在。"""
+
+
+class AiJobResourceNotFoundError(LookupError):
+    """关联的接口、环境或 LLM 配置不存在或跨项目越权。"""
+
+
+class AiJobValidationError(ValueError):
+    """请求参数违反业务约束（如空接口列表或超出单次批量上限）。"""
+
+
+class AiJobActiveLimitError(RuntimeError):
+    """单项目活跃异步任务数已达上限。"""
+
+
+class AiJobCancelConflictError(ValueError):
+    """任务已处于终态，不允许取消。"""
+
+
+@dataclass(slots=True)
+class _ActiveAiJobHandle:
+    """进程内异步 AI 任务句柄，支持排队取消与运行中协程即时中断。"""
+
+    job_id: int
+    cancel_requested: bool = False
+    cancel_event: asyncio.Event | None = None
+    outer_task: asyncio.Task[None] | None = None
+    work_task: asyncio.Task[Any] | None = None
+
+    def request_cancel(self) -> None:
+        self.cancel_requested = True
+        if self.cancel_event is not None:
+            self.cancel_event.set()
+        if self.work_task is not None and not self.work_task.done():
+            self.work_task.cancel()
+        elif self.outer_task is not None and not self.outer_task.done() and self.work_task is None:
+            self.outer_task.cancel()
+
+
+_active_ai_jobs: dict[int, _ActiveAiJobHandle] = {}
+_background_ai_tasks: set[asyncio.Task[None]] = set()
+_loop_ai_semaphores: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    tuple[int, asyncio.Semaphore],
+] = weakref.WeakKeyDictionary()
+_loop_persist_locks: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    dict[int, asyncio.Lock],
+] = weakref.WeakKeyDictionary()
+
+
+def _get_ai_job_semaphore(max_concurrent_jobs: int) -> asyncio.Semaphore:
+    limit = max(1, int(max_concurrent_jobs))
+    loop = asyncio.get_running_loop()
+    cached = _loop_ai_semaphores.get(loop)
+    if cached is not None and cached[0] == limit:
+        return cached[1]
+    sem = asyncio.Semaphore(limit)
+    _loop_ai_semaphores[loop] = (limit, sem)
+    return sem
+
+
+def _get_project_persist_lock(project_id: int) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    locks = _loop_persist_locks.get(loop)
+    if locks is None:
+        locks = {}
+        _loop_persist_locks[loop] = locks
+    lock = locks.get(project_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[project_id] = lock
+    return lock
+
+
+def _validate_common_submit_preconditions(
+    db: Session,
+    *,
+    project_id: int,
+    env_id: int | None,
+    llm_config_id: int | None,
+    settings: Settings,
+) -> None:
+    if env_id is not None:
+        env_row = db.get(Environment, env_id)
+        if env_row is None or env_row.project_id != project_id:
+            raise AiJobResourceNotFoundError(
+                f"Environment {env_id} not found in project {project_id}"
+            )
+    if llm_config_id is not None:
+        cfg_row = db.get(LLMConfig, llm_config_id)
+        if cfg_row is None:
+            raise LLMConfigNotFoundError(f"LLM config {llm_config_id} not found")
+
+    active_count = int(
+        db.scalar(
+            select(func.count(AiGenerationJob.id)).where(
+                AiGenerationJob.project_id == project_id,
+                AiGenerationJob.status.in_(_ACTIVE_AI_JOB_STATUSES),
+            )
+        )
+        or 0
+    )
+    max_active = max(1, int(settings.ai_project_max_active_jobs))
+    if active_count >= max_active:
+        raise AiJobActiveLimitError(
+            f"Project {project_id} already has {active_count} active AI generation job(s) "
+            f"(limit={max_active}); please wait or cancel existing jobs"
+        )
+
+    check_daily_token_quota(db, project_id=project_id, settings=settings)
+
+
+def _schedule_embedded_job(
+    db: Session,
+    job: AiGenerationJob,
+    *,
+    settings: Settings,
+    llm_client: LLMClient | None,
+) -> None:
+    if settings.run_dispatch_mode == "worker":
+        return
+
+    session_factory = sessionmaker(
+        bind=db.get_bind(),
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    handle = _ActiveAiJobHandle(job_id=job.id, cancel_event=asyncio.Event())
+    _active_ai_jobs[job.id] = handle
+    task = asyncio.create_task(
+        execute_ai_generation_job(
+            session_factory,
+            job.id,
+            worker_id="embedded",
+            settings=settings,
+            llm_client=llm_client,
+            cases_dir=resolve_cases_dir(settings),
+            handle=handle,
+        )
+    )
+    handle.outer_task = task
+    _background_ai_tasks.add(task)
+    task.add_done_callback(_background_ai_tasks.discard)
+
+
+def submit_endpoint_generation_job(
+    db: Session,
+    endpoint: ApiEndpoint,
+    req: GenerateCasesRequest,
+    *,
+    created_by: int | None = None,
+    settings: Settings | None = None,
+    llm_client: LLMClient | None = None,
+) -> AiGenerationJob:
+    """提交单接口异步 AI 用例生成任务，立即持久化并返回 pending 状态记录。"""
+    active_settings = settings or get_settings()
+    _validate_common_submit_preconditions(
+        db,
+        project_id=endpoint.project_id,
+        env_id=req.env_id,
+        llm_config_id=req.llm_config_id,
+        settings=active_settings,
+    )
+
+    strategies = (
+        list(dict.fromkeys(req.strategies))
+        if req.strategies is not None
+        else (
+            list(ALL_CASE_STRATEGIES)
+            if req.coverage_level == "exhaustive"
+            else list(DEFAULT_CASE_STRATEGIES)
+        )
+    )
+    level_label = _LEVEL_LABELS.get(req.coverage_level, req.coverage_level)
+    title = f"{endpoint.method.upper()} {endpoint.path}（{level_label}）"[:255]
+    request_payload: dict[str, Any] = {
+        "endpoint_id": endpoint.id,
+        "strategies": strategies,
+        "available_vars": list(req.available_vars),
+        "coverage_level": req.coverage_level,
+        "max_cases": req.max_cases,
+        "use_ddt_matrix": req.use_ddt_matrix,
+        "load_profile": req.load_profile.model_dump() if req.load_profile else None,
+        "business_rules": list(req.business_rules),
+        "role_matrix": list(req.role_matrix),
+        "env_id": req.env_id,
+        "probe": req.probe,
+        "probe_unsafe_methods": req.probe_unsafe_methods,
+        "llm_config_id": req.llm_config_id,
+        "save": req.save,
+    }
+
+    job = AiGenerationJob(
+        project_id=endpoint.project_id,
+        created_by=created_by,
+        job_type="endpoint",
+        title=title,
+        status="pending",
+        current_stage="queued",
+        stage_message="排队等待执行",
+        progress_completed=0,
+        progress_total=1,
+        request_payload=request_payload,
+        result_summary={},
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    _schedule_embedded_job(db, job, settings=active_settings, llm_client=llm_client)
+    return job
+
+
+def submit_flow_generation_job(
+    db: Session,
+    project_id: int,
+    req: GenerateFlowRequest,
+    *,
+    created_by: int | None = None,
+    settings: Settings | None = None,
+    llm_client: LLMClient | None = None,
+) -> AiGenerationJob:
+    """提交多接口串联场景流异步 AI 生成任务。"""
+    active_settings = settings or get_settings()
+    _validate_common_submit_preconditions(
+        db,
+        project_id=project_id,
+        env_id=req.env_id,
+        llm_config_id=req.llm_config_id,
+        settings=active_settings,
+    )
+
+    rows = list(
+        db.scalars(select(ApiEndpoint).where(ApiEndpoint.id.in_(set(req.endpoint_ids)))).all()
+    )
+    by_id = {ep.id: ep for ep in rows}
+    for eid in req.endpoint_ids:
+        ep = by_id.get(eid)
+        if ep is None or ep.project_id != project_id:
+            raise AiJobResourceNotFoundError(
+                f"Endpoint {eid} not found in project {project_id}"
+            )
+
+    title = f"串联流生成（{req.flow_mode} · {len(req.endpoint_ids)} 个步骤）"[:255]
+    request_payload: dict[str, Any] = {
+        "endpoint_ids": list(req.endpoint_ids),
+        "scenario": req.scenario,
+        "flow_mode": req.flow_mode,
+        "auto_order": req.auto_order,
+        "include_defect_probes": req.include_defect_probes,
+        "max_cases": req.max_cases,
+        "business_rules": list(req.business_rules),
+        "role_matrix": list(req.role_matrix),
+        "env_id": req.env_id,
+        "probe": req.probe,
+        "probe_unsafe_methods": req.probe_unsafe_methods,
+        "llm_config_id": req.llm_config_id,
+        "save": req.save,
+        "create_suite": req.create_suite,
+        "suite_name": req.suite_name,
+    }
+
+    job = AiGenerationJob(
+        project_id=project_id,
+        created_by=created_by,
+        job_type="flow",
+        title=title,
+        status="pending",
+        current_stage="queued",
+        stage_message="排队等待执行",
+        progress_completed=0,
+        progress_total=1,
+        request_payload=request_payload,
+        result_summary={},
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    _schedule_embedded_job(db, job, settings=active_settings, llm_client=llm_client)
+    return job
+
+
+def submit_batch_endpoints_generation_job(
+    db: Session,
+    project_id: int,
+    req: BatchGenerateEndpointsRequest,
+    *,
+    created_by: int | None = None,
+    settings: Settings | None = None,
+    llm_client: LLMClient | None = None,
+) -> AiGenerationJob:
+    """提交多选接口受控并发异步批量生成任务。"""
+    active_settings = settings or get_settings()
+    deduped_ids = list(dict.fromkeys(req.endpoint_ids))
+    max_eps = max(1, int(active_settings.ai_batch_max_endpoints))
+    if not deduped_ids:
+        raise AiJobValidationError("endpoint_ids must not be empty")
+    if len(deduped_ids) > max_eps:
+        raise AiJobValidationError(
+            f"Batch size {len(deduped_ids)} exceeds max allowed endpoints ({max_eps})"
+        )
+
+    _validate_common_submit_preconditions(
+        db,
+        project_id=project_id,
+        env_id=req.env_id,
+        llm_config_id=req.llm_config_id,
+        settings=active_settings,
+    )
+
+    rows = list(
+        db.scalars(select(ApiEndpoint).where(ApiEndpoint.id.in_(set(deduped_ids)))).all()
+    )
+    by_id = {ep.id: ep for ep in rows}
+    for eid in deduped_ids:
+        ep = by_id.get(eid)
+        if ep is None or ep.project_id != project_id:
+            raise AiJobResourceNotFoundError(
+                f"Endpoint {eid} not found in project {project_id}"
+            )
+
+    strategies = (
+        list(dict.fromkeys(req.strategies))
+        if req.strategies is not None
+        else (
+            list(ALL_CASE_STRATEGIES)
+            if req.coverage_level == "exhaustive"
+            else list(DEFAULT_CASE_STRATEGIES)
+        )
+    )
+    cap_conc = max(1, int(active_settings.ai_batch_endpoint_concurrency))
+    effective_concurrency = min(req.concurrency or cap_conc, cap_conc)
+    level_label = _LEVEL_LABELS.get(req.coverage_level, req.coverage_level)
+    title = f"批量生成 {len(deduped_ids)} 个接口（{level_label}）"[:255]
+
+    request_payload: dict[str, Any] = {
+        "endpoint_ids": deduped_ids,
+        "strategies": strategies,
+        "available_vars": list(req.available_vars),
+        "coverage_level": req.coverage_level,
+        "max_cases": req.max_cases,
+        "use_ddt_matrix": req.use_ddt_matrix,
+        "load_profile": req.load_profile.model_dump() if req.load_profile else None,
+        "business_rules": list(req.business_rules),
+        "role_matrix": list(req.role_matrix),
+        "env_id": req.env_id,
+        "probe": req.probe,
+        "probe_unsafe_methods": req.probe_unsafe_methods,
+        "llm_config_id": req.llm_config_id,
+        "save": req.save,
+        "concurrency": effective_concurrency,
+        "create_suite": req.create_suite,
+        "suite_name": req.suite_name,
+    }
+
+    job = AiGenerationJob(
+        project_id=project_id,
+        created_by=created_by,
+        job_type="batch_endpoints",
+        title=title,
+        status="pending",
+        current_stage="queued",
+        stage_message=(
+            f"排队等待执行（共 {len(deduped_ids)} 个接口，并发上限 {effective_concurrency}）"
+        ),
+        progress_completed=0,
+        progress_total=len(deduped_ids),
+        request_payload=request_payload,
+        result_summary={},
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    _schedule_embedded_job(db, job, settings=active_settings, llm_client=llm_client)
+    return job
+
+
+def claim_next_pending_ai_job(
+    session_factory: sessionmaker[Session],
+    *,
+    worker_id: str,
+    lease_seconds: int = 90,
+) -> int | None:
+    """原子抢占一条待执行 AI 生成任务（PostgreSQL SKIP LOCKED / SQLite 条件 UPDATE）。"""
+    now = utc_now()
+    lease_exp = now + timedelta(seconds=max(15, int(lease_seconds)))
+
+    with session_factory() as session:
+        bind = session.get_bind()
+        is_pg = bind is not None and bind.dialect.name == "postgresql"
+        db_now = _db_time(session, now)
+        db_lease = _db_time(session, lease_exp)
+
+        if is_pg:
+            job = session.scalars(
+                select(AiGenerationJob)
+                .where(AiGenerationJob.status == "pending")
+                .order_by(AiGenerationJob.id.asc())
+                .with_for_update(skip_locked=True)
+                .limit(1)
+            ).first()
+            if job is None:
+                return None
+            job.status = "running"
+            job.worker_id = worker_id
+            job.claimed_at = db_now
+            job.heartbeat_at = db_now
+            job.lease_expires_at = db_lease
+            if job.started_at is None:
+                job.started_at = db_now
+            job.updated_at = db_now
+            session.commit()
+            return job.id
+
+        candidate_id = session.scalar(
+            select(AiGenerationJob.id)
+            .where(AiGenerationJob.status == "pending")
+            .order_by(AiGenerationJob.id.asc())
+            .limit(1)
+        )
+        if candidate_id is None:
+            return None
+        res = session.execute(
+            update(AiGenerationJob)
+            .where(
+                AiGenerationJob.id == candidate_id,
+                AiGenerationJob.status == "pending",
+            )
+            .values(
+                status="running",
+                worker_id=worker_id,
+                claimed_at=db_now,
+                heartbeat_at=db_now,
+                lease_expires_at=db_lease,
+                started_at=db_now,
+                updated_at=db_now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        session.commit()
+        return int(candidate_id) if int(getattr(res, "rowcount", 0) or 0) == 1 else None
+
+
+def _load_job_snapshot(
+    session_factory: sessionmaker[Session],
+    job_id: int,
+) -> tuple[int, str, dict[str, Any], str] | None:
+    with session_factory() as session:
+        job = session.get(AiGenerationJob, job_id)
+        if job is None:
+            return None
+        return (
+            int(job.project_id),
+            str(job.job_type),
+            dict(job.request_payload or {}),
+            str(job.status),
+        )
+
+
+def _mark_ai_job_running(
+    session_factory: sessionmaker[Session],
+    job_id: int,
+    *,
+    worker_id: str,
+    lease_seconds: int,
+) -> bool:
+    now = utc_now()
+    lease_exp = now + timedelta(seconds=max(15, int(lease_seconds)))
+    with session_factory() as session:
+        job = session.get(AiGenerationJob, job_id)
+        if job is None or job.status in _TERMINAL_AI_JOB_STATUSES:
+            return False
+        if job.cancel_requested_at is not None:
+            return False
+        db_now = _db_time(session, now)
+        db_lease = _db_time(session, lease_exp)
+        job.status = "running"
+        if not job.worker_id:
+            job.worker_id = worker_id
+        if job.claimed_at is None:
+            job.claimed_at = db_now
+        if job.started_at is None:
+            job.started_at = db_now
+        job.heartbeat_at = db_now
+        job.lease_expires_at = db_lease
+        job.updated_at = db_now
+        session.commit()
+        return True
+
+
+def _renew_ai_job_lease(
+    session_factory: sessionmaker[Session],
+    job_id: int,
+    *,
+    lease_seconds: int,
+) -> bool:
+    now = utc_now()
+    lease_exp = now + timedelta(seconds=max(15, int(lease_seconds)))
+    with session_factory() as session:
+        job = session.get(AiGenerationJob, job_id)
+        if job is None or job.status in _TERMINAL_AI_JOB_STATUSES:
+            return False
+        if job.cancel_requested_at is not None:
+            return False
+        db_now = _db_time(session, now)
+        job.heartbeat_at = db_now
+        job.lease_expires_at = _db_time(session, lease_exp)
+        job.updated_at = db_now
+        session.commit()
+        return True
+
+
+def _update_ai_job_stage(
+    session_factory: sessionmaker[Session],
+    job_id: int,
+    *,
+    stage: str,
+    message: str,
+) -> None:
+    now = utc_now()
+    with session_factory() as session:
+        db_now = _db_time(session, now)
+        session.execute(
+            update(AiGenerationJob)
+            .where(
+                AiGenerationJob.id == job_id,
+                AiGenerationJob.status == "running",
+            )
+            .values(
+                current_stage=stage,
+                stage_message=message[:500],
+                updated_at=db_now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        session.commit()
+
+
+def _finalize_ai_job(
+    session_factory: sessionmaker[Session],
+    job_id: int,
+    *,
+    status: str,
+    stage: str = "done",
+    stage_message: str,
+    progress_completed: int | None = None,
+    result_summary: dict[str, Any] | None = None,
+    error_msg: str | None = None,
+) -> None:
+    now = utc_now()
+    with session_factory() as session:
+        job = session.get(AiGenerationJob, job_id)
+        if job is None:
+            return
+        db_now = _db_time(session, now)
+        if job.started_at is None:
+            job.started_at = db_now
+        job.status = status
+        job.current_stage = stage
+        job.stage_message = stage_message[:500]
+        if progress_completed is not None:
+            job.progress_completed = progress_completed
+        if result_summary is not None:
+            job.result_summary = result_summary
+        job.error_msg = error_msg[:2000] if isinstance(error_msg, str) else error_msg
+        job.lease_expires_at = None
+        if job.finished_at is None:
+            job.finished_at = db_now
+        job.updated_at = db_now
+        session.commit()
+
+
+def _flush_batch_progress(
+    session_factory: sessionmaker[Session],
+    job_id: int,
+    completed_items: list[dict[str, Any]],
+    *,
+    total: int,
+    stage_message: str | None = None,
+) -> None:
+    now = utc_now()
+    saved_ids: list[int] = []
+    total_cases = 0
+    for item in completed_items:
+        saved_ids.extend(int(x) for x in (item.get("saved_case_ids") or []))
+        total_cases += int(item.get("cases_count") or 0)
+
+    summary = {
+        "total_cases": total_cases,
+        "saved_case_ids": saved_ids,
+        "items": completed_items,
+    }
+    with session_factory() as session:
+        job = session.get(AiGenerationJob, job_id)
+        if job is None or job.status in _TERMINAL_AI_JOB_STATUSES:
+            return
+        db_now = _db_time(session, now)
+        job.progress_completed = len(completed_items)
+        job.progress_total = total
+        job.result_summary = summary
+        if stage_message:
+            job.stage_message = stage_message[:500]
+        job.updated_at = db_now
+        session.commit()
+
+
+def _build_batch_summary_dict(
+    items: Sequence[dict[str, Any]],
+    *,
+    suite_id: int | None = None,
+    llm_mode: str | None = None,
+    llm_provider: str | None = None,
+    llm_model: str | None = None,
+    dropped_cases: Sequence[dict[str, Any]] = (),
+    quality_warnings: Sequence[dict[str, Any]] = (),
+    probe_observations: Sequence[dict[str, Any]] = (),
+    preview_specs: Sequence[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    saved_case_ids: list[int] = []
+    total_cases = 0
+    for item in items:
+        saved_case_ids.extend(int(x) for x in (item.get("saved_case_ids") or []))
+        total_cases += int(item.get("cases_count") or 0)
+    summary: dict[str, Any] = {
+        "total_cases": total_cases,
+        "saved_case_ids": saved_case_ids,
+        "suite_id": suite_id,
+        "llm_mode": llm_mode,
+        "llm_provider": llm_provider,
+        "llm_model": llm_model,
+        "dropped_cases": list(dropped_cases),
+        "quality_warnings": list(quality_warnings),
+        "probe_observations": list(probe_observations),
+        "items": list(items),
+    }
+    if preview_specs:
+        summary["preview_specs"] = list(preview_specs)
+    return summary
+
+
+async def execute_ai_generation_job(
+    session_factory: sessionmaker[Session],
+    job_id: int,
+    *,
+    worker_id: str = "embedded",
+    settings: Settings | None = None,
+    llm_client: LLMClient | None = None,
+    cases_dir: Path | None = None,
+    handle: _ActiveAiJobHandle | None = None,
+) -> None:
+    """执行单条持久化异步 AI 生成任务（支持单接口、串联流、多选批量并发与即时取消）。"""
+    active_settings = settings or get_settings()
+    active_cases_dir = cases_dir or resolve_cases_dir(active_settings)
+    active_client = llm_client or LLMClient(settings=active_settings)
+    coord = get_coordinator(active_settings)
+
+    local_handle = handle or _ActiveAiJobHandle(job_id=job_id, cancel_event=asyncio.Event())
+    if local_handle.cancel_event is None:
+        local_handle.cancel_event = asyncio.Event()
+    _active_ai_jobs[job_id] = local_handle
+
+    snapshot = await asyncio.to_thread(_load_job_snapshot, session_factory, job_id)
+    if snapshot is None:
+        _active_ai_jobs.pop(job_id, None)
+        return
+    project_id, job_type, payload, initial_status = snapshot
+    if initial_status in _TERMINAL_AI_JOB_STATUSES:
+        _active_ai_jobs.pop(job_id, None)
+        return
+
+    sem = _get_ai_job_semaphore(active_settings.max_concurrent_ai_jobs)
+    persist_lock = _get_project_persist_lock(project_id)
+
+    def _is_cancelled() -> bool:
+        return bool(
+            local_handle.cancel_requested or coord.is_ai_job_cancel_signaled(job_id)
+        )
+
+    batch_item_slots: list[dict[str, Any] | None] = []
+    batch_preview_specs: list[dict[str, Any]] = []
+    batch_dropped: list[dict[str, Any]] = []
+    batch_warnings: list[dict[str, Any]] = []
+    batch_probes: list[dict[str, Any]] = []
+
+    try:
+        async with sem:
+            if _is_cancelled():
+                raise asyncio.CancelledError("Cancelled before slot execution")
+
+            marked = await asyncio.to_thread(
+                _mark_ai_job_running,
+                session_factory,
+                job_id,
+                worker_id=worker_id,
+                lease_seconds=active_settings.ai_job_lease_seconds,
+            )
+            if not marked:
+                raise asyncio.CancelledError("Job already cancelled or terminal")
+
+            stop_monitor = asyncio.Event()
+
+            async def _monitor_loop() -> None:
+                hb_interval = max(2.0, float(active_settings.ai_job_heartbeat_interval_seconds))
+                loop_time = asyncio.get_running_loop().time
+                last_hb = loop_time()
+                while not stop_monitor.is_set():
+                    if _is_cancelled():
+                        local_handle.request_cancel()
+                        return
+                    now_mono = loop_time()
+                    if now_mono - last_hb >= hb_interval:
+                        alive = await asyncio.to_thread(
+                            _renew_ai_job_lease,
+                            session_factory,
+                            job_id,
+                            lease_seconds=active_settings.ai_job_lease_seconds,
+                        )
+                        last_hb = now_mono
+                        if not alive:
+                            local_handle.request_cancel()
+                            return
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(stop_monitor.wait(), timeout=0.5)
+
+            monitor_task = asyncio.create_task(_monitor_loop())
+
+            async def _on_stage(stage: str, message: str) -> None:
+                if _is_cancelled():
+                    raise asyncio.CancelledError("Job cancelled during stage transition")
+                await asyncio.to_thread(
+                    _update_ai_job_stage,
+                    session_factory,
+                    job_id,
+                    stage=stage,
+                    message=message,
+                )
+
+            try:
+                if job_type == "endpoint":
+                    async def _run_endpoint() -> None:
+                        ep_id = int(payload["endpoint_id"])
+
+                        def _load_ep() -> ApiEndpoint | None:
+                            with session_factory() as db:
+                                ep = db.get(ApiEndpoint, ep_id)
+                                if ep is not None:
+                                    db.expunge(ep)
+                                return ep
+
+                        ep_obj = await asyncio.to_thread(_load_ep)
+                        if ep_obj is None or ep_obj.project_id != project_id:
+                            raise AiJobResourceNotFoundError(
+                                f"Endpoint {ep_id} not found in project {project_id}"
+                            )
+
+                        from api_pilot.schemas.test_case import LoadProfile
+
+                        raw_lp = payload.get("load_profile")
+                        lp_obj = LoadProfile.model_validate(raw_lp) if raw_lp else None
+                        with session_factory() as ep_db:
+                            res = await generate_test_cases_for_endpoint(
+                                ep_db,
+                                ep_obj,
+                                strategies=payload.get("strategies"),
+                                available_vars=payload.get("available_vars"),
+                                coverage_level=payload.get("coverage_level", "standard"),
+                                max_cases=payload.get("max_cases"),
+                                use_ddt_matrix=bool(payload.get("use_ddt_matrix", True)),
+                                load_profile=lp_obj,
+                                business_rules=payload.get("business_rules"),
+                                role_matrix=payload.get("role_matrix"),
+                                env_id=payload.get("env_id"),
+                                probe=bool(payload.get("probe", True)),
+                                probe_unsafe_methods=bool(
+                                    payload.get("probe_unsafe_methods", False)
+                                ),
+                                settings=active_settings,
+                                llm_config_id=payload.get("llm_config_id"),
+                                save=bool(payload.get("save", True)),
+                                llm_client=active_client,
+                                cases_dir=active_cases_dir,
+                                progress_callback=_on_stage,
+                                cancel_check=_is_cancelled,
+                                persist_lock=persist_lock,
+                            )
+                        saved_ids = [int(c.id) for c in res.saved_cases]
+                        count = len(saved_ids) if res.saved else len(res.specs)
+                        preview_specs = (
+                            [s.model_dump(mode="json") for s in res.specs]
+                            if not res.saved
+                            else []
+                        )
+                        summary: dict[str, Any] = {
+                            "total_cases": count,
+                            "saved_case_ids": saved_ids,
+                            "data_files_created": res.data_files_created,
+                            "coverage_summary": res.coverage_summary,
+                            "retries": res.retries,
+                            "llm_mode": res.llm_mode,
+                            "llm_provider": res.llm_provider,
+                            "llm_model": res.llm_model,
+                            "dropped_cases": res.dropped_cases,
+                            "quality_warnings": res.quality_warnings,
+                            "probe_observations": res.probe_observations,
+                            "items": [
+                                {
+                                    "endpoint_id": ep_id,
+                                    "method": ep_obj.method,
+                                    "path": ep_obj.path,
+                                    "status": "completed",
+                                    "cases_count": count,
+                                    "saved_case_ids": saved_ids,
+                                    "dropped_count": len(res.dropped_cases),
+                                    "warnings_count": len(res.quality_warnings),
+                                    "error_msg": None,
+                                }
+                            ],
+                        }
+                        if preview_specs:
+                            summary["preview_specs"] = preview_specs
+                        await asyncio.to_thread(
+                            _finalize_ai_job,
+                            session_factory,
+                            job_id,
+                            status="completed",
+                            stage="done",
+                            stage_message=f"生成完成（共 {count} 条用例）",
+                            progress_completed=1,
+                            result_summary=summary,
+                        )
+
+                    work = asyncio.create_task(_run_endpoint())
+                    local_handle.work_task = work
+                    await work
+
+                elif job_type == "flow":
+                    async def _run_flow() -> None:
+                        ep_ids = [int(eid) for eid in (payload.get("endpoint_ids") or [])]
+
+                        def _load_eps() -> list[ApiEndpoint]:
+                            with session_factory() as db:
+                                rows = list(
+                                    db.scalars(
+                                        select(ApiEndpoint).where(ApiEndpoint.id.in_(set(ep_ids)))
+                                    ).all()
+                                )
+                                by_id = {ep.id: ep for ep in rows}
+                                ordered: list[ApiEndpoint] = []
+                                for eid in ep_ids:
+                                    ep = by_id.get(eid)
+                                    if ep is None or ep.project_id != project_id:
+                                        raise AiJobResourceNotFoundError(
+                                            f"Endpoint {eid} not found in project {project_id}"
+                                        )
+                                    db.expunge(ep)
+                                    ordered.append(ep)
+                                return ordered
+
+                        ordered_eps = await asyncio.to_thread(_load_eps)
+                        with session_factory() as flow_db:
+                            res = await generate_flow_for_endpoints(
+                                flow_db,
+                                project_id,
+                                ordered_eps,
+                                scenario=payload.get("scenario"),
+                                flow_mode=payload.get("flow_mode", "functional"),
+                                auto_order=bool(payload.get("auto_order", False)),
+                                include_defect_probes=bool(
+                                    payload.get("include_defect_probes", False)
+                                ),
+                                max_cases=payload.get("max_cases"),
+                                business_rules=payload.get("business_rules"),
+                                role_matrix=payload.get("role_matrix"),
+                                env_id=payload.get("env_id"),
+                                probe=bool(payload.get("probe", True)),
+                                probe_unsafe_methods=bool(
+                                    payload.get("probe_unsafe_methods", False)
+                                ),
+                                settings=active_settings,
+                                llm_config_id=payload.get("llm_config_id"),
+                                save=bool(payload.get("save", True)),
+                                create_suite=bool(payload.get("create_suite", True)),
+                                suite_name=payload.get("suite_name"),
+                                llm_client=active_client,
+                                cases_dir=active_cases_dir,
+                                progress_callback=_on_stage,
+                                cancel_check=_is_cancelled,
+                                persist_lock=persist_lock,
+                            )
+                        saved_ids = [int(c.id) for c in res.saved_cases]
+                        count = len(saved_ids) if res.saved else len(res.specs)
+                        preview_specs = (
+                            [s.model_dump(mode="json") for s in res.specs]
+                            if not res.saved
+                            else []
+                        )
+                        summary: dict[str, Any] = {
+                            "total_cases": count,
+                            "saved_case_ids": saved_ids,
+                            "suite_id": res.suite_id,
+                            "ordered_endpoint_ids": res.ordered_endpoint_ids,
+                            "retries": res.retries,
+                            "llm_mode": res.llm_mode,
+                            "llm_provider": res.llm_provider,
+                            "llm_model": res.llm_model,
+                            "dropped_cases": res.dropped_cases,
+                            "quality_warnings": res.quality_warnings,
+                            "probe_observations": res.probe_observations,
+                            "items": [],
+                        }
+                        if preview_specs:
+                            summary["preview_specs"] = preview_specs
+                        await asyncio.to_thread(
+                            _finalize_ai_job,
+                            session_factory,
+                            job_id,
+                            status="completed",
+                            stage="done",
+                            stage_message=f"串联流生成完成（共 {count} 条用例）",
+                            progress_completed=1,
+                            result_summary=summary,
+                        )
+
+                    work = asyncio.create_task(_run_flow())
+                    local_handle.work_task = work
+                    await work
+
+                elif job_type == "batch_endpoints":
+                    ep_ids = [int(eid) for eid in (payload.get("endpoint_ids") or [])]
+                    batch_item_slots = [None] * len(ep_ids)
+                    cap_conc = max(1, int(active_settings.ai_batch_endpoint_concurrency))
+                    req_conc = int(payload.get("concurrency") or cap_conc)
+                    batch_conc = max(1, min(req_conc, cap_conc))
+                    batch_sem = asyncio.Semaphore(batch_conc)
+                    item_lock = asyncio.Lock()
+
+                    def _load_batch_eps() -> list[tuple[int, ApiEndpoint]]:
+                        with session_factory() as db:
+                            rows = list(
+                                db.scalars(
+                                    select(ApiEndpoint).where(ApiEndpoint.id.in_(set(ep_ids)))
+                                ).all()
+                            )
+                            by_id = {ep.id: ep for ep in rows}
+                            out: list[tuple[int, ApiEndpoint]] = []
+                            for idx, eid in enumerate(ep_ids):
+                                ep = by_id.get(eid)
+                                if ep is None or ep.project_id != project_id:
+                                    raise AiJobResourceNotFoundError(
+                                        f"Endpoint {eid} not found in project {project_id}"
+                                    )
+                                db.expunge(ep)
+                                out.append((idx, ep))
+                            return out
+
+                    indexed_eps = await asyncio.to_thread(_load_batch_eps)
+                    await _on_stage(
+                        "generating",
+                        f"开始批量并行生成 {len(indexed_eps)} 个接口（并发={batch_conc}）...",
+                    )
+
+                    meta_info: dict[str, str | None] = {
+                        "llm_mode": None,
+                        "llm_provider": None,
+                        "llm_model": None,
+                    }
+
+                    async def _run_batch_one(idx: int, ep_obj: ApiEndpoint) -> None:
+                        async with batch_sem:
+                            if _is_cancelled():
+                                raise asyncio.CancelledError("Batch item cancelled")
+                            from api_pilot.schemas.test_case import LoadProfile
+
+                            raw_lp = payload.get("load_profile")
+                            lp_obj = LoadProfile.model_validate(raw_lp) if raw_lp else None
+                            item_summary: dict[str, Any]
+                            try:
+                                with session_factory() as ep_db:
+                                    res = await generate_test_cases_for_endpoint(
+                                        ep_db,
+                                        ep_obj,
+                                        strategies=payload.get("strategies"),
+                                        available_vars=payload.get("available_vars"),
+                                        coverage_level=payload.get("coverage_level", "standard"),
+                                        max_cases=payload.get("max_cases"),
+                                        use_ddt_matrix=bool(payload.get("use_ddt_matrix", True)),
+                                        load_profile=lp_obj,
+                                        business_rules=payload.get("business_rules"),
+                                        role_matrix=payload.get("role_matrix"),
+                                        env_id=payload.get("env_id"),
+                                        probe=bool(payload.get("probe", True)),
+                                        probe_unsafe_methods=bool(
+                                            payload.get("probe_unsafe_methods", False)
+                                        ),
+                                        settings=active_settings,
+                                        llm_config_id=payload.get("llm_config_id"),
+                                        save=bool(payload.get("save", True)),
+                                        llm_client=active_client,
+                                        cases_dir=active_cases_dir,
+                                        cancel_check=_is_cancelled,
+                                        persist_lock=persist_lock,
+                                    )
+                                saved_ids = [int(c.id) for c in res.saved_cases]
+                                count = len(saved_ids) if res.saved else len(res.specs)
+                                item_summary = {
+                                    "endpoint_id": ep_obj.id,
+                                    "method": ep_obj.method,
+                                    "path": ep_obj.path,
+                                    "status": "completed",
+                                    "cases_count": count,
+                                    "saved_case_ids": saved_ids,
+                                    "dropped_count": len(res.dropped_cases),
+                                    "warnings_count": len(res.quality_warnings),
+                                    "error_msg": None,
+                                }
+                                async with item_lock:
+                                    meta_info["llm_mode"] = res.llm_mode
+                                    meta_info["llm_provider"] = res.llm_provider
+                                    meta_info["llm_model"] = res.llm_model
+                                    batch_dropped.extend(res.dropped_cases)
+                                    batch_warnings.extend(res.quality_warnings)
+                                    batch_probes.extend(res.probe_observations)
+                                    if not res.saved:
+                                        batch_preview_specs.extend(
+                                            s.model_dump(mode="json") for s in res.specs
+                                        )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                logger.warning(
+                                    "Batch AI job %s endpoint %s (%s %s) failed: %s",
+                                    job_id,
+                                    ep_obj.id,
+                                    ep_obj.method,
+                                    ep_obj.path,
+                                    exc,
+                                )
+                                item_summary = {
+                                    "endpoint_id": ep_obj.id,
+                                    "method": ep_obj.method,
+                                    "path": ep_obj.path,
+                                    "status": "failed",
+                                    "cases_count": 0,
+                                    "saved_case_ids": [],
+                                    "dropped_count": 0,
+                                    "warnings_count": 0,
+                                    "error_msg": str(exc)[:500],
+                                }
+
+                            async with item_lock:
+                                batch_item_slots[idx] = item_summary
+                                done_items = [x for x in batch_item_slots if x is not None]
+                                await asyncio.to_thread(
+                                    _flush_batch_progress,
+                                    session_factory,
+                                    job_id,
+                                    done_items,
+                                    total=len(indexed_eps),
+                                    stage_message=(
+                                        f"已完成 {len(done_items)}/{len(indexed_eps)} 个接口"
+                                    ),
+                                )
+
+                    async def _run_batch_coordinator() -> None:
+                        sub_tasks = [
+                            asyncio.create_task(_run_batch_one(idx, ep_obj))
+                            for idx, ep_obj in indexed_eps
+                        ]
+                        try:
+                            await asyncio.gather(*sub_tasks)
+                        except asyncio.CancelledError:
+                            for st in sub_tasks:
+                                if not st.done():
+                                    st.cancel()
+                            await asyncio.gather(*sub_tasks, return_exceptions=True)
+                            raise
+
+                        final_items = [x for x in batch_item_slots if x is not None]
+                        ok_count = sum(1 for x in final_items if x["status"] == "completed")
+                        fail_count = sum(1 for x in final_items if x["status"] == "failed")
+                        all_saved_ids: list[int] = []
+                        for item in final_items:
+                            all_saved_ids.extend(int(x) for x in (item.get("saved_case_ids") or []))
+
+                        suite_id: int | None = None
+                        if (
+                            bool(payload.get("save", True))
+                            and bool(payload.get("create_suite", False))
+                            and all_saved_ids
+                        ):
+                            async with persist_lock:
+                                def _create_batch_suite() -> int:
+                                    with session_factory() as sdb:
+                                        s_name = (
+                                            payload.get("suite_name")
+                                            or f"AI 批量生成套件 (#{job_id})"
+                                        )
+                                        suite = TestSuite(
+                                            project_id=project_id,
+                                            name=str(s_name)[:200],
+                                            case_ids=all_saved_ids,
+                                        )
+                                        sdb.add(suite)
+                                        sdb.commit()
+                                        sdb.refresh(suite)
+                                        sync_project_suites_yaml(
+                                            sdb,
+                                            project_id,
+                                            cases_dir=active_cases_dir,
+                                        )
+                                        return int(suite.id)
+
+                                suite_id = await asyncio.to_thread(_create_batch_suite)
+
+                        summary = _build_batch_summary_dict(
+                            final_items,
+                            suite_id=suite_id,
+                            llm_mode=meta_info["llm_mode"],
+                            llm_provider=meta_info["llm_provider"],
+                            llm_model=meta_info["llm_model"],
+                            dropped_cases=batch_dropped,
+                            quality_warnings=batch_warnings,
+                            probe_observations=batch_probes,
+                            preview_specs=batch_preview_specs,
+                        )
+                        if ok_count == len(indexed_eps):
+                            term_status = "completed"
+                            msg = (
+                                f"批量生成全部完成（{ok_count}/{len(indexed_eps)} 接口，"
+                                f"共 {summary['total_cases']} 条用例）"
+                            )
+                            err = None
+                        elif ok_count > 0:
+                            term_status = "partial_completed"
+                            msg = (
+                                f"批量生成部分完成（成功 {ok_count}，失败 {fail_count}，"
+                                f"共 {summary['total_cases']} 条用例）"
+                            )
+                            err = f"{fail_count} endpoint(s) failed during batch generation"
+                        else:
+                            term_status = "failed"
+                            msg = f"批量生成全部失败（0/{len(indexed_eps)}）"
+                            err = "All endpoints failed during batch generation"
+
+                        await asyncio.to_thread(
+                            _finalize_ai_job,
+                            session_factory,
+                            job_id,
+                            status=term_status,
+                            stage="done",
+                            stage_message=msg,
+                            progress_completed=len(final_items),
+                            result_summary=summary,
+                            error_msg=err,
+                        )
+
+                    work = asyncio.create_task(_run_batch_coordinator())
+                    local_handle.work_task = work
+                    await work
+                else:
+                    raise AiJobValidationError(f"Unsupported job_type: {job_type}")
+            finally:
+                stop_monitor.set()
+                monitor_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await monitor_task
+
+    except asyncio.CancelledError:
+        done_items = [x for x in batch_item_slots if x is not None]
+        cancel_summary = (
+            _build_batch_summary_dict(
+                done_items,
+                dropped_cases=batch_dropped,
+                quality_warnings=batch_warnings,
+                probe_observations=batch_probes,
+                preview_specs=batch_preview_specs,
+            )
+            if job_type == "batch_endpoints"
+            else None
+        )
+        await asyncio.to_thread(
+            _finalize_ai_job,
+            session_factory,
+            job_id,
+            status="cancelled",
+            stage="done",
+            stage_message="任务已取消",
+            progress_completed=len(done_items) if job_type == "batch_endpoints" else None,
+            result_summary=cancel_summary,
+        )
+    except Exception as exc:
+        logger.exception("AI generation job %s failed", job_id)
+        await asyncio.to_thread(
+            _finalize_ai_job,
+            session_factory,
+            job_id,
+            status="failed",
+            stage="done",
+            stage_message=f"生成失败：{str(exc)[:200]}",
+            error_msg=str(exc),
+        )
+    finally:
+        coord.clear_ai_job_cancel_signal(job_id)
+        _active_ai_jobs.pop(job_id, None)
+
+
+async def cancel_ai_generation_job(
+    db: Session,
+    job_id: int,
+    *,
+    settings: Settings | None = None,
+) -> AiGenerationJob:
+    """取消排队中或运行中的异步 AI 生成任务并触发即时中断信号。"""
+    active_settings = settings or get_settings()
+    job = db.get(AiGenerationJob, job_id)
+    if job is None:
+        raise AiJobNotFoundError(f"AI generation job {job_id} not found")
+    if job.status in _TERMINAL_AI_JOB_STATUSES:
+        raise AiJobCancelConflictError(
+            f"AI generation job {job_id} is already in terminal state '{job.status}'"
+        )
+
+    coord = get_coordinator(active_settings)
+    now = utc_now()
+    db_now = _db_time(db, now)
+
+    if job.status == "pending":
+        res = db.execute(
+            update(AiGenerationJob)
+            .where(
+                AiGenerationJob.id == job_id,
+                AiGenerationJob.status == "pending",
+            )
+            .values(
+                status="cancelled",
+                current_stage="done",
+                stage_message="任务已在排队阶段取消",
+                cancel_requested_at=db_now,
+                finished_at=db_now,
+                lease_expires_at=None,
+                updated_at=db_now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        if int(getattr(res, "rowcount", 0) or 0) == 1:
+            coord.publish_ai_job_cancel(job_id)
+            handle = _active_ai_jobs.get(job_id)
+            if handle is not None:
+                handle.request_cancel()
+            db.expire_all()
+            refreshed = db.get(AiGenerationJob, job_id)
+            assert refreshed is not None
+            return refreshed
+
+    db.execute(
+        update(AiGenerationJob)
+        .where(
+            AiGenerationJob.id == job_id,
+            AiGenerationJob.status == "running",
+        )
+        .values(
+            cancel_requested_at=db_now,
+            stage_message="正在中止运行中的生成任务...",
+            updated_at=db_now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    coord.publish_ai_job_cancel(job_id)
+
+    handle = _active_ai_jobs.get(job_id)
+    if handle is not None:
+        handle.request_cancel()
+        if handle.outer_task is not None and not handle.outer_task.done():
+            with suppress(Exception):
+                await asyncio.wait({handle.outer_task}, timeout=0.35)
+
+    db.expire_all()
+    refreshed = db.get(AiGenerationJob, job_id)
+    assert refreshed is not None
+    return refreshed
+
+
+def recover_interrupted_ai_jobs(
+    session_factory: sessionmaker[Session] | None = None,
+    *,
+    settings: Settings | None = None,
+) -> int:
+    """仅在 embedded 模式下于服务启动时清理单机遗留的未完成 AI 生成任务。"""
+    active_settings = settings or get_settings()
+    if active_settings.run_dispatch_mode != "embedded":
+        return 0
+
+    from api_pilot.core.db import SessionLocal
+
+    active_factory = session_factory or SessionLocal
+    now = utc_now()
+    with active_factory() as session:
+        stale = list(
+            session.scalars(
+                select(AiGenerationJob).where(
+                    AiGenerationJob.status.in_(_ACTIVE_AI_JOB_STATUSES)
+                )
+            ).all()
+        )
+        if not stale:
+            return 0
+        db_now = _db_time(session, now)
+        for job in stale:
+            if job.started_at is None:
+                job.started_at = db_now
+            if job.cancel_requested_at is not None:
+                job.status = "cancelled"
+                job.stage_message = "任务已取消（服务重启收尾）"
+            else:
+                job.status = "interrupted"
+                job.stage_message = "执行中断（服务重启前未完成）"
+                job.error_msg = job.error_msg or "Service restarted before AI generation finished"
+            job.current_stage = "done"
+            job.lease_expires_at = None
+            job.finished_at = db_now
+            job.updated_at = db_now
+        session.commit()
+        logger.warning(
+            "Recovered %d interrupted AI generation job(s) on embedded startup",
+            len(stale),
+        )
+        return len(stale)
+
+
+async def reap_expired_ai_job_leases(
+    session_factory: sessionmaker[Session],
+    *,
+    settings: Settings | None = None,
+) -> int:
+    """回收心跳超时的僵尸 AI 生成任务（已请求取消归为 cancelled，否则归为 interrupted）。"""
+    _ = settings
+    now = utc_now()
+
+    def _reap() -> int:
+        with session_factory() as db:
+            db_now = _db_time(db, now)
+            expired = list(
+                db.scalars(
+                    select(AiGenerationJob).where(
+                        AiGenerationJob.status == "running",
+                        AiGenerationJob.lease_expires_at.is_not(None),
+                        AiGenerationJob.lease_expires_at < db_now,
+                    )
+                ).all()
+            )
+            if not expired:
+                return 0
+            for job in expired:
+                if job.cancel_requested_at is not None:
+                    job.status = "cancelled"
+                    job.stage_message = "任务已取消（租约回收）"
+                else:
+                    job.status = "interrupted"
+                    job.stage_message = "执行中断（Worker 租约超时）"
+                    job.error_msg = job.error_msg or "Worker lease expired before completion"
+                job.current_stage = "done"
+                job.lease_expires_at = None
+                job.finished_at = db_now
+                job.updated_at = db_now
+            db.commit()
+            return len(expired)
+
+    reaped = await asyncio.to_thread(_reap)
+    if reaped > 0:
+        logger.warning("Reaped %d expired-lease AI generation job(s)", reaped)
+    return reaped
+
+
+def get_active_ai_job_count() -> int:
+    """返回当前进程中活跃或排队的 AI 生成任务数。"""
+    return len(_active_ai_jobs)
+
+
+async def shutdown_active_ai_jobs(*, timeout_seconds: float = 10.0) -> int:
+    """停机时优雅等待在途 AI 生成协程，超时后主动取消释放资源。"""
+    pending_tasks = [task for task in list(_background_ai_tasks) if not task.done()]
+    active_handles = list(_active_ai_jobs.values())
+    if not pending_tasks and not active_handles:
+        return 0
+
+    wait_budget = max(0.1, float(timeout_seconds))
+    if pending_tasks:
+        _done, still_pending = await asyncio.wait(pending_tasks, timeout=wait_budget)
+    else:
+        still_pending = set()
+
+    terminated = 0
+    for handle in list(_active_ai_jobs.values()):
+        handle.request_cancel()
+        terminated += 1
+
+    if still_pending:
+        for task in still_pending:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*still_pending, return_exceptions=True)
+
+    return terminated
+
+
+__all__ = [
+    "AiJobActiveLimitError",
+    "AiJobCancelConflictError",
+    "AiJobNotFoundError",
+    "AiJobResourceNotFoundError",
+    "AiJobValidationError",
+    "cancel_ai_generation_job",
+    "claim_next_pending_ai_job",
+    "execute_ai_generation_job",
+    "get_active_ai_job_count",
+    "reap_expired_ai_job_leases",
+    "recover_interrupted_ai_jobs",
+    "shutdown_active_ai_jobs",
+    "submit_batch_endpoints_generation_job",
+    "submit_endpoint_generation_job",
+    "submit_flow_generation_job",
+]
