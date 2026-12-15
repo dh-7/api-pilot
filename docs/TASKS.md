@@ -244,3 +244,24 @@
 - [x] **M5 & M6: OIDC SSO、中文增强报告、集群可观测性、容器/K8s、前端升级与全量门禁验收**
   - **Scope**: `src/api_pilot/services/oidc_service.py`、`report_exporter.py`、`maintenance_service.py`、`core/observability.py`、`Dockerfile`、`docker-compose.yml`、`deploy/k8s/*`、`frontend/src/*`、`docs/*`
   - **Acceptance Criteria**: 完成 OIDC/PKCE SSO、历史回归对比与增强中文 HTML 报告、Redis 探活与集群 Prometheus 指标、跨方言逻辑快照备份恢复、K8s 与 PG/Redis CI、Vue 3 工作台同步，最终通过 `scripts/verify.ps1`。
+
+## Phase 10 生成质量收敛、实测探测与双版本差分评测（Q0 ~ Q5，ADR-022）
+
+- [x] **Q0: 修复流式超时偶发失败、流式落库取消竞态与 `api-pilot migrate` 命令**
+  - **Scope**: `tests/test_m2_m3_distributed_worker_and_streaming.py`、`src/api_pilot/services/runner_service.py`、`src/api_pilot/cli.py`
+  - **Acceptance Criteria**: 超时流式测试连续 5 次 100% 稳定通过；根治流式落库取消竞态；新增 `api-pilot migrate [--status] [--no-backup]` 并完成本地库升级，`verify.ps1` 全绿。
+- [x] **Q1: 补全接口 `description`（`V009`）、基线请求、环境上下文与靶场防泄题双模式**
+  - **Scope**: `src/api_pilot/specs/openapi_parser.py`、`models/endpoint.py`、`schemas/endpoint.py`、`core/migrations.py`、`alembic/versions/0003_v009_endpoint_description.py`、`services/openapi_service.py`、`import_service.py`、`portable_yaml.py`、`coverage_planner.py`、`ai_generator.py`、`src/target_app/main.py`
+  - **Acceptance Criteria**: `api_endpoints.description` 入库且不参与 `contract_hash`；Prompt 注入描述、基线请求与脱敏环境上下文；`target_app` OpenAPI 无泄题词且支持 `defects_enabled` 双模式，`verify.ps1` 全绿。
+- [x] **Q2: 逐条校验局部定向修复与 `test_data` 自动派生同步**
+  - **Scope**: `src/api_pilot/schemas/test_case.py`、`api/cases.py`、`services/case_storage.py`、`portable_yaml.py`、`services/ai_generator.py`
+  - **Acceptance Criteria**: 单接口生成保留合格用例、仅重修失败条目并输出 `dropped_cases`（串联流保持全有或全无）；`test_data` 自动随 `request` 派生与同步、批量导出省略默认副本并导入自动补回，`verify.ps1` 全绿。
+- [x] **Q3: 公共隔离执行底座、自愈沙箱安全加固与生成前实测响应探测**
+  - **Scope**: `src/api_pilot/engine/test_executor.py`、`services/isolated_executor.py`、`services/ai_repairer.py`、`services/response_probe.py`、`services/ai_generator.py`、`api/endpoints.py`
+  - **Acceptance Criteria**: 探测与自愈验证统一走 `stdin` + 白名单环境变量 + SSRF/密钥隔离；支持只读默认探测与 2xx 实测响应骨架反幻觉清洗，`verify.ps1` 全绿。
+- [x] **Q4: 用例卫生检查（H1~H4）与诊断契约未变更护栏**
+  - **Scope**: `src/api_pilot/services/case_hygiene.py`、`services/ai_generator.py`、`services/ai_diagnoser.py`
+  - **Acceptance Criteria**: 落地 H1~H4 卫生规则并回传 `quality_warnings`；诊断接入接口 `description` 并在契约指纹一致时将误判 `contract_change` 自动修正为 `outdated_case`，`verify.ps1` 全绿。
+- [x] **Q5: 双版本差分黄金评测、中文 Markdown 报告、前端联动、专项测试与文档验收**
+  - **Scope**: `src/api_pilot/services/llm_eval_service.py`、`src/api_pilot/cli.py`、`frontend/src/*`、`tests/test_phase10_quality_hardening.py`、`docs/*`、`README.md`
+  - **Acceptance Criteria**: `eval-llm` 双版本差分口径与 `--report-md` 落地；前端支持环境选择、探测开关与质量告警展示；`test_phase10_quality_hardening.py` 与 `scripts/verify.ps1` 前后端全绿。

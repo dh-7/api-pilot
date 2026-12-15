@@ -1,4 +1,4 @@
-"""Versioned database schema migration manager (V001 ~ V007) with checksum tracking."""
+"""Versioned database schema migration manager (V001 ~ V009) with checksum tracking."""
 
 from __future__ import annotations
 
@@ -315,6 +315,11 @@ def _v008_enterprise_distributed_and_governance(target_engine: Engine) -> None:
                 )
 
 
+def _v009_endpoint_description(target_engine: Engine) -> None:
+    """V009: 为 api_endpoints 增补可空 description 文本列（不参与 contract_hash 计算）。"""
+    _ensure_column_cross_dialect(target_engine, "api_endpoints", "description", "TEXT")
+
+
 MIGRATIONS: tuple[MigrationSpec, ...] = (
     MigrationSpec(
         version="V001",
@@ -369,6 +374,12 @@ MIGRATIONS: tuple[MigrationSpec, ...] = (
             "Add project_data_files table, worker lease queue columns, case review gate, and OIDC"
         ),
         upgrade_fn=_v008_enterprise_distributed_and_governance,
+    ),
+    MigrationSpec(
+        version="V009",
+        name="endpoint_description_column",
+        description="Add nullable description TEXT column to api_endpoints for richer AI context",
+        upgrade_fn=_v009_endpoint_description,
     ),
 )
 

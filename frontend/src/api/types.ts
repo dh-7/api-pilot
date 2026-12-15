@@ -162,6 +162,7 @@ export interface EndpointRead {
   method: string;
   path: string;
   summary: string | null;
+  description?: string | null;
   tags: string[];
   request_schema: Record<string, unknown>;
   response_schema: Record<string, unknown>;
@@ -197,6 +198,7 @@ export interface EndpointDiffItem {
   method: string;
   path: string;
   summary: string | null;
+  description?: string | null;
   tags: string[];
   endpoint_id: number | null;
   changed_fields: string[];
@@ -446,6 +448,31 @@ export interface DataFileRead extends DataFileSummary {
   rows: Array<Record<string, unknown>>;
 }
 
+export interface DroppedCaseInfo {
+  index: number;
+  case_code: string | null;
+  errors: string[];
+}
+
+export interface QualityWarningInfo {
+  rule: string;
+  case_code: string;
+  case_name: string;
+  message: string;
+  auto_fixed?: boolean;
+}
+
+export interface ProbeObservationInfo {
+  endpoint_id: number;
+  method: string;
+  path: string;
+  status: 'ok' | 'skipped' | 'error';
+  reason?: string | null;
+  status_code?: number | null;
+  skeleton_keys_count?: number;
+  schema_conformance?: boolean | null;
+}
+
 export interface GenerateCasesRequest {
   strategies?: CaseType[];
   available_vars?: string[];
@@ -454,6 +481,9 @@ export interface GenerateCasesRequest {
   load_profile?: LoadProfile | null;
   business_rules?: string[];
   role_matrix?: string[];
+  env_id?: number | null;
+  probe?: boolean;
+  probe_unsafe_methods?: boolean;
   llm_config_id?: number | null;
   save?: boolean;
 }
@@ -549,6 +579,9 @@ export interface GenerateCasesResponse {
     coverage_rate: number;
     categories: CategoryCoverageRead[];
   } | null;
+  dropped_cases?: DroppedCaseInfo[];
+  quality_warnings?: QualityWarningInfo[];
+  probe_observations?: ProbeObservationInfo[];
   cases: Array<TestCaseRead | TestCaseSpec>;
 }
 
@@ -560,6 +593,9 @@ export interface GenerateFlowRequest {
   include_defect_probes?: boolean;
   business_rules?: string[];
   role_matrix?: string[];
+  env_id?: number | null;
+  probe?: boolean;
+  probe_unsafe_methods?: boolean;
   llm_config_id?: number | null;
   save?: boolean;
   create_suite?: boolean;
@@ -576,6 +612,9 @@ export interface GenerateFlowResponse {
   llm_provider: string;
   llm_model: string;
   ordered_endpoint_ids?: number[];
+  dropped_cases?: DroppedCaseInfo[];
+  quality_warnings?: QualityWarningInfo[];
+  probe_observations?: ProbeObservationInfo[];
   cases: Array<TestCaseRead | TestCaseSpec>;
 }
 

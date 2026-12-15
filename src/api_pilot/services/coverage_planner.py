@@ -961,12 +961,13 @@ def _collect_pairwise_factors(fields: Sequence[FieldSpec]) -> dict[str, list[Any
     return factors
 
 
-def _build_baseline_request(
+def build_baseline_request(
     endpoint: ApiEndpoint,
-    walk: SchemaWalkResult,
+    walk: SchemaWalkResult | None = None,
 ) -> dict[str, Any]:
     """Construct a valid baseline HTTP request structure from an endpoint's schemas."""
     req_schema = dict(endpoint.request_schema or {})
+    resolved_walk = walk if walk is not None else walk_request_schema(req_schema)
     method = endpoint.method.upper()
     path = endpoint.path
 
@@ -1016,10 +1017,10 @@ def _build_baseline_request(
             query[str(qname)] = sample_valid_value(qschema, field_name=str(qname))
 
     body_payload: Any = None
-    if isinstance(walk.body_schema, dict) and walk.body_schema:
-        if walk.body_kind == "multipart":
+    if isinstance(resolved_walk.body_schema, dict) and resolved_walk.body_schema:
+        if resolved_walk.body_kind == "multipart":
             mp_body: dict[str, Any] = {}
-            props = walk.body_schema.get("properties") or {}
+            props = resolved_walk.body_schema.get("properties") or {}
             if isinstance(props, dict):
                 for pname, pschema in props.items():
                     if not isinstance(pschema, dict) or pschema.get("readOnly"):
@@ -1037,7 +1038,7 @@ def _build_baseline_request(
                         )
             body_payload = mp_body
         else:
-            body_payload = sample_valid_value(walk.body_schema)
+            body_payload = sample_valid_value(resolved_walk.body_schema)
 
     return {
         "method": method,
@@ -1046,9 +1047,12 @@ def _build_baseline_request(
         "headers": headers,
         "cookies": cookies,
         "query": query,
-        "body_kind": walk.body_kind,
+        "body_kind": resolved_walk.body_kind,
         "body_payload": body_payload,
     }
+
+
+_build_baseline_request = build_baseline_request
 
 
 def _slug_for_endpoint(endpoint: ApiEndpoint) -> str:

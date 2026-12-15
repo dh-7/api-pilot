@@ -44,15 +44,20 @@ import {
   importPostmanCollection,
   listEndpoints,
 } from '@/api/endpoints';
+import { listEnvironments } from '@/api/environments';
 import { listLlmConfigs } from '@/api/llmConfigs';
 import type {
   CaseType,
   CoverageLevel,
+  DroppedCaseInfo,
   EndpointCoverageReport,
   EndpointRead,
+  EnvironmentRead,
   LLMConfigRead,
   OpenAPIDiffResult,
+  ProbeObservationInfo,
   ProjectCoverageReport,
+  QualityWarningInfo,
   TestCaseSpec,
 } from '@/api/types';
 import CodeEditor from '@/components/common/CodeEditor.vue';
@@ -74,6 +79,7 @@ const loading = ref(false);
 const importing = ref(false);
 const endpoints = ref<EndpointRead[]>([]);
 const llmConfigs = ref<LLMConfigRead[]>([]);
+const environments = ref<EnvironmentRead[]>([]);
 
 const filterMethod = ref<string | null>(null);
 const filterTag = ref('');
@@ -88,6 +94,9 @@ const savingPreview = ref(false);
 const genTargetEndpoint = ref<EndpointRead | null>(null);
 const previewSpecs = ref<TestCaseSpec[]>([]);
 const genMeta = ref('');
+const genDroppedCases = ref<DroppedCaseInfo[]>([]);
+const genQualityWarnings = ref<QualityWarningInfo[]>([]);
+const genProbeObservations = ref<ProbeObservationInfo[]>([]);
 
 const STANDARD_STRATEGIES: CaseType[] = ['positive', 'boundary', 'negative', 'security'];
 const ALL_STRATEGIES: CaseType[] = [
@@ -109,6 +118,9 @@ const genForm = reactive({
   loadTotalRequests: 20,
   business_rules: [] as string[],
   role_matrix: [] as string[],
+  env_id: null as number | null,
+  probe: true,
+  probe_unsafe_methods: false,
   llm_config_id: null as number | null,
   save: true,
 });
@@ -164,6 +176,23 @@ const llmOptions = computed<SelectOption[]>(() =>
   })),
 );
 
+const envOptions = computed<SelectOption[]>(() =>
+  environments.value.map((env) => ({
+    label: `${env.name} (${env.base_url})`,
+    value: env.id,
+  })),
+);
+
+const groupedGenWarnings = computed(() => {
+  const map = new Map<string, QualityWarningInfo[]>();
+  for (const w of genQualityWarnings.value) {
+    const list = map.get(w.rule) ?? [];
+    list.push(w);
+    map.set(w.rule, list);
+  }
+  return Array.from(map.entries()).map(([rule, items]) => ({ rule, items }));
+});
+
 const previewJson = computed(() => formatJsonPretty(previewSpecs.value));
 
 async function loadEndpointsData(): Promise<void> {
@@ -189,6 +218,18 @@ async function loadLlmList(): Promise<void> {
     llmConfigs.value = await listLlmConfigs();
   } catch {
     llmConfigs.value = [];
+  }
+}
+
+async function loadEnvironmentsData(): Promise<void> {
+  if (!Number.isInteger(pid.value) || pid.value <= 0) {
+    environments.value = [];
+    return;
+  }
+  try {
+    environments.value = await listEnvironments(pid.value);
+  } catch {
+    environments.value = [];
   }
 }
 
@@ -221,6 +262,9 @@ function openGenerateModal(ep: EndpointRead): void {
   genTargetEndpoint.value = ep;
   previewSpecs.value = [];
   genMeta.value = '';
+  genDroppedCases.value = [];
+  genQualityWarnings.value = [];
+  genProbeObservations.value = [];
   endpointCoveragePreview.value = null;
   genForm.coverage_level = 'exhaustive';
   genForm.strategies = [...ALL_STRATEGIES];
@@ -231,6 +275,9 @@ function openGenerateModal(ep: EndpointRead): void {
   genForm.loadTotalRequests = ep.method.toUpperCase() === 'GET' ? 20 : 6;
   genForm.business_rules = [];
   genForm.role_matrix = [];
+  genForm.env_id = null;
+  genForm.probe = true;
+  genForm.probe_unsafe_methods = false;
   genForm.llm_config_id = null;
   genForm.save = true;
   genModalVisible.value = true;
@@ -266,6 +313,9 @@ async function handleGenerateCases(): Promise<void> {
   generating.value = true;
   previewSpecs.value = [];
   genMeta.value = '';
+  genDroppedCases.value = [];
+  genQualityWarnings.value = [];
+  genProbeObservations.value = [];
   try {
     const res = await generateCasesForEndpoint(genTargetEndpoint.value.id, {
       strategies: genForm.strategies,
@@ -283,9 +333,16 @@ async function handleGenerateCases(): Promise<void> {
         : {}),
       business_rules: genForm.business_rules,
       role_matrix: genForm.role_matrix,
+      env_id: genForm.env_id,
+      probe: genForm.env_id !== null ? genForm.probe : false,
+      probe_unsafe_methods:
+        genForm.env_id !== null && genForm.probe ? genForm.probe_unsafe_methods : false,
       llm_config_id: genForm.llm_config_id,
       save: genForm.save,
     });
+    genDroppedCases.value = res.dropped_cases ?? [];
+    genQualityWarnings.value = res.quality_warnings ?? [];
+    genProbeObservations.value = res.probe_observations ?? [];
     const ddtNote =
       res.data_files_created && res.data_files_created.length > 0
         ? ` | DDT 矩阵: ${res.data_files_created.join(', ')}`
@@ -294,9 +351,15 @@ async function handleGenerateCases(): Promise<void> {
       ? ` | 契约覆盖率: ${res.coverage_summary.coverage_rate}% (${res.coverage_summary.covered_points}/${res.coverage_summary.total_points})`
       : '';
     genMeta.value = `模式: ${res.llm_mode} | 模型: ${res.llm_model} | 自修复重试: ${res.retries} 次 | 生成: ${res.total} 条${ddtNote}${covNote}`;
+    const hasQualityNotes =
+      genDroppedCases.value.length > 0 ||
+      genQualityWarnings.value.length > 0 ||
+      genProbeObservations.value.length > 0;
     if (res.saved) {
       message.success(`已生成并保存 ${res.total} 条用例${covNote}`);
-      genModalVisible.value = false;
+      if (!hasQualityNotes) {
+        genModalVisible.value = false;
+      }
     } else {
       previewSpecs.value = res.cases as TestCaseSpec[];
       message.info(`预览生成 ${res.total} 条用例，确认后可点击保存`);
@@ -487,19 +550,21 @@ const columns = computed<DataTableColumns<EndpointRead>>(() => [
 
 watch(pid, () => {
   void loadEndpointsData();
+  void loadEnvironmentsData();
 });
 
 onMounted(() => {
   void loadEndpointsData();
+  void loadEnvironmentsData();
   void loadLlmList();
 });
 </script>
 
 <template>
   <NSpace vertical :size="16">
-    <NCard title="接口资产 & AI 用例生成">
+    <NCard title="接口资产 & AI 用例生成" :header-style="{ flexWrap: 'wrap', gap: '8px' }">
       <template #header-extra>
-        <NSpace :size="8">
+        <NSpace :size="8" wrap>
           <NUpload
             accept=".json,.yaml,.yml"
             :show-file-list="false"
@@ -590,6 +655,12 @@ onMounted(() => {
       >
         <NSpace v-if="selectedEndpoint" vertical :size="16">
           <div><strong>摘要：</strong>{{ formatEndpointSummary(selectedEndpoint.summary) }}</div>
+          <div v-if="selectedEndpoint.description">
+            <strong>接口说明：</strong>
+            <div style="margin-top: 4px; white-space: pre-wrap; opacity: 0.9">
+              {{ selectedEndpoint.description }}
+            </div>
+          </div>
           <div v-if="selectedEndpoint.tags.length > 0">
             <strong>标签：</strong>
             <NSpace :size="6" style="display: inline-flex; vertical-align: middle">
@@ -686,6 +757,35 @@ onMounted(() => {
           </NCollapseItem>
         </NCollapse>
         <div class="grid-2">
+          <NFormItem label="目标测试环境（可选，提供环境变量上下文与探测目标）">
+            <NSelect
+              v-model:value="genForm.env_id"
+              :options="envOptions"
+              clearable
+              placeholder="不选则仅基于契约生成"
+            />
+          </NFormItem>
+          <NFormItem label="生成前实测探测设置">
+            <NSpace align="center" :size="12" wrap>
+              <NSwitch v-model:value="genForm.probe" :disabled="genForm.env_id === null" />
+              <span>生成前探测真实响应（默认仅只读）</span>
+              <NSwitch
+                v-model:value="genForm.probe_unsafe_methods"
+                :disabled="genForm.env_id === null || !genForm.probe"
+              />
+              <span>允许探测写操作</span>
+            </NSpace>
+          </NFormItem>
+        </div>
+        <NAlert
+          v-if="genForm.env_id !== null && genForm.probe && genForm.probe_unsafe_methods"
+          type="warning"
+          style="margin-bottom: 12px"
+        >
+          已开启「允许探测写操作」：系统将通过隔离子进程向所选环境发送真实 POST/PUT/PATCH/DELETE
+          探测请求，请仅在独立测试环境启用！
+        </NAlert>
+        <div class="grid-2">
           <NFormItem label="指定 LLM 配置（可选，默认走全局默认配置）">
             <NSelect v-model:value="genForm.llm_config_id" :options="llmOptions" clearable />
           </NFormItem>
@@ -706,6 +806,48 @@ onMounted(() => {
       </NAlert>
 
       <NAlert v-if="genMeta" type="info" style="margin-bottom: 12px">{{ genMeta }}</NAlert>
+
+      <NAlert
+        v-if="genProbeObservations.length > 0"
+        :type="genProbeObservations.some((o) => o.status === 'error') ? 'warning' : 'info'"
+        title="实测响应探测状态"
+        style="margin-bottom: 12px"
+      >
+        <div v-for="obs in genProbeObservations" :key="`${obs.endpoint_id}-${obs.path}`">
+          <strong>{{ obs.method }} {{ obs.path }}</strong>：
+          <template v-if="obs.status === 'ok'">
+            HTTP {{ obs.status_code }} · 采集 {{ obs.skeleton_keys_count ?? 0 }} 条响应路径
+            <span v-if="obs.schema_conformance === true">（符合 OpenAPI 契约）</span>
+            <span v-else-if="obs.schema_conformance === false">（与 OpenAPI 契约存在差异）</span>
+          </template>
+          <template v-else>
+            {{ obs.status === 'skipped' ? '已跳过' : '探测失败' }}（{{ obs.reason || '无详情' }}）
+          </template>
+        </div>
+      </NAlert>
+
+      <NAlert
+        v-if="genDroppedCases.length > 0"
+        type="warning"
+        :title="`局部校验丢弃 ${genDroppedCases.length} 条不合格用例（其余合格用例已保留）`"
+        style="margin-bottom: 12px"
+      >
+        <div v-for="item in genDroppedCases" :key="`drop-${item.index}`">
+          [{{ item.case_code || `#${item.index + 1}` }}] {{ item.errors.join('；') }}
+        </div>
+      </NAlert>
+
+      <NAlert
+        v-if="groupedGenWarnings.length > 0"
+        type="warning"
+        :title="`用例质量与卫生提示（共 ${genQualityWarnings.length} 条）`"
+        style="margin-bottom: 12px"
+      >
+        <div v-for="grp in groupedGenWarnings" :key="grp.rule" style="margin-bottom: 4px">
+          <strong>{{ grp.rule }} ({{ grp.items.length }})</strong>：
+          {{ grp.items.map((w) => `[${w.case_code || w.case_name}] ${w.message}`).join('；') }}
+        </div>
+      </NAlert>
 
       <CodeEditor
         v-if="previewSpecs.length > 0"
@@ -739,6 +881,7 @@ onMounted(() => {
       :project-id="pid"
       :endpoints="endpoints"
       :llm-configs="llmConfigs"
+      :environments="environments"
     />
 
     <NModal

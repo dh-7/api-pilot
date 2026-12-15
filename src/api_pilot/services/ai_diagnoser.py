@@ -124,6 +124,8 @@ class DiagnosisContext:
     attempts: int = 1
     contract_drift: bool = False
     recent_history: list[dict[str, Any]] = field(default_factory=list)
+    endpoint_description: str | None = None
+    contract_verified_unchanged: bool = False
 
 
 def _fallback_assertions_from_results(
@@ -166,6 +168,12 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
         endpoint_method = endpoint.method.upper()
         endpoint_path = endpoint.path
         endpoint_summary = endpoint.summary or "(none)"
+        raw_ep_desc = getattr(endpoint, "description", None)
+        endpoint_description = (
+            raw_ep_desc.strip()[:1500]
+            if isinstance(raw_ep_desc, str) and raw_ep_desc.strip()
+            else None
+        )
         request_schema = dict(endpoint.request_schema or {})
         response_schema = dict(endpoint.response_schema or {})
     else:
@@ -184,6 +192,7 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
             or "未知路径（来自实际请求快照）"
         )
         endpoint_summary = "未知（无关联接口定义，上下文源自实际请求快照）"
+        endpoint_description = None
         request_schema = {}
         response_schema = {}
 
@@ -210,6 +219,13 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
         and test_case.contract_fingerprint
         and endpoint.contract_hash
         and test_case.contract_fingerprint != endpoint.contract_hash
+    )
+    contract_verified_unchanged = bool(
+        test_case is not None
+        and endpoint is not None
+        and test_case.contract_fingerprint
+        and endpoint.contract_hash
+        and test_case.contract_fingerprint == endpoint.contract_hash
     )
 
     recent_history: list[dict[str, Any]] = []
@@ -264,6 +280,8 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
         attempts=int(getattr(case_result, "attempts", 1) or 1),
         contract_drift=contract_drift,
         recent_history=recent_history,
+        endpoint_description=endpoint_description,
+        contract_verified_unchanged=contract_verified_unchanged,
     )
 
 
@@ -301,12 +319,18 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         if context.recent_history
         else ""
     )
+    desc_line = (
+        f"- Description: {context.endpoint_description}\n"
+        if context.endpoint_description
+        else ""
+    )
     user_content = (
         "请对以下失败的 API 测试用例执行结果进行 7 类归因根因诊断：\n\n"
         f"## 1. 接口文档定义（{endpoint_source_note}）\n"
         f"- Method: {context.endpoint_method}\n"
         f"- Path: {context.endpoint_path}\n"
         f"- Summary: {context.endpoint_summary}\n"
+        f"{desc_line}"
         f"- Request Schema:\n{req_schema_json}\n"
         f"- Response Schema:\n{resp_schema_json}\n\n"
         f"## 2. 用例基本信息（{case_source_note}）\n"
@@ -357,6 +381,7 @@ def _build_mock_context(context: DiagnosisContext) -> dict[str, Any]:
             "method": context.endpoint_method,
             "path": context.endpoint_path,
             "summary": context.endpoint_summary,
+            "description": context.endpoint_description,
             "request_schema": context.request_schema,
             "response_schema": context.response_schema,
         },
@@ -382,8 +407,12 @@ def _clean_diagnosis_content(raw_content: str) -> str:
     return diagnosis_text
 
 
-def _normalize_diagnosis_output(raw_content: str) -> tuple[str, str]:
-    """规范化诊断输出并强制执行 real_bug/非自修类别护栏，向下兼容旧无 category 响应。"""
+def _normalize_diagnosis_output(
+    raw_content: str,
+    *,
+    contract_verified_unchanged: bool = False,
+) -> tuple[str, str]:
+    """规范化诊断输出并强制执行 real_bug/非自修类别护栏及契约未变更防误判护栏。"""
     cleaned = _clean_diagnosis_content(raw_content)
     try:
         parsed = json.loads(cleaned)
@@ -399,6 +428,24 @@ def _normalize_diagnosis_output(raw_content: str) -> tuple[str, str]:
         return cleaned, "indeterminate"
 
     category = raw_cat.strip()
+    # 确定性护栏：用例基线指纹与当前契约哈希一致时，契约未变更，不得误判为 contract_change
+    if category == "contract_change" and contract_verified_unchanged:
+        category = "outdated_case"
+        parsed["category"] = "outdated_case"
+        note = (
+            "[系统护栏改判] 用例 contract_fingerprint 与接口当前 contract_hash 一致，"
+            "OpenAPI 契约未发生变更，已由 contract_change 改判为 outdated_case。"
+        )
+        orig_root = str(parsed.get("root_cause") or "").strip()
+        parsed["root_cause"] = f"{orig_root} {note}".strip()
+        orig_evidence = parsed.get("evidence")
+        if isinstance(orig_evidence, list):
+            parsed["evidence"] = [*orig_evidence, note]
+        elif isinstance(orig_evidence, str) and orig_evidence.strip():
+            parsed["evidence"] = f"{orig_evidence.strip()}\n{note}"
+        else:
+            parsed["evidence"] = note
+
     # 强制护栏：real_bug / env_issue / network_error / indeterminate 严禁自动修改用例
     if category in NON_REPAIRABLE_CATEGORIES:
         parsed["is_repairable_by_case_update"] = False
@@ -460,7 +507,10 @@ async def diagnose_case_result(
         user_id=user_id,
     )
 
-    diagnosis_text, category = _normalize_diagnosis_output(completion.content)
+    diagnosis_text, category = _normalize_diagnosis_output(
+        completion.content,
+        contract_verified_unchanged=context.contract_verified_unchanged,
+    )
     case_result.ai_diagnosis = diagnosis_text
     case_result.diagnosis_category = category
     db.add(case_result)
@@ -517,14 +567,16 @@ async def diagnose_run_failed_cases(
             case_results=[],
         )
 
-    targets: list[tuple[CaseResult, list[dict[str, str]], dict[str, Any]]] = []
+    targets: list[tuple[CaseResult, DiagnosisContext, list[dict[str, str]], dict[str, Any]]] = []
     skipped = 0
     for item in failed_results:
         if not force and item.ai_diagnosis and item.ai_diagnosis.strip():
             skipped += 1
             continue
         context = build_diagnosis_context(db, item)
-        targets.append((item, build_diagnosis_messages(context), _build_mock_context(context)))
+        targets.append(
+            (item, context, build_diagnosis_messages(context), _build_mock_context(context))
+        )
 
     if not targets:
         return BatchDiagnoseResult(
@@ -543,6 +595,7 @@ async def diagnose_run_failed_cases(
 
     async def _run_one(
         case_result: CaseResult,
+        context: DiagnosisContext,
         messages: list[dict[str, str]],
         mock_context: dict[str, Any],
     ) -> tuple[CaseResult, str | None, str | None, str | None, Any]:
@@ -553,13 +606,16 @@ async def diagnose_run_failed_cases(
                     messages,
                     mock_context=mock_context,
                 )
-                norm_text, cat = _normalize_diagnosis_output(completion.content)
+                norm_text, cat = _normalize_diagnosis_output(
+                    completion.content,
+                    contract_verified_unchanged=context.contract_verified_unchanged,
+                )
                 return case_result, norm_text, cat, None, completion
             except Exception as exc:
                 return case_result, None, None, str(exc), None
 
     outcomes = await asyncio.gather(
-        *[_run_one(cr, msgs, mctx) for cr, msgs, mctx in targets]
+        *[_run_one(cr, ctx, msgs, mctx) for cr, ctx, msgs, mctx in targets]
     )
 
     diagnosed_count = 0

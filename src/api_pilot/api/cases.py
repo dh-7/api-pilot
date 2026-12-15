@@ -35,7 +35,13 @@ from api_pilot.schemas import (
     TestCaseUpdate,
     TestCaseYamlImportResult,
 )
-from api_pilot.schemas.test_case import dump_extract_rule, dump_request_spec
+from api_pilot.schemas.test_case import (
+    RequestSpec,
+    build_default_test_data,
+    dump_extract_rule,
+    dump_request_spec,
+    is_default_test_data,
+)
 from api_pilot.services import (
     CaseYamlError,
     apply_spec_to_case,
@@ -296,6 +302,9 @@ def update_case(
     test_case = hydrate_case_from_yaml(raw_tc)
     updates = payload.model_dump(exclude_unset=True)
 
+    old_request_data = dict(test_case.request_data or {})
+    old_test_data_was_default = is_default_test_data(test_case.test_data, old_request_data)
+
     if "endpoint_id" in updates:
         if payload.endpoint_id is not None:
             _validate_endpoint_ownership(db, test_case.project_id, payload.endpoint_id)
@@ -318,7 +327,18 @@ def update_case(
     if "steps" in updates and payload.steps is not None:
         test_case.steps = list(payload.steps)
     if "test_data" in updates and payload.test_data is not None:
-        test_case.test_data = dict(payload.test_data)
+        if payload.test_data:
+            test_case.test_data = dict(payload.test_data)
+        else:
+            # 传入空对象时重置为随 request 自动派生
+            if payload.request is not None:
+                test_case.test_data = build_default_test_data(payload.request)
+            elif old_request_data:
+                test_case.test_data = build_default_test_data(
+                    RequestSpec.model_validate(old_request_data)
+                )
+            else:
+                test_case.test_data = {}
     if "expected_result" in updates and payload.expected_result is not None:
         test_case.expected_result = payload.expected_result.strip()
     if "parameters" in updates and payload.parameters is not None:
@@ -335,6 +355,11 @@ def update_case(
         test_case.depends_on = list(payload.depends_on)
     if "request" in updates and payload.request is not None:
         test_case.request_data = dump_request_spec(payload.request)
+        explicit_custom_td = (
+            "test_data" in updates and payload.test_data is not None and bool(payload.test_data)
+        )
+        if not explicit_custom_td and old_test_data_was_default:
+            test_case.test_data = build_default_test_data(payload.request)
     if "extract" in updates and payload.extract is not None:
         test_case.extract_rules = [dump_extract_rule(rule) for rule in payload.extract]
     if "assertions" in updates and payload.assertions is not None:

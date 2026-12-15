@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import difflib
 import json
-import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +36,10 @@ from api_pilot.services.case_storage import (
     resolve_cases_dir,
     save_case_yaml,
     save_project_data_file,
+)
+from api_pilot.services.isolated_executor import (
+    build_env_execution_payload,
+    run_isolated_executor,
 )
 
 _REPAIR_SYSTEM_PROMPT = """You are a senior QA automation engineer maintaining OpenAPI test suites.
@@ -389,38 +390,7 @@ async def _run_isolated_executor_subprocess(
     timeout_seconds: float = 60.0,
 ) -> dict[str, Any]:
     """在独立子进程中执行验证用例，严禁在主进程调用 pytest.main()。"""
-    with tempfile.TemporaryDirectory(prefix="apipilot_verify_patch_") as tmp_dir:
-        in_path = Path(tmp_dir) / "verify_input.json"
-        out_path = Path(tmp_dir) / "verify_output.json"
-        in_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-
-        def _invoke() -> dict[str, Any]:
-            import subprocess
-
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "api_pilot.engine.test_executor",
-                    str(in_path),
-                    str(out_path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
-            )
-            if proc.returncode != 0 or not out_path.is_file():
-                err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
-                raise RuntimeError(
-                    f"Isolated verify subprocess failed (code={proc.returncode}): {err_tail}"
-                )
-            loaded = json.loads(out_path.read_text(encoding="utf-8"))
-            if not isinstance(loaded, dict):
-                raise RuntimeError("Invalid isolated verify output JSON")
-            return loaded
-
-        return await asyncio.to_thread(_invoke)
+    return await run_isolated_executor(payload, timeout_seconds=timeout_seconds)
 
 
 async def verify_repair_proposal(
@@ -532,16 +502,14 @@ async def verify_repair_proposal(
 
     execution_cases.append(target_payload)
 
-    merged_vars = {**dict(env.global_vars or {}), **dict(override_vars or {})}
-    exec_result = await _run_isolated_executor_subprocess(
-        {
-            "run_id": 0,
-            "base_url": env.base_url,
-            "global_vars": merged_vars,
-            "mask_request_headers": active_settings.mask_request_headers,
-            "cases": execution_cases,
-        }
+    verify_payload, _secret_keys = build_env_execution_payload(
+        env,
+        execution_cases,
+        settings=active_settings,
+        run_id=0,
+        override_vars=override_vars,
     )
+    exec_result = await _run_isolated_executor_subprocess(verify_payload)
 
     target_results = [
         r for r in exec_result.get("case_results") or [] if r.get("case_id") == test_case.id

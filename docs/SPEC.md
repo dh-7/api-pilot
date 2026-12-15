@@ -75,7 +75,7 @@ assertions:
 1. `projects`: `id`, `name`, `description`, `created_at`
 2. `environments`: `id`, `project_id`(FK), `name`, `base_url`, `global_vars`(JSON), `created_at`
 3. `llm_configs`: `id`, `name`, `provider`, `base_url`, `api_key`, `model`, `is_default`, `created_at`（支持动态配置 DeepSeek/通义/OpenAI 等云端 API；查询接口返回脱敏后的 `api_key_masked`）
-4. `api_endpoints`: `id`, `project_id`(FK), `method`, `path`, `summary`, `tags`(JSON), `request_schema`(JSON), `response_schema`(JSON), `is_deprecated`(bool), `is_spec_deprecated`(bool), `contract_hash`, `contract_version`, `created_at`；唯一约束 `(project_id, method, path)`
+4. `api_endpoints`: `id`, `project_id`(FK), `method`, `path`, `summary`, `description`(Text 可空，不参与 `contract_hash`), `tags`(JSON), `request_schema`(JSON), `response_schema`(JSON), `is_deprecated`(bool), `is_spec_deprecated`(bool), `contract_hash`, `contract_version`, `created_at`；唯一约束 `(project_id, method, path)`
 5. `test_cases`: `id`, `project_id`(FK), `endpoint_id`(FK), `case_code`, `module`, `name`, `case_type`, `priority`, `phase`(`setup|main|teardown`), `preconditions`(JSON), `steps`(JSON), `test_data`(JSON), `expected_result`, `parameters`(JSON), `data_file`, `load_profile`(JSON 可空), `coverage_points`(JSON), `depends_on`(JSON), `version`(int), `contract_fingerprint`, `yaml_path`, `request_data`(JSON), `extract_rules`(JSON), `assertions`(JSON), `is_ai_generated`(bool), `updated_at`（作为索引与外键关联表，并与磁盘 `.yaml` 文件双向同步）
 6. `test_suites`: `id`, `project_id`(FK), `name`, `case_ids`(JSON 有序列表), `created_at`
 7. `test_runs`: `id`, `suite_id`(FK), `env_id`(FK), `status`(`pending|running|completed|failed|cancelled`), `total`, `passed`, `failed`, `skipped`, `duration_ms`, `trigger_source`(`manual|webhook|schedule|cli`), `schedule_id`(FK 可空), `started_at`, `finished_at`（满足 `total == passed + failed + skipped` 四态对齐口径）
@@ -105,8 +105,8 @@ assertions:
 * `POST /api/v1/projects/{pid}/import/curl`, `POST /api/v1/projects/{pid}/import/postman`: 支持 cURL 命令与 Postman Collection v2.0/v2.1 快速导入为标准化用例、接口资产与测试集
 * `GET /api/v1/projects/{pid}/endpoints`: 接口资产列表（支持可选 `method`、`tag`、`keyword` 查询参数）
 * `GET /api/v1/projects/{pid}/coverage`, `GET /api/v1/endpoints/{eid}/coverage-preview`: 基于深层 OpenAPI 契约与显式 `coverage_points` 的 7 态覆盖率分析、双指标（`design_coverage_rate`/`coverage_rate` + `verified_pass_rate`）与缺失测试点预览
-* `POST /api/v1/endpoints/{eid}/generate-cases`: 支持策略列表 `strategies`（未传时 `standard` 默认 4 类，`exhaustive` 自动启用全部 6 类 `["positive", "boundary", "negative", "security", "performance", "idempotency"]`）、覆盖级别 `coverage_level`（`standard | exhaustive`）、`use_ddt_matrix`、可选自定义 `load_profile`、可选业务上下文 `business_rules`/`role_matrix` 及可选 `llm_config_id`，AI 生成用例与深层/Pairwise/On-Point/内联安全 DDT 矩阵、协议异常/性能基线/幂等竞态用例校验后入库
-* `POST /api/v1/projects/{pid}/generate-flow`: 支持 `flow_mode`（`functional | security_idor | resilience`）、`auto_order` 依赖序推荐、可选 `business_rules`/`role_matrix` 的多接口串联场景流生成（`resilience` 自动生成 `repeat: 2` 幂等重放与 `teardown` 清理）
+* `POST /api/v1/endpoints/{eid}/generate-cases`: 支持策略列表 `strategies`（未传时 `standard` 默认 4 类，`exhaustive` 自动启用全部 6 类 `["positive", "boundary", "negative", "security", "performance", "idempotency"]`）、覆盖级别 `coverage_level`（`standard | exhaustive`）、`use_ddt_matrix`、可选自定义 `load_profile`、可选业务上下文 `business_rules`/`role_matrix`、可选目标环境与探测开关（`env_id`、`probe`、`probe_unsafe_methods`）及可选 `llm_config_id`；逐条校验并仅定向修复不合格条目，经响应骨架反幻觉清洗与 H1~H4 用例卫生检查后入库，响应附带 `dropped_cases`、`quality_warnings` 与 `probe_observations`
+* `POST /api/v1/projects/{pid}/generate-flow`: 支持 `flow_mode`（`functional | security_idor | resilience`）、`auto_order` 依赖序推荐、可选 `business_rules`/`role_matrix` 及 `env_id`/`probe`/`probe_unsafe_methods` 的多接口串联场景流生成（`resilience` 自动生成 `repeat: 2` 幂等重放与 `teardown` 清理），响应附带 `dropped_cases`、`quality_warnings` 与 `probe_observations`
 * `GET/POST /api/v1/projects/{pid}/cases`, `GET/PUT/DELETE /api/v1/cases/{cid}`, `GET /api/v1/cases/{cid}/yaml`, `GET /api/v1/projects/{pid}/cases/export-yaml`, `POST /api/v1/projects/{pid}/cases/import-yaml`: 用例管理与 YAML 读写导入导出（列表支持可选 `endpoint_id` 过滤）
 * `GET /api/v1/projects/{pid}/data-files`, `GET/PUT/DELETE /api/v1/projects/{pid}/data-files/{filename}`: 项目 DDT 参数化 YAML 数据文件管理
 * `GET/POST /api/v1/projects/{pid}/suites`, `GET/PUT/DELETE /api/v1/suites/{sid}`, `GET /api/v1/projects/{pid}/suites/export-yaml`, `POST /api/v1/projects/{pid}/suites/import-yaml`: 测试集编排与基于 `case_code` 的 YAML 可移植导入导出
@@ -176,6 +176,24 @@ assertions:
   - 核心配置默认强制安全边界（`auth_enabled=True`、`allow_private_network_urls=False`）；支持可选 OIDC/OAuth2 + PKCE + RS256 JWKS 单点登录（`/api/v1/auth/oidc/authorize`、`/api/v1/auth/oidc/callback`）。
   - 新增 `GET /api/v1/runs/{rid}/compare` 历史回归差异对比与升级版中文 HTML 交互报告（含七态契约覆盖率卡片与回归变化明细）。
   - `/health/ready` 增加 Redis 探活与降级 503；`/metrics` 新增 `apipilot_queued_runs`、`apipilot_running_runs`、`apipilot_online_workers`、`apipilot_draft_cases_total`；备份体系兼容 SQLite、`pg_dump`/`pg_restore` 与跨方言逻辑快照（`logical_snapshot.json`），并提供 `docker-compose.yml` 全栈编排与 `deploy/k8s/` 参考清单。
+
+### 4.6 Phase 10 质量收敛、实测探测与双版本差分评测契约（Q0~Q5，ADR-022）
+- **接口完整描述与 `V009` 迁移（经 L3 审批）**：
+  - `api_endpoints` 新增可空 `description TEXT` 列（`alembic/versions/0003_v009_endpoint_description.py`），兼容 OpenAPI 3.x / Swagger 2.0 / Postman / Bundle v2.0 导入导出；`description` 不参与 `contract_hash` 计算，避免纯文案修改误报契约破坏。
+  - 新增 `api-pilot migrate [--status] [--no-backup] [--database-url]` 命令行，默认在迁移前执行在线热备份。
+- **Prompt 上下文补全、逐条局部修复与自动派生 `test_data`**：
+  - 生成提示词注入接口 `description`、由契约合成的合法基线请求（`build_baseline_request`）及环境上下文（非密钥值 + 密钥键名，不解密密钥原值）。
+  - 单接口生成支持逐条校验（`parse_cases_partial`）：合格用例保留并按 `case_code` 合并，仅对失败条目发起定向局部修复，重试耗尽后返回合格子集与 `dropped_cases`（串联流保持全有或全无）。
+  - `test_data` 默认由 `request` 自动派生（不再要求 LLM 重复输出），编辑 `request` 时自动同步默认 `test_data`（保留自定义摘要），批量 YAML / Bundle 导出时省略冗余默认 `test_data`、导入时自动补回。
+- **隔离实测探测、成功体反幻觉与自愈沙箱加固**：
+  - 抽象 `services/isolated_executor.py` 供生成前探测与 AI 自愈沙箱验证共用：统一通过 `stdin` 传参（零磁盘明文密钥）、最小白名单环境变量、SSRF 开关、目标主机白名单与响应体上限。
+  - `services/response_probe.py` 默认仅探测只读方法（`GET`/`HEAD`/`OPTIONS`），写方法须显式开启 `probe_unsafe_methods=True`；提取脱敏响应骨架（最多 200 路径 / 6 层）与 2xx 契约一致性，结合 `sanitize_ungrounded_success_assertions` 剥离 2xx 臆测 JSONPath 断言并对可疑提取规则告警。
+- **用例卫生规则（H1~H4）与诊断契约护栏**：
+  - `services/case_hygiene.py` 执行创建类唯一字段随机化（H1）、反向/边界单变量约束检查与基线自动恢复（H2）、仅凭探测 `schema_conformance=True` 补全正向 `json_schema` 断言（H3）、弱异常断言告警与堆栈防泄露断言补齐（H4）。
+  - `services/ai_diagnoser.py` 补充接口 `description` 上下文，并增设确定性护栏：当 `case.contract_fingerprint` 与 `endpoint.contract_hash` 均存在且一致时，将误判的 `contract_change` 自动修正为 `outdated_case`。
+  - 修复 `runner_service.py` 流式入库 `_drain_stream` 在 `monitor_task` 取消时的偶发重复落库竞态。
+- **双版本差分评测基准（`eval-llm`）**：
+  - 内置靶场 `target_app` 去除 OpenAPI 文档中的缺陷剧透文案并新增 `defects_enabled` 开关（默认 `True`）；`eval-llm` 在“已修复版”与“有缺陷版”上各跑一轮，精确区分不可执行、误报（`false_positive_rate`）、真实检出（`defect_recall` / `true_detection_cases`）与双向诊断精确率（`diagnosis_real_bug_precision`、`diagnosis_false_positive_rejection`），并支持 `--report-md` 导出中文 Markdown 实验报告。
 
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。

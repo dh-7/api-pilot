@@ -370,3 +370,86 @@ async def test_llm_configs_crud_masking_and_default_exclusivity(
     del_resp = await client.delete(f"/api/v1/llm-configs/{cfg2['id']}")
     assert del_resp.status_code == 200
     assert (await client.get(f"/api/v1/llm-configs/{cfg2['id']}")).status_code == 404
+
+
+async def test_opencode_go_headers_injected_for_gateway_and_connectivity_test(
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify OpenCode Go requests inject stable x-opencode-session and User-Agent headers."""
+    from types import SimpleNamespace
+
+    from api_pilot.core import llm_client as llm_client_mod
+
+    # 1. 验证非 OpenCode 服务商不注入多余请求头，OpenCode 网关与服务商精确注入
+    assert (
+        llm_client_mod.build_openai_default_headers(
+            base_url="https://api.deepseek.com/v1",
+            provider="deepseek",
+        )
+        is None
+    )
+    opencode_headers = llm_client_mod.build_openai_default_headers(
+        base_url="https://opencode.ai/inference/go/openai/v1",
+        provider="opencode",
+    )
+    assert opencode_headers is not None
+    assert opencode_headers["x-opencode-session"].startswith("ses_apipilot_")
+    assert opencode_headers["User-Agent"].startswith("ApiPilot/")
+
+    # 2. 拦截 AsyncOpenAI 实例化，离线验证业务网关与连通性测试接口均会透传上述请求头
+    captured_calls: list[dict[str, object]] = []
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: object) -> object:
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="pong"))],
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+            )
+
+    class _FakeAsyncOpenAI:
+        def __init__(self, **kwargs: object) -> None:
+            captured_calls.append(kwargs)
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(llm_client_mod, "AsyncOpenAI", _FakeAsyncOpenAI)
+
+    # 通过直接调用网关 helper 验证默认请求头透传
+    llm_client_mod.create_async_openai_client(
+        api_key="oc_sk_test_1234",
+        base_url="https://opencode.ai/inference/go/openai/v1",
+        timeout=30,
+        provider="opencode",
+    )
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["default_headers"] == opencode_headers
+
+    # 验证 /llm-configs/{cid}/test 在 openai_compatible 模式下同样透传 OpenCode 请求头
+    create_resp = await client.post(
+        "/api/v1/llm-configs",
+        json={
+            "name": "opencode go",
+            "provider": "opencode",
+            "base_url": "https://opencode.ai/inference/go/openai/v1",
+            "api_key": "oc_sk_test_1234",
+            "model": "deepseek-v4.1-flash",
+            "is_default": True,
+        },
+    )
+    assert create_resp.status_code == 201
+    cid = create_resp.json()["id"]
+
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        cases_dir=str(tmp_path / "cases"),
+        llm_mode="openai_compatible",
+        allow_private_network_urls=True,
+    )
+    test_resp = await client.post(f"/api/v1/llm-configs/{cid}/test")
+    assert test_resp.status_code == 200
+    assert test_resp.json()["ok"] is True
+    assert len(captured_calls) == 2
+    assert captured_calls[1]["default_headers"] == opencode_headers

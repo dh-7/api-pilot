@@ -7,10 +7,12 @@ import inspect
 import random
 import threading
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from openai import (
     AsyncOpenAI,
@@ -106,7 +108,58 @@ _NON_RETRYABLE_OPENAI_ERRORS = (
     NotFoundError,
     UnprocessableEntityError,
 )
+_OPENCODE_DEFAULT_USER_AGENT = "ApiPilot/0.2.0"
+# OpenCode Go 要求携带稳定会话 ID 以维持路由一致性与提示词缓存命中
+_OPENCODE_SESSION_ID = f"ses_apipilot_{uuid.uuid4().hex[:16]}"
 _quota_lock = threading.Lock()
+
+
+def build_openai_default_headers(
+    *,
+    base_url: str,
+    provider: str = "",
+    session_id: str | None = None,
+) -> dict[str, str] | None:
+    """为需要特定路由/标识头的兼容网关（如 OpenCode Go）构造默认请求头。"""
+    hostname = (urlsplit((base_url or "").strip()).hostname or "").strip().lower().rstrip(".")
+    normalized_provider = (provider or "").strip().lower()
+    is_opencode = (
+        hostname == "opencode.ai"
+        or hostname.endswith(".opencode.ai")
+        or normalized_provider.startswith("opencode")
+    )
+    if not is_opencode:
+        return None
+    resolved_session = (session_id or _OPENCODE_SESSION_ID).strip() or _OPENCODE_SESSION_ID
+    return {
+        "User-Agent": _OPENCODE_DEFAULT_USER_AGENT,
+        "x-opencode-session": resolved_session,
+    }
+
+
+def create_async_openai_client(
+    *,
+    api_key: str,
+    base_url: str,
+    timeout: float | int,
+    provider: str = "",
+) -> AsyncOpenAI:
+    """统一创建 AsyncOpenAI 客户端并禁用 SDK 内置重试（由上层统一控制退避重试）。"""
+    default_headers = build_openai_default_headers(base_url=base_url, provider=provider)
+    if default_headers:
+        return AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout,
+            max_retries=0,
+            default_headers=default_headers,
+        )
+    return AsyncOpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        timeout=timeout,
+        max_retries=0,
+    )
 
 
 def _is_retryable_llm_error(exc: Exception) -> bool:
@@ -481,10 +534,11 @@ class LLMClient:
         if self._client_factory is not None:
             client = self._client_factory(resolved)
         else:
-            client = AsyncOpenAI(
+            client = create_async_openai_client(
                 api_key=resolved.api_key,
                 base_url=resolved.base_url,
                 timeout=resolved.timeout_seconds,
+                provider=resolved.provider,
             )
             created_client = True
 
@@ -558,7 +612,9 @@ __all__ = [
     "LLMQuotaExceededError",
     "MockHandler",
     "ResolvedLLMConfig",
+    "build_openai_default_headers",
     "check_daily_token_quota",
+    "create_async_openai_client",
     "generate_mock_completion",
     "record_llm_usage",
     "resolve_llm_config",

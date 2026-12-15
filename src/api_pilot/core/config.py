@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_api_key: str = "sk-mock-replace-me"
     llm_model: str = "deepseek-chat"
-    llm_timeout_seconds: int = 60
+    llm_timeout_seconds: int = 180
     llm_max_retries: int = 2
     llm_retry_backoff_ms: int = 300
     llm_daily_token_quota: int = 0

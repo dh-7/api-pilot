@@ -161,9 +161,10 @@ const columns = computed<DataTableColumns<LLMConfigRead>>(() => [
   {
     title: '名称',
     key: 'name',
+    width: 180,
     render: (row) =>
-      h(NSpace, { align: 'center', size: 8 }, () => [
-        h('span', { style: { fontWeight: '600' } }, row.name),
+      h(NSpace, { align: 'center', size: 8, wrap: false }, () => [
+        h('span', { style: { fontWeight: '600', whiteSpace: 'nowrap' } }, row.name),
         row.is_default
           ? h(NTag, { type: 'success', size: 'tiny', bordered: false }, () => '默认')
           : null,
@@ -179,6 +180,7 @@ const columns = computed<DataTableColumns<LLMConfigRead>>(() => [
   {
     title: 'Base URL',
     key: 'base_url',
+    minWidth: 220,
     ellipsis: { tooltip: true },
     render: (row) => h('span', { class: 'mono-text' }, row.base_url),
   },
@@ -249,9 +251,9 @@ onMounted(() => {
 </script>
 
 <template>
-  <NCard title="全局 LLM 配置中心">
+  <NCard title="全局 LLM 配置中心" :header-style="{ flexWrap: 'wrap', gap: '8px' }">
     <template #header-extra>
-      <NSpace align="center" :size="8">
+      <NSpace align="center" :size="8" wrap>
         <NTag v-if="appStore.health" size="small" type="info" :bordered="false">
           当前运行时模式: {{ appStore.health.llm_mode }}
         </NTag>

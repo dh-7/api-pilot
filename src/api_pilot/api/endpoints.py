@@ -32,7 +32,7 @@ from api_pilot.core.llm_client import (
     LLMQuotaExceededError,
 )
 from api_pilot.core.security import read_upload_bytes_limited
-from api_pilot.models import ApiEndpoint
+from api_pilot.models import ApiEndpoint, Environment
 from api_pilot.schemas import (
     CurlImportRequest,
     CurlImportResponse,
@@ -384,6 +384,13 @@ async def generate_cases_for_endpoint(
     enforce_llm_rate_limit(request, principal, settings)
 
     req = payload or GenerateCasesRequest()
+    if req.env_id is not None:
+        env_row = db.get(Environment, req.env_id)
+        if env_row is None or env_row.project_id != endpoint.project_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Environment {req.env_id} not found in project {endpoint.project_id}",
+            )
     try:
         result = await generate_test_cases_for_endpoint(
             db,
@@ -395,6 +402,10 @@ async def generate_cases_for_endpoint(
             load_profile=req.load_profile,
             business_rules=req.business_rules,
             role_matrix=req.role_matrix,
+            env_id=req.env_id,
+            probe=req.probe,
+            probe_unsafe_methods=req.probe_unsafe_methods,
+            settings=settings,
             llm_config_id=req.llm_config_id,
             save=req.save,
             llm_client=llm_client,
@@ -433,6 +444,9 @@ async def generate_cases_for_endpoint(
         llm_model=result.llm_model,
         data_files_created=result.data_files_created,
         coverage_summary=result.coverage_summary,
+        dropped_cases=result.dropped_cases,
+        quality_warnings=result.quality_warnings,
+        probe_observations=result.probe_observations,
         cases=cases,
     )
 
@@ -466,6 +480,14 @@ async def generate_flow_for_project(
             )
         ordered_endpoints.append(ep)
 
+    if payload.env_id is not None:
+        env_row = db.get(Environment, payload.env_id)
+        if env_row is None or env_row.project_id != pid:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Environment {payload.env_id} not found in project {pid}",
+            )
+
     try:
         result = await generate_flow_for_endpoints(
             db,
@@ -477,6 +499,10 @@ async def generate_flow_for_project(
             include_defect_probes=payload.include_defect_probes,
             business_rules=payload.business_rules,
             role_matrix=payload.role_matrix,
+            env_id=payload.env_id,
+            probe=payload.probe,
+            probe_unsafe_methods=payload.probe_unsafe_methods,
+            settings=settings,
             llm_config_id=payload.llm_config_id,
             save=payload.save,
             create_suite=payload.create_suite,
@@ -516,5 +542,8 @@ async def generate_flow_for_project(
         llm_provider=result.llm_provider,
         llm_model=result.llm_model,
         ordered_endpoint_ids=result.ordered_endpoint_ids,
+        dropped_cases=result.dropped_cases,
+        quality_warnings=result.quality_warnings,
+        probe_observations=result.probe_observations,
         cases=cases,
     )

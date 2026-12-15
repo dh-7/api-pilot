@@ -744,24 +744,39 @@ async def _execute_run_in_background(
     coord = get_coordinator(active_settings)
     sem = _get_run_semaphore(max_concurrent_runs)
     consumed_lines = 0
+    stop_monitor = asyncio.Event()
+    drain_lock = asyncio.Lock()
 
     async def _drain_stream() -> int:
         nonlocal consumed_lines
-        items, new_idx = await asyncio.to_thread(
-            _read_new_stream_lines,
-            stream_path,
-            consumed_lines,
-        )
-        if items:
-            await asyncio.to_thread(_ingest_stream_items, session_factory, run_id, items)
-            consumed_lines = new_idx
-        return len(items)
+        async with drain_lock:
+            items, new_idx = await asyncio.to_thread(
+                _read_new_stream_lines,
+                stream_path,
+                consumed_lines,
+            )
+            if items:
+                ingest_fut = asyncio.ensure_future(
+                    asyncio.to_thread(_ingest_stream_items, session_factory, run_id, items)
+                )
+                try:
+                    await asyncio.shield(ingest_fut)
+                except asyncio.CancelledError:
+                    await ingest_fut
+                    consumed_lines = new_idx
+                    raise
+                consumed_lines = new_idx
+            return len(items)
 
     async def _monitor_loop() -> None:
         last_hb = time.monotonic()
         hb_interval = max(1.0, float(heartbeat_interval_seconds))
-        while True:
-            await asyncio.sleep(0.15)
+        while not stop_monitor.is_set():
+            try:
+                await asyncio.wait_for(stop_monitor.wait(), timeout=0.15)
+                break
+            except TimeoutError:
+                pass
             await _drain_stream()
             if coord.is_cancel_signaled(run_id):
                 active_handle.request_cancel()
@@ -869,7 +884,7 @@ async def _execute_run_in_background(
                         await asyncio.sleep(0)
             finally:
                 if monitor_task is not None:
-                    monitor_task.cancel()
+                    stop_monitor.set()
                     with suppress(asyncio.CancelledError):
                         await monitor_task
 

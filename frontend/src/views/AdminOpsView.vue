@@ -318,11 +318,11 @@ onMounted(() => void loadAll());
               </NGi>
               <NGi>
                 <NCard size="small" title="历史运行产物清理 (Retention)">
-                  <NSpace align="center" :size="8">
-                    <NInputNumber v-model:value="cleanupForm.max_days" :min="0" :max="3650" size="small" style="width: 110px">
+                  <NSpace align="center" :size="8" wrap>
+                    <NInputNumber v-model:value="cleanupForm.max_days" :min="0" :max="3650" size="small" style="width: 130px">
                       <template #suffix>天</template>
                     </NInputNumber>
-                    <NInputNumber v-model:value="cleanupForm.max_runs_per_suite" :min="1" :max="10000" size="small" style="width: 120px">
+                    <NInputNumber v-model:value="cleanupForm.max_runs_per_suite" :min="1" :max="10000" size="small" style="width: 155px">
                       <template #suffix>条/集</template>
                     </NInputNumber>
                     <NButton type="warning" size="small" :loading="cleaning" @click="handleRetentionCleanup">

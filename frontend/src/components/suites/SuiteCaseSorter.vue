@@ -255,8 +255,12 @@ onBeforeUnmount(() => {
 
 .sorter-grid {
   display: grid;
-  grid-template-columns: 0.9fr 1.2fr;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.2fr);
   gap: 12px;
+}
+
+.sorter-grid > * {
+  min-width: 0;
 }
 
 .sortable-list {

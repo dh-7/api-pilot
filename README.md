@@ -4,8 +4,8 @@ AI 驱动的企业级自动化接口测试生成、执行、根因诊断与受�
 
 ## 核心能力
 - **多源接口资产导入与字段级契约影响分析**：支持 OpenAPI 3.x（`.json` / `.yaml` / `.yml`）与 Swagger 2.0 文件上传或 HTTP(S) URL 导入，内置 SSRF 逐跳重定向拦截与上传限流（`413`）；支持 `/openapi/diff` 输出字段级 Diff、破坏性变更标记及受影响用例分析，并支持 cURL 与 Postman Collection v2.0/v2.1 导入。
-- **AI 用例生成、审核门禁、反幻觉拦截与 7 态覆盖率**：支持单接口多策略生成、深层递归 Schema 遍历 + 纯 Python IPOG Pairwise 组合、DDT 参数矩阵与 7 态双指标覆盖率（`design_coverage_rate` + `verified_pass_rate`）；AI 用例默认落为 `draft` 草稿态并拦截 4xx/5xx 无契约依据的深层 JSONPath 幻觉断言，支持批量审核与试跑通过自动转正，并内置 `api-pilot eval-llm` 黄金评测基准。
-- **双引擎数据库 SSOT 与 Alembic `V008` 迁移体系**：支持 PostgreSQL 16（`psycopg[binary]` + `JSONB`）与 SQLite 3.x，用例与 DDT 数据集（`ProjectDataFile`）统一以数据库为单一事实源（DB SSOT）；YAML 保留用于 GitOps 零库运行（`run-yaml` / Bundle v2.0）与显式导入导出。
+- **AI 用例生成、实测响应探测、用例卫生与双版本差分评测**：支持单接口多策略生成、深层递归 Schema 遍历 + 纯 Python IPOG Pairwise 组合、DDT 参数矩阵与 7 态双指标覆盖率（`design_coverage_rate` + `verified_pass_rate`）；生成时可结合接口 `description`、合法基线请求、脱敏环境上下文及隔离实测响应骨架，支持逐条局部定向修复、2xx/4xx 反幻觉清洗、H1~H4 用例卫生检查与 `draft` 审核门禁，并内置 `api-pilot eval-llm` 双版本差分评测基准（支持 `--report-md` 导出中文 Markdown 报告）。
+- **双引擎数据库 SSOT 与 Alembic `V009` 迁移体系**：支持 PostgreSQL 16（`psycopg[binary]` + `JSONB`）与 SQLite 3.x，提供 `api-pilot migrate`（默认自动热备后升级）；用例与 DDT 数据集（`ProjectDataFile`）统一以数据库为单一事实源（DB SSOT），YAML 保留用于 GitOps 零库运行（`run-yaml` / Bundle v2.0）与显式导入导出。
 - **分布式 Worker 执行池、NDJSON 流式上报与增量重跑**：支持 `RUN_DISPATCH_MODE=worker` 多实例 API + `api-pilot worker` 进程池（PostgreSQL `SKIP LOCKED` 抢占、租约心跳与过期孤儿收割）、Redis 7 分布式锁/Lua 限流/Pub-Sub 取消广播、`stdin` 安全传参（磁盘不留密钥）、NDJSON 实时增量落库（保留 `timed_out`/`interrupted` 前已完成结果）、`POST /runs/{rid}/rerun-incomplete` 增量续跑与无状态独立用例并发执行。
 - **7 类 AI 根因诊断与受控自愈回滚闭环**：输出 7 类归因并硬锁 `real_bug` 禁止修改用例；对可自修类别生成 Unified Diff 提案，经反放宽校验与带前置回放的隔离沙箱验证后由人工审核应用，并留存 `case_revisions` 历史快照支持一键回滚。
 - **企业级安全、OIDC SSO、增强报告与集群可观测性**：
@@ -51,7 +51,8 @@ uv run python -m uvicorn target_app.main:app --app-dir src --port 8001
 ```powershell
 uv run api-pilot run-yaml --project-dir ./cases/project_1 --suite "Smoke Suite" --base-url http://127.0.0.1:8001 --var env_tag=ci --timeout 120 --junit-out reports/junit.xml --html-out reports/report.html
 uv run api-pilot trigger --server http://127.0.0.1:8000 --suite-id 1 --env-id 1 --api-token ap_live_xxx --junit-out reports/junit.xml
-uv run api-pilot eval-llm --min-score 0.80
+uv run api-pilot migrate --status
+uv run api-pilot eval-llm --min-score 0.80 --report-out reports/eval.json --report-md reports/eval.md
 ```
 
 ## 质量检查与验收

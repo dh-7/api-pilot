@@ -28,9 +28,13 @@ import { createCase } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
 import { generateFlowForProject } from '@/api/endpoints';
 import type {
+  DroppedCaseInfo,
   EndpointRead,
+  EnvironmentRead,
   FlowMode,
   LLMConfigRead,
+  ProbeObservationInfo,
+  QualityWarningInfo,
   TestCaseRead,
   TestCaseSpec,
 } from '@/api/types';
@@ -47,6 +51,7 @@ interface Props {
   projectId: number;
   endpoints: EndpointRead[];
   llmConfigs: LLMConfigRead[];
+  environments?: EnvironmentRead[];
 }
 
 const props = defineProps<Props>();
@@ -71,6 +76,9 @@ const form = reactive({
   include_defect_probes: false,
   business_rules: [] as string[],
   role_matrix: [] as string[],
+  env_id: null as number | null,
+  probe: true,
+  probe_unsafe_methods: false,
   llm_config_id: null as number | null,
   save: true,
   create_suite: true,
@@ -81,6 +89,9 @@ const resultMeta = ref('');
 const resultSuiteId = ref<number | null>(null);
 const resultSaved = ref(false);
 const resultCases = ref<Array<TestCaseRead | TestCaseSpec>>([]);
+const resultDropped = ref<DroppedCaseInfo[]>([]);
+const resultWarnings = ref<QualityWarningInfo[]>([]);
+const resultProbes = ref<ProbeObservationInfo[]>([]);
 
 const endpointMap = computed<Record<number, EndpointRead>>(() => {
   const map: Record<number, EndpointRead> = {};
@@ -105,6 +116,23 @@ const llmOptions = computed<SelectOption[]>(() =>
   })),
 );
 
+const envOptions = computed<SelectOption[]>(() =>
+  (props.environments ?? []).map((env) => ({
+    label: `${env.name} (${env.base_url})`,
+    value: env.id,
+  })),
+);
+
+const groupedResultWarnings = computed(() => {
+  const map = new Map<string, QualityWarningInfo[]>();
+  for (const w of resultWarnings.value) {
+    const list = map.get(w.rule) ?? [];
+    list.push(w);
+    map.set(w.rule, list);
+  }
+  return Array.from(map.entries()).map(([rule, items]) => ({ rule, items }));
+});
+
 const flowDepInfos = computed(() => analyzeSuiteDependencies(resultCases.value));
 
 watch(
@@ -120,6 +148,9 @@ watch(
     form.include_defect_probes = false;
     form.business_rules = [];
     form.role_matrix = [];
+    form.env_id = null;
+    form.probe = true;
+    form.probe_unsafe_methods = false;
     form.llm_config_id = null;
     form.save = true;
     form.create_suite = true;
@@ -128,6 +159,9 @@ watch(
     resultSuiteId.value = null;
     resultSaved.value = false;
     resultCases.value = [];
+    resultDropped.value = [];
+    resultWarnings.value = [];
+    resultProbes.value = [];
   },
 );
 
@@ -163,6 +197,10 @@ async function handleGenerate(): Promise<void> {
       include_defect_probes: form.include_defect_probes,
       business_rules: form.business_rules,
       role_matrix: form.role_matrix,
+      env_id: form.env_id,
+      probe: form.env_id !== null ? form.probe : false,
+      probe_unsafe_methods:
+        form.env_id !== null && form.probe ? form.probe_unsafe_methods : false,
       llm_config_id: form.llm_config_id,
       save: form.save,
       create_suite: form.save ? form.create_suite : false,
@@ -171,6 +209,9 @@ async function handleGenerate(): Promise<void> {
     resultCases.value = res.cases;
     resultSuiteId.value = res.suite_id;
     resultSaved.value = res.saved;
+    resultDropped.value = res.dropped_cases ?? [];
+    resultWarnings.value = res.quality_warnings ?? [];
+    resultProbes.value = res.probe_observations ?? [];
     resultMeta.value = `模式: ${res.llm_mode} | 模型: ${res.llm_model} | 自修复重试: ${res.retries} 次 | 生成用例: ${res.total} 条`;
     currentStep.value = 3;
     if (res.saved) {
@@ -311,6 +352,34 @@ async function handleSavePreview(): Promise<void> {
           </NFormItem>
         </div>
         <div class="grid-2">
+          <NFormItem label="目标测试环境（可选，提供环境变量上下文与探测目标）">
+            <NSelect
+              v-model:value="form.env_id"
+              :options="envOptions"
+              clearable
+              placeholder="不选则仅基于契约生成"
+            />
+          </NFormItem>
+          <NFormItem label="生成前实测探测设置">
+            <NSpace align="center" :size="12" wrap>
+              <NSwitch v-model:value="form.probe" :disabled="form.env_id === null" />
+              <span>生成前探测真实响应（默认仅只读）</span>
+              <NSwitch
+                v-model:value="form.probe_unsafe_methods"
+                :disabled="form.env_id === null || !form.probe"
+              />
+              <span>允许探测写操作</span>
+            </NSpace>
+          </NFormItem>
+        </div>
+        <NAlert
+          v-if="form.env_id !== null && form.probe && form.probe_unsafe_methods"
+          type="warning"
+          style="margin-bottom: 12px"
+        >
+          已开启「允许探测写操作」：系统将通过隔离子进程向所选环境发送真实写探测请求，请仅在独立测试环境启用！
+        </NAlert>
+        <div class="grid-2">
           <NFormItem label="指定 LLM 配置（可选，默认使用全局默认配置）">
             <NSelect v-model:value="form.llm_config_id" :options="llmOptions" clearable />
           </NFormItem>
@@ -349,6 +418,46 @@ async function handleSavePreview(): Promise<void> {
       <NAlert type="success" style="margin-bottom: 12px">
         {{ resultMeta }}
         <span v-if="resultSuiteId"> | 已创建测试集 #{{ resultSuiteId }}</span>
+      </NAlert>
+
+      <NAlert
+        v-if="resultProbes.length > 0"
+        :type="resultProbes.some((o) => o.status === 'error') ? 'warning' : 'info'"
+        title="实测响应探测状态"
+        style="margin-bottom: 12px"
+      >
+        <div v-for="obs in resultProbes" :key="`${obs.endpoint_id}-${obs.path}`">
+          <strong>{{ obs.method }} {{ obs.path }}</strong>：
+          <template v-if="obs.status === 'ok'">
+            HTTP {{ obs.status_code }} · {{ obs.skeleton_keys_count ?? 0 }} 条路径
+          </template>
+          <template v-else>
+            {{ obs.status === 'skipped' ? '已跳过' : '探测失败' }}（{{ obs.reason || '无详情' }}）
+          </template>
+        </div>
+      </NAlert>
+
+      <NAlert
+        v-if="resultDropped.length > 0"
+        type="warning"
+        :title="`丢弃 ${resultDropped.length} 条不合格用例`"
+        style="margin-bottom: 12px"
+      >
+        <div v-for="item in resultDropped" :key="`fdrop-${item.index}`">
+          [{{ item.case_code || `#${item.index + 1}` }}] {{ item.errors.join('；') }}
+        </div>
+      </NAlert>
+
+      <NAlert
+        v-if="groupedResultWarnings.length > 0"
+        type="warning"
+        :title="`用例质量与卫生提示（共 ${resultWarnings.length} 条）`"
+        style="margin-bottom: 12px"
+      >
+        <div v-for="grp in groupedResultWarnings" :key="grp.rule" style="margin-bottom: 4px">
+          <strong>{{ grp.rule }} ({{ grp.items.length }})</strong>：
+          {{ grp.items.map((w) => `[${w.case_code || w.case_name}] ${w.message}`).join('；') }}
+        </div>
       </NAlert>
 
       <NList bordered size="small" style="max-height: 360px; overflow-y: auto">

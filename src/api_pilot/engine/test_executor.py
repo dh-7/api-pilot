@@ -1382,4 +1382,8 @@ if __name__ == "__main__":
 
     if len(sys.argv) != 3:
         raise SystemExit(2)
-    execute_run_from_files(Path(sys.argv[1]), Path(sys.argv[2]))
+    if sys.argv[1] == "-":
+        raw_in = sys.stdin.buffer.read().decode("utf-8")
+        execute_run_from_files(None, Path(sys.argv[2]), input_payload=json.loads(raw_in))
+    else:
+        execute_run_from_files(Path(sys.argv[1]), Path(sys.argv[2]))

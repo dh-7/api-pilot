@@ -1,25 +1,40 @@
-"""大模型测试用例生成与诊断质量黄金评测套件（支持离线 Mock 与真实云端 LLM 门禁）。"""
+"""大模型测试用例生成与诊断质量双版本差分黄金评测套件（支持离线 Mock 与真实 LLM 门禁）。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import socket
+import sys
 import tempfile
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 import uvicorn
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import create_db_engine, init_db
-from api_pilot.core.llm_client import LLMClient
+from api_pilot.core.llm_client import (
+    LLMClient,
+    LLMConfigNotFoundError,
+    resolve_llm_config,
+)
 from api_pilot.engine.test_executor import execute_run
-from api_pilot.models import CaseResult, Environment, Project, TestCase, TestRun, TestSuite
+from api_pilot.models import (
+    CaseResult,
+    Environment,
+    LLMConfig,
+    Project,
+    TestCase,
+    TestRun,
+    TestSuite,
+)
 from api_pilot.models.base import utc_now
 from api_pilot.services.ai_diagnoser import diagnose_case_result
 from api_pilot.services.ai_generator import (
@@ -29,12 +44,17 @@ from api_pilot.services.ai_generator import (
 from api_pilot.services.case_storage import load_case_execution_payload
 from api_pilot.services.openapi_service import import_openapi_for_project
 
+SEEDED_DEFECT_CATALOG: dict[str, str] = {
+    "D1_order_quantity_stock": "POST /orders 缺少数量 <= 0 与超库存校验",
+    "D2_order_idor": "GET /orders 或 /orders/{order_id} 缺少归属校验（越权读取）",
+}
+
 
 def _start_target_app_server() -> tuple[str, uvicorn.Server, threading.Thread]:
     from target_app.main import app as target_app
     from target_app.main import reset_state as reset_target_state
 
-    reset_target_state()
+    reset_target_state(defects_enabled=True)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
@@ -56,20 +76,153 @@ def _start_target_app_server() -> tuple[str, uvicorn.Server, threading.Thread]:
     return base_url, server, thread
 
 
+def _is_unexecutable_result(item: dict[str, Any]) -> bool:
+    """判断单条执行结果是否属于不可执行（运行报错或存在未解析模板变量）。"""
+    status_val = str(item.get("status") or "")
+    if status_val == "error":
+        return True
+    actual_req = item.get("actual_request") or {}
+    if isinstance(actual_req, dict) and actual_req.get("unresolved_vars"):
+        return True
+    err_msg = str(item.get("error_msg") or "").lower()
+    if "unresolved template variable" in err_msg:
+        return True
+    return False
+
+
+def _map_case_to_seeded_defect(case_obj: TestCase) -> str | None:
+    """将真实检出（修复版通过、缺陷版失败）的用例映射到预埋缺陷编号。"""
+    req = case_obj.request_data or {}
+    method = str(req.get("method") or "").upper()
+    path = str(req.get("path") or "").split("?", 1)[0].rstrip("/") or "/"
+    if method == "POST" and path == "/orders":
+        return "D1_order_quantity_stock"
+    if method == "GET" and (path == "/orders" or path.startswith("/orders/")):
+        return "D2_order_idor"
+    return None
+
+
+def _persist_eval_run(
+    db: Session,
+    *,
+    suite_id: int,
+    env_id: int,
+    exec_result: dict[str, Any],
+) -> tuple[TestRun, list[CaseResult]]:
+    """将一轮靶场执行结果持久化为 TestRun + CaseResult，供 AI 根因诊断读取完整证据。"""
+    raw_results = list(exec_result.get("case_results") or [])
+    run_row = TestRun(
+        suite_id=suite_id,
+        env_id=env_id,
+        status="completed",
+        total=len(raw_results),
+        passed=int(exec_result.get("passed", 0)),
+        failed=int(exec_result.get("failed", 0)),
+        skipped=int(exec_result.get("skipped", 0)),
+        started_at=utc_now(),
+        finished_at=utc_now(),
+    )
+    db.add(run_row)
+    db.commit()
+    db.refresh(run_row)
+
+    cr_rows: list[CaseResult] = []
+    for item in raw_results:
+        cr = CaseResult(
+            run_id=run_row.id,
+            case_id=item.get("case_id"),
+            case_name=str(item.get("case_name", "")),
+            status=str(item.get("status", "error")),
+            duration_ms=int(item.get("duration_ms", 0)),
+            actual_request=dict(item.get("actual_request") or {}),
+            actual_response=dict(item.get("actual_response") or {}),
+            assertion_results=list(item.get("assertion_results") or []),
+            coverage_points=list(item.get("coverage_points") or []),
+            error_msg=item.get("error_msg"),
+        )
+        db.add(cr)
+        cr_rows.append(cr)
+    db.commit()
+    for cr in cr_rows:
+        db.refresh(cr)
+    return run_row, cr_rows
+
+
+def _snapshot_source_llm_config(
+    settings: Settings,
+    *,
+    llm_config_id: int | None,
+) -> dict[str, Any] | None:
+    """从主数据库只读加载目标 LLMConfig 快照，供隔离评测库复用前端保存的模型配置。"""
+    db_url = (settings.database_url or "").strip()
+    if not db_url:
+        return None
+    if db_url.startswith("sqlite:///"):
+        raw_path = db_url.removeprefix("sqlite:///")
+        if raw_path != ":memory:" and not Path(raw_path).is_file():
+            if llm_config_id is not None:
+                raise LLMConfigNotFoundError(
+                    f"LLM config {llm_config_id} not found (source DB missing)"
+                )
+            return None
+
+    src_engine = create_db_engine(db_url)
+    try:
+        src_factory = sessionmaker(bind=src_engine, autocommit=False, autoflush=False)
+        with src_factory() as src_db:
+            cfg: LLMConfig | None
+            if llm_config_id is not None:
+                cfg = src_db.get(LLMConfig, llm_config_id)
+                if cfg is None:
+                    raise LLMConfigNotFoundError(f"LLM config {llm_config_id} not found")
+            else:
+                cfg = src_db.scalars(
+                    select(LLMConfig)
+                    .where(LLMConfig.is_default.is_(True))
+                    .order_by(LLMConfig.id.desc())
+                ).first()
+            if cfg is None:
+                return None
+            return {
+                "id": cfg.id,
+                "name": cfg.name,
+                "provider": cfg.provider,
+                "base_url": cfg.base_url,
+                "api_key": cfg.decrypted_api_key,
+                "model": cfg.model,
+                "is_default": bool(cfg.is_default),
+            }
+    except LLMConfigNotFoundError:
+        raise
+    except Exception:
+        if llm_config_id is not None:
+            raise
+        return None
+    finally:
+        src_engine.dispose()
+
+
 async def run_llm_golden_evaluation(
     *,
     llm_mode: str | None = None,
     llm_config_id: int | None = None,
+    llm_timeout_seconds: int | None = None,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """在隔离靶场上执行黄金评测：统计 Schema 合法率、正向零误报率、缺陷检出率与归因准确率。"""
+    """在隔离靶场上执行双版本差分黄金评测：区分误报与真实缺陷检出，双向评估诊断质量。"""
     base_settings = settings or get_settings()
-    eval_settings = (
-        base_settings.model_copy(update={"llm_mode": llm_mode})
-        if llm_mode in {"mock", "openai_compatible"}
-        else base_settings
-    )
+    update_map: dict[str, Any] = {"allow_private_network_urls": True}
+    if llm_mode in {"mock", "openai_compatible"}:
+        update_map["llm_mode"] = llm_mode
+    if llm_timeout_seconds is not None and llm_timeout_seconds > 0:
+        update_map["llm_timeout_seconds"] = int(llm_timeout_seconds)
+    eval_settings = base_settings.model_copy(update=update_map)
     llm_client = LLMClient(settings=eval_settings)
+
+    # 真实模式或显式指定 llm_config_id 时，从主库复制模型配置到隔离评测库
+    seed_llm_cfg: dict[str, Any] | None = None
+    if eval_settings.llm_mode == "openai_compatible" or llm_config_id is not None:
+        seed_llm_cfg = _snapshot_source_llm_config(base_settings, llm_config_id=llm_config_id)
 
     base_url, server, thread = _start_target_app_server()
     with tempfile.TemporaryDirectory(prefix="apipilot-eval-") as tmp_dir:
@@ -84,6 +237,20 @@ async def run_llm_golden_evaluation(
             autoflush=False,
             expire_on_commit=False,
         )
+        if seed_llm_cfg is not None:
+            with factory() as seed_db:
+                seed_db.add(
+                    LLMConfig(
+                        id=int(seed_llm_cfg["id"]),
+                        name=str(seed_llm_cfg["name"]),
+                        provider=str(seed_llm_cfg["provider"]),
+                        base_url=str(seed_llm_cfg["base_url"]),
+                        api_key=str(seed_llm_cfg["api_key"]),
+                        model=str(seed_llm_cfg["model"]),
+                        is_default=bool(seed_llm_cfg["is_default"]),
+                    )
+                )
+                seed_db.commit()
 
         try:
             return await _execute_golden_eval_session(
@@ -100,7 +267,7 @@ async def run_llm_golden_evaluation(
             thread.join(timeout=5.0)
             from target_app.main import reset_state as reset_target_state
 
-            reset_target_state()
+            reset_target_state(defects_enabled=True)
 
 
 async def _execute_golden_eval_session(
@@ -113,6 +280,7 @@ async def _execute_golden_eval_session(
     eval_settings: Settings,
 ) -> dict[str, Any]:
     from target_app.main import app as target_app
+    from target_app.main import reset_state as reset_target_state
 
     openapi_bytes = json.dumps(target_app.openapi(), ensure_ascii=False).encode("utf-8")
     target_keys = [
@@ -124,6 +292,11 @@ async def _execute_golden_eval_session(
     ]
 
     with factory() as db:
+        resolved_cfg = resolve_llm_config(
+            db,
+            llm_config_id=llm_config_id,
+            settings=eval_settings,
+        )
         proj = Project(name="GoldenEvalProject")
         db.add(proj)
         db.commit()
@@ -144,17 +317,24 @@ async def _execute_golden_eval_session(
         total_gen_tasks = 0
         first_pass_tasks = 0
         final_pass_tasks = 0
+        dropped_cases_total = 0
+        hygiene_warnings_total = 0
+        generation_errors: list[str] = []
         all_cases: list[TestCase] = []
         defect_probe_case_ids: set[int] = set()
 
         for method, path in target_keys:
             ep = ep_map[(method, path)]
             total_gen_tasks += 1
+            t_task = time.monotonic()
             try:
                 res = await generate_test_cases_for_endpoint(
                     db,
                     ep,
                     strategies=["positive", "boundary", "negative", "security"],
+                    env_id=env.id,
+                    probe=True,
+                    settings=eval_settings,
                     llm_config_id=llm_config_id,
                     save=True,
                     llm_client=llm_client,
@@ -163,6 +343,8 @@ async def _execute_golden_eval_session(
                 final_pass_tasks += 1
                 if res.retries == 0:
                     first_pass_tasks += 1
+                dropped_cases_total += len(res.dropped_cases)
+                hygiene_warnings_total += len(res.quality_warnings)
                 all_cases.extend(res.saved_cases)
                 for tc in res.saved_cases:
                     is_order_defect = (
@@ -175,13 +357,29 @@ async def _execute_golden_eval_session(
                     )
                     if is_order_defect or is_idor_defect:
                         defect_probe_case_ids.add(tc.id)
-            except Exception:
-                pass
+                if eval_settings.llm_mode == "openai_compatible":
+                    print(
+                        f"[eval-llm] {method} {path}: saved={len(res.saved_cases)} "
+                        f"dropped={len(res.dropped_cases)} warnings={len(res.quality_warnings)} "
+                        f"retries={res.retries} ({time.monotonic() - t_task:.1f}s)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            except Exception as exc:
+                generation_errors.append(f"{method} {path}: {type(exc).__name__}: {exc}")
+                if eval_settings.llm_mode == "openai_compatible":
+                    print(
+                        f"[eval-llm] {method} {path}: FAILED ({time.monotonic() - t_task:.1f}s) "
+                        f"{type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
         # 生成端到端串联正向上下文流，验证多接口协作生成与执行
         total_gen_tasks += 1
         flow_eps = [ep_map[k] for k in target_keys]
         positive_flow_case_ids: set[int] = set()
+        t_flow = time.monotonic()
         try:
             flow_res = await generate_flow_for_endpoints(
                 db,
@@ -190,6 +388,9 @@ async def _execute_golden_eval_session(
                 scenario="用户注册登录浏览商品并创建与查询订单",
                 flow_mode="functional",
                 include_defect_probes=False,
+                env_id=env.id,
+                probe=True,
+                settings=eval_settings,
                 llm_config_id=llm_config_id,
                 save=True,
                 create_suite=False,
@@ -199,20 +400,47 @@ async def _execute_golden_eval_session(
             final_pass_tasks += 1
             if flow_res.retries == 0:
                 first_pass_tasks += 1
+            dropped_cases_total += len(flow_res.dropped_cases)
+            hygiene_warnings_total += len(flow_res.quality_warnings)
             for tc in flow_res.saved_cases:
                 if tc.case_type == "positive":
                     positive_flow_case_ids.add(tc.id)
             all_cases.extend(flow_res.saved_cases)
-        except Exception:
-            pass
+            if eval_settings.llm_mode == "openai_compatible":
+                print(
+                    f"[eval-llm] FLOW: saved={len(flow_res.saved_cases)} "
+                    f"warnings={len(flow_res.quality_warnings)} retries={flow_res.retries} "
+                    f"({time.monotonic() - t_flow:.1f}s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except Exception as exc:
+            generation_errors.append(f"FLOW: {type(exc).__name__}: {exc}")
+            if eval_settings.llm_mode == "openai_compatible":
+                print(
+                    f"[eval-llm] FLOW: FAILED ({time.monotonic() - t_flow:.1f}s) "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         # 编排执行顺序：先跑串联正向链路，再跑缺陷探测用例
+        ep_by_id = {ep.id: ep for ep in summary.endpoints}
         ordered_cases = [
             tc for tc in all_cases if tc.id in positive_flow_case_ids
         ] + [tc for tc in all_cases if tc.id in defect_probe_case_ids]
 
         exec_payloads = [
-            load_case_execution_payload(tc, db=db, cases_dir=cases_dir)
+            load_case_execution_payload(
+                tc,
+                db=db,
+                cases_dir=cases_dir,
+                endpoint_response_schema=(
+                    dict(ep_by_id[tc.endpoint_id].response_schema or {})
+                    if tc.endpoint_id is not None and tc.endpoint_id in ep_by_id
+                    else None
+                ),
+            )
             for tc in ordered_cases
         ]
         suite = TestSuite(
@@ -224,62 +452,119 @@ async def _execute_golden_eval_session(
         db.commit()
         db.refresh(suite)
 
-        run_row = TestRun(
-            suite_id=suite.id,
-            env_id=env.id,
-            status="running",
-            total=len(exec_payloads),
-            started_at=utc_now(),
-        )
-        db.add(run_row)
-        db.commit()
-        db.refresh(run_row)
-
-        exec_result = await asyncio.to_thread(
+        # 第 1 轮：已修复版靶场（用于判定可执行性与误报）
+        reset_target_state(defects_enabled=False)
+        fixed_exec = await asyncio.to_thread(
             execute_run,
             {
-                "run_id": run_row.id,
+                "run_id": 1,
                 "base_url": base_url,
                 "global_vars": {},
+                "allow_private_network_urls": True,
                 "cases": exec_payloads,
             },
         )
-        cr_rows: list[CaseResult] = []
-        for item in exec_result["case_results"]:
-            cr = CaseResult(
-                run_id=run_row.id,
-                case_id=item.get("case_id"),
-                case_name=str(item.get("case_name", "")),
-                status=str(item.get("status", "error")),
-                duration_ms=int(item.get("duration_ms", 0)),
-                actual_request=dict(item.get("actual_request") or {}),
-                actual_response=dict(item.get("actual_response") or {}),
-                assertion_results=list(item.get("assertion_results") or []),
-                coverage_points=list(item.get("coverage_points") or []),
-                error_msg=item.get("error_msg"),
+        _fixed_run, fixed_crs = _persist_eval_run(
+            db, suite_id=suite.id, env_id=env.id, exec_result=fixed_exec
+        )
+
+        # 第 2 轮：有缺陷版靶场（用于差分识别真实缺陷检出）
+        reset_target_state(defects_enabled=True)
+        buggy_exec = await asyncio.to_thread(
+            execute_run,
+            {
+                "run_id": 2,
+                "base_url": base_url,
+                "global_vars": {},
+                "allow_private_network_urls": True,
+                "cases": exec_payloads,
+            },
+        )
+        _buggy_run, buggy_crs = _persist_eval_run(
+            db, suite_id=suite.id, env_id=env.id, exec_result=buggy_exec
+        )
+
+        fixed_raw = list(fixed_exec.get("case_results") or [])
+        buggy_raw = list(buggy_exec.get("case_results") or [])
+
+        # 按 case_id 聚合结果，避免数据驱动用例展开为多条 CaseResult 时按列表下标错位
+        fixed_pairs_by_cid: dict[int, list[tuple[dict[str, Any], CaseResult | None]]] = {}
+        for idx, raw_item in enumerate(fixed_raw):
+            cid = raw_item.get("case_id")
+            if isinstance(cid, int):
+                cr_obj = fixed_crs[idx] if idx < len(fixed_crs) else None
+                fixed_pairs_by_cid.setdefault(cid, []).append((raw_item, cr_obj))
+
+        buggy_pairs_by_cid: dict[int, list[tuple[dict[str, Any], CaseResult | None]]] = {}
+        for idx, raw_item in enumerate(buggy_raw):
+            cid = raw_item.get("case_id")
+            if isinstance(cid, int):
+                cr_obj = buggy_crs[idx] if idx < len(buggy_crs) else None
+                buggy_pairs_by_cid.setdefault(cid, []).append((raw_item, cr_obj))
+
+        unexecutable_count = 0
+        false_positive_crs: list[CaseResult] = []
+        true_detection_crs: list[CaseResult] = []
+        non_discriminating_count = 0
+        detected_defect_ids: set[str] = set()
+        case_diffs: list[dict[str, Any]] = []
+
+        def _aggregate_status(
+            pairs: list[tuple[dict[str, Any], CaseResult | None]],
+        ) -> tuple[str, CaseResult | None, bool]:
+            if not pairs:
+                return "error", None, True
+            for raw_it, cr_it in pairs:
+                if _is_unexecutable_result(raw_it):
+                    return str(raw_it.get("status") or "error"), cr_it, True
+            for raw_it, cr_it in pairs:
+                st = str(raw_it.get("status") or "error")
+                if st in {"failed", "error"}:
+                    return st, cr_it, False
+            return "passed", pairs[0][1], False
+
+        for tc in ordered_cases:
+            f_status, f_cr, f_unexec = _aggregate_status(fixed_pairs_by_cid.get(tc.id, []))
+            b_status, b_cr, _b_unexec = _aggregate_status(buggy_pairs_by_cid.get(tc.id, []))
+
+            defect_id: str | None = None
+            if f_unexec:
+                diff_class = "unexecutable"
+                unexecutable_count += 1
+            elif f_status == "failed":
+                diff_class = "false_positive"
+                if f_cr is not None:
+                    false_positive_crs.append(f_cr)
+            elif f_status == "passed" and b_status in {"failed", "error"}:
+                diff_class = "true_detection"
+                defect_id = _map_case_to_seeded_defect(tc)
+                if defect_id is not None:
+                    detected_defect_ids.add(defect_id)
+                if b_cr is not None:
+                    true_detection_crs.append(b_cr)
+            else:
+                diff_class = "non_discriminating"
+                non_discriminating_count += 1
+
+            case_diffs.append(
+                {
+                    "case_id": tc.id,
+                    "case_code": tc.case_code,
+                    "case_name": tc.name,
+                    "case_type": tc.case_type,
+                    "fixed_status": f_status,
+                    "buggy_status": b_status,
+                    "classification": diff_class,
+                    "defect_id": defect_id,
+                    "diagnosis_category": None,
+                }
             )
-            db.add(cr)
-            cr_rows.append(cr)
-        run_row.status = "completed"
-        run_row.passed = int(exec_result["passed"])
-        run_row.failed = int(exec_result["failed"])
-        run_row.skipped = int(exec_result["skipped"])
-        run_row.finished_at = utc_now()
-        db.commit()
-        for cr in cr_rows:
-            db.refresh(cr)
 
-        pos_results = [cr for cr in cr_rows if cr.case_id in positive_flow_case_ids]
-        pos_passed = sum(1 for cr in pos_results if cr.status == "passed")
-        defect_results = [cr for cr in cr_rows if cr.case_id in defect_probe_case_ids]
-        defects_detected = sum(1 for cr in defect_results if cr.status in {"failed", "error"})
+        diff_by_case_id = {d["case_id"]: d for d in case_diffs}
 
-        real_bug_count = 0
-        diagnosed_defects = 0
-        for cr in defect_results:
-            if cr.status not in {"failed", "error"}:
-                continue
-            diagnosed_defects += 1
+        # 双向 AI 诊断评测 1：真实检出用例应归类为 real_bug
+        real_bug_correct = 0
+        for cr in true_detection_crs:
             try:
                 diag_cr = await diagnose_case_result(
                     db,
@@ -287,51 +572,234 @@ async def _execute_golden_eval_session(
                     llm_config_id=llm_config_id,
                     llm_client=llm_client,
                 )
+                if cr.case_id in diff_by_case_id:
+                    diff_by_case_id[cr.case_id]["diagnosis_category"] = diag_cr.diagnosis_category
                 if diag_cr.diagnosis_category == "real_bug":
-                    real_bug_count += 1
+                    real_bug_correct += 1
             except Exception:
                 pass
+
+        # 双向 AI 诊断评测 2：误报用例（在已修复版上失败）不应被误诊为 real_bug
+        fp_rejected_correct = 0
+        fp_diagnosed_count = 0
+        for cr in false_positive_crs:
+            fp_diagnosed_count += 1
+            try:
+                diag_cr = await diagnose_case_result(
+                    db,
+                    cr.id,
+                    llm_config_id=llm_config_id,
+                    llm_client=llm_client,
+                )
+                if cr.case_id in diff_by_case_id:
+                    diff_by_case_id[cr.case_id]["diagnosis_category"] = diag_cr.diagnosis_category
+                if diag_cr.diagnosis_category != "real_bug":
+                    fp_rejected_correct += 1
+            except Exception:
+                pass
+
+        pos_results = [cr for cr in fixed_crs if cr.case_id in positive_flow_case_ids]
+        pos_passed = sum(1 for cr in pos_results if cr.status == "passed")
+        defect_probe_results = [cr for cr in buggy_crs if cr.case_id in defect_probe_case_ids]
+
+    total_eval_cases = len(ordered_cases)
+    executable_cases = max(0, total_eval_cases - unexecutable_count)
 
     schema_first_pass_rate = round(first_pass_tasks / max(1, total_gen_tasks), 4)
     schema_final_pass_rate = round(final_pass_tasks / max(1, total_gen_tasks), 4)
     positive_pass_rate = round(pos_passed / max(1, len(pos_results)), 4) if pos_results else 0.0
-    seeded_defect_detection_rate = (
-        round(defects_detected / max(1, len(defect_results)), 4) if defect_results else 0.0
+    executable_rate = (
+        round(executable_cases / max(1, total_eval_cases), 4) if total_eval_cases else 0.0
     )
-    real_bug_diagnosis_rate = (
-        round(real_bug_count / max(1, diagnosed_defects), 4) if diagnosed_defects else 0.0
+    false_positive_rate = (
+        round(len(false_positive_crs) / executable_cases, 4)
+        if executable_cases > 0
+        else (1.0 if total_eval_cases > 0 else 0.0)
     )
+    defect_recall = round(len(detected_defect_ids) / float(len(SEEDED_DEFECT_CATALOG)), 4)
+    diagnosis_real_bug_precision = (
+        round(real_bug_correct / len(true_detection_crs), 4) if true_detection_crs else 0.0
+    )
+    diagnosis_false_positive_rejection = (
+        round(fp_rejected_correct / fp_diagnosed_count, 4) if fp_diagnosed_count > 0 else 1.0
+    )
+
     overall_score = round(
-        (
-            schema_first_pass_rate
-            + schema_final_pass_rate
-            + positive_pass_rate
-            + seeded_defect_detection_rate
-            + real_bug_diagnosis_rate
-        )
-        / 5.0,
+        0.15 * schema_final_pass_rate
+        + 0.15 * executable_rate
+        + 0.25 * (1.0 - false_positive_rate)
+        + 0.25 * defect_recall
+        + 0.10 * diagnosis_real_bug_precision
+        + 0.10 * diagnosis_false_positive_rejection,
         4,
     )
 
     return {
+        "evaluated_at": datetime.now(UTC).isoformat(),
         "llm_mode": eval_settings.llm_mode,
-        "llm_provider": eval_settings.llm_provider,
-        "llm_model": eval_settings.llm_model,
+        "llm_provider": resolved_cfg.provider,
+        "llm_model": resolved_cfg.model,
+        "llm_config_source": resolved_cfg.source,
         "total_generation_tasks": total_gen_tasks,
         "schema_first_pass_rate": schema_first_pass_rate,
         "schema_final_pass_rate": schema_final_pass_rate,
+        "evaluated_cases_total": total_eval_cases,
+        "executable_cases": executable_cases,
+        "unexecutable_cases": unexecutable_count,
+        "executable_rate": executable_rate,
+        "false_positive_cases": len(false_positive_crs),
+        "false_positive_rate": false_positive_rate,
         "positive_cases_total": len(pos_results),
         "positive_cases_passed": pos_passed,
         "positive_pass_rate": positive_pass_rate,
-        "defect_probes_total": len(defect_results),
-        "defects_detected": defects_detected,
-        "seeded_defect_detection_rate": seeded_defect_detection_rate,
-        "real_bug_diagnosed": real_bug_count,
-        "real_bug_diagnosis_rate": real_bug_diagnosis_rate,
+        "defect_probes_total": len(defect_probe_results),
+        "true_detection_cases": len(true_detection_crs),
+        "non_discriminating_cases": non_discriminating_count,
+        "seeded_defects_total": len(SEEDED_DEFECT_CATALOG),
+        "detected_defects": sorted(detected_defect_ids),
+        "defect_recall": defect_recall,
+        # 兼容既有报告键名，统一按差分真实检出召回率与真实检出诊断精确率口径输出
+        "defects_detected": len(true_detection_crs),
+        "seeded_defect_detection_rate": defect_recall,
+        "real_bug_diagnosed": real_bug_correct,
+        "real_bug_diagnosis_rate": diagnosis_real_bug_precision,
+        "diagnosis_real_bug_precision": diagnosis_real_bug_precision,
+        "false_positive_diagnosed": fp_diagnosed_count,
+        "false_positive_rejected": fp_rejected_correct,
+        "diagnosis_false_positive_rejection": diagnosis_false_positive_rejection,
+        "dropped_cases_total": dropped_cases_total,
+        "hygiene_warnings_total": hygiene_warnings_total,
+        "generation_errors": generation_errors,
         "overall_score": overall_score,
+        "case_diffs": case_diffs,
     }
 
 
+def render_eval_markdown_report(report: dict[str, Any]) -> str:
+    """将双版本差分评测 JSON 结果渲染为可直接用于评审与论文实验章节的中文 Markdown 报告。"""
+    def _pct(val: Any) -> str:
+        return f"{float(val or 0.0) * 100:.2f}%"
+
+    detected = set(report.get("detected_defects") or [])
+    class_labels = {
+        "true_detection": "真实检出",
+        "false_positive": "误报",
+        "unexecutable": "不可执行",
+        "non_discriminating": "无区分/正常通过",
+    }
+
+    provider = report.get("llm_provider", "-")
+    model = report.get("llm_model", "-")
+    exec_cases = report.get("executable_cases", 0)
+    eval_total = report.get("evaluated_cases_total", 0)
+    fp_cases = report.get("false_positive_cases", 0)
+    seeded_total = report.get("seeded_defects_total", 2)
+    true_det_cases = report.get("true_detection_cases", 0)
+    dropped_total = report.get("dropped_cases_total", 0)
+    hygiene_total = report.get("hygiene_warnings_total", 0)
+    score_val = float(report.get("overall_score", 0.0))
+
+    lines = [
+        "# ApiPilot 大模型双版本差分评测报告",
+        "",
+        "## 1. 评测配置",
+        f"- **评测时间 (UTC)**：{report.get('evaluated_at', '-')}",
+        f"- **运行模式**：`{report.get('llm_mode', '-')}`",
+        f"- **模型服务商 / 模型**：`{provider}` / `{model}`",
+        f"- **生成任务总数**：{report.get('total_generation_tasks', 0)}（单接口 + 串联流）",
+        f"- **参与差分评测用例总数**：{eval_total}",
+        "",
+        "## 2. 核心量化指标",
+        "| 指标 | 数值 | 说明 |",
+        "|---|---|---|",
+        (
+            f"| Schema 一次通过率 | {_pct(report.get('schema_first_pass_rate'))} "
+            "| 首次生成即通过结构校验的任务占比 |"
+        ),
+        (
+            f"| Schema 最终通过率 | {_pct(report.get('schema_final_pass_rate'))} "
+            "| 含自修复重试后的最终任务成功率 |"
+        ),
+        (
+            f"| 用例可执行率 (`executable_rate`) | {_pct(report.get('executable_rate'))} "
+            f"| {exec_cases} / {eval_total}（剔除报错与未解析变量） |"
+        ),
+        (
+            f"| 误报率 (`false_positive_rate`) | {_pct(report.get('false_positive_rate'))} "
+            f"| {fp_cases} 条在已修复版上失败 |"
+        ),
+        (
+            f"| 缺陷召回率 (`defect_recall`) | {_pct(report.get('defect_recall'))} "
+            f"| 检出 {len(detected)} / {seeded_total} 个预埋缺陷（{true_det_cases} 条真实检出） |"
+        ),
+        (
+            "| 真实缺陷诊断精确率 (`diagnosis_real_bug_precision`) "
+            f"| {_pct(report.get('diagnosis_real_bug_precision'))} "
+            "| 真实检出中判为 `real_bug` 的比例 |"
+        ),
+        (
+            "| 误报诊断拒绝率 (`diagnosis_false_positive_rejection`) "
+            f"| {_pct(report.get('diagnosis_false_positive_rejection'))} "
+            "| 误报用例中未误判为 `real_bug` 的比例 |"
+        ),
+        (
+            f"| 丢弃不合格用例数 (`dropped_cases_total`) | {dropped_total} "
+            "| 逐条校验重试耗尽后丢弃的条目 |"
+        ),
+        (
+            f"| 用例卫生告警数 (`hygiene_warnings_total`) | {hygiene_total} "
+            "| 卫生检查与反幻觉提示总数 |"
+        ),
+        (
+            f"| **综合加权得分 (`overall_score`)** | **{score_val:.4f}** "
+            "| 融合合法性、可执行性、低误报、召回与双向诊断 |"
+        ),
+        "",
+        "## 3. 预埋缺陷检出明细",
+        "| 缺陷编号 | 缺陷描述 | 检出结果 |",
+        "|---|---|---|",
+    ]
+    for defect_id, desc in SEEDED_DEFECT_CATALOG.items():
+        status_txt = "已检出" if defect_id in detected else "未检出"
+        lines.append(f"| `{defect_id}` | {desc} | {status_txt} |")
+
+    case_diffs = report.get("case_diffs") or []
+    if case_diffs:
+        lines.extend(
+            [
+                "",
+                "## 4. 逐条用例双版本差分明细",
+                (
+                    "| 用例编号 | 用例标题 | 类型 | 已修复版 | 有缺陷版 "
+                    "| 差分归类 | 关联缺陷 | 诊断分类 |"
+                ),
+                "|---|---|---|---|---|---|---|---|",
+            ]
+        )
+        for item in case_diffs:
+            raw_cls = str(item.get("classification"))
+            cls_zh = class_labels.get(raw_cls, raw_cls)
+            defect_str = f"`{item['defect_id']}`" if item.get("defect_id") else "-"
+            diag_str = f"`{item['diagnosis_category']}`" if item.get("diagnosis_category") else "-"
+            name_safe = str(item.get("case_name") or "").replace("|", "\\|")
+            code_str = item.get("case_code") or "-"
+            ctype = item.get("case_type", "-")
+            lines.append(
+                f"| `{code_str}` | {name_safe} | `{ctype}` "
+                f"| `{item.get('fixed_status', '-')}` | `{item.get('buggy_status', '-')}` "
+                f"| {cls_zh} | {defect_str} | {diag_str} |"
+            )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
 def verify_httpx_imported() -> bool:
-    """保持模块依赖自省检查（用于验证 httpx 可用）。"""
-    return httpx.__name__ == "httpx"
+    return hasattr(httpx, "Client")
+
+
+__all__ = [
+    "SEEDED_DEFECT_CATALOG",
+    "render_eval_markdown_report",
+    "run_llm_golden_evaluation",
+]

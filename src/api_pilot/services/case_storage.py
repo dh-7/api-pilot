@@ -25,6 +25,7 @@ from api_pilot.schemas.test_case import (
     TestCaseSpec,
     dump_extract_rule,
     dump_request_spec,
+    is_default_test_data,
 )
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -90,10 +91,16 @@ def ensure_case_code(case: TestCase) -> str:
     return f"TC_{mod_slug}_{case.id:03d}"
 
 
-def build_yaml_payload(case: TestCase) -> dict[str, Any]:
+def build_yaml_payload(
+    case: TestCase,
+    *,
+    omit_default_test_data: bool = False,
+) -> dict[str, Any]:
     """Build an ordered dictionary representing the 8-element YAML test case document."""
     case_code = ensure_case_code(case)
     updated_at_iso = case.updated_at.isoformat() if case.updated_at else None
+    req_dict = dict(case.request_data or {})
+    td_dict = dict(case.test_data or {})
     payload: dict[str, Any] = {
         "id": case.id,
         "project_id": case.project_id,
@@ -106,16 +113,21 @@ def build_yaml_payload(case: TestCase) -> dict[str, Any]:
         "phase": case.phase or "main",
         "preconditions": list(case.preconditions or []),
         "steps": list(case.steps or []),
-        "test_data": dict(case.test_data or {}),
-        "expected_result": case.expected_result,
-        "parameters": list(case.parameters or []),
-        "data_file": case.data_file,
-        "is_ai_generated": bool(case.is_ai_generated),
-        "updated_at": updated_at_iso,
-        "request": dict(case.request_data or {}),
-        "extract": list(case.extract_rules or []),
-        "assertions": list(case.assertions or []),
     }
+    if not (omit_default_test_data and is_default_test_data(td_dict, req_dict)):
+        payload["test_data"] = td_dict
+    payload.update(
+        {
+            "expected_result": case.expected_result,
+            "parameters": list(case.parameters or []),
+            "data_file": case.data_file,
+            "is_ai_generated": bool(case.is_ai_generated),
+            "updated_at": updated_at_iso,
+            "request": req_dict,
+            "extract": list(case.extract_rules or []),
+            "assertions": list(case.assertions or []),
+        }
+    )
     if case.load_profile:
         payload["load_profile"] = dict(case.load_profile)
     if case.coverage_points:
@@ -598,7 +610,10 @@ def delete_project_cases_dir(project_id: int, *, cases_dir: Path | None = None) 
 
 def export_project_cases_yaml(project_id: int, cases: Sequence[TestCase]) -> str:
     """Export all project test cases as a single multi-case YAML document."""
-    serialized = [build_yaml_payload(hydrate_case_from_yaml(case)) for case in cases]
+    serialized = [
+        build_yaml_payload(hydrate_case_from_yaml(case), omit_default_test_data=True)
+        for case in cases
+    ]
     doc = {
         "project_id": project_id,
         "total": len(serialized),

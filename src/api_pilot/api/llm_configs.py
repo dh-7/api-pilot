@@ -4,13 +4,13 @@ import inspect
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from openai import AsyncOpenAI
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import get_current_principal, require_superadmin
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
+from api_pilot.core.llm_client import create_async_openai_client
 from api_pilot.core.security import SSRFBlockedError, parse_csv_list, validate_outbound_url
 from api_pilot.models import LLMConfig
 from api_pilot.schemas import (
@@ -204,10 +204,11 @@ async def test_llm_config(
             message="Mock connectivity check passed",
         )
 
-    client = AsyncOpenAI(
+    client = create_async_openai_client(
         api_key=cfg.decrypted_api_key,
         base_url=validated_url,
         timeout=settings.llm_timeout_seconds,
+        provider=cfg.provider,
     )
     try:
         await client.chat.completions.create(

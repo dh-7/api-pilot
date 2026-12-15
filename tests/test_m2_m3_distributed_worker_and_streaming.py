@@ -291,7 +291,7 @@ async def test_streaming_timeout_preserves_partial_results_and_lease_reaper(
             case_code="TC_SLOW",
             name="超时慢用例",
             case_type="performance",
-            request_data={"method": "GET", "path": "/slow?delay_ms=15000"},
+            request_data={"method": "GET", "path": "/slow?delay_ms=60000"},
             assertions=[{"type": "status_code", "expected": 200}],
         )
         db.add_all([env, c1, c2])
@@ -304,7 +304,7 @@ async def test_streaming_timeout_preserves_partial_results_and_lease_reaper(
             project_id=proj.id,
             name="Timeout Suite",
             case_ids=[c1.id, c2.id],
-            timeout_seconds=4,
+            timeout_seconds=15,
         )
         db.add(suite)
         db.commit()
@@ -315,7 +315,7 @@ async def test_streaming_timeout_preserves_partial_results_and_lease_reaper(
             env_id=env.id,
             status="running",
             total=2,
-            timeout_seconds=4,
+            timeout_seconds=15,
         )
         db.add(run_timeout)
         db.commit()
@@ -466,3 +466,102 @@ def test_cross_node_cancel_signal_and_safe_parallelism(
     ]
     streamed_lines = [line for line in stream_file.read_text(encoding="utf-8").splitlines() if line]
     assert len(streamed_lines) == 6
+
+
+async def test_rerun_incomplete_works_in_embedded_mode(
+    tmp_path: Path,
+    slow_server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归测试：embedded 模式下 POST /runs/{rid}/rerun-incomplete 不应因缺少事件循环报 500。"""
+    db_file = tmp_path / "embedded_rerun.db"
+    runs_dir = tmp_path / "runs"
+    cases_dir = tmp_path / "cases"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    cases_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("RUN_DISPATCH_MODE", "embedded")
+    monkeypatch.setenv("AUTH_ENABLED", "false")
+    monkeypatch.setenv("LLM_MODE", "mock")
+    monkeypatch.setenv("ALLOW_PRIVATE_NETWORK_URLS", "true")
+    monkeypatch.setenv("RUNS_DIR", str(runs_dir))
+    monkeypatch.setenv("CASES_DIR", str(cases_dir))
+    get_settings.cache_clear()
+
+    engine = create_db_engine(f"sqlite:///{db_file.as_posix()}")
+    init_db(engine)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
+
+    def _override_db() -> Iterator[Session]:
+        db = factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    def _override_settings() -> Settings:
+        return get_settings()
+
+    with factory() as db:
+        proj = Project(name="EmbeddedRerunProj")
+        db.add(proj)
+        db.flush()
+        env = Environment(project_id=proj.id, name="local", base_url=slow_server_url)
+        tc_fail = TestCase(
+            project_id=proj.id,
+            case_code="TC_FAIL_1",
+            name="Fail once",
+            case_type="positive",
+            request_data={"method": "GET", "path": "/fast"},
+            assertions=[{"type": "status_code", "expected": 404}],
+        )
+        db.add_all([env, tc_fail])
+        db.flush()
+        suite = TestSuite(project_id=proj.id, name="S_EMBED", case_ids=[tc_fail.id])
+        db.add(suite)
+        db.flush()
+        source_run = TestRun(
+            suite_id=suite.id,
+            env_id=env.id,
+            status="completed",
+            total=1,
+            passed=0,
+            failed=1,
+        )
+        db.add(source_run)
+        db.flush()
+        db.add(
+            CaseResult(
+                run_id=source_run.id,
+                case_id=tc_fail.id,
+                case_name=tc_fail.name,
+                status="failed",
+                error_msg="Expected 404, got 200",
+            )
+        )
+        db.commit()
+        rid = source_run.id
+
+    from api_pilot.main import app as fastapi_app
+
+    fastapi_app.dependency_overrides[get_db] = _override_db
+    fastapi_app.dependency_overrides[get_settings] = _override_settings
+    try:
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=fastapi_app),
+            base_url="http://test",
+        ) as client:
+            resp = await client.post(f"/api/v1/runs/{rid}/rerun-incomplete")
+            assert resp.status_code == 202, resp.text
+            new_run_id = resp.json()["run_id"]
+            for _ in range(40):
+                detail = await client.get(f"/api/v1/runs/{new_run_id}")
+                assert detail.status_code == 200
+                if detail.json()["status"] in {"completed", "failed"}:
+                    break
+                await asyncio.sleep(0.1)
+    finally:
+        fastapi_app.dependency_overrides.clear()
+        get_settings.cache_clear()
+        engine.dispose()

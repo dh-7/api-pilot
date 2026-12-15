@@ -224,6 +224,7 @@ const columns = computed<DataTableColumns<TestSuiteRead>>(() => [
   {
     title: '有序用例链路',
     key: 'case_ids',
+    minWidth: 260,
     render: (row) => {
       if (row.case_ids.length === 0) {
         return h('span', { style: { opacity: '0.5' } }, '空测试集');
@@ -286,9 +287,9 @@ onMounted(() => {
 
 <template>
   <NSpace vertical :size="16">
-    <NCard title="测试集编排与运行">
+    <NCard title="测试集编排与运行" :header-style="{ flexWrap: 'wrap', gap: '8px' }">
       <template #header-extra>
-        <NSpace :size="8">
+        <NSpace :size="8" wrap>
           <NButton size="small" @click="handleExportSuitesYaml">
             <template #icon><Download :size="14" /></template>
             导出 YAML

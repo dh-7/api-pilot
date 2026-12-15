@@ -226,9 +226,13 @@ onMounted(() => {
 <style scoped>
 .split-layout {
   display: grid;
-  grid-template-columns: 300px 1fr;
+  grid-template-columns: 300px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
+}
+
+.split-layout > * {
+  min-width: 0;
 }
 
 .file-row {

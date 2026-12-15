@@ -392,6 +392,7 @@ def build_contracts_yaml_payload(
                 "method": method,
                 "path": ep.path,
                 "summary": ep.summary,
+                "description": ep.description,
                 "tags": list(ep.tags or []),
                 "is_deprecated": bool(ep.is_deprecated),
                 "is_spec_deprecated": bool(ep.is_spec_deprecated),
@@ -479,7 +480,7 @@ def export_project_bundle_yaml(
     portable_cases: list[dict[str, Any]] = []
     for tc in cases:
         ep_id = tc.endpoint_id
-        payload = build_yaml_payload(hydrate_case_from_yaml(tc))
+        payload = build_yaml_payload(hydrate_case_from_yaml(tc), omit_default_test_data=True)
         payload.pop("id", None)
         payload.pop("project_id", None)
         payload.pop("endpoint_id", None)
@@ -546,6 +547,9 @@ def _upsert_contracts_from_items(
             method=method,
             path=path,
             summary=str(item["summary"]) if item.get("summary") is not None else None,
+            description=(
+                str(item["description"]) if item.get("description") is not None else None
+            ),
             tags=tags,
             request_schema=req_dict,
             response_schema=resp_dict,

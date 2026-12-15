@@ -103,6 +103,7 @@ def _to_parsed_endpoint(
     path: str,
     *,
     summary: str | None,
+    description: str | None = None,
     tags: list[str],
     req: RequestSpec,
 ) -> ParsedEndpoint:
@@ -110,6 +111,7 @@ def _to_parsed_endpoint(
         method=method.upper(),
         path=path,
         summary=summary,
+        description=description,
         tags=tags,
         request_schema=_build_request_schema_from_spec(req),
         response_schema={},
@@ -198,7 +200,8 @@ def import_postman_to_project(
                 unique_endpoints[key] = _to_parsed_endpoint(
                     item.method,
                     item.path,
-                    summary=item.description or item.name,
+                    summary=item.name,
+                    description=item.description,
                     tags=[item.module],
                     req=req_spec,
                 )

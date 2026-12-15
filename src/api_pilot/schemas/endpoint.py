@@ -19,6 +19,7 @@ class EndpointRead(BaseModel):
     method: str
     path: str
     summary: str | None
+    description: str | None = None
     tags: list[str]
     request_schema: dict[str, Any]
     response_schema: dict[str, Any]

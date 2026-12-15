@@ -133,3 +133,13 @@
   2. **数据库唯一事实源**：新增 `project_data_files` 表存储 DDT 数据集，用例与数据文件一律以数据库为唯一真理源（取消隐式读取磁盘 YAML 覆盖 DB）；YAML 保留为导入/导出交换格式及 `run-yaml`/`run-bundle` 无头 GitOps 模式，并提供 `api-pilot import-legacy-cases` 迁移存量目录。
   3. **Redis 协同与 PostgreSQL `SKIP LOCKED` 执行队列**：引入 `redis>=5.2.0` 与 `CoordinatorBackend`（未配置 `REDIS_URL` 时自动回退内存实现），使用 PostgreSQL 行锁队列 + 独立 `api-pilot worker` 进程池 + 租约心跳回收 + NDJSON 逐条流式落库 + `stdin` 凭据注入，消除节点崩溃丢结果与明文落盘风险。
   4. **AI 审核门禁、反幻觉与企业安全基线**：AI 用例默认 `draft` 状态（定时/Webhook/CI 仅执行 `approved`）；新增未声明 4xx 错误体断言反幻觉清洗与 `api-pilot eval-llm` 评测套件；代码默认收紧 `AUTH_ENABLED=true` 与 `ALLOW_PRIVATE_NETWORK_URLS=false`（测试夹具与开发模板显式放宽），并新增标准 OIDC/OAuth2 + PKCE 单点登录。
+
+## ADR-022：Phase 10 生成质量收敛、隔离响应探测与双版本差分评测（Q0 ~ Q5，经人类 L3 审批）
+- **背景**：项目功能覆盖广度已达企业级雏形，但在真实靶场验证与评审中暴露出以下质量瓶颈：Windows 下流式超时测试偶发失败、本地库停留在旧迁移版本、接口 `description` 缺失导致业务约束丢弃、单条校验失败整批作废、`test_data` 冗余易漂移、模型臆测 2xx 响应字段、反向用例多变量耦合与字面量冲突、诊断将契约未变更的失败误判为 `contract_change`、自愈沙箱验证遗漏 SSRF/密钥与环境变量白名单隔离，以及旧版评测将误报混入缺陷检出率。
+- **决策**：
+  1. **新增 `api_endpoints.description` 列与 `V009` 迁移（L3）**：独立存储接口完整说明但不纳入 `contract_hash` 计算；配套 `api-pilot migrate` 命令行（默认迁移前自动在线热备）。
+  2. **统一隔离执行底座与只读优先探测**：抽离 `services/isolated_executor.py` 强制所有沙箱验证与响应探测通过 `stdin` 密文注入 + 白名单环境变量子进程执行，一并修复 `ai_repairer.py` 安全缺口；`response_probe.py` 默认仅探测只读方法，写操作须显式勾选并告警。
+  3. **局部定向修复、自动派生 `test_data` 与 H1~H4 卫生规则**：单接口生成保留合格用例、仅局部重修失败条目；系统自动派生并同步 `test_data`；通过零新增依赖的确定性卫生检查（H1~H4）和诊断契约未变更护栏收紧误报。
+  4. **双版本差分评测口径替代旧启发式口径**：`target_app` 移除 OpenAPI 泄题描述并支持有缺陷/已修复模式切换；`eval-llm` 以“已修复版判误报、有缺陷版判真实检出、双向评估诊断”建立客观实验指标，并支持 `--report-md` 输出中文 Markdown 报告。
+  5. **推迟 Q6 超大模块机械拆分**：优先收口主链路质量与可量化指标，待本阶段稳定后再另行拆分 `coverage_planner.py` 与 `mock_llm.py`；外部靶场（VAmPI/Petstore）留作真实 LLM 手工对比验证而非强绑定离线 CI。
+  6. **附带根因修复**：将 `runner_service.py` 中流式入库后台监控协程的取消机制改为事件优雅退出 + `asyncio.shield` + `asyncio.Lock`，根治子进程退出与流式刷库并发造成的偶发重复落库问题。

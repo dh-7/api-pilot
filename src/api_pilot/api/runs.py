@@ -183,7 +183,7 @@ def cancel_run(
     response_model=TestSuiteRunResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def rerun_incomplete_run(
+async def rerun_incomplete_run(
     rid: int,
     request: Request,
     db: Annotated[Session, Depends(get_db)],

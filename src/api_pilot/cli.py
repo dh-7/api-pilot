@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import create_db_engine, init_db
+from api_pilot.core.migrations import MIGRATIONS, get_migration_status
 from api_pilot.engine.test_executor import execute_run
 from api_pilot.models import ApiEndpoint, CaseResult, Environment, TestCase, TestRun, TestSuite
 from api_pilot.models.base import utc_now
@@ -33,8 +34,13 @@ from api_pilot.services.case_storage import (
     load_case_execution_payload,
     load_case_spec_from_yaml,
 )
-from api_pilot.services.llm_eval_service import run_llm_golden_evaluation
+from api_pilot.services.llm_eval_service import (
+    render_eval_markdown_report,
+    run_llm_golden_evaluation,
+)
 from api_pilot.services.maintenance_service import (
+    _resolve_sqlite_db_path,
+    create_online_backup,
     restore_from_backup,
     rotate_encrypted_secrets,
 )
@@ -922,12 +928,67 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     return EXIT_SUCCESS
 
 
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    """检查或执行数据库版本化迁移（默认迁移前自动备份已有数据库）。"""
+    settings = get_settings()
+    db_url = (args.database_url or settings.database_url).strip()
+    engine = create_db_engine(db_url)
+    try:
+        if args.status:
+            status = get_migration_status(engine)
+            applied_set = {item["version"] for item in status["applied"]}
+            pending = [spec.version for spec in MIGRATIONS if spec.version not in applied_set]
+            payload = {**status, "pending_versions": pending}
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return EXIT_SUCCESS
+
+        backup_filename: str | None = None
+        if not args.no_backup:
+            should_backup = True
+            if db_url.lower().startswith("sqlite"):
+                try:
+                    db_path = _resolve_sqlite_db_path(db_url)
+                    should_backup = db_path.is_file()
+                except Exception:
+                    should_backup = False
+            if should_backup:
+                backup_record = create_online_backup(
+                    database_url=db_url,
+                    settings=settings,
+                )
+                backup_filename = backup_record.filename
+
+        before_status = get_migration_status(engine)
+        before_set = {item["version"] for item in before_status["applied"]}
+        init_db(engine)
+        after_status = get_migration_status(engine)
+        newly_applied = [
+            item["version"]
+            for item in after_status["applied"]
+            if item["version"] not in before_set
+        ]
+        result_payload = {
+            "migrated": True,
+            "backup_filename": backup_filename,
+            "newly_applied": newly_applied,
+            **after_status,
+        }
+        print(json.dumps(result_payload, ensure_ascii=False, indent=2))
+        return EXIT_SUCCESS
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+    finally:
+        engine.dispose()
+
+
 def _cmd_eval_llm(args: argparse.Namespace) -> int:
     settings = get_settings()
     report = asyncio.run(
         run_llm_golden_evaluation(
             llm_mode=args.llm_mode,
             llm_config_id=args.llm_config_id,
+            llm_timeout_seconds=args.timeout,
             settings=settings,
         )
     )
@@ -936,6 +997,10 @@ def _cmd_eval_llm(args: argparse.Namespace) -> int:
         out_path = Path(args.report_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(rendered + "\n", encoding="utf-8")
+    if args.report_md:
+        md_path = Path(args.report_md)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(render_eval_markdown_report(report), encoding="utf-8")
     print(rendered)
     min_score = float(args.min_score)
     if float(report["overall_score"]) < min_score:
@@ -1061,8 +1126,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     eval_p.add_argument("--llm-mode", choices=["mock", "openai_compatible"], default=None)
     eval_p.add_argument("--llm-config-id", type=int, default=None)
+    eval_p.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Override LLM request timeout in seconds (e.g. 180 for reasoning models)",
+    )
     eval_p.add_argument("--min-score", type=float, default=0.8)
     eval_p.add_argument("--report-out", type=str, default=None)
+    eval_p.add_argument(
+        "--report-md",
+        type=str,
+        default=None,
+        help="Export Chinese Markdown differential evaluation report to this path",
+    )
+
+    mig_p = sub.add_parser(
+        "migrate",
+        help="Inspect migration status or upgrade database schema (with automatic online backup)",
+    )
+    mig_p.add_argument("--status", action="store_true", help="Show current and pending migrations")
+    mig_p.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Skip automatic pre-migration online backup",
+    )
+    mig_p.add_argument("--database-url", type=str, default=None)
 
     return parser
 
@@ -1089,6 +1178,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_worker(args)
     if args.command == "eval-llm":
         return _cmd_eval_llm(args)
+    if args.command == "migrate":
+        return _cmd_migrate(args)
     return EXIT_CONFIG_ERROR
 
 

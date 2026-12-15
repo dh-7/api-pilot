@@ -95,6 +95,24 @@ def build_default_test_data(request: "RequestSpec") -> dict[str, Any]:
     return data
 
 
+def is_default_test_data(
+    test_data: dict[str, Any] | None,
+    request: "RequestSpec | dict[str, Any] | None",
+) -> bool:
+    """判断 test_data 是否为空或与由 request 自动派生的默认摘要完全一致。"""
+    if not test_data:
+        return True
+    if request is None:
+        return False
+    try:
+        req_spec = (
+            request if isinstance(request, RequestSpec) else RequestSpec.model_validate(request)
+        )
+    except Exception:
+        return False
+    return dict(test_data) == build_default_test_data(req_spec)
+
+
 def build_default_steps(
     request: "RequestSpec",
     extract: Sequence["ExtractRule"],
@@ -416,7 +434,7 @@ class TestCaseSpec(BaseModel):
 
 
 def validate_strict_eight_elements(raw_item: dict[str, Any]) -> list[str]:
-    """Validate that raw AI output explicitly includes all 8 test case elements."""
+    """校验 AI 原始输出包含必要的人类可读要素（test_data 由系统按 request 自动派生）。"""
     missing_or_empty: list[str] = []
     for str_field in ("case_code", "module", "name", "priority", "expected_result"):
         val = raw_item.get(str_field)
@@ -427,9 +445,6 @@ def validate_strict_eight_elements(raw_item: dict[str, Any]) -> list[str]:
         val = raw_item.get(list_field)
         if not isinstance(val, list) or not [str(x).strip() for x in val if str(x).strip()]:
             missing_or_empty.append(f"{list_field} (non-empty string list required)")
-
-    if not isinstance(raw_item.get("test_data"), dict):
-        missing_or_empty.append("test_data (JSON object required)")
 
     return missing_or_empty
 
@@ -585,6 +600,9 @@ class GenerateCasesRequest(BaseModel):
     load_profile: LoadProfile | None = None
     business_rules: list[str] = Field(default_factory=list)
     role_matrix: list[str] = Field(default_factory=list)
+    env_id: int | None = None
+    probe: bool = True
+    probe_unsafe_methods: bool = False
     llm_config_id: int | None = None
     save: bool = True
 
@@ -624,6 +642,9 @@ class GenerateCasesResponse(BaseModel):
     llm_model: str
     data_files_created: list[str] = Field(default_factory=list)
     coverage_summary: dict[str, Any] | None = None
+    dropped_cases: list[dict[str, Any]] = Field(default_factory=list)
+    quality_warnings: list[dict[str, Any]] = Field(default_factory=list)
+    probe_observations: list[dict[str, Any]] = Field(default_factory=list)
     cases: list[TestCaseRead | TestCaseSpec]
 
 
@@ -637,6 +658,9 @@ class GenerateFlowRequest(BaseModel):
     include_defect_probes: bool = False
     business_rules: list[str] = Field(default_factory=list)
     role_matrix: list[str] = Field(default_factory=list)
+    env_id: int | None = None
+    probe: bool = True
+    probe_unsafe_methods: bool = False
     llm_config_id: int | None = None
     save: bool = True
     create_suite: bool = True
@@ -667,4 +691,7 @@ class GenerateFlowResponse(BaseModel):
     llm_provider: str
     llm_model: str
     ordered_endpoint_ids: list[int] = Field(default_factory=list)
+    dropped_cases: list[dict[str, Any]] = Field(default_factory=list)
+    quality_warnings: list[dict[str, Any]] = Field(default_factory=list)
+    probe_observations: list[dict[str, Any]] = Field(default_factory=list)
     cases: list[TestCaseRead | TestCaseSpec]

@@ -13,8 +13,9 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from api_pilot.core.config import Settings
 from api_pilot.core.llm_client import LLMClient, LLMClientError, LLMCompletionResult
-from api_pilot.models import ApiEndpoint, TestCase, TestSuite
+from api_pilot.models import ApiEndpoint, Environment, TestCase, TestSuite
 from api_pilot.schemas.test_case import (
     ALL_CASE_STRATEGIES,
     DEFAULT_CASE_STRATEGIES,
@@ -26,12 +27,14 @@ from api_pilot.schemas.test_case import (
     dump_request_spec,
     validate_strict_eight_elements,
 )
+from api_pilot.services.case_hygiene import apply_case_hygiene
 from api_pilot.services.case_storage import (
     apply_spec_to_case,
     save_cases_yaml_batch,
     save_project_data_file,
 )
 from api_pilot.services.coverage_planner import (
+    build_baseline_request,
     evaluate_endpoint_coverage,
     format_coverage_plan_for_prompt,
     plan_endpoint_coverage,
@@ -40,6 +43,13 @@ from api_pilot.services.coverage_planner import (
     synthesize_protocol_and_non_functional_cases,
 )
 from api_pilot.services.portable_yaml import sync_project_suites_yaml
+from api_pilot.services.response_probe import (
+    ProbeObservation,
+    extract_schema_jsonpaths,
+    format_probe_observation_for_prompt,
+    normalize_jsonpath_for_comparison,
+    probe_endpoints,
+)
 
 _CODE_FENCE_RE = re.compile(
     r"```(?:json|JSON)?\s*\n?(.*?)\n?```",
@@ -67,11 +77,6 @@ Return ONLY a valid JSON object of the form:
         "1. 构造合法请求参数",
         "2. 发送 HTTP 请求并校验响应状态码与返回字段"
       ],
-      "test_data": {
-        "headers": {},
-        "query": {},
-        "json_body": null
-      },
       "expected_result": "清晰的中文预期结果描述，如：返回 HTTP 200 且 $.code 为 0",
       "request": {
         "method": "GET | POST | PUT | DELETE | PATCH | HEAD | OPTIONS",
@@ -95,8 +100,10 @@ Return ONLY a valid JSON object of the form:
 }
 
 Rules:
-- Every case MUST include all 8 QA elements: case_code, module, name, priority, preconditions,
-  steps, test_data, expected_result, plus case_type, request, extract, assertions.
+- Every case MUST include QA elements: case_code, module, name, priority, preconditions,
+  steps, expected_result, plus case_type, request, extract, assertions.
+  ("test_data" is auto-derived by the platform from "request"; OMIT "test_data" to save tokens
+  and prevent drift.)
 - Language requirement: ALL human-readable descriptive fields — specifically "module", "name",
   "preconditions", "steps", and "expected_result" — MUST be written in concise, clear Simplified
   Chinese (简体中文). Keep protocol enum/key fields ("case_type", "priority", "request.method",
@@ -143,7 +150,8 @@ Rules:
     optional or defaulted fields (e.g., OAuth2 password with default "") may return [401, 422]
     rather than strictly 422.
 - Dynamic placeholders supported:
-  "{{var_name}}", "{{$random_phone}}", "{{$random_email}}", "{{$random_str(length?)}}",
+  "{{var_name}}", "{{$random_phone}}", "{{$random_email}}",
+  "{{$random_str(length?)}}" (length MUST be in [1, 256]; use literal text if longer),
   "{{$random_int(min?, max?)}}", "{{$timestamp}}", "{{$uuid}}",
   "{{$hmac_sha256(key, msg)}}", "{{$base64_encode(...)}}".
 - NEVER invent undefined {{...}} placeholders for dummy or invalid test values (e.g., use literal
@@ -152,8 +160,15 @@ Rules:
 - For positive and security cases, populate schema properties that carry explicit "example" or
   "default" values (including non-readOnly "id" fields) so payloads satisfy server expectations,
   unless the case specifically tests omitting an optional field.
-- Isolate concerns: in "security" cases keep path, query, and json_body completely valid; in
-  payload "negative"/"boundary" cases keep auth headers valid.
+- Isolate concerns (Single-Variable Mutation Rule):
+  * In "negative" and "boundary" cases, copy the Baseline Valid Request verbatim and mutate ONLY
+    ONE target field or constraint per case, keeping all other fields and auth headers valid.
+  * In "security" cases keep path, query, and json_body completely valid.
+- Unique field randomization: for creation/registration POST/PUT requests, use dynamic templates
+  like "{{$random_email}}", "{{$random_phone}}", or "{{$random_str(8)}}" for unique fields
+  (username, email, phone) unless the case explicitly tests duplicate/conflict handling.
+- Grounded 2xx assertions: when an Observed Live Response skeleton or Response Schema is provided,
+  ONLY reference JSONPath paths that exist in the observed skeleton or Response Schema.
 - If Request Schema contains "security" (e.g., HTTP Bearer or apiKey header), include the required
   authentication header (such as {"Authorization": "Bearer {{auth_token}}"}) in positive, boundary,
   and non-auth negative cases. Note that OpenAPI "security" list items [{A}, {B}] are OR
@@ -163,6 +178,23 @@ Rules:
 
 class AIGenerationError(LLMClientError):
     """Raised when AI test case generation fails after exhausting self-repair retries."""
+
+
+@dataclass(slots=True)
+class FailedCaseItem:
+    """逐条校验失败的单条原始用例及具体错误列表（用于局部定向自修复）。"""
+
+    index: int
+    case_code: str | None
+    raw_item: Any
+    errors: list[str]
+
+    def to_dropped_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "case_code": self.case_code,
+            "errors": list(self.errors),
+        }
 
 
 @dataclass(slots=True)
@@ -180,6 +212,9 @@ class AIGenerationResult:
     saved_cases: list[TestCase]
     data_files_created: list[str] = field(default_factory=list)
     coverage_summary: dict[str, Any] | None = None
+    dropped_cases: list[dict[str, Any]] = field(default_factory=list)
+    quality_warnings: list[dict[str, Any]] = field(default_factory=list)
+    probe_observations: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -196,6 +231,9 @@ class AIFlowGenerationResult:
     specs: list[TestCaseSpec]
     saved_cases: list[TestCase]
     ordered_endpoint_ids: list[int] = field(default_factory=list)
+    dropped_cases: list[dict[str, Any]] = field(default_factory=list)
+    quality_warnings: list[dict[str, Any]] = field(default_factory=list)
+    probe_observations: list[dict[str, Any]] = field(default_factory=list)
 
 
 def strip_markdown_fences(raw_text: str) -> str:
@@ -207,12 +245,8 @@ def strip_markdown_fences(raw_text: str) -> str:
     return stripped
 
 
-def parse_and_validate_cases(
-    raw_text: str,
-    *,
-    require_eight_elements: bool = False,
-) -> list[TestCaseSpec]:
-    """Extract JSON from LLM output and strictly validate against TestCaseSpec."""
+def _extract_raw_cases_list(raw_text: str) -> list[Any]:
+    """解析顶层 JSON 并提取非空的 cases 列表；结构非法时抛出 ValueError。"""
     cleaned = strip_markdown_fences(raw_text)
     if not cleaned:
         raise ValueError("LLM returned empty response text")
@@ -226,7 +260,7 @@ def parse_and_validate_cases(
 
     if isinstance(parsed, dict):
         if "cases" not in parsed:
-            raise ValueError("JSON object must contain a 'cases' key, e.g. {\"cases\": [...]}")
+            raise ValueError('JSON object must contain a \'cases\' key, e.g. {"cases": [...]}')
         raw_cases = parsed["cases"]
         if not isinstance(raw_cases, list):
             raise ValueError("'cases' field must be a JSON array")
@@ -240,13 +274,32 @@ def parse_and_validate_cases(
 
     if not raw_cases:
         raise ValueError("Generated 'cases' list must not be empty")
+    return raw_cases
 
+
+def parse_cases_partial(
+    raw_text: str,
+    *,
+    require_eight_elements: bool = False,
+) -> tuple[list[TestCaseSpec], list[FailedCaseItem]]:
+    """逐条校验 LLM 输出的用例列表，将合格用例与失败用例拆分返回（不因单条错作废整批）。"""
+    raw_cases = _extract_raw_cases_list(raw_text)
     validated: list[TestCaseSpec] = []
-    errors: list[str] = []
+    failed_items: list[FailedCaseItem] = []
+
     for idx, item in enumerate(raw_cases):
         if not isinstance(item, dict):
-            errors.append(f"cases[{idx}]: expected JSON object, got {type(item).__name__}")
+            failed_items.append(
+                FailedCaseItem(
+                    index=idx,
+                    case_code=None,
+                    raw_item=item,
+                    errors=[f"expected JSON object, got {type(item).__name__}"],
+                )
+            )
             continue
+        raw_code = item.get("case_code")
+        case_code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else None
         item_errors: list[str] = []
         if require_eight_elements:
             missing = validate_strict_eight_elements(item)
@@ -264,13 +317,98 @@ def parse_and_validate_cases(
             if not item_errors:
                 validated.append(spec)
                 continue
-        if item_errors:
-            errors.append(f"cases[{idx}]: " + "; ".join(item_errors))
+        failed_items.append(
+            FailedCaseItem(
+                index=idx,
+                case_code=case_code,
+                raw_item=item,
+                errors=item_errors,
+            )
+        )
 
-    if errors:
+    return validated, failed_items
+
+
+def parse_and_validate_cases(
+    raw_text: str,
+    *,
+    require_eight_elements: bool = False,
+) -> list[TestCaseSpec]:
+    """Extract JSON from LLM output and strictly validate against TestCaseSpec."""
+    validated, failed_items = parse_cases_partial(
+        raw_text,
+        require_eight_elements=require_eight_elements,
+    )
+    if failed_items:
+        errors = [
+            f"cases[{item.index}]: " + "; ".join(item.errors)
+            for item in failed_items
+        ]
         raise ValueError("TestCaseSpec validation failed: " + " | ".join(errors))
-
     return validated
+
+
+def format_environment_context(env: Environment | None) -> tuple[str | None, list[str]]:
+    """提取环境非密钥变量值与密钥键名（绝不解密密钥原值），供 Prompt 减少变量臆测。"""
+    if env is None:
+        return None, []
+    secret_keys = sorted(str(k) for k in (env.secret_vars or {}).keys() if str(k).strip())
+    secret_set = set(secret_keys)
+    non_secret_items: list[str] = []
+    all_var_names: list[str] = []
+
+    for key in sorted((env.global_vars or {}).keys(), key=lambda k: str(k)):
+        k_str = str(key).strip()
+        if not k_str or k_str in secret_set:
+            continue
+        all_var_names.append(k_str)
+        if len(non_secret_items) < 30:
+            raw_val = (env.global_vars or {})[key]
+            val_str = (
+                raw_val
+                if isinstance(raw_val, str)
+                else json.dumps(raw_val, ensure_ascii=False)
+            )
+            if len(val_str) > 120:
+                val_str = val_str[:120] + "…"
+            non_secret_items.append(f"{k_str}={val_str}")
+
+    for sk in secret_keys:
+        all_var_names.append(sk)
+        non_secret_items.append(f"{sk}=<secret>")
+
+    if not non_secret_items:
+        return None, []
+    return ", ".join(non_secret_items), all_var_names
+
+
+def format_baseline_request_for_prompt(baseline: dict[str, Any] | None) -> str | None:
+    """将确定性基线请求精简序列化为 JSON 字符串，供 LLM 在反向/边界用例中作为单变量基准。"""
+    if not isinstance(baseline, dict) or not baseline:
+        return None
+    compact: dict[str, Any] = {
+        "method": baseline.get("method"),
+        "path": baseline.get("path"),
+    }
+    if baseline.get("headers"):
+        compact["headers"] = baseline["headers"]
+    if baseline.get("cookies"):
+        compact["cookies"] = baseline["cookies"]
+    if baseline.get("query"):
+        compact["query"] = baseline["query"]
+    body_payload = baseline.get("body_payload")
+    if body_payload is not None:
+        body_kind = baseline.get("body_kind")
+        if body_kind == "form":
+            compact["form_body"] = body_payload
+        elif body_kind == "multipart":
+            compact["multipart_body"] = body_payload
+        elif body_kind == "raw":
+            compact["raw_body"] = body_payload
+        else:
+            compact["json_body"] = body_payload
+    rendered = json.dumps(compact, ensure_ascii=False, indent=2)
+    return rendered[:2000] + "\n...(truncated)" if len(rendered) > 2000 else rendered
 
 
 def build_generation_messages(
@@ -283,16 +421,27 @@ def build_generation_messages(
     load_profile: LoadProfile | None = None,
     business_rules: Sequence[str] | None = None,
     role_matrix: Sequence[str] | None = None,
+    baseline_request: dict[str, Any] | None = None,
+    env_context_text: str | None = None,
+    probe_context_text: str | None = None,
 ) -> list[dict[str, str]]:
     """Build initial system + user chat messages containing endpoint contract and strategies."""
     strategies_text = ", ".join(strategies)
     request_schema_json = json.dumps(endpoint.request_schema or {}, ensure_ascii=False, indent=2)
     response_schema_json = json.dumps(endpoint.response_schema or {}, ensure_ascii=False, indent=2)
     tags_text = ", ".join(endpoint.tags or []) if endpoint.tags else "(none)"
+    raw_desc = getattr(endpoint, "description", None)
+    desc_text = raw_desc.strip()[:1500] if isinstance(raw_desc, str) and raw_desc.strip() else ""
+    desc_line = f"- Description: {desc_text}\n" if desc_text else ""
     vars_section = (
         f"- Upstream Context Variables Available (prefer referencing via {{{{var_name}}}}): "
         f"{', '.join(available_vars)}\n"
         if available_vars
+        else ""
+    )
+    env_section = (
+        f"- Environment Context (non-secret values & secret key names): {env_context_text}\n"
+        if env_context_text
         else ""
     )
     lp_section = (
@@ -314,6 +463,17 @@ def build_generation_messages(
         if role_matrix
         else ""
     )
+    baseline_obj = (
+        baseline_request if baseline_request is not None else build_baseline_request(endpoint)
+    )
+    baseline_json = format_baseline_request_for_prompt(baseline_obj)
+    baseline_section = (
+        f"\nBaseline Valid Request (copy verbatim and mutate ONLY ONE field/aspect per "
+        f"negative or boundary case):\n{baseline_json}\n"
+        if baseline_json
+        else ""
+    )
+    probe_section = f"\n{probe_context_text}\n" if probe_context_text else ""
     checklist_section = f"\n{coverage_plan_text}\n" if coverage_plan_text else ""
     depth_instruction = (
         "Cover ALL requested strategies AND every applicable error code, required/typed field, "
@@ -327,15 +487,19 @@ def build_generation_messages(
         f"- Method: {endpoint.method.upper()}\n"
         f"- Path: {endpoint.path}\n"
         f"- Summary: {endpoint.summary or '(none)'}\n"
+        f"{desc_line}"
         f"- Tags: {tags_text}\n"
         f"- Strategies: {strategies_text}\n"
         f"- Coverage Level: {coverage_level}\n"
         f"{vars_section}"
+        f"{env_section}"
         f"{lp_section}"
         f"{rules_section}"
         f"{roles_section}\n"
         f"Request Schema:\n{request_schema_json}\n\n"
         f"Response Schema:\n{response_schema_json}\n"
+        f"{baseline_section}"
+        f"{probe_section}"
         f"{checklist_section}\n"
         "- Keep request.method strictly equal to the target endpoint method above (do not switch "
         "to GET/DELETE to guess 405, as the same path may validly serve other HTTP methods "
@@ -357,17 +521,33 @@ def build_flow_generation_messages(
     include_defect_probes: bool = False,
     business_rules: Sequence[str] | None = None,
     role_matrix: Sequence[str] | None = None,
+    available_vars: Sequence[str] | None = None,
+    env_context_text: str | None = None,
+    probe_contexts_by_ep: dict[int, str] | None = None,
 ) -> list[dict[str, str]]:
     """Build chat messages instructing the LLM to generate an ordered, chained flow."""
     step_blocks: list[str] = []
     for idx, endpoint in enumerate(endpoints, start=1):
         req_json = json.dumps(endpoint.request_schema or {}, ensure_ascii=False, indent=2)
         resp_json = json.dumps(endpoint.response_schema or {}, ensure_ascii=False, indent=2)
+        raw_desc = getattr(endpoint, "description", None)
+        desc_line = (
+            f"- Description: {raw_desc.strip()[:1000]}\n"
+            if isinstance(raw_desc, str) and raw_desc.strip()
+            else ""
+        )
+        probe_block = (
+            f"\n{probe_contexts_by_ep[endpoint.id]}"
+            if probe_contexts_by_ep and endpoint.id in probe_contexts_by_ep
+            else ""
+        )
         step_blocks.append(
             f"### Step {idx}: {endpoint.method.upper()} {endpoint.path}\n"
             f"- Summary: {endpoint.summary or '(none)'}\n"
+            f"{desc_line}"
             f"- Request Schema:\n{req_json}\n"
             f"- Response Schema:\n{resp_json}"
+            f"{probe_block}"
         )
 
     probe_instruction = (
@@ -413,10 +593,22 @@ def build_flow_generation_messages(
         else ""
     )
     scenario_line = f"Scenario Goal: {scenario}\n\n" if scenario else ""
+    env_line = (
+        f"Environment Context (non-secret values & secret key names): {env_context_text}\n\n"
+        if env_context_text
+        else ""
+    )
+    vars_line = (
+        f"Available Context Variables: {', '.join(available_vars)}\n\n"
+        if available_vars
+        else ""
+    )
 
     user_content = (
         "Generate an ordered, executable multi-step API test flow across these endpoints:\n\n"
         f"{scenario_line}"
+        f"{env_line}"
+        f"{vars_line}"
         + "\n\n".join(step_blocks)
         + "\n\nChaining Rules:\n"
         "- Steps execute sequentially in the returned 'cases' array and share context variables.\n"
@@ -451,6 +643,41 @@ def build_repair_prompt(error_detail: str) -> str:
     )
 
 
+def build_partial_repair_prompt(failed_items: Sequence[FailedCaseItem]) -> str:
+    """仅针对逐条校验未通过的用例构造局部修复提示，避免让模型重做已合格用例。"""
+    blocks: list[str] = []
+    for item in failed_items:
+        try:
+            raw_json = json.dumps(item.raw_item, ensure_ascii=False)
+        except TypeError:
+            raw_json = repr(item.raw_item)
+        if len(raw_json) > 2000:
+            raw_json = raw_json[:2000] + "...(truncated)"
+        err_text = "; ".join(item.errors)
+        blocks.append(f"- cases[{item.index}] error: {err_text}\n  raw: {raw_json}")
+    detail = "\n".join(blocks)
+    return (
+        "TestCaseSpec validation failed for the following case(s) ONLY "
+        "(all other valid cases from your previous reply have already been kept):\n"
+        f"{detail}\n\n"
+        "Fix ONLY these failed case(s) (keep their original case_code if present) "
+        'and reply ONLY with valid JSON matching {"cases": [<fixed TestCaseSpec>, ...]}.'
+    )
+
+
+def _merge_accepted_specs(
+    accepted_by_key: dict[str, TestCaseSpec],
+    new_specs: Sequence[TestCaseSpec],
+    *,
+    attempt: int,
+) -> None:
+    """按 case_code 合并已合格用例（缺失 case_code 时按尝试轮次+序号分配唯一键）。"""
+    for idx, spec in enumerate(new_specs):
+        code = (spec.case_code or "").strip()
+        key = f"code:{code}" if code else f"anon:{attempt}:{idx}"
+        accepted_by_key[key] = spec
+
+
 async def _run_generation_with_repair(
     db: Session,
     *,
@@ -463,7 +690,8 @@ async def _run_generation_with_repair(
     operation_type: str = "generate_cases",
     project_id: int | None = None,
     user_id: int | None = None,
-) -> tuple[list[TestCaseSpec], int, LLMCompletionResult]:
+    allow_partial: bool = False,
+) -> tuple[list[TestCaseSpec], int, LLMCompletionResult, list[dict[str, Any]]]:
     """Invoke LLMClient and retry with validation feedback up to max_retries."""
     if max_retries < 0:
         raise ValueError("max_retries must be non-negative")
@@ -471,6 +699,8 @@ async def _run_generation_with_repair(
     retries_used = 0
     specs: list[TestCaseSpec] = []
     last_completion: LLMCompletionResult | None = None
+    accepted_by_key: dict[str, TestCaseSpec] = {}
+    last_failed_items: list[FailedCaseItem] = []
 
     for attempt in range(max_retries + 1):
         completion = await llm_client.chat_completion(
@@ -489,15 +719,38 @@ async def _run_generation_with_repair(
             else (not llm_client.has_custom_transport and completion.mode == "openai_compatible")
         )
 
+        if not allow_partial:
+            try:
+                specs = parse_and_validate_cases(
+                    completion.content,
+                    require_eight_elements=strict_8,
+                )
+                break
+            except ValueError as exc:
+                error_detail = str(exc)
+                if attempt >= max_retries:
+                    raise AIGenerationError(
+                        f"AI test case generation failed after {max_retries + 1} attempts "
+                        f"({max_retries} retries): {error_detail}"
+                    ) from exc
+
+                retries_used += 1
+                messages.append({"role": "assistant", "content": completion.content})
+                messages.append({"role": "user", "content": build_repair_prompt(error_detail)})
+            continue
+
+        # 逐条容错解析：先保留合格用例，仅对失败用例发起局部定向修复
         try:
-            specs = parse_and_validate_cases(
+            valid_batch, failed_batch = parse_cases_partial(
                 completion.content,
                 require_eight_elements=strict_8,
             )
-            break
         except ValueError as exc:
             error_detail = str(exc)
             if attempt >= max_retries:
+                if accepted_by_key:
+                    specs = list(accepted_by_key.values())
+                    break
                 raise AIGenerationError(
                     f"AI test case generation failed after {max_retries + 1} attempts "
                     f"({max_retries} retries): {error_detail}"
@@ -506,9 +759,33 @@ async def _run_generation_with_repair(
             retries_used += 1
             messages.append({"role": "assistant", "content": completion.content})
             messages.append({"role": "user", "content": build_repair_prompt(error_detail)})
+            continue
+
+        _merge_accepted_specs(accepted_by_key, valid_batch, attempt=attempt)
+        last_failed_items = failed_batch
+        if not failed_batch:
+            specs = list(accepted_by_key.values())
+            break
+
+        if attempt >= max_retries:
+            if accepted_by_key:
+                specs = list(accepted_by_key.values())
+                break
+            err_summary = " | ".join(
+                f"cases[{item.index}]: {'; '.join(item.errors)}" for item in failed_batch
+            )
+            raise AIGenerationError(
+                f"AI test case generation failed after {max_retries + 1} attempts "
+                f"({max_retries} retries): TestCaseSpec validation failed: {err_summary}"
+            )
+
+        retries_used += 1
+        messages.append({"role": "assistant", "content": completion.content})
+        messages.append({"role": "user", "content": build_partial_repair_prompt(failed_batch)})
 
     assert last_completion is not None
-    return specs, retries_used, last_completion
+    dropped = [item.to_dropped_dict() for item in last_failed_items]
+    return specs, retries_used, last_completion, dropped
 
 
 def _match_endpoint_for_spec(
@@ -614,6 +891,172 @@ def sanitize_ungrounded_error_assertions(
     return cleaned_specs
 
 
+_JSONPATH_ASSERTION_TYPES = frozenset(
+    {
+        "jsonpath_eq",
+        "jsonpath_contains",
+        "jsonpath_exists",
+        "jsonpath_gt",
+        "jsonpath_gte",
+        "jsonpath_lt",
+        "jsonpath_lte",
+    }
+)
+
+
+def _collect_endpoint_2xx_schema_paths(endpoint: ApiEndpoint | None) -> tuple[set[str], set[str]]:
+    """收集接口契约 2xx response_schema 中声明的所有合法 JSONPath 路径与自由结构前缀。"""
+    if endpoint is None or not isinstance(endpoint.response_schema, dict):
+        return set(), set()
+    resp_schema = endpoint.response_schema
+    paths: set[str] = set()
+    open_prefixes: set[str] = set()
+
+    responses = resp_schema.get("responses")
+    if isinstance(responses, dict):
+        for code_key, entry in responses.items():
+            if not str(code_key).startswith("2"):
+                continue
+            if isinstance(entry, dict) and isinstance(entry.get("schema"), dict):
+                p, op = extract_schema_jsonpaths(entry["schema"])
+                paths.update(p)
+                open_prefixes.update(op)
+
+    primary = resp_schema.get("schema")
+    if isinstance(primary, dict) and primary:
+        p, op = extract_schema_jsonpaths(primary)
+        paths.update(p)
+        open_prefixes.update(op)
+    elif "type" in resp_schema or "properties" in resp_schema:
+        p, op = extract_schema_jsonpaths(resp_schema)
+        paths.update(p)
+        open_prefixes.update(op)
+
+    return paths, open_prefixes
+
+
+def _path_is_grounded(
+    norm_path: str,
+    allowed_paths: set[str],
+    open_prefixes: set[str],
+) -> bool:
+    if not norm_path:
+        return True
+    if norm_path in allowed_paths:
+        return True
+    for prefix in open_prefixes:
+        if (
+            norm_path == prefix
+            or norm_path.startswith(f"{prefix}.")
+            or norm_path.startswith(f"{prefix}[")
+        ):
+            return True
+    return False
+
+
+def sanitize_ungrounded_success_assertions(
+    specs: list[TestCaseSpec],
+    endpoint: ApiEndpoint | None,
+    observation: ProbeObservation | None = None,
+) -> tuple[list[TestCaseSpec], list[dict[str, Any]]]:
+    """基于实测骨架与 2xx 契约剥离 2xx 用例中的臆测 JSONPath 断言，并对可疑提取规则告警。"""
+    if not specs:
+        return specs, []
+
+    allowed_paths, open_prefixes = _collect_endpoint_2xx_schema_paths(endpoint)
+    if (
+        observation is not None
+        and observation.status == "ok"
+        and observation.status_code is not None
+        and 200 <= observation.status_code < 300
+        and observation.skeleton
+    ):
+        allowed_paths.update(
+            normalize_jsonpath_for_comparison(k) for k in observation.skeleton
+        )
+        open_prefixes.update(
+            normalize_jsonpath_for_comparison(p) for p in observation.unknown_prefixes
+        )
+
+    if not allowed_paths:
+        return specs, []
+
+    cleaned_specs: list[TestCaseSpec] = []
+    warnings: list[dict[str, Any]] = []
+
+    for spec in specs:
+        expected_codes: list[int] = []
+        for rule in spec.assertions:
+            if rule.type == "status_code":
+                if isinstance(rule.expected, int) and not isinstance(rule.expected, bool):
+                    expected_codes.append(rule.expected)
+                elif isinstance(rule.expected, list):
+                    expected_codes.extend(
+                        int(c)
+                        for c in rule.expected
+                        if isinstance(c, int) and not isinstance(c, bool)
+                    )
+
+        if not expected_codes or not all(200 <= code < 300 for code in expected_codes):
+            cleaned_specs.append(spec)
+            continue
+
+        kept_assertions = []
+        for rule in spec.assertions:
+            if rule.type in _JSONPATH_ASSERTION_TYPES:
+                target = (rule.target or "").strip()
+                # 含模板变量或复杂过滤/递归语法的 JSONPath 放行，避免误杀
+                if "{{" not in target and ".." not in target and "[?(" not in target:
+                    norm = normalize_jsonpath_for_comparison(target)
+                    if not _path_is_grounded(norm, allowed_paths, open_prefixes):
+                        warnings.append(
+                            {
+                                "rule": "ungrounded_jsonpath",
+                                "case_code": spec.case_code,
+                                "case_name": spec.name,
+                                "message": (
+                                    f"已移除 2xx 响应中未在实测骨架与契约中出现的臆测断言: "
+                                    f"{rule.type}({target})"
+                                ),
+                                "auto_fixed": True,
+                            }
+                        )
+                        continue
+            kept_assertions.append(rule)
+
+        if not kept_assertions:
+            kept_assertions = [r for r in spec.assertions if r.type == "status_code"] or list(
+                spec.assertions[:1]
+            )
+
+        # 提取规则只告警不删除，避免打断多接口串联上下文链
+        for ext in spec.extract:
+            if ext.source != "json":
+                continue
+            expr = (ext.expression or ext.jsonpath or "").strip()
+            if expr and "{{" not in expr and ".." not in expr and "[?(" not in expr:
+                norm_expr = normalize_jsonpath_for_comparison(expr)
+                if not _path_is_grounded(norm_expr, allowed_paths, open_prefixes):
+                    warnings.append(
+                        {
+                            "rule": "ungrounded_extract",
+                            "case_code": spec.case_code,
+                            "case_name": spec.name,
+                            "message": (
+                                f"变量提取 '{ext.var_name}' 的 JSONPath ({expr}) "
+                                "未在实测骨架或 2xx 契约中出现，请人工核对"
+                            ),
+                            "auto_fixed": False,
+                        }
+                    )
+
+        if len(kept_assertions) != len(spec.assertions):
+            spec = spec.model_copy(update={"assertions": kept_assertions})
+        cleaned_specs.append(spec)
+
+    return cleaned_specs, warnings
+
+
 def _persist_generated_cases(
     db: Session,
     project_id: int,
@@ -645,6 +1088,10 @@ async def generate_test_cases_for_endpoint(
     load_profile: LoadProfile | None = None,
     business_rules: Sequence[str] | None = None,
     role_matrix: Sequence[str] | None = None,
+    env_id: int | None = None,
+    probe: bool = True,
+    probe_unsafe_methods: bool = False,
+    settings: Settings | None = None,
     llm_config_id: int | None = None,
     save: bool = True,
     llm_client: LLMClient | None = None,
@@ -660,6 +1107,30 @@ async def generate_test_cases_for_endpoint(
         active_strategies = list(ALL_CASE_STRATEGIES)
     else:
         active_strategies = list(DEFAULT_CASE_STRATEGIES)
+
+    target_env: Environment | None = None
+    if env_id is not None:
+        target_env = db.get(Environment, env_id)
+        if target_env is None or target_env.project_id != endpoint.project_id:
+            raise ValueError(
+                f"Environment {env_id} not found in project {endpoint.project_id}"
+            )
+
+    env_context_text, env_var_names = format_environment_context(target_env)
+    merged_available_vars = list(dict.fromkeys([*(available_vars or []), *env_var_names]))
+
+    probe_obs: ProbeObservation | None = None
+    probe_observations_summary: list[dict[str, Any]] = []
+    if target_env is not None and probe:
+        obs_map = await probe_endpoints(
+            [endpoint],
+            target_env,
+            allow_unsafe=probe_unsafe_methods,
+            settings=settings,
+        )
+        probe_obs = obs_map.get(endpoint.id)
+        if probe_obs is not None:
+            probe_observations_summary.append(probe_obs.to_summary_dict())
 
     sibling_methods = [
         str(m).upper()
@@ -677,6 +1148,7 @@ async def generate_test_cases_for_endpoint(
     clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
 
     active_client = llm_client or LLMClient()
+    baseline = build_baseline_request(endpoint)
     planned_points = plan_endpoint_coverage(
         endpoint,
         sibling_methods=sibling_methods,
@@ -692,15 +1164,19 @@ async def generate_test_cases_for_endpoint(
         or "idempotency" in active_strategies
     )
     coverage_plan_text = format_coverage_plan_for_prompt(planned_points) if need_checklist else None
+    probe_prompt_text = format_probe_observation_for_prompt(probe_obs)
     messages = build_generation_messages(
         endpoint,
         active_strategies,
-        available_vars=available_vars,
+        available_vars=merged_available_vars or None,
         coverage_level=coverage_level,
         coverage_plan_text=coverage_plan_text,
         load_profile=load_profile,
         business_rules=clean_rules,
         role_matrix=clean_roles,
+        baseline_request=baseline,
+        env_context_text=env_context_text,
+        probe_context_text=probe_prompt_text,
     )
     mock_context: dict[str, Any] = {
         "task": "generate_cases",
@@ -710,12 +1186,13 @@ async def generate_test_cases_for_endpoint(
             "method": endpoint.method,
             "path": endpoint.path,
             "summary": endpoint.summary,
+            "description": getattr(endpoint, "description", None),
             "tags": endpoint.tags or [],
             "request_schema": endpoint.request_schema or {},
             "response_schema": endpoint.response_schema or {},
         },
         "strategies": active_strategies,
-        "available_vars": list(available_vars or []),
+        "available_vars": merged_available_vars,
         "coverage_level": coverage_level,
         "load_profile": load_profile.model_dump() if load_profile else None,
         "business_rules": clean_rules,
@@ -723,7 +1200,7 @@ async def generate_test_cases_for_endpoint(
         "sibling_methods": sibling_methods,
     }
 
-    specs, retries_used, last_completion = await _run_generation_with_repair(
+    specs, retries_used, last_completion, dropped_cases = await _run_generation_with_repair(
         db,
         llm_client=active_client,
         messages=messages,
@@ -734,6 +1211,7 @@ async def generate_test_cases_for_endpoint(
         operation_type="generate_cases",
         project_id=endpoint.project_id,
         user_id=user_id,
+        allow_partial=True,
     )
 
     data_files_created: list[str] = []
@@ -790,6 +1268,18 @@ async def generate_test_cases_for_endpoint(
             existing_points.update(extra.coverage_points)
 
     specs = sanitize_ungrounded_error_assertions(specs, endpoint)
+    specs, success_warnings = sanitize_ungrounded_success_assertions(specs, endpoint, probe_obs)
+    specs, hygiene_warnings = apply_case_hygiene(
+        specs,
+        endpoint,
+        baseline=baseline,
+        observation=probe_obs,
+        mode="single",
+    )
+    quality_warnings: list[dict[str, Any]] = [
+        *success_warnings,
+        *[w.to_dict() for w in hygiene_warnings],
+    ]
 
     saved_cases: list[TestCase] = []
     if save:
@@ -863,6 +1353,9 @@ async def generate_test_cases_for_endpoint(
             "verified_pass_rate": coverage_rep.verified_pass_rate,
             "categories": [c.model_dump() for c in coverage_rep.categories],
         },
+        dropped_cases=dropped_cases,
+        quality_warnings=quality_warnings,
+        probe_observations=probe_observations_summary,
     )
 
 
@@ -877,6 +1370,10 @@ async def generate_flow_for_endpoints(
     include_defect_probes: bool = False,
     business_rules: Sequence[str] | None = None,
     role_matrix: Sequence[str] | None = None,
+    env_id: int | None = None,
+    probe: bool = True,
+    probe_unsafe_methods: bool = False,
+    settings: Settings | None = None,
     llm_config_id: int | None = None,
     save: bool = True,
     create_suite: bool = True,
@@ -891,9 +1388,35 @@ async def generate_flow_for_endpoints(
     if not endpoints:
         raise ValueError("endpoints must not be empty")
 
+    target_env: Environment | None = None
+    if env_id is not None:
+        target_env = db.get(Environment, env_id)
+        if target_env is None or target_env.project_id != project_id:
+            raise ValueError(f"Environment {env_id} not found in project {project_id}")
+
     ordered_eps = recommend_flow_order(endpoints) if auto_order else list(endpoints)
     clean_rules = [str(r).strip() for r in (business_rules or []) if str(r).strip()]
     clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
+    env_context_text, env_var_names = format_environment_context(target_env)
+
+    obs_map: dict[int, ProbeObservation] = {}
+    probe_contexts_by_ep: dict[int, str] = {}
+    probe_observations_summary: list[dict[str, Any]] = []
+    if target_env is not None and probe:
+        obs_map = await probe_endpoints(
+            ordered_eps,
+            target_env,
+            allow_unsafe=probe_unsafe_methods,
+            settings=settings,
+        )
+        for ep in ordered_eps:
+            obs = obs_map.get(ep.id)
+            if obs is not None:
+                probe_observations_summary.append(obs.to_summary_dict())
+                formatted = format_probe_observation_for_prompt(obs)
+                if formatted:
+                    probe_contexts_by_ep[ep.id] = formatted
+
     active_client = llm_client or LLMClient()
     messages = build_flow_generation_messages(
         ordered_eps,
@@ -902,6 +1425,9 @@ async def generate_flow_for_endpoints(
         include_defect_probes=include_defect_probes,
         business_rules=clean_rules,
         role_matrix=clean_roles,
+        available_vars=env_var_names or None,
+        env_context_text=env_context_text,
+        probe_contexts_by_ep=probe_contexts_by_ep or None,
     )
     mock_context: dict[str, Any] = {
         "task": "generate_flow",
@@ -918,6 +1444,7 @@ async def generate_flow_for_endpoints(
                 "method": ep.method,
                 "path": ep.path,
                 "summary": ep.summary,
+                "description": getattr(ep, "description", None),
                 "tags": ep.tags or [],
                 "request_schema": ep.request_schema or {},
                 "response_schema": ep.response_schema or {},
@@ -926,7 +1453,7 @@ async def generate_flow_for_endpoints(
         ],
     }
 
-    specs, retries_used, last_completion = await _run_generation_with_repair(
+    specs, retries_used, last_completion, dropped_cases = await _run_generation_with_repair(
         db,
         llm_client=active_client,
         messages=messages,
@@ -937,6 +1464,7 @@ async def generate_flow_for_endpoints(
         operation_type="generate_flow",
         project_id=project_id,
         user_id=user_id,
+        allow_partial=False,
     )
 
     matched_ep_ids = [
@@ -944,9 +1472,21 @@ async def generate_flow_for_endpoints(
     ]
     ep_by_id = {ep.id: ep for ep in ordered_eps}
     sanitized_flow_specs: list[TestCaseSpec] = []
+    quality_warnings: list[dict[str, Any]] = []
     for spec, ep_id in zip(specs, matched_ep_ids, strict=True):
         ep_obj = ep_by_id.get(ep_id) if ep_id is not None else None
-        sanitized_flow_specs.extend(sanitize_ungrounded_error_assertions([spec], ep_obj))
+        obs = obs_map.get(ep_id) if ep_id is not None else None
+        step_specs = sanitize_ungrounded_error_assertions([spec], ep_obj)
+        step_specs, s_warns = sanitize_ungrounded_success_assertions(step_specs, ep_obj, obs)
+        step_specs, h_warns = apply_case_hygiene(
+            step_specs,
+            ep_obj,
+            observation=obs,
+            mode="flow",
+        )
+        sanitized_flow_specs.extend(step_specs)
+        quality_warnings.extend(s_warns)
+        quality_warnings.extend(w.to_dict() for w in h_warns)
     specs = sanitized_flow_specs
 
     saved_cases: list[TestCase] = []
@@ -987,4 +1527,7 @@ async def generate_flow_for_endpoints(
         specs=specs,
         saved_cases=saved_cases,
         ordered_endpoint_ids=[ep.id for ep in ordered_eps],
+        dropped_cases=dropped_cases,
+        quality_warnings=quality_warnings,
+        probe_observations=probe_observations_summary,
     )

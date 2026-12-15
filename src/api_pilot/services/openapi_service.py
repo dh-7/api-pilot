@@ -176,6 +176,8 @@ def diff_parsed_endpoints(
         changed_fields: list[str] = []
         if (existing.summary or None) != (item.summary or None):
             changed_fields.append("summary")
+        if (existing.description or None) != (item.description or None):
+            changed_fields.append("description")
         if list(existing.tags or []) != list(item.tags or []):
             changed_fields.append("tags")
         if dict(existing.request_schema or {}) != dict(item.request_schema or {}):
@@ -289,6 +291,7 @@ def upsert_parsed_endpoints(
         existing = existing_by_key.get(key)
         if existing is not None:
             existing.summary = item.summary
+            existing.description = item.description
             existing.tags = item.tags
             existing.request_schema = item.request_schema
             existing.response_schema = item.response_schema
@@ -305,6 +308,7 @@ def upsert_parsed_endpoints(
                 method=key[0],
                 path=key[1],
                 summary=item.summary,
+                description=item.description,
                 tags=item.tags,
                 request_schema=item.request_schema,
                 response_schema=item.response_schema,
@@ -377,7 +381,9 @@ def list_project_endpoints(
         endpoints = [
             ep
             for ep in endpoints
-            if kw in ep.path.lower() or (ep.summary is not None and kw in ep.summary.lower())
+            if kw in ep.path.lower()
+            or (ep.summary is not None and kw in ep.summary.lower())
+            or (ep.description is not None and kw in ep.description.lower())
         ]
 
     return endpoints

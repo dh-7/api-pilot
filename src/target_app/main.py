@@ -198,12 +198,26 @@ class _TargetStore:
     orders: dict[int, _OrderRecord] = field(default_factory=dict)
     next_user_id: int = 1
     next_order_id: int = 1
+    defects_enabled: bool = True
 
 
 _store = _TargetStore()
 
 
-def reset_state() -> None:
+def set_defects_enabled(enabled: bool) -> bool:
+    """切换靶场缺陷开关（True=含缺陷版，False=已修复版，用于差分评测）。"""
+    with _store.lock:
+        _store.defects_enabled = bool(enabled)
+        return _store.defects_enabled
+
+
+def is_defects_enabled() -> bool:
+    """返回靶场当前是否开启缺陷模式。"""
+    with _store.lock:
+        return _store.defects_enabled
+
+
+def reset_state(*, defects_enabled: bool | None = None) -> None:
     """Reset in-memory users, orders, and seeded product stock for clean test runs."""
     with _store.lock:
         _store.users.clear()
@@ -212,6 +226,7 @@ def reset_state() -> None:
         _store.orders.clear()
         _store.next_user_id = 1
         _store.next_order_id = 1
+        _store.defects_enabled = True if defects_enabled is None else bool(defects_enabled)
 
 
 def _hash_password(password: str) -> str:
@@ -322,11 +337,21 @@ app = FastAPI(
 )
 
 
+class _DefectsToggleRequest(BaseModel):
+    enabled: bool = True
+
+
 @app.post("/_internal/reset", include_in_schema=False)
-def internal_reset() -> dict[str, str]:
+def internal_reset(defects_enabled: bool | None = None) -> dict[str, str | bool]:
     """Internal helper endpoint to reset in-memory state between external subprocess runs."""
-    reset_state()
-    return {"status": "reset"}
+    reset_state(defects_enabled=defects_enabled)
+    return {"status": "reset", "defects_enabled": is_defects_enabled()}
+
+
+@app.post("/_internal/defects", include_in_schema=False)
+def internal_set_defects(payload: _DefectsToggleRequest) -> dict[str, bool]:
+    """内部控制端点：在差分评测时切换靶场缺陷/已修复模式（不暴露到 OpenAPI）。"""
+    return {"defects_enabled": set_defects_enabled(payload.enabled)}
 
 
 @app.get(
@@ -460,6 +485,12 @@ def get_product(product_id: int) -> ApiResponse[ProductOut]:
     response_model=ApiResponse[OrderOut],
     tags=["orders"],
     summary="Create a new order",
+    responses={
+        401: {"description": "Authentication required"},
+        404: {"description": "Product not found"},
+        409: {"description": "Insufficient product stock"},
+        422: {"description": "Invalid order quantity or request payload"},
+    },
 )
 def create_order(
     payload: CreateOrderRequest,
@@ -467,10 +498,9 @@ def create_order(
 ) -> ApiResponse[OrderOut]:
     """Create an order for the authenticated user.
 
-    Deliberate Defect #1:
-    Does not validate `payload.quantity <= 0` or `payload.quantity > product.stock`,
-    allowing zero/negative-quantity orders and negative inventory overselling.
+    Quantity must be a positive integer within available product stock.
     """
+    # 内置缺陷 D1：defects_enabled=True 时故意跳过 quantity <= 0 与超库存校验。
     with _store.lock:
         product = _store.products.get(payload.product_id)
         if product is None:
@@ -479,7 +509,18 @@ def create_order(
                 detail="Product not found",
             )
 
-        # Intentionally missing validation for quantity <= 0 and stock availability.
+        if not _store.defects_enabled:
+            if payload.quantity <= 0:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Quantity must be greater than 0",
+                )
+            if payload.quantity > product.stock:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Insufficient product stock",
+                )
+
         product.stock -= payload.quantity
         total_price = round(product.price * payload.quantity, 2)
 
@@ -507,18 +548,24 @@ def create_order(
     response_model=ApiResponse[OrderListData],
     tags=["orders"],
     summary="List orders",
+    responses={
+        401: {"description": "Authentication required"},
+        403: {"description": "Forbidden when querying another user's orders"},
+    },
 )
 def list_orders(
     current_user: Annotated[_UserRecord, Depends(get_current_user)],
     user_id: Annotated[int | None, Query(description="Optional user ID filter")] = None,
 ) -> ApiResponse[OrderListData]:
-    """List orders for the current user, or an arbitrary user_id when supplied.
-
-    Deliberate Defect #2 (list):
-    Accepts `user_id` query filter without verifying `user_id == current_user.id`.
-    """
-    target_user_id = current_user.id if user_id is None else user_id
+    """List orders belonging to the authenticated user."""
+    # 内置缺陷 D2（列表越权）：defects_enabled=True 时允许传入他人 user_id 越权查询。
     with _store.lock:
+        if not _store.defects_enabled and user_id is not None and user_id != current_user.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: cannot view other users' orders",
+            )
+        target_user_id = current_user.id if user_id is None else user_id
         matched = [
             _to_order_out(order)
             for order in _store.orders.values()
@@ -532,22 +579,27 @@ def list_orders(
     response_model=ApiResponse[OrderOut],
     tags=["orders"],
     summary="Get order details by ID",
+    responses={
+        401: {"description": "Authentication required"},
+        404: {"description": "Order not found or not owned by current user"},
+    },
 )
 def get_order(
     order_id: int,
     current_user: Annotated[_UserRecord, Depends(get_current_user)],
 ) -> ApiResponse[OrderOut]:
-    """Fetch order details by ID.
-
-    Deliberate Defect #2 (detail IDOR):
-    Requires authentication (`current_user`), but intentionally omits ownership
-    verification (`order.user_id == current_user.id`), exposing other users' orders.
-    """
-    _ = current_user
+    """Fetch order details by ID for the authenticated owner."""
+    # 内置缺陷 D2（详情 IDOR）：defects_enabled=True 时跳过归属校验暴露他人订单。
     with _store.lock:
         order = _store.orders.get(order_id)
+        defects_on = _store.defects_enabled
 
     if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found",
+        )
+    if not defects_on and order.user_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Order not found",

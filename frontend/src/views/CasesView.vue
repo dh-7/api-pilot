@@ -232,6 +232,7 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
   {
     title: '用例标题',
     key: 'name',
+    minWidth: 220,
     ellipsis: { tooltip: true },
     render: (row) => h('span', { style: { fontWeight: '600' } }, row.name),
   },
@@ -327,9 +328,9 @@ onMounted(() => {
 
 <template>
   <NSpace vertical :size="16">
-    <NCard title="测试用例库（八大要素 & YAML）">
+    <NCard title="测试用例库（八大要素 & YAML）" :header-style="{ flexWrap: 'wrap', gap: '8px' }">
       <template #header-extra>
-        <NSpace :size="8">
+        <NSpace :size="8" wrap>
           <NButton size="small" @click="handleExportProjectCases">
             <template #icon><Download :size="14" /></template>
             导出 YAML

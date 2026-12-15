@@ -23,6 +23,19 @@ class OpenAPIParseError(ValueError):
     """Raised when an OpenAPI document is malformed, unsupported, or has broken $ref pointers."""
 
 
+_MAX_ENDPOINT_DESCRIPTION_LEN = 4000
+
+
+def _clean_description(raw: Any) -> str | None:
+    """规范化并截断 OpenAPI operation/path description，避免超长文本撑爆提示词。"""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    return cleaned[:_MAX_ENDPOINT_DESCRIPTION_LEN]
+
+
 @dataclass(slots=True)
 class ParsedEndpoint:
     """Normalized internal contract for a single OpenAPI operation."""
@@ -30,6 +43,7 @@ class ParsedEndpoint:
     method: str
     path: str
     summary: str | None = None
+    description: str | None = None
     tags: list[str] = field(default_factory=list)
     request_schema: dict[str, Any] = field(default_factory=dict)
     response_schema: dict[str, Any] = field(default_factory=dict)
@@ -62,6 +76,7 @@ class OpenAPIParser:
             path_summary = (
                 path_item["summary"] if isinstance(path_item.get("summary"), str) else None
             )
+            path_description = _clean_description(path_item.get("description"))
 
             for method_key, raw_operation in path_item.items():
                 method_lower = method_key.lower()
@@ -79,6 +94,7 @@ class OpenAPIParser:
                         operation=raw_operation,
                         path_level_params=path_level_params,
                         path_summary=path_summary,
+                        path_description=path_description,
                     )
                 )
 
@@ -124,9 +140,11 @@ class OpenAPIParser:
         operation: dict[str, Any],
         path_level_params: Any,
         path_summary: str | None,
+        path_description: str | None = None,
     ) -> ParsedEndpoint:
         summary_val = operation.get("summary")
         summary = summary_val if isinstance(summary_val, str) else path_summary
+        description = _clean_description(operation.get("description")) or path_description
 
         raw_tags = operation.get("tags")
         tags = [str(tag) for tag in raw_tags] if isinstance(raw_tags, list) else []
@@ -156,6 +174,7 @@ class OpenAPIParser:
             method=method,
             path=path,
             summary=summary,
+            description=description,
             tags=tags,
             request_schema=request_schema,
             response_schema=response_schema,
@@ -596,6 +615,10 @@ def _convert_swagger2_to_openapi3(doc: dict[str, Any]) -> dict[str, Any]:
         if not full_path.startswith("/"):
             full_path = f"/{full_path}"
         new_path_item: dict[str, Any] = {}
+        if isinstance(raw_path_item.get("summary"), str):
+            new_path_item["summary"] = raw_path_item["summary"]
+        if isinstance(raw_path_item.get("description"), str):
+            new_path_item["description"] = raw_path_item["description"]
 
         if "parameters" in raw_path_item and isinstance(raw_path_item["parameters"], list):
             new_path_item["parameters"] = [
