@@ -67,6 +67,7 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "cases_dir": str(tmp_path / "cases"),
         "backups_dir": str(tmp_path / "backups"),
         "llm_mode": "mock",
+        "allow_private_network_urls": True,
         "auth_enabled": False,
         "apipilot_secret_key": "test-phase11-secret-key-at-least-32-bytes-long",
         "rate_limit_login_per_minute": 100,
@@ -912,7 +913,7 @@ async def test_llm_config_tuning_null_reset_and_reasoning_downgrade(
         json={
             "name": "ReasoningModel",
             "provider": "openai",
-            "base_url": "https://api.example.com/v1",
+            "base_url": "http://127.0.0.1:18082/v1",
             "api_key": "sk-tuning-test-1234",
             "model": "o3-mini",
             "is_default": True,
@@ -937,7 +938,7 @@ async def test_llm_config_tuning_null_reset_and_reasoning_downgrade(
         async def create(self, **kwargs: Any) -> Any:
             seen_calls.append(dict(kwargs))
             if "reasoning_effort" in kwargs:
-                req = httpx.Request("POST", "https://api.example.com/v1/chat/completions")
+                req = httpx.Request("POST", "http://127.0.0.1:18082/v1/chat/completions")
                 resp = httpx.Response(
                     400,
                     request=req,

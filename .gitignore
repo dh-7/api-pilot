@@ -19,10 +19,10 @@ htmlcov/
 *.db-wal
 *.db-shm
 *.sqlite3
-runs/
-cases/
-backups/
-reports/
+/runs/
+/cases/
+/backups/
+/reports/
 .env.production
 
 # IDE & OS

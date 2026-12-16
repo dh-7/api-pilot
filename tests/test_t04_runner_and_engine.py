@@ -897,7 +897,7 @@ def test_find_unresolved_placeholders_and_executor_surfacing() -> None:
     with httpx.Client(transport=transport) as http_client:
         result = execute_single_case(
             client=http_client,
-            base_url="http://mock.local/api/v3",
+            base_url="http://127.0.0.1/api/v3",
             case_payload={
                 "case_id": 10,
                 "name": "downstream step",
@@ -931,7 +931,7 @@ def test_unresolved_placeholders_prevent_false_pass_on_matching_status_code() ->
     with httpx.Client(transport=transport) as http_client:
         result = execute_single_case(
             client=http_client,
-            base_url="http://mock.local",
+            base_url="http://127.0.0.1",
             case_payload={
                 "case_id": 113,
                 "name": "越权读取-用户B读取用户A的图书",
