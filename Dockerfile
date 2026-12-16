@@ -6,7 +6,19 @@ RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 
-# Stage 2: 企业级 Python 3.12 通用镜像（同时支持 API 与独立 Worker 进程）
+# Stage 2: 构建纯净 Python 虚拟环境（构建完成后不带入 uv 及构建缓存）
+FROM python:3.12-slim-bookworm AS backend-builder
+ENV UV_NO_DEV=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_CACHE_DIR=/tmp/uv-cache
+WORKDIR /app
+RUN pip install --no-cache-dir "uv>=0.13.4"
+COPY pyproject.toml uv.lock README.md ./
+COPY src/ ./src/
+RUN uv sync --frozen --no-dev
+
+# Stage 3: 企业级 Python 3.12 通用运行镜像（同时支持 API 与独立 Worker 进程）
 FROM python:3.12-slim-bookworm AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -14,8 +26,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/app/.venv/bin:$PATH" \
     HOME=/tmp \
     XDG_CACHE_HOME=/tmp/.cache \
-    UV_NO_DEV=1 \
-    UV_LINK_MODE=copy \
     APP_ENV=prod \
     DATABASE_URL=sqlite:////data/db/api_pilot.db \
     CASES_DIR=/data/cases \
@@ -25,24 +35,22 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# 安装 PostgreSQL 客户端工具（支持 pg_dump/pg_restore）、uv 并创建非 root 运行用户
+# 升级 Debian Bookworm 安全补丁、安装 PostgreSQL 客户端工具并创建非 root 运行用户
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends postgresql-client && \
-    rm -rf /var/lib/apt/lists/* && \
-    pip install --no-cache-dir "uv==0.11.19" && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-client && \
+    apt-get autoremove -y && \
+    rm -rf /var/lib/apt/lists/* /root/.cache /tmp/.cache && \
     groupadd --gid 1000 --system apipilot && \
     useradd --uid 1000 --gid 1000 --system --home-dir /app --shell /usr/sbin/nologin apipilot && \
     mkdir -p /data/db /data/cases /data/runs /data/backups && \
     chown -R apipilot:apipilot /app /data
 
-COPY pyproject.toml uv.lock README.md alembic.ini ./
-COPY alembic/ ./alembic/
-COPY src/ ./src/
-COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
-
-RUN uv sync --frozen --no-dev && \
-    rm -rf /root/.cache /app/.cache && \
-    chown -R apipilot:apipilot /app /data
+COPY --from=backend-builder --chown=apipilot:apipilot /app/.venv /app/.venv
+COPY --chown=apipilot:apipilot pyproject.toml README.md alembic.ini ./
+COPY --chown=apipilot:apipilot alembic/ ./alembic/
+COPY --chown=apipilot:apipilot src/ ./src/
+COPY --from=frontend-builder --chown=apipilot:apipilot /app/frontend/dist ./frontend/dist
 
 USER apipilot
 
