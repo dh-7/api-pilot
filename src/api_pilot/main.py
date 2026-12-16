@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 from api_pilot.api import api_router
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import SessionLocal, get_db, init_db
-from api_pilot.core.llm_client import LLMQuotaExceededError
+from api_pilot.core.llm_client import LLMQuotaExceededError, aclose_cached_llm_clients
 from api_pilot.core.migrations import get_migration_status
 from api_pilot.core.observability import (
     configure_logging,
@@ -46,6 +46,17 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _DEFAULT_DEV_SECRET = "apipilot-dev-secret-key-change-in-production-32bytes"
 _DEFAULT_ADMIN_PASSWORD = "Admin@123456"
 _DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
+_GLOBAL_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
 logger = logging.getLogger(__name__)
 
 
@@ -67,20 +78,52 @@ def validate_production_baseline(
     """在生产环境下强制校验安全基线，不满足红线直接阻断启动（Fail-Fast）。"""
     if settings.app_env.lower() not in {"prod", "production"}:
         return
+    secret_key = settings.apipilot_secret_key.strip()
     if (
-        settings.apipilot_secret_key == _DEFAULT_DEV_SECRET
-        or len(settings.apipilot_secret_key.strip()) < 32
+        secret_key == _DEFAULT_DEV_SECRET
+        or len(secret_key) < 32
+        or secret_key.upper().startswith("CHANGE_ME")
     ):
         raise RuntimeError(
             "Production startup blocked: APIPILOT_SECRET_KEY must be a custom key (>=32 chars)"
+        )
+    enc_key = settings.apipilot_encryption_key.strip()
+    if enc_key and (
+        len(enc_key) < 32
+        or enc_key == _DEFAULT_DEV_SECRET
+        or enc_key.upper().startswith("CHANGE_ME")
+    ):
+        raise RuntimeError(
+            "Production startup blocked: APIPILOT_ENCRYPTION_KEY must be >=32 chars "
+            "and must not use default placeholders"
         )
     if not settings.auth_enabled:
         raise RuntimeError(
             "Production startup blocked: AUTH_ENABLED must be true in production mode"
         )
-    if not db_has_superadmin and settings.initial_admin_password == _DEFAULT_ADMIN_PASSWORD:
+    if not db_has_superadmin:
+        init_pw = settings.initial_admin_password.strip()
+        if (
+            init_pw == _DEFAULT_ADMIN_PASSWORD
+            or init_pw.upper().startswith("CHANGE_ME")
+            or len(init_pw) < 8
+            or not any(c.isalpha() for c in init_pw)
+            or not any(c.isdigit() for c in init_pw)
+        ):
+            raise RuntimeError(
+                "Production startup blocked: INITIAL_ADMIN_PASSWORD must be >=8 chars "
+                "(alpha+digit) and must not use default/CHANGE_ME placeholders"
+            )
+    metrics_tok = settings.metrics_auth_token.strip()
+    if metrics_tok and (metrics_tok.upper().startswith("CHANGE_ME") or len(metrics_tok) < 16):
         raise RuntimeError(
-            "Production startup blocked: INITIAL_ADMIN_PASSWORD must be customized before bootstrap"
+            "Production startup blocked: METRICS_AUTH_TOKEN must be >=16 chars "
+            "and must not use CHANGE_ME placeholders"
+        )
+    cors_origins = parse_csv_list(settings.cors_allowed_origins)
+    if "*" in cors_origins:
+        raise RuntimeError(
+            "Production startup blocked: CORS_ALLOWED_ORIGINS cannot contain '*' with credentials"
         )
     if settings.allow_private_network_urls:
         logger.warning(
@@ -95,7 +138,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     configure_logging(app_env=settings.app_env)
     validate_production_baseline(settings, db_has_superadmin=True)
 
-    init_db()
+    if settings.auto_migrate_on_startup:
+        init_db()
+    else:
+        import api_pilot.models  # noqa: F401
+
+        logger.info("Skipped startup DB migrations (AUTO_MIGRATE_ON_STARTUP=false)")
     with SessionLocal() as bootstrap_db:
         has_superadmin = bool(
             bootstrap_db.scalar(
@@ -105,7 +153,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         )
         validate_production_baseline(settings, db_has_superadmin=has_superadmin)
         ensure_initial_admin(bootstrap_db, settings=settings)
-    recover_interrupted_runs(runs_dir=Path(settings.runs_dir))
+    recover_interrupted_runs(runs_dir=Path(settings.runs_dir), settings=settings)
     recover_interrupted_ai_jobs(SessionLocal, settings=settings)
 
     sched_task: asyncio.Task[None] | None = None
@@ -137,23 +185,42 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 "Graceful shutdown cancelled %d still-running AI generation job(s)",
                 terminated_ai,
             )
+        await aclose_cached_llm_clients()
 
+
+_initial_settings = get_settings()
+_hide_docs_at_boot = (
+    _initial_settings.app_env.lower() in {"prod", "production"}
+    and _initial_settings.disable_docs_in_prod
+)
 
 app = FastAPI(
     title="ApiPilot",
     version="0.2.0",
     description="AI-assisted OpenAPI test generation, execution, and diagnosis platform",
     lifespan=lifespan,
+    docs_url=None if _hide_docs_at_boot else "/docs",
+    redoc_url=None if _hide_docs_at_boot else "/redoc",
+    openapi_url=None if _hide_docs_at_boot else "/openapi.json",
 )
 
-_startup_cors_origins = parse_csv_list(get_settings().cors_allowed_origins)
+_startup_cors_origins = tuple(
+    origin for origin in parse_csv_list(_initial_settings.cors_allowed_origins) if origin != "*"
+)
 if _startup_cors_origins:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(_startup_cors_origins),
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "X-Request-ID",
+            "X-Webhook-Token",
+        ],
+        expose_headers=["X-Total-Count", "X-Request-ID"],
     )
 
 
@@ -199,6 +266,17 @@ async def observability_middleware(
                 "Permissions-Policy",
                 "camera=(), microphone=(), geolocation=()",
             )
+            response.headers.setdefault("Content-Security-Policy", _GLOBAL_CSP)
+            if active_settings.app_env.lower() in {"prod", "production"}:
+                response.headers.setdefault(
+                    "Strict-Transport-Security",
+                    "max-age=31536000; includeSubDomains",
+                )
+        if (
+            request.url.path.startswith("/api/v1/auth/")
+            or request.url.path.endswith("/tokens")
+        ):
+            response.headers["Cache-Control"] = "no-store"
         return response
     finally:
         elapsed = time.perf_counter() - started
@@ -253,6 +331,7 @@ def readiness_check(
     """Deep readiness probe checking DB connectivity, schema migrations, and storage dirs."""
     checks: dict[str, Any] = {}
     ready = True
+    is_prod = settings.app_env.lower() in {"prod", "production"}
 
     try:
         db.execute(text("SELECT 1"))
@@ -261,7 +340,10 @@ def readiness_check(
         if not mig["up_to_date"]:
             ready = False
     except Exception as exc:
-        checks["database"] = {"ok": False, "error": str(exc)}
+        checks["database"] = {
+            "ok": False,
+            "error": "database_check_failed" if is_prod else str(exc),
+        }
         ready = False
 
     coordinator = get_coordinator(settings)
@@ -276,7 +358,11 @@ def readiness_check(
             if not ping_ok:
                 ready = False
         except Exception as exc:
-            checks["redis"] = {"ok": False, "mode": "redis", "error": str(exc)}
+            checks["redis"] = {
+                "ok": False,
+                "mode": "redis",
+                "error": "redis_check_failed" if is_prod else str(exc),
+            }
             ready = False
     else:
         checks["redis"] = {"ok": True, "mode": coordinator.mode}
@@ -286,14 +372,24 @@ def readiness_check(
             target = Path(raw_dir)
             target.mkdir(parents=True, exist_ok=True)
             writable = os.access(target, os.W_OK)
-            checks[label] = {"ok": writable, "path": str(target)}
+            if is_prod:
+                checks[label] = (
+                    {"ok": True}
+                    if writable
+                    else {"ok": False, "error": "storage_unwritable"}
+                )
+            else:
+                checks[label] = {"ok": writable, "path": str(target)}
             if not writable:
                 ready = False
         except OSError as exc:
-            checks[label] = {"ok": False, "error": str(exc)}
+            checks[label] = {
+                "ok": False,
+                "error": "storage_unwritable" if is_prod else str(exc),
+            }
             ready = False
 
-    payload = {
+    payload: dict[str, Any] = {
         "status": "ready" if ready else "degraded",
         "app": settings.app_name,
         "env": settings.app_env,
@@ -301,6 +397,13 @@ def readiness_check(
         "active_ai_jobs": get_active_ai_job_count(),
         "checks": checks,
     }
+    if settings.run_dispatch_mode == "worker":
+        online_workers = 0
+        try:
+            online_workers = coordinator.count_online_workers()
+        except Exception:
+            online_workers = 0
+        payload["online_workers"] = online_workers
     return JSONResponse(
         status_code=status.HTTP_200_OK if ready else status.HTTP_503_SERVICE_UNAVAILABLE,
         content=payload,
@@ -327,6 +430,11 @@ def prometheus_metrics(
         metrics_secret = settings.metrics_auth_token.strip()
         if not (metrics_secret and hmac.compare_digest(token, metrics_secret)):
             principal = resolve_bearer_principal(db, token, settings=settings)
+            if principal.auth_method == "jwt" and principal.must_change_password:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Password change required before accessing platform APIs",
+                )
             if not principal.is_superadmin:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -363,6 +471,11 @@ async def serve_spa_frontend(
         or normalized == "health"
         or normalized.startswith("health/")
         or normalized == "metrics"
+        or normalized == "docs"
+        or normalized.startswith("docs/")
+        or normalized == "redoc"
+        or normalized.startswith("redoc/")
+        or normalized == "openapi.json"
     ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

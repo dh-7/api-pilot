@@ -21,6 +21,75 @@ _EXACT_PLACEHOLDER_RE = re.compile(r"^\{\{\s*(.+?)\s*\}\}$", re.DOTALL)
 _INLINE_PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 _PATH_PARAM_RE = re.compile(r"(?<!\{)\{([^{}]+?)\}(?!\})")
 OMIT_SENTINEL = "__APIPILOT_OMIT__"
+_MAX_RENDERED_STRING_CHARS = 1_048_576
+_MAX_REGEX_EXPRESSION_LEN = 500
+_MAX_REGEX_INPUT_CHARS = 65_536
+_DANGEROUS_NESTED_QUANTIFIER_RE = re.compile(
+    r"(\+|\*|\{[0-9,]+\})\s*\)(\+|\*|\?|\{)|"
+    r"\((?:[^()\\]|\\.)*?(?:\+|\*|\{[0-9,]+\})(?:[^()\\]|\\.)*?\)\s*(?:\+|\*|\{[0-9,]+\})"
+)
+
+
+def _is_quantifier_start(pattern: str, idx: int) -> bool:
+    if idx >= len(pattern):
+        return False
+    ch = pattern[idx]
+    if ch in {"+", "*"}:
+        return True
+    if ch == "{":
+        close = pattern.find("}", idx + 1)
+        if close != -1 and all(c.isdigit() or c == "," for c in pattern[idx + 1 : close]):
+            return True
+    return False
+
+
+def _is_unsafe_regex_pattern(pattern: str) -> bool:
+    """线性扫描检测存在指数级回溯风险的嵌套量词与重叠循环分支（拦截 ReDoS）。"""
+    if _DANGEROUS_NESTED_QUANTIFIER_RE.search(pattern):
+        return True
+    stack: list[dict[str, bool]] = []
+    in_char_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_char_class = True
+            i += 1
+            continue
+        if ch == "(":
+            stack.append({"has_quantifier": False, "has_alt": False})
+            i += 1
+            continue
+        if ch == ")":
+            if stack:
+                frame = stack.pop()
+                next_i = i + 1
+                is_quantified = _is_quantifier_start(pattern, next_i)
+                if is_quantified and (frame["has_quantifier"] or frame["has_alt"]):
+                    return True
+                if stack:
+                    stack[-1]["has_quantifier"] = (
+                        stack[-1]["has_quantifier"] or frame["has_quantifier"] or is_quantified
+                    )
+                    stack[-1]["has_alt"] = stack[-1]["has_alt"] or frame["has_alt"]
+            i += 1
+            continue
+        if stack:
+            if ch == "|":
+                stack[-1]["has_alt"] = True
+            elif _is_quantifier_start(pattern, i):
+                stack[-1]["has_quantifier"] = True
+        i += 1
+    return False
 
 
 def _find_innermost_placeholder(text: str) -> tuple[int, int, str] | None:
@@ -68,20 +137,35 @@ def _render_string(
     depth: int = 0,
     render_errors: list[str] | None = None,
 ) -> Any:
-    """渲染 {{...}} 占位符（支持嵌套 $functions）及可选的 {param} 路径参数。"""
+    """渲染 {{...}} 占位符（支持嵌套 $functions）及可选的 {param} 路径参数（含防膨胀上限）。"""
+    if len(text) > _MAX_RENDERED_STRING_CHARS:
+        if render_errors is not None:
+            render_errors.append(
+                f"Template string exceeds max length ({_MAX_RENDERED_STRING_CHARS} chars)"
+            )
+        return text[:_MAX_RENDERED_STRING_CHARS]
+
     # Exact single non-nested placeholder preserves native Python type (int/list/dict/bool)
     if text.startswith("{{") and text.endswith("}}") and text.count("{{") == 1:
         token = text[2:-2].strip()
         ok, resolved = _resolve_token(token, merged_vars, render_errors=render_errors)
         if ok:
             if depth < 2 and isinstance(resolved, (str, list, dict)):
-                return _render_value(
+                out_val = _render_value(
                     resolved,
                     merged_vars,
                     replace_path_params=replace_path_params,
                     depth=depth + 1,
                     render_errors=render_errors,
                 )
+                if isinstance(out_val, str) and len(out_val) > _MAX_RENDERED_STRING_CHARS:
+                    if render_errors is not None:
+                        render_errors.append(
+                            f"Template expansion exceeded max length "
+                            f"({_MAX_RENDERED_STRING_CHARS} chars)"
+                        )
+                    return out_val[:_MAX_RENDERED_STRING_CHARS]
+                return out_val
             return resolved
         return text
 
@@ -91,24 +175,45 @@ def _render_string(
         changed = False
         search_from = 0
         out_parts: list[str] = []
+        total_len = 0
+        exceeded = False
         while True:
             span = _find_innermost_placeholder(rendered[search_from:])
             if span is None:
-                out_parts.append(rendered[search_from:])
+                tail = rendered[search_from:]
+                if total_len + len(tail) > _MAX_RENDERED_STRING_CHARS:
+                    exceeded = True
+                    out_parts.append(tail[: max(0, _MAX_RENDERED_STRING_CHARS - total_len)])
+                else:
+                    out_parts.append(tail)
                 break
             rel_start, rel_end, token = span
             abs_start = search_from + rel_start
             abs_end = search_from + rel_end
-            out_parts.append(rendered[search_from:abs_start])
+            prefix = rendered[search_from:abs_start]
+            out_parts.append(prefix)
+            total_len += len(prefix)
             ok, resolved = _resolve_token(token, merged_vars, render_errors=render_errors)
             if ok:
-                out_parts.append(str(resolved))
+                rep = str(resolved)
                 changed = True
             else:
-                out_parts.append(rendered[abs_start:abs_end])
+                rep = rendered[abs_start:abs_end]
+            if total_len + len(rep) > _MAX_RENDERED_STRING_CHARS:
+                exceeded = True
+                out_parts.append(rep[: max(0, _MAX_RENDERED_STRING_CHARS - total_len)])
+                break
+            out_parts.append(rep)
+            total_len += len(rep)
             search_from = abs_end
         new_rendered = "".join(out_parts)
         rendered = new_rendered
+        if exceeded:
+            if render_errors is not None:
+                render_errors.append(
+                    f"Template expansion exceeded max length ({_MAX_RENDERED_STRING_CHARS} chars)"
+                )
+            break
         if not changed:
             break
 
@@ -121,6 +226,12 @@ def _render_string(
             return match.group(0)
 
         rendered = _PATH_PARAM_RE.sub(_replace_path_param, rendered)
+        if len(rendered) > _MAX_RENDERED_STRING_CHARS:
+            if render_errors is not None:
+                render_errors.append(
+                    f"Template expansion exceeded max length ({_MAX_RENDERED_STRING_CHARS} chars)"
+                )
+            rendered = rendered[:_MAX_RENDERED_STRING_CHARS]
 
     return rendered
 
@@ -436,9 +547,18 @@ def extract_variables(
         elif source == "regex":
             if not expression:
                 err_detail = f"Extract '{var_name}': empty regex pattern"
+            elif len(expression) > _MAX_REGEX_EXPRESSION_LEN:
+                err_detail = (
+                    f"Extract '{var_name}': regex pattern exceeds max length "
+                    f"({_MAX_REGEX_EXPRESSION_LEN})"
+                )
+            elif _is_unsafe_regex_pattern(expression):
+                err_detail = (
+                    f"Extract '{var_name}': rejected regex with unsafe nested quantifiers"
+                )
             else:
                 try:
-                    m = re.search(expression, body_text)
+                    m = re.search(expression, body_text[:_MAX_REGEX_INPUT_CHARS])
                     if m:
                         found = True
                         value = m.group(1) if m.lastindex and m.lastindex >= 1 else m.group(0)

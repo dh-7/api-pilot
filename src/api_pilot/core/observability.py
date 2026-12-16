@@ -46,14 +46,22 @@ def configure_logging(*, app_env: str = "dev") -> None:
     """Configure structured JSON logging in production environments."""
     if app_env.lower() not in {"prod", "production"}:
         return
+    formatter = JsonLogFormatter()
     root_logger = logging.getLogger()
     if not root_logger.handlers:
         handler = logging.StreamHandler()
-        handler.setFormatter(JsonLogFormatter())
+        handler.setFormatter(formatter)
         root_logger.addHandler(handler)
     else:
         for existing_handler in root_logger.handlers:
-            existing_handler.setFormatter(JsonLogFormatter())
+            existing_handler.setFormatter(formatter)
+    for uvicorn_logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        uv_logger = logging.getLogger(uvicorn_logger_name)
+        for existing_handler in uv_logger.handlers:
+            existing_handler.setFormatter(formatter)
+
+
+_LATENCY_BUCKETS: tuple[float, ...] = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
 
 
 class MetricsRegistry:
@@ -61,9 +69,12 @@ class MetricsRegistry:
 
     def __init__(self, *, max_series: int = 500, db_cache_ttl_seconds: float = 5.0) -> None:
         self._lock = threading.Lock()
+        self._db_query_lock = threading.Lock()
         self._http_requests: dict[tuple[str, str, int], int] = defaultdict(int)
+        self._http_duration_buckets: list[int] = [0] * (len(_LATENCY_BUCKETS) + 1)
         self._http_duration_sum: float = 0.0
         self._http_duration_count: int = 0
+        self._llm_requests_processed: int = 0
         self._max_series = max(50, int(max_series))
         self._db_cache_ttl_seconds = max(0.0, float(db_cache_ttl_seconds))
         self._cached_db_at: float = 0.0
@@ -82,6 +93,7 @@ class MetricsRegistry:
         """Record a single completed HTTP request observation."""
         normalized_path = path if len(path) <= 120 else path[:120]
         series_key = (method.upper(), normalized_path, int(status_code))
+        clamped_duration = max(0.0, float(duration_seconds))
         with self._lock:
             if (
                 series_key not in self._http_requests
@@ -89,15 +101,26 @@ class MetricsRegistry:
             ):
                 series_key = (method.upper(), "/__other__", int(status_code))
             self._http_requests[series_key] += 1
-            self._http_duration_sum += max(0.0, float(duration_seconds))
+            for idx, upper in enumerate(_LATENCY_BUCKETS):
+                if clamped_duration <= upper:
+                    self._http_duration_buckets[idx] += 1
+            self._http_duration_buckets[-1] += 1
+            self._http_duration_sum += clamped_duration
             self._http_duration_count += 1
+
+    def record_llm_request(self) -> None:
+        """原子递增进程内单调 LLM 请求处理总计数。"""
+        with self._lock:
+            self._llm_requests_processed += 1
 
     def reset(self) -> None:
         """Clear collected in-memory metrics and DB snapshot cache (used by tests)."""
         with self._lock:
             self._http_requests.clear()
+            self._http_duration_buckets = [0] * (len(_LATENCY_BUCKETS) + 1)
             self._http_duration_sum = 0.0
             self._http_duration_count = 0
+            self._llm_requests_processed = 0
             self._cached_db_at = 0.0
             self._cached_db_stats = None
 
@@ -117,41 +140,53 @@ class MetricsRegistry:
             ):
                 return self._cached_db_stats
 
-        run_rows = [
-            (str(run_status), int(count))
-            for run_status, count in db.execute(
-                select(TestRun.status, func.count(TestRun.id)).group_by(TestRun.status)
-            ).all()
-        ]
-        ai_job_rows = [
-            (str(job_status), int(count))
-            for job_status, count in db.execute(
-                select(AiGenerationJob.status, func.count(AiGenerationJob.id)).group_by(
-                    AiGenerationJob.status
-                )
-            ).all()
-        ]
-        total_tokens = int(
-            db.scalar(select(func.coalesce(func.sum(LLMUsageLog.total_tokens), 0))) or 0
-        )
-        total_llm_calls = int(db.scalar(select(func.count(LLMUsageLog.id))) or 0)
-        draft_cases_count = int(
-            db.scalar(
-                select(func.count(TestCase.id)).where(TestCase.review_status == "draft")
+        # 独立单飞锁防 /metrics 并发抓取击穿 DB；持 _db_query_lock 期间不得逆向持有 _lock
+        with self._db_query_lock:
+            now = time.monotonic()
+            with self._lock:
+                if (
+                    not bypass_cache
+                    and self._cached_db_stats is not None
+                    and self._db_cache_ttl_seconds > 0
+                    and (now - self._cached_db_at) < self._db_cache_ttl_seconds
+                ):
+                    return self._cached_db_stats
+
+            run_rows = [
+                (str(run_status), int(count))
+                for run_status, count in db.execute(
+                    select(TestRun.status, func.count(TestRun.id)).group_by(TestRun.status)
+                ).all()
+            ]
+            ai_job_rows = [
+                (str(job_status), int(count))
+                for job_status, count in db.execute(
+                    select(AiGenerationJob.status, func.count(AiGenerationJob.id)).group_by(
+                        AiGenerationJob.status
+                    )
+                ).all()
+            ]
+            total_tokens = int(
+                db.scalar(select(func.coalesce(func.sum(LLMUsageLog.total_tokens), 0))) or 0
             )
-            or 0
-        )
-        stats = (
-            sorted(run_rows, key=lambda r: r[0]),
-            total_tokens,
-            total_llm_calls,
-            draft_cases_count,
-            sorted(ai_job_rows, key=lambda r: r[0]),
-        )
-        with self._lock:
-            self._cached_db_at = now
-            self._cached_db_stats = stats
-        return stats
+            total_llm_calls = int(db.scalar(select(func.count(LLMUsageLog.id))) or 0)
+            draft_cases_count = int(
+                db.scalar(
+                    select(func.count(TestCase.id)).where(TestCase.review_status == "draft")
+                )
+                or 0
+            )
+            stats = (
+                sorted(run_rows, key=lambda r: r[0]),
+                total_tokens,
+                total_llm_calls,
+                draft_cases_count,
+                sorted(ai_job_rows, key=lambda r: r[0]),
+            )
+            with self._lock:
+                self._cached_db_at = time.monotonic()
+                self._cached_db_stats = stats
+            return stats
 
     def render_prometheus(
         self,
@@ -168,8 +203,10 @@ class MetricsRegistry:
         ]
         with self._lock:
             items = sorted(self._http_requests.items())
+            dur_buckets = list(self._http_duration_buckets)
             dur_sum = self._http_duration_sum
             dur_count = self._http_duration_count
+            llm_requests_processed = self._llm_requests_processed
 
         for (method, path, status_code), count in items:
             safe_path = path.replace("\\", "\\\\").replace('"', '\\"')
@@ -180,17 +217,20 @@ class MetricsRegistry:
 
         lines.extend(
             [
-                "# HELP apipilot_http_request_duration_seconds_sum Total HTTP request duration.",
-                "# TYPE apipilot_http_request_duration_seconds_sum counter",
+                "# HELP apipilot_http_request_duration_seconds HTTP request latency histogram.",
+                "# TYPE apipilot_http_request_duration_seconds histogram",
+            ]
+        )
+        for idx, upper in enumerate(_LATENCY_BUCKETS):
+            lines.append(
+                f'apipilot_http_request_duration_seconds_bucket{{le="{upper}"}} '
+                f"{dur_buckets[idx]}"
+            )
+        lines.extend(
+            [
+                f'apipilot_http_request_duration_seconds_bucket{{le="+Inf"}} {dur_buckets[-1]}',
                 f"apipilot_http_request_duration_seconds_sum {dur_sum:.6f}",
-                "# HELP apipilot_http_request_duration_seconds_count Total timed HTTP requests.",
-                "# TYPE apipilot_http_request_duration_seconds_count counter",
                 f"apipilot_http_request_duration_seconds_count {dur_count}",
-                "# HELP apipilot_active_runs Currently active Pytest subprocess runs.",
-                "# TYPE apipilot_active_runs gauge",
-                f"apipilot_active_runs {max(0, int(active_runs))}",
-                "# HELP apipilot_test_runs_total Total test runs grouped by status.",
-                "# TYPE apipilot_test_runs_total gauge",
             ]
         )
 
@@ -205,6 +245,16 @@ class MetricsRegistry:
             bypass_cache=bypass_cache,
         )
         run_status_map = dict(run_rows)
+        effective_active_runs = max(max(0, int(active_runs)), run_status_map.get("running", 0))
+        lines.extend(
+            [
+                "# HELP apipilot_active_runs Currently active Pytest subprocess runs.",
+                "# TYPE apipilot_active_runs gauge",
+                f"apipilot_active_runs {effective_active_runs}",
+                "# HELP apipilot_test_runs_total Total test runs grouped by status.",
+                "# TYPE apipilot_test_runs_total gauge",
+            ]
+        )
         for run_status, count in run_rows:
             lines.append(f'apipilot_test_runs_total{{status="{run_status}"}} {count}')
 
@@ -231,12 +281,15 @@ class MetricsRegistry:
                 "# HELP apipilot_draft_cases_total Test cases awaiting human review.",
                 "# TYPE apipilot_draft_cases_total gauge",
                 f"apipilot_draft_cases_total {draft_cases_count}",
-                "# HELP apipilot_llm_calls_total Total recorded LLM calls.",
-                "# TYPE apipilot_llm_calls_total counter",
+                "# HELP apipilot_llm_calls_total Recorded LLM calls in retained usage logs.",
+                "# TYPE apipilot_llm_calls_total gauge",
                 f"apipilot_llm_calls_total {total_llm_calls}",
-                "# HELP apipilot_llm_tokens_total Total recorded LLM tokens consumed.",
-                "# TYPE apipilot_llm_tokens_total counter",
+                "# HELP apipilot_llm_tokens_total Recorded LLM tokens in retained usage logs.",
+                "# TYPE apipilot_llm_tokens_total gauge",
                 f"apipilot_llm_tokens_total {total_tokens}",
+                "# HELP apipilot_llm_requests_processed_total Monotonic processed LLM requests.",
+                "# TYPE apipilot_llm_requests_processed_total counter",
+                f"apipilot_llm_requests_processed_total {llm_requests_processed}",
             ]
         )
         return "\n".join(lines) + "\n"

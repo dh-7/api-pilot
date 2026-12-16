@@ -207,6 +207,29 @@ assertions:
   - `CoverageLevel` 扩展为 `fast | standard | exhaustive`；`GenerateCasesRequest` / `GenerateFlowRequest` 兼容新增可选 `max_cases`；`fast` 跳过重型 DDT 并通过 `select_fast_coverage_points` 精选核心点位，配合确定性裁剪（`enforce_single_endpoint_case_budget` / `enforce_flow_case_budget`，后者强制保护 `setup`/`teardown`/正向链与被引用 `extract` 步骤）。
   - `LLMClient` 携带 `reasoning_effort` 遇上游 `400`/`422`/`TypeError` 时自动记录 `WARNING` 并剥离原地重试一次。
 
+### 4.8 Phase 12 生产级 P0 阻断项清零契约（ADR-024）
+- **集群与调度可靠性**：
+  - `recover_interrupted_runs()` 仅在 `RUN_DISPATCH_MODE=embedded` 时清理 DB 状态；新增 `AUTO_MIGRATE_ON_STARTUP`（多副本部署置 `false`，交由独立 `migrate` Job），底层迁移串行获取 PostgreSQL `pg_advisory_lock`；
+  - 租约回收加分布式锁与原子条件 `UPDATE`，终态写回校验 `worker_id`；`worker` 模式跳过本地 Semaphore 二次排队；优雅停机按进程组杀死子进程并标记 `interrupted`；`RedisCoordinator` 捕获 `RedisError` 安全降级；LLM 配额锁抢锁失败 Fail-Closed 返回 `503`，过期 `pending` 预占行自动弃置。
+- **安全红线与灾备前端加固**：
+  - SSRF 封禁非全局 IP（含 CGNAT / `100.100.100.200` / `fd00:ec2::254` / IPv6 嵌入地址）、DNS 失败 Fail-Closed 并实施 `httpcore` 建连期 IP Pinning；项目级 API Token 联动成员移出/降权即时吊销或降级；执行快照（响应/断言/报错）与外部 LLM 上下文全链路脱敏并支持跨源重定向剥头；
+  - OIDC 强制非对称算法白名单、`HttpOnly` Cookie 防 Login CSRF，回调重定向 `/login?oidc_code=...` 并通过 `POST /api/v1/auth/oidc/exchange` 原子换取 JWT；
+  - `pg_dump`/`pg_restore` 使用 `PGPASSWORD` + 超时，逻辑快照开启 PG `REPEATABLE READ READ ONLY` 并支持自引用外键两阶段恢复与 `cases/` 原子切换；前端 `/auth/status` 异常 Fail-Closed，`CORS` 暴露 `X-Total-Count`/`X-Request-ID`，4 大核心列表全面启用服务端分页。
+
+### 4.9 Phase 13 生产级 P1 问题清零契约（ADR-025）
+- **Alembic 离线与异步热路径基线**：
+  - 数据库 Schema 保持 `V010`，`alembic/versions/0001~0004` 支持 `alembic upgrade head --sql` 在 SQLite 与 PostgreSQL 下离线输出（零 `VALUES (NULL`），`schema_migrations` 账本按 `up_to_version` 精确同步；
+  - 统一通过 `db_utc_datetime` 归一化数据库时间比较，通过 `session_factory_from_db` 安全派生会话工厂；磁盘/YAML 持久化与长耗时网络调用在无共享 `Session` 的前提下以 `asyncio.to_thread` 执行，周期维护通过 `CoordinatorBackend.renew_lock` 与分钟槽位锁实现多副本防重入与分批（200 条）清理；CLI 支持 `stdin` 传参执行并识别 `timed_out`/`interrupted`。
+- **LLM 容错与只读可观测契约**：
+  - `LLMClient` 按 `(EventLoop, 配置/策略)` LRU 缓存 `AsyncOpenAI` 客户端并在 `lifespan` 关闭时排干释放；提供默认阈值 `5` / 冷却 `30s` 的断路器（触发快失败抛出 `503`）、`Retry-After` + Full Jitter 退避及自修复降额（`max_retries_override=1`）；
+  - `/metrics` 输出 `apipilot_http_request_duration_seconds` 直方图、单调递增 `apipilot_llm_requests_processed_total` 计数器及精确 `# TYPE` 标签；`/health/ready` 零写表校验并支持 `prod` 脱敏与 `worker` 在线数汇报。
+- **纵深防 DoS、认证收敛与安全响应头**：
+  - 全部 YAML 解析统一经 `safe_load_yaml_bounded` 阻断别名炸弹；`extractor` 拒绝超长与嵌套量词正则并限制模板输出 `<= 1 MiB`；执行器隔离错误 Base64、限制 `load_profile`×DDT 放大并截断超 512 KiB 落库载荷；
+  - 认证实施 3 层登录限流、哑哈希防用户名枚举、`must_change_password` 仅放行 4 个认证接口、强制 `>=8` 位字母+数字密码及 JWT/项目 API Token 边界隔离，并识别 `::ffff:` 映射信任代理；生产配置校验 `APIPILOT_ENCRYPTION_KEY`、禁 `CHANGE_ME`/通配符 CORS；全站下发 CSP/HSTS 与 `/api/v1/auth/*` `Cache-Control: no-store`，HTML 测试报告以 `sandbox allow-scripts` 隔离。
+- **前端韧性、只读容器运维与供应链**：
+  - 前端收敛至 `0.2.0` 与后端对齐，具备单次 401 互斥防风暴守卫、`clearLocalSession()` 与 `useGlobalErrorBoundary` 全局异常兜底，扩展 Vitest 覆盖至 6 文件 48 条测试；
+  - Pytest 执行子进程禁用 `-p no:cacheprovider` 兼容只读根文件系统，Worker 周期写入原子心跳文件并提供 `api-pilot worker-health` 探针，补齐 K8s `ServiceAccount`/`PDB`/`NetworkPolicy`/`ServiceMonitor`、Trivy/CI 供应链门禁与标签发布工作流。
+
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。
 - 不包含前端 UI 自动化（Playwright / Selenium / Appium）。

@@ -13,14 +13,14 @@ apipilot.example.com {
         Referrer-Policy "strict-origin-when-cross-origin"
     }
 
-    # 如需仅向内网 Prometheus 暴露 /metrics，可取消注释并限制来源网段：
-    # @external_metrics {
-    #     path /metrics
-    #     not remote_ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.1
-    # }
-    # respond @external_metrics 403
+    # 仅向内网监控段暴露 /metrics，公网来源默认拦截
+    @external_metrics {
+        path /metrics
+        not remote_ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.1
+    }
+    respond @external_metrics 403
 
-    reverse_proxy apipilot:8000 {
+    reverse_proxy api:8000 {
         header_up X-Real-IP {remote_host}
         header_up X-Forwarded-Proto {scheme}
     }

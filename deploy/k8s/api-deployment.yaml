@@ -1,4 +1,4 @@
-# ApiPilot 无状态 API 服务 Deployment（多副本 + 迁移 InitContainer + 双探针 + Service）
+# ApiPilot 无状态 API 服务 Deployment（多副本 + 独立 Migrate Job 前置迁移 + 双探针 + Service）
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -19,26 +19,27 @@ spec:
         app.kubernetes.io/name: apipilot
         app.kubernetes.io/component: api
     spec:
+      serviceAccountName: apipilot-sa
+      terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
-      initContainers:
-        - name: db-migrate
-          image: apipilot:latest
-          command: ["uv", "run", "--no-sync", "alembic", "upgrade", "head"]
-          envFrom:
-            - configMapRef:
-                name: apipilot-config
-            - secretRef:
-                name: apipilot-secrets
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: apipilot
+              app.kubernetes.io/component: api
       containers:
         - name: api
-          image: apipilot:latest
+          image: ghcr.io/your-org/api-pilot:0.2.0
+          imagePullPolicy: IfNotPresent
           command:
-            - uv
-            - run
-            - --no-sync
-            - uvicorn
+            - /app/.venv/bin/uvicorn
             - api_pilot.main:app
             - --app-dir
             - src
@@ -47,7 +48,14 @@ spec:
             - --port
             - "8000"
             - --workers
-            - "2"
+            - "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           ports:
             - name: http
               containerPort: 8000
@@ -63,6 +71,17 @@ spec:
             limits:
               cpu: "2"
               memory: "2Gi"
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 3
+            failureThreshold: 20
+            timeoutSeconds: 3
           livenessProbe:
             httpGet:
               path: /health
@@ -80,16 +99,23 @@ spec:
           volumeMounts:
             - name: shared-storage
               mountPath: /data
+            - name: tmp-dir
+              mountPath: /tmp
       volumes:
         - name: shared-storage
           persistentVolumeClaim:
             claimName: apipilot-shared-pvc
+        - name: tmp-dir
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: apipilot-api
   namespace: apipilot
+  labels:
+    app.kubernetes.io/name: apipilot
+    app.kubernetes.io/component: api
 spec:
   selector:
     app.kubernetes.io/name: apipilot

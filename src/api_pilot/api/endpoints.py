@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
-    enforce_llm_rate_limit,
+    enforce_llm_rate_limit_async,
     get_current_principal,
     get_llm_client,
     require_project_access,
@@ -64,7 +64,7 @@ from api_pilot.services import (
     import_openapi_for_project,
     import_openapi_url_for_project,
     import_postman_to_project,
-    list_project_endpoints,
+    list_project_endpoints_paginated,
     resolve_cases_dir,
 )
 from api_pilot.services.auth_service import AuthPrincipal
@@ -129,6 +129,8 @@ async def import_openapi_from_url_route(
 ) -> OpenAPIImportResult:
     """Import an OpenAPI 3.x or Swagger 2.0 spec from a remote HTTP(S) URL."""
     require_project_access(db, principal, pid, min_role="maintainer")
+    if db.in_transaction():
+        db.rollback()
     try:
         result = await import_openapi_url_for_project(
             db,
@@ -190,6 +192,8 @@ async def diff_openapi_url(
 ) -> OpenAPIDiffResult:
     """Preview added, changed, and deprecated endpoints against a remote OpenAPI/Swagger URL."""
     require_project_access(db, principal, pid, min_role="viewer")
+    if db.in_transaction():
+        db.rollback()
     try:
         return await diff_openapi_url_for_project(
             db,
@@ -221,6 +225,8 @@ def import_curl_command_route(
 ) -> CurlImportResponse:
     """Parse a cURL command and save it as a standardized TestCase (and optional Endpoint)."""
     require_project_access(db, principal, pid, min_role="maintainer")
+    if db.in_transaction():
+        db.rollback()
     try:
         result = import_curl_to_project(
             db,
@@ -303,18 +309,16 @@ def list_endpoints(
 ) -> list[ApiEndpoint]:
     """List imported OpenAPI endpoints for a project with optional filters & pagination."""
     require_project_access(db, principal, pid, min_role="viewer")
-    items = list_project_endpoints(
+    items, total_count = list_project_endpoints_paginated(
         db,
         pid,
         method=method,
         tag=tag,
         keyword=keyword,
+        limit=limit,
+        offset=offset,
     )
-    response.headers["X-Total-Count"] = str(len(items))
-    if offset > 0:
-        items = items[offset:]
-    if limit is not None:
-        items = items[:limit]
+    response.headers["X-Total-Count"] = str(total_count)
     return items
 
 
@@ -381,8 +385,6 @@ async def generate_cases_for_endpoint(
             detail=f"Endpoint {eid} not found",
         )
     require_project_access(db, principal, endpoint.project_id, min_role="maintainer")
-    enforce_llm_rate_limit(request, principal, settings)
-
     req = payload or GenerateCasesRequest()
     if req.env_id is not None:
         env_row = db.get(Environment, req.env_id)
@@ -391,6 +393,10 @@ async def generate_cases_for_endpoint(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Environment {req.env_id} not found in project {endpoint.project_id}",
             )
+    # 先释放只读事务再执行异步限流与 LLM/探测耗时操作（使用 commit 保持 ORM 对象可用）
+    if db.in_transaction():
+        db.commit()
+    await enforce_llm_rate_limit_async(request, principal, settings)
     try:
         result = await generate_test_cases_for_endpoint(
             db,
@@ -425,7 +431,7 @@ async def generate_cases_for_endpoint(
         ) from exc
     except LLMClientError as exc:
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
+            status_code=getattr(exc, "status_code", status.HTTP_502_BAD_GATEWAY),
             detail=str(exc),
         ) from exc
 
@@ -464,7 +470,6 @@ async def generate_flow_for_project(
 ) -> GenerateFlowResponse:
     """Generate an ordered, variable-chained multi-endpoint test flow and optional suite."""
     require_project_access(db, principal, pid, min_role="maintainer")
-    enforce_llm_rate_limit(request, principal, settings)
     rows = list(
         db.scalars(
             select(ApiEndpoint).where(ApiEndpoint.id.in_(set(payload.endpoint_ids)))
@@ -489,6 +494,9 @@ async def generate_flow_for_project(
                 detail=f"Environment {payload.env_id} not found in project {pid}",
             )
 
+    if db.in_transaction():
+        db.commit()
+    await enforce_llm_rate_limit_async(request, principal, settings)
     try:
         result = await generate_flow_for_endpoints(
             db,
@@ -525,7 +533,7 @@ async def generate_flow_for_project(
         ) from exc
     except LLMClientError as exc:
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
+            status_code=getattr(exc, "status_code", status.HTTP_502_BAD_GATEWAY),
             detail=str(exc),
         ) from exc
 

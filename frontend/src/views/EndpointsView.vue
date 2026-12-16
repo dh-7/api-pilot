@@ -41,6 +41,7 @@ import {
   importOpenApiUrl,
   importPostmanCollection,
   listEndpoints,
+  listEndpointsPaged,
 } from '@/api/endpoints';
 import { listEnvironments } from '@/api/environments';
 import { listLlmConfigs } from '@/api/llmConfigs';
@@ -74,9 +75,19 @@ const pid = computed(() => Number(route.params.pid));
 const loading = ref(false);
 const importing = ref(false);
 const endpoints = ref<EndpointRead[]>([]);
+const wizardEndpoints = ref<EndpointRead[]>([]);
 const checkedRowKeys = ref<number[]>([]);
 const llmConfigs = ref<LLMConfigRead[]>([]);
 const environments = ref<EnvironmentRead[]>([]);
+
+const pagination = reactive({
+  page: 1,
+  pageSize: 20,
+  itemCount: 0,
+  showSizePicker: true,
+  pageSizes: [20, 50, 100],
+  prefix: ({ itemCount }: { itemCount?: number }) => `共 ${itemCount ?? 0} 条`,
+});
 
 const filterMethod = ref<string | null>(null);
 const filterTag = ref('');
@@ -206,17 +217,49 @@ async function loadEndpointsData(): Promise<void> {
   }
   loading.value = true;
   try {
-    endpoints.value = await listEndpoints(pid.value, {
+    const res = await listEndpointsPaged(pid.value, {
       method: filterMethod.value ?? undefined,
       tag: filterTag.value || undefined,
       keyword: filterKeyword.value || undefined,
+      limit: pagination.pageSize,
+      offset: (pagination.page - 1) * pagination.pageSize,
     });
+    endpoints.value = res.items;
+    pagination.itemCount = res.total;
     const validIds = new Set(endpoints.value.map((e) => e.id));
     checkedRowKeys.value = checkedRowKeys.value.filter((id) => validIds.has(id));
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {
     loading.value = false;
+  }
+}
+
+function handleFilterSearch(): void {
+  pagination.page = 1;
+  void loadEndpointsData();
+}
+
+function handlePageChange(page: number): void {
+  pagination.page = page;
+  void loadEndpointsData();
+}
+
+function handlePageSizeChange(pageSize: number): void {
+  pagination.pageSize = pageSize;
+  pagination.page = 1;
+  void loadEndpointsData();
+}
+
+async function openFlowWizard(): Promise<void> {
+  wizardEndpoints.value = endpoints.value;
+  flowWizardVisible.value = true;
+  if (pagination.itemCount > endpoints.value.length && Number.isInteger(pid.value) && pid.value > 0) {
+    try {
+      wizardEndpoints.value = await listEndpoints(pid.value);
+    } catch {
+      // 回退当前页接口列表
+    }
   }
 }
 
@@ -565,6 +608,7 @@ const columns = computed<DataTableColumns<EndpointRead>>(() => [
 
 watch(pid, () => {
   checkedRowKeys.value = [];
+  pagination.page = 1;
   void loadEndpointsData();
   void loadEnvironmentsData();
 });
@@ -617,8 +661,8 @@ onMounted(() => {
             size="small"
             type="info"
             secondary
-            :disabled="endpoints.length === 0"
-            @click="flowWizardVisible = true"
+            :disabled="pagination.itemCount === 0 && endpoints.length === 0"
+            @click="openFlowWizard"
           >
             <template #icon><GitBranch :size="14" /></template>
             AI 串联生成向导
@@ -627,7 +671,7 @@ onMounted(() => {
             size="small"
             type="success"
             secondary
-            :disabled="endpoints.length === 0"
+            :disabled="pagination.itemCount === 0 && endpoints.length === 0"
             @click="openProjectCoverageModal"
           >
             <template #icon><ShieldCheck :size="14" /></template>
@@ -647,32 +691,36 @@ onMounted(() => {
           placeholder="请求方法"
           clearable
           style="width: 140px"
-          @update:value="loadEndpointsData"
+          @update:value="handleFilterSearch"
         />
         <NInput
           v-model:value="filterTag"
           placeholder="按标签过滤"
           clearable
           style="width: 160px"
-          @keyup.enter="loadEndpointsData"
+          @keyup.enter="handleFilterSearch"
         />
         <NInput
           v-model:value="filterKeyword"
           placeholder="搜索路径或摘要关键词"
           clearable
           style="width: 240px"
-          @keyup.enter="loadEndpointsData"
+          @keyup.enter="handleFilterSearch"
         />
-        <NButton size="medium" @click="loadEndpointsData">查询</NButton>
+        <NButton size="medium" @click="handleFilterSearch">查询</NButton>
       </NSpace>
 
       <NDataTable
         v-model:checked-row-keys="checkedRowKeys"
+        remote
         :columns="columns"
         :data="endpoints"
         :loading="loading"
+        :pagination="pagination"
         :row-key="(row: EndpointRead) => row.id"
         :scroll-x="1000"
+        @update:page="handlePageChange"
+        @update:page-size="handlePageSizeChange"
       />
     </NCard>
 
@@ -960,7 +1008,7 @@ onMounted(() => {
     <GenerateFlowWizard
       v-model:show="flowWizardVisible"
       :project-id="pid"
-      :endpoints="endpoints"
+      :endpoints="wizardEndpoints"
       :llm-configs="llmConfigs"
       :environments="environments"
     />

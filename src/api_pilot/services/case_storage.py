@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, object_session
 
 from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.security import safe_load_yaml_bounded
 from api_pilot.models import ProjectDataFile, TestCase
 from api_pilot.schemas.test_case import (
     CasePriority,
@@ -237,16 +238,24 @@ def save_case_yaml(
     return target_path
 
 
-def save_cases_yaml_batch(
+def write_yaml_mirrors_sync(writes: Sequence[tuple[Path, str, Path | None]]) -> None:
+    """在独立工作线程中批量执行 YAML 原子落盘与旧文件清理（不含任何 DB 操作）。"""
+    for target_path, content, old_path in writes:
+        if old_path is not None and old_path != target_path and old_path.is_file():
+            old_path.unlink(missing_ok=True)
+        atomic_write_text(target_path, content)
+
+
+def prepare_cases_yaml_batch(
     db: Session,
     cases: Sequence[TestCase],
     *,
     cases_dir: Path | None = None,
     write_yaml_mirror: bool | None = None,
-) -> list[Path]:
-    """在一个事务内批量持久化用例到数据库，并按配置同步写入本地 YAML 镜像。"""
+) -> tuple[list[Path], list[tuple[Path, str, Path | None]]]:
+    """在一个事务内批量持久化用例到数据库，并返回待落盘的纯路径/内容清单。"""
     if not cases:
-        return []
+        return [], []
     db.add_all(cases)
     db.flush()
     batch_ids = {c.id for c in cases if c.id is not None}
@@ -267,21 +276,45 @@ def save_cases_yaml_batch(
         get_settings().yaml_mirror_enabled if write_yaml_mirror is None else write_yaml_mirror
     )
     paths: list[Path] = []
+    pending_writes: list[tuple[Path, str, Path | None]] = []
     for case in cases:
         case.case_code = _ensure_unique_case_code(
             db,
             case,
             reserved_codes=reserved_by_project[case.project_id],
         )
+        safe_code = _sanitize_slug(case.case_code, fallback=f"CASE_{case.id}")
+        target_path = root_dir / f"project_{case.project_id}" / f"{safe_code}_{case.id}.yaml"
         if mirror_enabled:
-            paths.append(_write_case_yaml_file(case, root_dir=root_dir))
+            case.case_code = ensure_case_code(case)
+            old_path = Path(case.yaml_path) if case.yaml_path else None
+            case.yaml_path = target_path.as_posix()
+            pending_writes.append((target_path, dump_case_yaml(case), old_path))
         else:
-            safe_code = _sanitize_slug(case.case_code, fallback=f"CASE_{case.id}")
             case.yaml_path = None
-            paths.append(root_dir / f"project_{case.project_id}" / f"{safe_code}_{case.id}.yaml")
+        paths.append(target_path)
     db.commit()
     for case in cases:
         db.refresh(case)
+    return paths, pending_writes
+
+
+def save_cases_yaml_batch(
+    db: Session,
+    cases: Sequence[TestCase],
+    *,
+    cases_dir: Path | None = None,
+    write_yaml_mirror: bool | None = None,
+) -> list[Path]:
+    """在一个事务内批量持久化用例到数据库，并按配置同步写入本地 YAML 镜像。"""
+    paths, pending_writes = prepare_cases_yaml_batch(
+        db,
+        cases,
+        cases_dir=cases_dir,
+        write_yaml_mirror=write_yaml_mirror,
+    )
+    if pending_writes:
+        write_yaml_mirrors_sync(pending_writes)
     return paths
 
 
@@ -290,8 +323,8 @@ def load_case_spec_from_yaml(yaml_path: str | Path) -> TestCaseSpec:
     path = Path(yaml_path)
     try:
         raw_text = path.read_text(encoding="utf-8")
-        loaded = yaml.safe_load(raw_text)
-    except (OSError, yaml.YAMLError) as exc:
+        loaded = safe_load_yaml_bounded(raw_text)
+    except (OSError, yaml.YAMLError, ValueError) as exc:
         raise CaseYamlError(f"Failed to read YAML file '{path}': {exc}") from exc
 
     if not isinstance(loaded, dict):
@@ -437,13 +470,13 @@ def read_project_data_file(
     if not path.is_file():
         raise CaseYamlError(f"Data file 'data/{filename}' not found in project {project_id}")
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
+        loaded = safe_load_yaml_bounded(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError, ValueError) as exc:
         raise CaseYamlError(f"Failed to read data file 'data/{filename}': {exc}") from exc
     return _parse_dataset_rows(loaded, source_label=f"data/{filename}")
 
 
-def save_project_data_file(
+def prepare_project_data_file_write(
     project_id: int,
     filename_or_relpath: str,
     rows: Sequence[dict[str, Any]],
@@ -451,8 +484,8 @@ def save_project_data_file(
     db: Session | None = None,
     cases_dir: Path | None = None,
     write_yaml_mirror: bool | None = None,
-) -> dict[str, Any]:
-    """校验并保存 DDT 数据集到数据库，同时按配置镜像写入本地 YAML 文件。"""
+) -> tuple[dict[str, Any], tuple[Path, str, Path | None] | None]:
+    """保存 DDT 数据集到数据库并返回可选的待写磁盘镜像元组。"""
     normalized_rows = _parse_dataset_rows(list(rows), source_label=filename_or_relpath)
     filename, path = resolve_project_data_file_path(
         project_id,
@@ -480,6 +513,7 @@ def save_project_data_file(
     mirror_enabled = (
         get_settings().yaml_mirror_enabled if write_yaml_mirror is None else write_yaml_mirror
     )
+    pending_write: tuple[Path, str, Path | None] | None = None
     if mirror_enabled or db is None:
         yaml_text = str(
             yaml.safe_dump(
@@ -489,14 +523,40 @@ def save_project_data_file(
                 default_flow_style=False,
             )
         )
-        atomic_write_text(path, yaml_text)
+        pending_write = (path, yaml_text, None)
 
-    return {
-        "filename": filename,
-        "data_file": f"data/{filename}",
-        "row_count": len(normalized_rows),
-        "rows": normalized_rows,
-    }
+    return (
+        {
+            "filename": filename,
+            "data_file": f"data/{filename}",
+            "row_count": len(normalized_rows),
+            "rows": normalized_rows,
+        },
+        pending_write,
+    )
+
+
+def save_project_data_file(
+    project_id: int,
+    filename_or_relpath: str,
+    rows: Sequence[dict[str, Any]],
+    *,
+    db: Session | None = None,
+    cases_dir: Path | None = None,
+    write_yaml_mirror: bool | None = None,
+) -> dict[str, Any]:
+    """校验并保存 DDT 数据集到数据库，同时按配置镜像写入本地 YAML 文件。"""
+    summary, pending_write = prepare_project_data_file_write(
+        project_id,
+        filename_or_relpath,
+        rows,
+        db=db,
+        cases_dir=cases_dir,
+        write_yaml_mirror=write_yaml_mirror,
+    )
+    if pending_write is not None:
+        write_yaml_mirrors_sync([pending_write])
+    return summary
 
 
 def delete_project_data_file(
@@ -639,8 +699,8 @@ def parse_cases_yaml_bytes(raw_bytes: bytes) -> list[TestCaseCreate]:
         raise CaseYamlError("YAML file must be valid UTF-8 text") from exc
 
     try:
-        parsed = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+        parsed = safe_load_yaml_bounded(text)
+    except (yaml.YAMLError, ValueError) as exc:
         raise CaseYamlError(f"Invalid YAML syntax: {exc}") from exc
 
     raw_items: list[Any]
@@ -769,7 +829,10 @@ def import_legacy_cases_directory(
                 or yaml_path.name in ignored_files
             ):
                 continue
-            raw_doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+            try:
+                raw_doc = safe_load_yaml_bounded(yaml_path.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError, ValueError) as exc:
+                raise CaseYamlError(f"Failed to read YAML file '{yaml_path}': {exc}") from exc
             if not isinstance(raw_doc, dict):
                 continue
             spec = TestCaseSpec.model_validate(raw_doc)

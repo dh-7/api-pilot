@@ -1,0 +1,21 @@
+# Prometheus Operator ServiceMonitor 示例（按需启用并创建对应的 metrics token Secret）
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: apipilot-api-monitor
+  namespace: apipilot
+  labels:
+    app.kubernetes.io/name: apipilot
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: apipilot
+      app.kubernetes.io/component: api
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+      bearerTokenSecret:
+        name: apipilot-secrets
+        key: METRICS_AUTH_TOKEN

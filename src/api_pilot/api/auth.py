@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import secrets
 from typing import Annotated, Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse, RedirectResponse
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
@@ -30,6 +33,7 @@ from api_pilot.schemas import (
     DeleteResponse,
     LoginRequest,
     LoginResponse,
+    OidcExchangeRequest,
     ProjectMemberCreate,
     ProjectMemberRead,
     ProjectMemberUpdate,
@@ -38,6 +42,7 @@ from api_pilot.schemas import (
     UserUpdate,
 )
 from api_pilot.services.auth_service import (
+    ROLE_LEVELS,
     AuthPrincipal,
     authenticate_user,
     count_active_superadmins,
@@ -52,9 +57,13 @@ from api_pilot.services.oidc_service import (
     OIDCAuthError,
     build_oidc_authorization_url,
     complete_oidc_callback,
+    consume_oidc_exchange_code,
+    create_oidc_exchange_code,
 )
 
 router = APIRouter(tags=["auth"])
+_OIDC_BIND_COOKIE = "apipilot_oidc_bind"
+_OIDC_COOKIE_PATH = "/api/v1/auth/oidc"
 
 
 def _resolve_actor_user(
@@ -81,6 +90,14 @@ def get_auth_status(
         try:
             principal = resolve_bearer_principal(db, raw_token, settings=settings)
         except HTTPException:
+            return AuthStatusResponse(
+                auth_enabled=settings.auth_enabled,
+                authenticated=False,
+                oidc_enabled=settings.oidc_enabled,
+                oidc_provider_name=settings.oidc_provider_name,
+                user=None,
+            )
+        if principal.auth_method == "api_token":
             return AuthStatusResponse(
                 auth_enabled=settings.auth_enabled,
                 authenticated=False,
@@ -116,16 +133,41 @@ def get_auth_status(
     )
 
 
-@router.get("/auth/oidc/authorize")
+@router.get("/auth/oidc/authorize", response_model=None)
 async def oidc_authorize(
     settings: Annotated[Settings, Depends(get_settings)],
     redirect_uri: Annotated[str | None, Query()] = None,
-) -> dict[str, str]:
-    """生成企业 OIDC 单点登录授权跳转 URL 与一次性 state。"""
+    redirect: Annotated[bool, Query()] = False,
+) -> Response:
+    """生成企业 OIDC 单点登录授权跳转 URL 与一次性 state（种下 HttpOnly 绑定 Cookie）。"""
+    binding_token = secrets.token_urlsafe(24)
+    binding_hash = hashlib.sha256(binding_token.encode("utf-8")).hexdigest()
     try:
-        return await build_oidc_authorization_url(settings, redirect_uri=redirect_uri)
+        payload = await build_oidc_authorization_url(
+            settings,
+            redirect_uri=redirect_uri,
+            binding_hash=binding_hash,
+        )
     except OIDCAuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    resp: Response = (
+        RedirectResponse(url=payload["authorize_url"], status_code=status.HTTP_302_FOUND)
+        if redirect
+        else JSONResponse(content=payload)
+    )
+    is_prod = settings.app_env.lower() in {"prod", "production"}
+    resp.set_cookie(
+        key=_OIDC_BIND_COOKIE,
+        value=binding_token,
+        max_age=300,
+        path=_OIDC_COOKIE_PATH,
+        httponly=True,
+        samesite="lax",
+        secure=is_prod,
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @router.get("/auth/oidc/callback", response_model=None)
@@ -137,12 +179,16 @@ async def oidc_callback(
     settings: Annotated[Settings, Depends(get_settings)],
     format: Annotated[str | None, Query()] = None,
 ) -> Response | LoginResponse:
-    """处理 OIDC 回调：换取并验签 ID Token，自动建号或匹配本地账号并签发平台 JWT。"""
+    """处理 OIDC 回调：校验绑定 Cookie 与 PKCE 并签发短期一次性交换码（不通过 URL 暴露 JWT）。"""
+    binding_cookie = request.cookies.get(_OIDC_BIND_COOKIE)
+    if db.in_transaction():
+        db.rollback()
     try:
         user, token, ttl_seconds = await complete_oidc_callback(
             db,
             code=code,
             state=state,
+            binding_cookie=binding_cookie,
             settings=settings,
         )
     except OIDCAuthError as exc:
@@ -171,11 +217,49 @@ async def oidc_callback(
             expires_in_seconds=ttl_seconds,
             user=UserRead.model_validate(user),
         )
-        return JSONResponse(content=body.model_dump(mode="json"))
+        json_resp = JSONResponse(content=body.model_dump(mode="json"))
+        json_resp.delete_cookie(key=_OIDC_BIND_COOKIE, path=_OIDC_COOKIE_PATH)
+        json_resp.headers["Cache-Control"] = "no-store"
+        return json_resp
 
-    return RedirectResponse(
-        url=f"/login?oidc_token={quote(token)}",
+    exchange_code = await asyncio.to_thread(
+        create_oidc_exchange_code,
+        settings,
+        user_id=user.id,
+        access_token=token,
+        expires_in_seconds=ttl_seconds,
+        ttl_seconds=30,
+    )
+    redir_resp = RedirectResponse(
+        url=f"/login?oidc_code={quote(exchange_code)}",
         status_code=status.HTTP_302_FOUND,
+    )
+    redir_resp.delete_cookie(key=_OIDC_BIND_COOKIE, path=_OIDC_COOKIE_PATH)
+    redir_resp.headers["Cache-Control"] = "no-store"
+    return redir_resp
+
+
+@router.post("/auth/oidc/exchange", response_model=LoginResponse)
+def oidc_exchange(
+    payload: OidcExchangeRequest,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> LoginResponse:
+    """原子消费一次性 OIDC 交换码换取平台会话 JWT（禁止重放）。"""
+    try:
+        user, token, ttl_seconds = consume_oidc_exchange_code(
+            db,
+            exchange_code=payload.code,
+            settings=settings,
+        )
+    except OIDCAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    response.headers["Cache-Control"] = "no-store"
+    return LoginResponse(
+        access_token=token,
+        expires_in_seconds=ttl_seconds,
+        user=UserRead.model_validate(user),
     )
 
 
@@ -191,14 +275,33 @@ def login(
         get_client_ip(request, trusted_proxies=parse_csv_list(settings.trusted_proxy_ips))
         or "local"
     )
-    get_coordinator(settings).check_rate_limit(
+    norm_user = payload.username.strip().lower()
+    coord = get_coordinator(settings)
+    login_limit = int(settings.rate_limit_login_per_minute)
+    coord.check_rate_limit(
+        "login_ip",
+        client_ip,
+        limit_per_minute=max(login_limit * 3, 60) if login_limit > 0 else 0,
+    )
+    coord.check_rate_limit(
         "login",
-        f"{client_ip}:{payload.username.strip().lower()}",
-        limit_per_minute=settings.rate_limit_login_per_minute,
+        f"{client_ip}:{norm_user}",
+        limit_per_minute=login_limit,
+    )
+    user_fail_limit = max(login_limit, 5) if login_limit > 0 else 0
+    coord.ensure_not_rate_limited(
+        "login_user_fail",
+        norm_user,
+        limit_per_minute=user_fail_limit,
     )
     ensure_initial_admin(db, settings=settings)
     user = authenticate_user(db, payload.username, payload.password)
     if user is None:
+        coord.check_rate_limit(
+            "login_user_fail",
+            norm_user,
+            limit_per_minute=user_fail_limit,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password",
@@ -234,6 +337,11 @@ def get_me(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> User:
     """Return the authenticated caller's user profile."""
+    if principal.auth_method == "api_token" and principal.token_project_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Project-scoped API token cannot access personal /auth/me endpoint",
+        )
     return _resolve_actor_user(db, principal, settings)
 
 
@@ -246,6 +354,11 @@ def change_password(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> dict[str, Any]:
     """Update the authenticated user's password, revoke prior JWTs, and return a fresh token."""
+    if principal.auth_method != "jwt":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="JWT authentication required for changing password",
+        )
     user = _resolve_actor_user(db, principal, settings)
     if not verify_password(payload.current_password, user.password_hash):
         raise HTTPException(
@@ -282,6 +395,11 @@ def logout(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> dict[str, Any]:
     """Revoke all active JWT sessions for the current user by incrementing token_version."""
+    if principal.auth_method != "jwt":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="JWT authentication required for logout",
+        )
     if principal.user_id is not None:
         user = db.get(User, principal.user_id)
         if user is not None:
@@ -573,6 +691,22 @@ def update_project_member(
     if target_user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"User {uid} not found")
     member.role = payload.role
+    role_levels_str: dict[str, int] = {str(k): v for k, v in ROLE_LEVELS.items()}
+    new_level = role_levels_str.get(payload.role, 1)
+    downgraded_tokens = 0
+    project_tokens = list(
+        db.scalars(
+            select(ApiToken).where(
+                ApiToken.project_id == pid,
+                ApiToken.user_id == uid,
+            )
+        ).all()
+    )
+    for tok in project_tokens:
+        tok_level = role_levels_str.get(tok.role, 1)
+        if tok_level > new_level:
+            tok.role = payload.role
+            downgraded_tokens += 1
     db.commit()
     db.refresh(member)
     record_audit_log(
@@ -582,7 +716,11 @@ def update_project_member(
         resource_id=member.id,
         project_id=pid,
         principal=principal,
-        detail={"target_username": target_user.username, "role": member.role},
+        detail={
+            "target_username": target_user.username,
+            "role": member.role,
+            "downgraded_tokens": downgraded_tokens,
+        },
         request=request,
     )
     return _serialize_member(member, target_user)
@@ -610,6 +748,13 @@ def remove_project_member(
             detail=f"User {uid} is not a member of project {pid}",
         )
     member_id = member.id
+    del_tokens_res = db.execute(
+        delete(ApiToken).where(
+            ApiToken.project_id == pid,
+            ApiToken.user_id == uid,
+        )
+    )
+    revoked_tokens = int(getattr(del_tokens_res, "rowcount", 0) or 0)
     db.delete(member)
     db.commit()
     record_audit_log(
@@ -619,7 +764,7 @@ def remove_project_member(
         resource_id=member_id,
         project_id=pid,
         principal=principal,
-        detail={"target_user_id": uid},
+        detail={"target_user_id": uid, "revoked_tokens": revoked_tokens},
         request=request,
     )
     return DeleteResponse(id=uid)

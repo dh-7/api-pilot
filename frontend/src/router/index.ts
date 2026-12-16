@@ -1,4 +1,11 @@
-import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router';
+import {
+  createMemoryHistory,
+  createRouter,
+  createWebHistory,
+  type RouteRecordRaw,
+  type Router,
+  type RouterHistory,
+} from 'vue-router';
 import { useAuthStore } from '@/stores/auth';
 import { useProjectStore } from '@/stores/project';
 
@@ -12,7 +19,7 @@ declare module 'vue-router' {
   }
 }
 
-const routes: RouteRecordRaw[] = [
+export const appRoutes: RouteRecordRaw[] = [
   {
     path: '/',
     redirect: '/projects',
@@ -173,46 +180,60 @@ const routes: RouteRecordRaw[] = [
   },
 ];
 
-export const router = createRouter({
-  history: createWebHistory(),
-  routes,
-});
+export function createAppRouter(
+  history?: RouterHistory,
+  customRoutes: RouteRecordRaw[] = appRoutes,
+): Router {
+  const resolvedHistory =
+    history ?? (typeof window !== 'undefined' ? createWebHistory() : createMemoryHistory());
 
-router.beforeEach(async (to) => {
-  const authStore = useAuthStore();
-  await authStore.bootstrap();
+  const instance = createRouter({
+    history: resolvedHistory,
+    routes: customRoutes,
+  });
 
-  if (to.meta.public) {
-    if (to.name === 'login' && authStore.authenticated && authStore.authEnabled) {
+  instance.beforeEach(async (to) => {
+    const authStore = useAuthStore();
+    await authStore.bootstrap();
+
+    if (to.meta.public) {
+      if (to.name === 'login' && authStore.authenticated && authStore.authEnabled) {
+        return { path: '/projects' };
+      }
+      return true;
+    }
+
+    if (authStore.bootstrapError || (authStore.authEnabled && !authStore.authenticated)) {
+      return {
+        name: 'login',
+        query: { redirect: to.fullPath },
+      };
+    }
+
+    if (to.meta.requiresSuperadmin && authStore.authEnabled && !authStore.isSuperadmin) {
       return { path: '/projects' };
     }
+
     return true;
-  }
+  });
 
-  if (authStore.authEnabled && !authStore.authenticated) {
-    return {
-      name: 'login',
-      query: { redirect: to.fullPath },
-    };
-  }
-
-  if (to.meta.requiresSuperadmin && authStore.authEnabled && !authStore.isSuperadmin) {
-    return { path: '/projects' };
-  }
-
-  return true;
-});
-
-router.afterEach((to) => {
-  const pageTitle = to.meta.title ? `${to.meta.title} · ApiPilot` : 'ApiPilot';
-  document.title = pageTitle;
-
-  const rawPid = to.params.pid;
-  if (rawPid !== undefined) {
-    const parsed = Number(rawPid);
-    if (Number.isInteger(parsed) && parsed > 0) {
-      const projectStore = useProjectStore();
-      projectStore.setActiveProjectId(parsed);
+  instance.afterEach((to) => {
+    const pageTitle = to.meta.title ? `${to.meta.title} · ApiPilot` : 'ApiPilot';
+    if (typeof document !== 'undefined') {
+      document.title = pageTitle;
     }
-  }
-});
+
+    const rawPid = to.params.pid;
+    if (rawPid !== undefined) {
+      const parsed = Number(rawPid);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        const projectStore = useProjectStore();
+        projectStore.setActiveProjectId(parsed);
+      }
+    }
+  });
+
+  return instance;
+}
+
+export const router = createAppRouter();

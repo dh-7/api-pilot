@@ -35,6 +35,7 @@ ROLE_LEVELS: dict[ProjectRole, int] = {
 }
 
 _JWT_ALGORITHM = "HS256"
+_DUMMY_PASSWORD_HASH = hash_password("ApiPilotDummyTimingGuard123!")
 
 
 @dataclass(slots=True, frozen=True)
@@ -47,6 +48,7 @@ class AuthPrincipal:
     auth_method: AuthMethod
     token_project_id: int | None = None
     token_role: ProjectRole | None = None
+    must_change_password: bool = False
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -125,6 +127,8 @@ def authenticate_user(db: Session, username: str, password: str) -> User | None:
     """Verify username/password and return active User, updating last_login_at."""
     user = db.scalars(select(User).where(User.username == username.strip())).first()
     if user is None or not user.is_active:
+        # 执行固定成本哑哈希校验，消除用户名存在性与停用状态的计时侧信道
+        verify_password(password, _DUMMY_PASSWORD_HASH)
         return None
     if not verify_password(password, user.password_hash):
         return None
@@ -243,6 +247,7 @@ def resolve_bearer_principal(
         username=user.username,
         is_superadmin=bool(user.is_superadmin),
         auth_method="jwt",
+        must_change_password=bool(getattr(user, "must_change_password", False)),
     )
 
 
@@ -258,7 +263,27 @@ def get_effective_project_role(
     if principal.auth_method == "api_token":
         token_role = principal.token_role or "viewer"
         if principal.token_project_id is not None:
-            return token_role if principal.token_project_id == project_id else None
+            if principal.token_project_id != project_id or principal.user_id is None:
+                return None
+            member = db.scalars(
+                select(ProjectMember).where(
+                    ProjectMember.project_id == project_id,
+                    ProjectMember.user_id == principal.user_id,
+                )
+            ).first()
+            if member is None:
+                owner = db.get(User, principal.user_id)
+                if owner is not None and owner.is_superadmin and owner.is_active:
+                    return token_role
+                return None
+            scoped_member_role: ProjectRole = (
+                member.role if member.role in ROLE_LEVELS else "viewer"
+            )  # type: ignore[assignment]
+            return (
+                scoped_member_role
+                if ROLE_LEVELS[scoped_member_role] <= ROLE_LEVELS[token_role]
+                else token_role
+            )
         if principal.user_id is None:
             return None
         member = db.scalars(
@@ -403,6 +428,20 @@ def count_active_superadmins(db: Session) -> int:
     )
 
 
+def _parse_normalized_ip(
+    raw_ip: str | None,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not raw_ip:
+        return None
+    try:
+        parsed = ipaddress.ip_address(raw_ip.strip())
+    except ValueError:
+        return None
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        return parsed.ipv4_mapped
+    return parsed
+
+
 def _ip_matches_trusted_proxies(raw_ip: str | None, trusted_proxies: Sequence[str]) -> bool:
     if not raw_ip or not trusted_proxies:
         return False
@@ -410,13 +449,16 @@ def _ip_matches_trusted_proxies(raw_ip: str | None, trusted_proxies: Sequence[st
         peer_ip = ipaddress.ip_address(raw_ip.strip())
     except ValueError:
         return False
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [peer_ip]
+    if isinstance(peer_ip, ipaddress.IPv6Address) and peer_ip.ipv4_mapped is not None:
+        candidates.append(peer_ip.ipv4_mapped)
     for entry in trusted_proxies:
         cleaned = str(entry).strip()
         if not cleaned:
             continue
         try:
             net = ipaddress.ip_network(cleaned, strict=False)
-            if peer_ip in net:
+            if any(cand.version == net.version and cand in net for cand in candidates):
                 return True
         except ValueError:
             continue
@@ -428,24 +470,39 @@ def get_client_ip(
     *,
     trusted_proxies: Sequence[str] | None = None,
 ) -> str | None:
-    """提取客户端真实 IP：仅当直连对端命中受信代理白名单时才解析 X-Forwarded-For。"""
+    """提取客户端真实 IP：仅当直连对端命中受信代理白名单时才解析合法 X-Forwarded-For IP。"""
     if request is None:
         return None
-    peer_host = str(request.client.host)[:64] if request.client and request.client.host else None
+    raw_peer = str(request.client.host).strip() if request.client and request.client.host else None
+    parsed_peer = _parse_normalized_ip(raw_peer)
+    peer_host = (
+        str(parsed_peer)
+        if parsed_peer is not None
+        else (raw_peer[:64] if raw_peer else None)
+    )
     proxies = (
         tuple(trusted_proxies)
         if trusted_proxies is not None
         else parse_csv_list(get_settings().trusted_proxy_ips)
     )
-    if _ip_matches_trusted_proxies(peer_host, proxies):
-        forwarded = request.headers.get("x-forwarded-for")
+    if _ip_matches_trusted_proxies(raw_peer, proxies):
+        if hasattr(request.headers, "getlist"):
+            raw_xff_list = request.headers.getlist("x-forwarded-for")
+        else:
+            single_xff = request.headers.get("x-forwarded-for")
+            raw_xff_list = [single_xff] if single_xff else []
+        forwarded = ",".join(item for item in raw_xff_list if item)
         if forwarded:
-            candidates = [part.strip() for part in forwarded.split(",") if part.strip()]
-            for candidate in reversed(candidates):
+            valid_ips: list[str] = []
+            for part in forwarded.split(","):
+                parsed = _parse_normalized_ip(part)
+                if parsed is not None:
+                    valid_ips.append(str(parsed))
+            for candidate in reversed(valid_ips):
                 if not _ip_matches_trusted_proxies(candidate, proxies):
                     return candidate[:64]
-            if candidates:
-                return candidates[0][:64]
+            if valid_ips:
+                return valid_ips[0][:64]
     return peer_host
 
 

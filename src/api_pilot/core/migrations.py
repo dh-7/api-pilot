@@ -3,19 +3,75 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from alembic.config import Config as AlembicConfig
-from sqlalchemy import Connection, Engine, inspect, text
+from sqlalchemy import Connection, Engine, bindparam, inspect, text
+from sqlalchemy.engine.mock import MockConnection
 
 from alembic import command as alembic_command
 from api_pilot.core.security import encrypt_secret_value, is_encrypted_secret
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
+_PG_MIGRATION_ADVISORY_LOCK_KEY = 6174202601
+_LOCAL_MIGRATION_LOCK = threading.RLock()
+_MIGRATION_LOCK_TLS = threading.local()
+
+
+@contextmanager
+def migration_advisory_lock(target_engine: Engine) -> Iterator[None]:
+    """Serialize DDL and migration execution across threads and PostgreSQL processes (reentrant)."""
+    depths: dict[str, int] | None = getattr(_MIGRATION_LOCK_TLS, "depths", None)
+    if depths is None:
+        depths = {}
+        _MIGRATION_LOCK_TLS.depths = depths
+
+    lock_scope = str(target_engine.url)
+    current_depth = depths.get(lock_scope, 0)
+    if current_depth > 0:
+        depths[lock_scope] = current_depth + 1
+        try:
+            yield
+        finally:
+            if depths[lock_scope] <= 1:
+                depths.pop(lock_scope, None)
+            else:
+                depths[lock_scope] -= 1
+        return
+
+    if target_engine.dialect.name == "postgresql":
+        with target_engine.connect() as lock_conn:
+            lock_conn = lock_conn.execution_options(isolation_level="AUTOCOMMIT")
+            lock_conn.execute(
+                text("SELECT pg_advisory_lock(:lock_key)"),
+                {"lock_key": _PG_MIGRATION_ADVISORY_LOCK_KEY},
+            )
+            depths[lock_scope] = 1
+            try:
+                yield
+            finally:
+                depths.pop(lock_scope, None)
+                try:
+                    lock_conn.execute(
+                        text("SELECT pg_advisory_unlock(:lock_key)"),
+                        {"lock_key": _PG_MIGRATION_ADVISORY_LOCK_KEY},
+                    )
+                except Exception:
+                    pass
+        return
+
+    with _LOCAL_MIGRATION_LOCK:
+        depths[lock_scope] = 1
+        try:
+            yield
+        finally:
+            depths.pop(lock_scope, None)
 
 
 @dataclass(slots=True, frozen=True)
@@ -449,8 +505,14 @@ def _ensure_migrations_table(target_engine: Engine) -> None:
         )
 
 
-def sync_schema_migrations_ledger(conn: Connection) -> None:
-    """确保 schema_migrations 账本记录 V001~V010 完整（供 Alembic CLI 直接建库后同步）。"""
+def sync_schema_migrations_ledger(
+    conn: Any,
+    *,
+    up_to_version: str | None = None,
+    offline: bool = False,
+) -> None:
+    """确保 schema_migrations 账本按目标版本精确记录迁移（兼容 Alembic 在线与 --sql 离线模式）。"""
+    is_offline = bool(offline or isinstance(conn, MockConnection))
     conn.execute(
         text(
             """
@@ -463,29 +525,46 @@ def sync_schema_migrations_ledger(conn: Connection) -> None:
             """
         )
     )
-    existing = {
-        str(row[0])
-        for row in conn.execute(text("SELECT version FROM schema_migrations")).fetchall()
-    }
+    if is_offline:
+        existing: set[str] = set()
+    else:
+        existing = {
+            str(row[0])
+            for row in conn.execute(text("SELECT version FROM schema_migrations")).fetchall()
+        }
     now_iso = datetime.now(UTC).isoformat()
+    dialect_name = conn.dialect.name
     for spec in MIGRATIONS:
         if spec.version not in existing:
-            conn.execute(
-                text(
-                    """
+            if dialect_name == "postgresql":
+                sql = """
                     INSERT INTO schema_migrations
                     (version, name, checksum, applied_at)
                     VALUES (:version, :name, :checksum, :applied_at)
-                    """
-                ),
-                {
-                    "version": spec.version,
-                    "name": spec.name,
-                    "checksum": spec.checksum,
-                    "applied_at": now_iso,
-                },
+                    ON CONFLICT (version) DO NOTHING
+                """
+            elif dialect_name == "sqlite":
+                sql = """
+                    INSERT OR IGNORE INTO schema_migrations
+                    (version, name, checksum, applied_at)
+                    VALUES (:version, :name, :checksum, :applied_at)
+                """
+            else:
+                sql = """
+                    INSERT INTO schema_migrations
+                    (version, name, checksum, applied_at)
+                    VALUES (:version, :name, :checksum, :applied_at)
+                """
+            stmt = text(sql).bindparams(
+                bindparam("version", value=spec.version),
+                bindparam("name", value=spec.name),
+                bindparam("checksum", value=spec.checksum),
+                bindparam("applied_at", value=now_iso),
             )
+            conn.execute(stmt)
             existing.add(spec.version)
+        if up_to_version is not None and spec.version == up_to_version:
+            break
 
 
 def _sync_alembic_head(target_engine: Engine, *, had_v007_before: bool) -> None:
@@ -519,37 +598,46 @@ def _sync_alembic_head(target_engine: Engine, *, had_v007_before: bool) -> None:
 
 def run_migrations(target_engine: Engine) -> list[str]:
     """Apply all pending versioned migrations in order and return newly applied version codes."""
-    _ensure_migrations_table(target_engine)
-    with target_engine.begin() as conn:
-        existing = {
-            str(row[0])
-            for row in conn.execute(text("SELECT version FROM schema_migrations")).fetchall()
-        }
+    with migration_advisory_lock(target_engine):
+        _ensure_migrations_table(target_engine)
+        with target_engine.begin() as conn:
+            existing = {
+                str(row[0])
+                for row in conn.execute(text("SELECT version FROM schema_migrations")).fetchall()
+            }
 
-    had_v007_before = "V007" in existing
-    newly_applied: list[str] = []
-    for spec in MIGRATIONS:
-        # Always execute idempotent column backfill on SQLite to heal partial legacy schemas
-        spec.upgrade_fn(target_engine)
-        if spec.version not in existing:
-            now_iso = datetime.now(UTC).isoformat()
-            with target_engine.begin() as conn:
-                still_missing = (
-                    conn.execute(
-                        text("SELECT 1 FROM schema_migrations WHERE version = :version"),
-                        {"version": spec.version},
-                    ).fetchone()
-                    is None
-                )
-                if still_missing:
-                    conn.execute(
-                        text(
-                            """
+        had_v007_before = "V007" in existing
+        is_sqlite = target_engine.dialect.name == "sqlite"
+        is_pg = target_engine.dialect.name == "postgresql"
+        newly_applied: list[str] = []
+        for spec in MIGRATIONS:
+            # 仅对未应用版本执行迁移；SQLite 额外允许旧库增量列兜底补全，PG 禁止重复全量跑
+            if spec.version not in existing or is_sqlite:
+                spec.upgrade_fn(target_engine)
+            if spec.version not in existing:
+                now_iso = datetime.now(UTC).isoformat()
+                with target_engine.begin() as conn:
+                    if is_pg:
+                        insert_sql = """
                             INSERT INTO schema_migrations
                             (version, name, checksum, applied_at)
                             VALUES (:version, :name, :checksum, :applied_at)
-                            """
-                        ),
+                            ON CONFLICT (version) DO NOTHING
+                        """
+                    elif is_sqlite:
+                        insert_sql = """
+                            INSERT OR IGNORE INTO schema_migrations
+                            (version, name, checksum, applied_at)
+                            VALUES (:version, :name, :checksum, :applied_at)
+                        """
+                    else:
+                        insert_sql = """
+                            INSERT INTO schema_migrations
+                            (version, name, checksum, applied_at)
+                            VALUES (:version, :name, :checksum, :applied_at)
+                        """
+                    conn.execute(
+                        text(insert_sql),
                         {
                             "version": spec.version,
                             "name": spec.name,
@@ -557,18 +645,26 @@ def run_migrations(target_engine: Engine) -> list[str]:
                             "applied_at": now_iso,
                         },
                     )
-            existing.add(spec.version)
-            newly_applied.append(spec.version)
+                existing.add(spec.version)
+                newly_applied.append(spec.version)
 
-    _sync_alembic_head(target_engine, had_v007_before=had_v007_before)
-    return newly_applied
+        _sync_alembic_head(target_engine, had_v007_before=had_v007_before)
+        return newly_applied
 
 
 def get_migration_status(target_engine: Engine | Connection) -> dict[str, Any]:
-    """Return current schema migration status and applied history."""
+    """只读返回当前数据库迁移版本与账本历史（严禁执行任何建表或写 DDL）。"""
     engine_obj = target_engine.engine if isinstance(target_engine, Connection) else target_engine
-    _ensure_migrations_table(engine_obj)
-    with engine_obj.begin() as conn:
+    if not inspect(engine_obj).has_table("schema_migrations"):
+        return {
+            "head_version": HEAD_MIGRATION_VERSION,
+            "current_version": None,
+            "up_to_date": False,
+            "total_migrations": len(MIGRATIONS),
+            "applied_count": 0,
+            "applied": [],
+        }
+    with engine_obj.connect() as conn:
         rows = conn.execute(
             text(
                 "SELECT version, name, checksum, applied_at "

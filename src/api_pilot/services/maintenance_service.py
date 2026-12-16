@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import secrets
 import shutil
 import sqlite3
@@ -15,14 +16,28 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Date, DateTime, delete, select, text
+from sqlalchemy import Date, DateTime, delete, func, select, text, update
+from sqlalchemy.engine.url import URL, make_url
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import Base, create_db_engine, normalize_database_url
+from api_pilot.core.db import (
+    Base,
+    create_db_engine,
+    db_utc_datetime,
+    normalize_database_url,
+)
 from api_pilot.core.migrations import HEAD_MIGRATION_VERSION
 from api_pilot.core.security import decrypt_secret_value, encrypt_secret_value
-from api_pilot.models import AiGenerationJob, AuditLog, Environment, LLMConfig, LLMUsageLog, TestRun
+from api_pilot.models import (
+    AiGenerationJob,
+    AuditLog,
+    CaseResult,
+    Environment,
+    LLMConfig,
+    LLMUsageLog,
+    TestRun,
+)
 from api_pilot.schemas.auth import BackupRecordRead, RetentionCleanupResponse
 
 _TERMINAL_STATUSES = ("completed", "failed", "cancelled", "timed_out", "interrupted")
@@ -84,13 +99,16 @@ def cleanup_expired_runs(
     )
     active_runs_dir = (runs_dir or Path(active_settings.runs_dir)).resolve()
 
-    terminal_runs = list(
-        db.scalars(
-            select(TestRun)
-            .where(TestRun.status.in_(_TERMINAL_STATUSES))
-            .order_by(TestRun.id.desc())
-        ).all()
-    )
+    terminal_rows = db.execute(
+        select(
+            TestRun.id,
+            TestRun.suite_id,
+            TestRun.finished_at,
+            TestRun.started_at,
+        )
+        .where(TestRun.status.in_(_TERMINAL_STATUSES))
+        .order_by(TestRun.id.desc())
+    ).all()
 
     now_utc = datetime.now(UTC)
     cutoff_utc = (
@@ -98,69 +116,82 @@ def cleanup_expired_runs(
     )
 
     to_delete_ids: set[int] = set()
-    by_suite: dict[int, list[TestRun]] = defaultdict(list)
+    by_suite: dict[int, list[int]] = defaultdict(list)
 
-    for run in terminal_runs:
-        ref_dt = run.finished_at or run.started_at
+    for run_id, suite_id, finished_at, started_at in terminal_rows:
+        ref_dt = finished_at or started_at
         ref_utc = (
             (ref_dt.replace(tzinfo=UTC) if ref_dt.tzinfo is None else ref_dt.astimezone(UTC))
             if ref_dt is not None
             else None
         )
         if cutoff_utc is not None and ref_utc is not None and ref_utc < cutoff_utc:
-            to_delete_ids.add(run.id)
+            to_delete_ids.add(int(run_id))
         else:
-            by_suite[run.suite_id].append(run)
+            by_suite[int(suite_id)].append(int(run_id))
 
-    for _suite_id, suite_runs in by_suite.items():
-        if effective_max_per_suite > 0 and len(suite_runs) > effective_max_per_suite:
-            for overflow_run in suite_runs[effective_max_per_suite:]:
-                to_delete_ids.add(overflow_run.id)
+    for _suite_id, suite_run_ids in by_suite.items():
+        if effective_max_per_suite > 0 and len(suite_run_ids) > effective_max_per_suite:
+            for overflow_run_id in suite_run_ids[effective_max_per_suite:]:
+                to_delete_ids.add(overflow_run_id)
 
     deleted_runs = 0
     deleted_dirs = 0
+    batch_size = 200
+    sorted_delete_ids = sorted(to_delete_ids)
 
-    for run in terminal_runs:
-        if run.id in to_delete_ids:
-            db.delete(run)
-            deleted_runs += 1
-    if deleted_runs > 0:
+    for start in range(0, len(sorted_delete_ids), batch_size):
+        batch = sorted_delete_ids[start : start + batch_size]
+        db.execute(delete(CaseResult).where(CaseResult.run_id.in_(batch)))
+        db.execute(
+            update(TestRun)
+            .where(TestRun.parent_run_id.in_(batch))
+            .values(parent_run_id=None)
+            .execution_options(synchronize_session=False)
+        )
+        res_runs = db.execute(delete(TestRun).where(TestRun.id.in_(batch)))
+        deleted_runs += int(getattr(res_runs, "rowcount", 0) or 0)
         db.commit()
 
     if active_runs_dir.exists() and active_runs_dir.is_dir():
-        for run_id in to_delete_ids:
+        for run_id in sorted_delete_ids:
             run_subdir = active_runs_dir / str(run_id)
             if run_subdir.exists() and run_subdir.is_dir():
                 shutil.rmtree(run_subdir, ignore_errors=True)
                 deleted_dirs += 1
 
-        # Prune orphan numeric run directories not present in DB
-        existing_db_ids = {str(rid) for rid in db.scalars(select(TestRun.id)).all()}
-        for child in active_runs_dir.iterdir():
-            if child.is_dir() and child.name.isdigit() and child.name not in existing_db_ids:
-                shutil.rmtree(child, ignore_errors=True)
-                deleted_dirs += 1
+        # 分批核对数字目录对应的运行记录是否存在，避免全表查询 ID 驻留内存
+        numeric_dirs = [
+            (int(child.name), child)
+            for child in active_runs_dir.iterdir()
+            if child.is_dir() and child.name.isdigit()
+        ]
+        for start in range(0, len(numeric_dirs), batch_size):
+            chunk = numeric_dirs[start : start + batch_size]
+            chunk_ids = [rid for rid, _path in chunk]
+            existing_chunk_ids = set(
+                db.scalars(select(TestRun.id).where(TestRun.id.in_(chunk_ids))).all()
+            )
+            for rid, child in chunk:
+                if rid not in existing_chunk_ids:
+                    shutil.rmtree(child, ignore_errors=True)
+                    deleted_dirs += 1
 
     deleted_audit_logs = 0
     if effective_audit_days > 0:
-        audit_cutoff = (now_utc - timedelta(days=effective_audit_days)).replace(tzinfo=None)
+        audit_cutoff = db_utc_datetime(db, now_utc - timedelta(days=effective_audit_days))
         res_audit = db.execute(delete(AuditLog).where(AuditLog.created_at < audit_cutoff))
         deleted_audit_logs = int(getattr(res_audit, "rowcount", 0) or 0)
 
     deleted_llm_logs = 0
     if effective_llm_days > 0:
-        llm_cutoff = (now_utc - timedelta(days=effective_llm_days)).replace(tzinfo=None)
+        llm_cutoff = db_utc_datetime(db, now_utc - timedelta(days=effective_llm_days))
         res_llm = db.execute(delete(LLMUsageLog).where(LLMUsageLog.created_at < llm_cutoff))
         deleted_llm_logs = int(getattr(res_llm, "rowcount", 0) or 0)
 
     deleted_ai_jobs = 0
     if cutoff_utc is not None:
-        bind = db.get_bind()
-        job_cutoff = (
-            cutoff_utc.replace(tzinfo=None)
-            if (bind and bind.dialect.name == "sqlite")
-            else cutoff_utc
-        )
+        job_cutoff = db_utc_datetime(db, cutoff_utc)
         res_jobs = db.execute(
             delete(AiGenerationJob).where(
                 AiGenerationJob.status.in_(_AI_JOB_TERMINAL_STATUSES),
@@ -196,11 +227,69 @@ def _rotate_backup_archives(target_backups_dir: Path, max_keep: int) -> None:
 
 
 def _pg_cli_url(database_url: str) -> str:
-    """将 SQLAlchemy postgresql+psycopg:// 转换为 pg_dump/pg_restore 可识别的 postgresql://。"""
+    """将 SQLAlchemy postgresql+psycopg:// 转换为不含明文密码的 postgresql://。"""
+    safe_url, _env = _build_pg_cli_args_and_env(database_url)
+    return safe_url
+
+
+def _build_pg_cli_args_and_env(database_url: str) -> tuple[str, dict[str, str]]:
+    """剥离连接串密码并经由 PGPASSWORD 环境变量传给 pg_dump/pg_restore，防止命令行泄露。"""
     normalized = normalize_database_url(database_url)
-    if normalized.startswith("postgresql+psycopg://"):
-        return "postgresql://" + normalized[len("postgresql+psycopg://") :]
-    return normalized
+    url_obj = make_url(normalized)
+    driver = "postgresql" if url_obj.drivername.startswith("postgresql") else url_obj.drivername
+    password = url_obj.password
+    safe_url = URL.create(
+        drivername=driver,
+        username=url_obj.username,
+        password=None,
+        host=url_obj.host,
+        port=url_obj.port,
+        database=url_obj.database,
+        query=url_obj.query,
+    ).render_as_string(hide_password=False)
+    env = dict(os.environ)
+    if password is not None:
+        env["PGPASSWORD"] = str(password)
+    else:
+        env.pop("PGPASSWORD", None)
+    return safe_url, env
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65_536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _replace_directory_atomically(src_dir: Path, target_dir: Path) -> None:
+    """使用同父目录暂存+原子改名替换目录，并在异常时自动回滚旧目录。"""
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_hex(4)
+    staging_dir = target_dir.parent / f".{target_dir.name}.restoring.{token}"
+    backup_dir = target_dir.parent / f".{target_dir.name}.pre-restore.{token}"
+    shutil.copytree(src_dir, staging_dir)
+    moved_old = False
+    try:
+        if target_dir.exists():
+            target_dir.rename(backup_dir)
+            moved_old = True
+        staging_dir.rename(target_dir)
+    except Exception:
+        if moved_old and backup_dir.exists() and not target_dir.exists():
+            try:
+                backup_dir.rename(target_dir)
+            except OSError:
+                pass
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    else:
+        if moved_old and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def _create_postgresql_pg_dump_backup(
@@ -211,7 +300,7 @@ def _create_postgresql_pg_dump_backup(
     max_keep: int,
     active_settings: Settings,
 ) -> BackupRecordRead:
-    """使用 pg_dump --format=custom 创建 PostgreSQL 在线热备包。"""
+    """使用 pg_dump --format=custom 创建 PostgreSQL 在线热备包（PGPASSWORD 传密 + 超时控制）。"""
     pg_dump_bin = shutil.which("pg_dump")
     if not pg_dump_bin:
         raise ValueError(
@@ -222,24 +311,33 @@ def _create_postgresql_pg_dump_backup(
     suffix = secrets.token_hex(3)
     filename = f"apipilot-backup-{stamp}-{suffix}.tar.gz"
     archive_path = target_backups_dir / filename
+    safe_db_url, pg_env = _build_pg_cli_args_and_env(database_url)
 
     with tempfile.TemporaryDirectory(prefix="apipilot-pg-backup-") as tmp_str:
         tmp_dir = Path(tmp_str)
         dump_file = tmp_dir / "pg_dump.dump"
-        subprocess.run(
-            [
-                pg_dump_bin,
-                "--format=custom",
-                "--no-owner",
-                "--no-privileges",
-                f"--file={dump_file}",
-                _pg_cli_url(database_url),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        dump_sha256 = hashlib.sha256(dump_file.read_bytes()).hexdigest()
+        try:
+            subprocess.run(
+                [
+                    pg_dump_bin,
+                    "--format=custom",
+                    "--no-owner",
+                    "--no-privileges",
+                    f"--file={dump_file}",
+                    safe_db_url,
+                ],
+                env=pg_env,
+                timeout=600,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            err_detail = (exc.stderr or exc.stdout or "").strip()[-400:]
+            raise RuntimeError(
+                f"pg_dump failed with exit code {exc.returncode}: {err_detail}"
+            ) from exc
+        dump_sha256 = _sha256_file(dump_file)
         cases_file_count = (
             sum(1 for p in active_cases_dir.rglob("*") if p.is_file())
             if active_cases_dir.exists() and active_cases_dir.is_dir()
@@ -509,7 +607,7 @@ def verify_backup_archive(archive_path: Path) -> dict[str, Any]:
                 raise ValueError(f"SQLite integrity_check failed: {integrity}")
         elif has_pg:
             payload_file = tmp_dir / "pg_dump.dump"
-            actual_sha256 = hashlib.sha256(payload_file.read_bytes()).hexdigest()
+            actual_sha256 = _sha256_file(payload_file)
             expected_sha256 = manifest.get("db_sha256")
             if expected_sha256 and actual_sha256 != str(expected_sha256):
                 raise ValueError(
@@ -517,13 +615,14 @@ def verify_backup_archive(archive_path: Path) -> dict[str, Any]:
                 )
         else:
             payload_file = tmp_dir / "logical_snapshot.json"
-            actual_sha256 = hashlib.sha256(payload_file.read_bytes()).hexdigest()
+            actual_sha256 = _sha256_file(payload_file)
             expected_sha256 = manifest.get("db_sha256")
             if expected_sha256 and actual_sha256 != str(expected_sha256):
                 raise ValueError(
                     f"Backup DB checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
                 )
-            snap_obj = json.loads(payload_file.read_text(encoding="utf-8"))
+            with payload_file.open("r", encoding="utf-8") as snap_fh:
+                snap_obj = json.load(snap_fh)
             if not isinstance(snap_obj, dict) or not isinstance(snap_obj.get("tables"), dict):
                 raise ValueError("Invalid logical_snapshot.json payload")
 
@@ -563,7 +662,7 @@ def create_logical_snapshot_backup(
     keep_count: int | None = None,
     settings: Settings | None = None,
 ) -> BackupRecordRead:
-    """创建跨数据库方言（SQLite / PostgreSQL 通用）的逻辑快照备份包。"""
+    """创建跨数据库方言（SQLite / PostgreSQL REPEATABLE READ 一致性流式）逻辑快照备份包。"""
     active_settings = settings or get_settings()
     target_backups_dir = (
         backups_dir.resolve() if backups_dir is not None else resolve_backups_dir(active_settings)
@@ -574,68 +673,85 @@ def create_logical_snapshot_backup(
     )
     max_keep = active_settings.backup_keep_count if keep_count is None else max(1, int(keep_count))
 
-    tables_payload: dict[str, list[dict[str, Any]]] = {}
-    table_counts: dict[str, int] = {}
-    for table in Base.metadata.sorted_tables:
-        rows = db.execute(select(table)).mappings().all()
-        serialized_rows = [
-            {col_name: _json_safe_cell(col_val) for col_name, col_val in dict(row).items()}
-            for row in rows
-        ]
-        tables_payload[table.name] = serialized_rows
-        table_counts[table.name] = len(serialized_rows)
-
     now = datetime.now(UTC)
     stamp = now.strftime("%Y%m%d-%H%M%S")
     suffix = secrets.token_hex(3)
     filename = f"apipilot-backup-{stamp}-{suffix}.tar.gz"
     archive_path = target_backups_dir / filename
     dialect_name = db.get_bind().dialect.name
+    table_counts: dict[str, int] = {}
 
-    with tempfile.TemporaryDirectory(prefix="apipilot-logical-backup-") as tmp_str:
-        tmp_dir = Path(tmp_str)
-        snapshot_path = tmp_dir / "logical_snapshot.json"
-        snapshot_doc = {
-            "format": "logical_snapshot",
-            "schema_version": HEAD_MIGRATION_VERSION,
-            "dialect": dialect_name,
-            "created_at": now.isoformat(),
-            "tables": tables_payload,
-        }
-        snapshot_path.write_text(
-            json.dumps(snapshot_doc, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        snap_sha256 = hashlib.sha256(snapshot_path.read_bytes()).hexdigest()
-        cases_file_count = (
-            sum(1 for p in active_cases_dir.rglob("*") if p.is_file())
-            if active_cases_dir.exists() and active_cases_dir.is_dir()
-            else 0
-        )
-        manifest = {
-            "app_name": active_settings.app_name,
-            "backup_format": "logical_snapshot",
-            "created_at": now.isoformat(),
-            "schema_version": HEAD_MIGRATION_VERSION,
-            "dialect": dialect_name,
-            "db_sha256": snap_sha256,
-            "table_counts": table_counts,
-            "includes_cases": active_cases_dir.exists(),
-            "cases_file_count": cases_file_count,
-        }
-        manifest_path = tmp_dir / "manifest.json"
-        manifest_path.write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+    if dialect_name == "postgresql":
+        if db.in_transaction():
+            db.commit()
+        db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
 
-        tmp_archive = target_backups_dir / f".{filename}.tmp"
-        with tarfile.open(tmp_archive, mode="w:gz") as tar:
-            tar.add(snapshot_path, arcname="logical_snapshot.json")
-            tar.add(manifest_path, arcname="manifest.json")
-            if active_cases_dir.exists() and active_cases_dir.is_dir():
-                tar.add(active_cases_dir, arcname="cases")
-        tmp_archive.replace(archive_path)
+    try:
+        with tempfile.TemporaryDirectory(prefix="apipilot-logical-backup-") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            snapshot_path = tmp_dir / "logical_snapshot.json"
+            all_tables = list(Base.metadata.sorted_tables)
+            with snapshot_path.open("w", encoding="utf-8") as fh:
+                fh.write("{\n")
+                fh.write('  "format": "logical_snapshot",\n')
+                fh.write(f'  "schema_version": {json.dumps(HEAD_MIGRATION_VERSION)},\n')
+                fh.write(f'  "dialect": {json.dumps(dialect_name)},\n')
+                fh.write(f'  "created_at": {json.dumps(now.isoformat())},\n')
+                fh.write('  "tables": {\n')
+                for t_idx, table in enumerate(all_tables):
+                    fh.write(f"    {json.dumps(table.name)}: [")
+                    row_count = 0
+                    first_row = True
+                    result_stream = db.execute(select(table).execution_options(yield_per=1000))
+                    for row in result_stream.mappings():
+                        serialized = {
+                            col_name: _json_safe_cell(col_val)
+                            for col_name, col_val in dict(row).items()
+                        }
+                        prefix = "\n      " if first_row else ",\n      "
+                        fh.write(prefix + json.dumps(serialized, ensure_ascii=False))
+                        first_row = False
+                        row_count += 1
+                    if row_count > 0:
+                        fh.write("\n    ")
+                    comma = "," if t_idx < len(all_tables) - 1 else ""
+                    fh.write(f"]{comma}\n")
+                    table_counts[table.name] = row_count
+                fh.write("  }\n}\n")
+
+            snap_sha256 = _sha256_file(snapshot_path)
+            cases_file_count = (
+                sum(1 for p in active_cases_dir.rglob("*") if p.is_file())
+                if active_cases_dir.exists() and active_cases_dir.is_dir()
+                else 0
+            )
+            manifest = {
+                "app_name": active_settings.app_name,
+                "backup_format": "logical_snapshot",
+                "created_at": now.isoformat(),
+                "schema_version": HEAD_MIGRATION_VERSION,
+                "dialect": dialect_name,
+                "db_sha256": snap_sha256,
+                "table_counts": table_counts,
+                "includes_cases": active_cases_dir.exists(),
+                "cases_file_count": cases_file_count,
+            }
+            manifest_path = tmp_dir / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
+            tmp_archive = target_backups_dir / f".{filename}.tmp"
+            with tarfile.open(tmp_archive, mode="w:gz") as tar:
+                tar.add(snapshot_path, arcname="logical_snapshot.json")
+                tar.add(manifest_path, arcname="manifest.json")
+                if active_cases_dir.exists() and active_cases_dir.is_dir():
+                    tar.add(active_cases_dir, arcname="cases")
+            tmp_archive.replace(archive_path)
+    finally:
+        if dialect_name == "postgresql":
+            db.rollback()
 
     _rotate_backup_archives(target_backups_dir, max_keep)
     stat = archive_path.stat()
@@ -689,6 +805,13 @@ def restore_logical_snapshot_backup(
             raw_rows = tables_data.get(table.name) or []
             if not raw_rows:
                 continue
+            self_ref_cols = [
+                fk.parent.name
+                for fk in table.foreign_keys
+                if fk.column.table.name == table.name
+            ]
+            has_pk_id = "id" in table.c
+            pending_self_refs: list[tuple[Any, dict[str, Any]]] = []
             typed_rows: list[dict[str, Any]] = []
             for raw_row in raw_rows:
                 parsed_row: dict[str, Any] = {}
@@ -704,29 +827,49 @@ def restore_logical_snapshot_backup(
                     elif val is not None and isinstance(col.type, Date) and isinstance(val, str):
                         val = date.fromisoformat(val)
                     parsed_row[col.name] = val
+                if self_ref_cols and has_pk_id and parsed_row.get("id") is not None:
+                    deferred: dict[str, Any] = {}
+                    for ref_col in self_ref_cols:
+                        if parsed_row.get(ref_col) is not None:
+                            deferred[ref_col] = parsed_row[ref_col]
+                            parsed_row[ref_col] = None
+                    if deferred:
+                        pending_self_refs.append((parsed_row["id"], deferred))
                 typed_rows.append(parsed_row)
             if typed_rows:
-                db.execute(table.insert(), typed_rows)
+                for start in range(0, len(typed_rows), 1000):
+                    db.execute(table.insert(), typed_rows[start : start + 1000])
                 restored_rows += len(typed_rows)
+                if pending_self_refs:
+                    db.flush()
+                    for pk_val, refs in pending_self_refs:
+                        db.execute(
+                            table.update().where(table.c.id == pk_val).values(**refs)
+                        )
 
         if db.get_bind().dialect.name == "postgresql":
             for table in Base.metadata.sorted_tables:
                 if "id" in table.c and table.c.id.autoincrement:
-                    db.execute(
-                        text(
-                            "SELECT setval(pg_get_serial_sequence(:tname, 'id'), "
-                            "COALESCE((SELECT MAX(id) FROM " + table.name + "), 1), true)"
-                        ),
-                        {"tname": table.name},
-                    )
+                    max_id = db.scalar(select(func.max(table.c.id)))
+                    if max_id is None:
+                        db.execute(
+                            text(
+                                "SELECT setval(pg_get_serial_sequence(:tname, 'id'), 1, false)"
+                            ),
+                            {"tname": table.name},
+                        )
+                    else:
+                        db.execute(
+                            text(
+                                "SELECT setval(pg_get_serial_sequence(:tname, 'id'), :val, true)"
+                            ),
+                            {"tname": table.name, "val": int(max_id)},
+                        )
         db.commit()
 
         extracted_cases = tmp_dir / "cases"
         if extracted_cases.is_dir():
-            if target_cases_dir.exists():
-                shutil.rmtree(target_cases_dir, ignore_errors=True)
-            target_cases_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(extracted_cases, target_cases_dir)
+            _replace_directory_atomically(extracted_cases, target_cases_dir)
 
     return {
         **report,
@@ -788,26 +931,32 @@ def restore_from_backup(
                 members = _validate_tar_members_safe(tar)
                 tar.extractall(path=tmp_dir, members=members, filter="data")
             dump_file = tmp_dir / "pg_dump.dump"
-            subprocess.run(
-                [
-                    pg_restore_bin,
-                    "--clean",
-                    "--if-exists",
-                    "--no-owner",
-                    "--no-privileges",
-                    f"--dbname={_pg_cli_url(normalized_url)}",
-                    str(dump_file),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            safe_db_url, pg_env = _build_pg_cli_args_and_env(normalized_url)
+            try:
+                subprocess.run(
+                    [
+                        pg_restore_bin,
+                        "--clean",
+                        "--if-exists",
+                        "--no-owner",
+                        "--no-privileges",
+                        f"--dbname={safe_db_url}",
+                        str(dump_file),
+                    ],
+                    env=pg_env,
+                    timeout=600,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            except subprocess.CalledProcessError as exc:
+                err_detail = (exc.stderr or exc.stdout or "").strip()[-400:]
+                raise RuntimeError(
+                    f"pg_restore failed with exit code {exc.returncode}: {err_detail}"
+                ) from exc
             extracted_cases = tmp_dir / "cases"
             if extracted_cases.is_dir():
-                if target_cases_dir.exists():
-                    shutil.rmtree(target_cases_dir, ignore_errors=True)
-                target_cases_dir.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(extracted_cases, target_cases_dir)
+                _replace_directory_atomically(extracted_cases, target_cases_dir)
         return {
             **report,
             "dry_run": False,

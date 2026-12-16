@@ -1,6 +1,8 @@
 """REST API endpoints for managing dynamic encrypted LLM configurations."""
 
+import asyncio
 import inspect
+from contextlib import suppress
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -10,7 +12,7 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import get_current_principal, require_superadmin
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
-from api_pilot.core.llm_client import create_async_openai_client
+from api_pilot.core.llm_client import create_async_openai_client, sanitize_llm_error_message
 from api_pilot.core.security import SSRFBlockedError, parse_csv_list, validate_outbound_url
 from api_pilot.models import LLMConfig
 from api_pilot.schemas import (
@@ -187,11 +189,21 @@ async def test_llm_config(
 ) -> LLMConfigTestResult:
     """Check connectivity for an LLM configuration (decrypting stored key in memory)."""
     cfg = _get_llm_config_or_404(db, cid)
+    base_url = cfg.base_url
+    provider = cfg.provider
+    model = cfg.model
+    api_key = cfg.decrypted_api_key
+    timeout_seconds = cfg.timeout_seconds or settings.llm_timeout_seconds
+    # 读取标量配置后立即释放只读事务，避免远端探测期间占着连接池连接
+    if db.in_transaction():
+        db.rollback()
+
+    allowed_hosts = parse_csv_list(settings.allowed_target_hosts)
     try:
         validated_url = validate_outbound_url(
-            cfg.base_url,
+            base_url,
             allow_private_networks=settings.allow_private_network_urls,
-            allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
+            allowed_hosts=allowed_hosts,
         )
     except SSRFBlockedError as exc:
         raise HTTPException(
@@ -203,38 +215,49 @@ async def test_llm_config(
         return LLMConfigTestResult(
             ok=True,
             mode="mock",
-            provider=cfg.provider,
-            model=cfg.model,
+            provider=provider,
+            model=model,
             message="Mock connectivity check passed",
         )
 
     client = create_async_openai_client(
-        api_key=cfg.decrypted_api_key,
+        api_key=api_key,
         base_url=validated_url,
-        timeout=cfg.timeout_seconds or settings.llm_timeout_seconds,
-        provider=cfg.provider,
+        timeout=timeout_seconds,
+        provider=provider,
+        allow_private_networks=settings.allow_private_network_urls,
+        allowed_hosts=allowed_hosts,
     )
     try:
         await client.chat.completions.create(
-            model=cfg.model,
+            model=model,
             messages=[{"role": "user", "content": "ping"}],
             max_tokens=32,
         )
     except Exception as exc:
+        safe_msg = sanitize_llm_error_message(exc, api_key=api_key)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"LLM connectivity check failed: {exc}",
+            detail=f"LLM connectivity check failed: {safe_msg}",
         ) from exc
     finally:
         if hasattr(client, "close") and callable(client.close):
             close_res = client.close()
             if inspect.isawaitable(close_res):
-                await close_res
+                close_task = asyncio.ensure_future(close_res)
+                try:
+                    await asyncio.shield(close_task)
+                except asyncio.CancelledError:
+                    with suppress(BaseException):
+                        await close_task
+                    raise
+                except Exception:
+                    pass
 
     return LLMConfigTestResult(
         ok=True,
         mode="openai_compatible",
-        provider=cfg.provider,
-        model=cfg.model,
+        provider=provider,
+        model=model,
         message="Connectivity check passed",
     )

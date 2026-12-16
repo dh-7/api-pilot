@@ -8,18 +8,18 @@ from typing import Annotated, cast
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import require_project_access
 from api_pilot.api.suites import _resolve_runs_dir
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import get_db
-from api_pilot.core.security import SSRFBlockedError, validate_outbound_url
+from api_pilot.core.db import get_db, session_factory_from_db
+from api_pilot.core.security import SSRFBlockedError, parse_csv_list, validate_outbound_url
 from api_pilot.models import Environment, TestSuite
 from api_pilot.schemas import TestRunStatus, WebhookTriggerRequest, WebhookTriggerResponse
 from api_pilot.services import (
     SuiteRunValidationError,
-    create_and_schedule_suite_run,
+    create_and_schedule_suite_run_async,
     resolve_cases_dir,
     wait_for_run_completion,
 )
@@ -54,14 +54,26 @@ def _authenticate_webhook_caller(
             return True, None
         # Fall back to Bearer API token / JWT if it wasn't the shared webhook secret
         if bearer_token:
-            return False, resolve_bearer_principal(db, bearer_token, settings=settings)
+            principal = resolve_bearer_principal(db, bearer_token, settings=settings)
+            if principal.auth_method == "jwt" and principal.must_change_password:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Password change required before accessing platform APIs",
+                )
+            return False, principal
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing webhook token",
         )
 
     if bearer_token:
-        return False, resolve_bearer_principal(db, bearer_token, settings=settings)
+        principal = resolve_bearer_principal(db, bearer_token, settings=settings)
+        if principal.auth_method == "jwt" and principal.must_change_password:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Password change required before accessing platform APIs",
+            )
+        return False, principal
 
     if settings.auth_enabled:
         raise HTTPException(
@@ -141,6 +153,7 @@ async def trigger_suite_webhook(
             validate_outbound_url(
                 payload.callback_url.strip(),
                 allow_private_networks=settings.allow_private_network_urls,
+                allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
             )
         except SSRFBlockedError as exc:
             raise HTTPException(
@@ -159,7 +172,7 @@ async def trigger_suite_webhook(
         "ref": payload.ref,
     }
     try:
-        test_run = create_and_schedule_suite_run(
+        test_run = await create_and_schedule_suite_run_async(
             db,
             suite,
             env,
@@ -180,68 +193,88 @@ async def trigger_suite_webhook(
             detail=str(exc),
         ) from exc
 
+    run_id = int(test_run.id)
+    suite_id = int(test_run.suite_id)
+    env_id = int(env.id)
+    fallback_status = cast(TestRunStatus, test_run.status)
+    fallback_total = int(test_run.total)
+    fallback_passed = int(test_run.passed)
+    fallback_failed = int(test_run.failed)
+    fallback_skipped = int(test_run.skipped)
+    fallback_duration_ms = int(test_run.duration_ms)
+
     record_audit_log(
         db,
         action="webhook.trigger",
         resource_type="test_run",
-        resource_id=test_run.id,
+        resource_id=run_id,
         project_id=suite.project_id,
         principal=principal,
-        detail={"suite_id": suite.id, "env_id": env.id, "ref": payload.ref},
+        detail={"suite_id": suite_id, "env_id": env_id, "ref": payload.ref},
         request=request,
     )
 
     if not payload.wait:
         resp_model = WebhookTriggerResponse(
-            run_id=test_run.id,
-            suite_id=test_run.suite_id,
-            env_id=env.id,
-            status=cast(
-                TestRunStatus,
-                test_run.status,
-            ),
-            total=test_run.total,
-            passed=test_run.passed,
-            failed=test_run.failed,
-            skipped=test_run.skipped,
-            duration_ms=test_run.duration_ms,
-            junit_report_url=f"/api/v1/runs/{test_run.id}/report/junit",
-            html_report_url=f"/api/v1/runs/{test_run.id}/report/html",
+            run_id=run_id,
+            suite_id=suite_id,
+            env_id=env_id,
+            status=fallback_status,
+            total=fallback_total,
+            passed=fallback_passed,
+            failed=fallback_failed,
+            skipped=fallback_skipped,
+            duration_ms=fallback_duration_ms,
+            junit_report_url=f"/api/v1/runs/{run_id}/report/junit",
+            html_report_url=f"/api/v1/runs/{run_id}/report/html",
         )
         return JSONResponse(
             status_code=status.HTTP_202_ACCEPTED,
             content=resp_model.model_dump(),
         )
 
-    session_factory = sessionmaker(
-        bind=db.get_bind(),
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
+    session_factory = session_factory_from_db(db)
+    # 进入异步轮询等待前确保释放请求级数据库连接池事务
+    if db.in_transaction():
+        db.commit()
     final_run = await wait_for_run_completion(
         session_factory,
-        test_run.id,
+        run_id,
         timeout_seconds=float(payload.timeout_seconds),
     )
-    target = final_run or test_run
-    pass_rate = round((target.passed / target.total) * 100.0, 2) if target.total > 0 else 0.0
+    if final_run is not None:
+        resp_total = int(final_run.total)
+        resp_passed = int(final_run.passed)
+        resp_failed = int(final_run.failed)
+        resp_skipped = int(final_run.skipped)
+        resp_duration_ms = int(final_run.duration_ms)
+        resp_status = cast(TestRunStatus, final_run.status)
+        resp_run_id = int(final_run.id)
+        resp_suite_id = int(final_run.suite_id)
+    else:
+        resp_total = fallback_total
+        resp_passed = fallback_passed
+        resp_failed = fallback_failed
+        resp_skipped = fallback_skipped
+        resp_duration_ms = fallback_duration_ms
+        resp_status = fallback_status
+        resp_run_id = run_id
+        resp_suite_id = suite_id
+
+    pass_rate = round((resp_passed / resp_total) * 100.0, 2) if resp_total > 0 else 0.0
     resp_model = WebhookTriggerResponse(
-        run_id=target.id,
-        suite_id=target.suite_id,
-        env_id=env.id,
-        status=cast(
-            TestRunStatus,
-            target.status,
-        ),
-        total=target.total,
-        passed=target.passed,
-        failed=target.failed,
-        skipped=target.skipped,
+        run_id=resp_run_id,
+        suite_id=resp_suite_id,
+        env_id=env_id,
+        status=resp_status,
+        total=resp_total,
+        passed=resp_passed,
+        failed=resp_failed,
+        skipped=resp_skipped,
         pass_rate=pass_rate,
-        duration_ms=target.duration_ms,
-        junit_report_url=f"/api/v1/runs/{target.id}/report/junit",
-        html_report_url=f"/api/v1/runs/{target.id}/report/html",
+        duration_ms=resp_duration_ms,
+        junit_report_url=f"/api/v1/runs/{resp_run_id}/report/junit",
+        html_report_url=f"/api/v1/runs/{resp_run_id}/report/html",
     )
     return JSONResponse(
         status_code=status.HTTP_200_OK,

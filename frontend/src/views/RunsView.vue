@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref, watch } from 'vue';
+import { computed, h, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NButton,
@@ -12,7 +12,7 @@ import {
 import { RefreshCw } from 'lucide-vue-next';
 import { extractApiErrorMessage } from '@/api/client';
 import { listEnvironments } from '@/api/environments';
-import { listProjectRuns } from '@/api/runs';
+import { listProjectRunsPaged } from '@/api/runs';
 import { listSuites } from '@/api/suites';
 import type { EnvironmentRead, TestRunRead, TestSuiteRead } from '@/api/types';
 import { formatDateTime, formatRunStatusLabel, getRunStatusTagType } from '@/utils/format';
@@ -26,6 +26,15 @@ const loading = ref(false);
 const runs = ref<TestRunRead[]>([]);
 const suites = ref<TestSuiteRead[]>([]);
 const environments = ref<EnvironmentRead[]>([]);
+
+const pagination = reactive({
+  page: 1,
+  pageSize: 20,
+  itemCount: 0,
+  showSizePicker: true,
+  pageSizes: [20, 50, 100],
+  prefix: ({ itemCount }: { itemCount?: number }) => `共 ${itemCount ?? 0} 条`,
+});
 
 const suiteMap = computed<Record<number, string>>(() => {
   const map: Record<number, string> = {};
@@ -46,11 +55,15 @@ async function loadRuns(): Promise<void> {
   loading.value = true;
   try {
     const [runRes, suiteRes, envRes] = await Promise.all([
-      listProjectRuns(pid.value),
+      listProjectRunsPaged(pid.value, {
+        limit: pagination.pageSize,
+        offset: (pagination.page - 1) * pagination.pageSize,
+      }),
       listSuites(pid.value),
       listEnvironments(pid.value),
     ]);
-    runs.value = runRes;
+    runs.value = runRes.items;
+    pagination.itemCount = runRes.total;
     suites.value = suiteRes;
     environments.value = envRes;
   } catch (error) {
@@ -58,6 +71,17 @@ async function loadRuns(): Promise<void> {
   } finally {
     loading.value = false;
   }
+}
+
+function handlePageChange(page: number): void {
+  pagination.page = page;
+  void loadRuns();
+}
+
+function handlePageSizeChange(pageSize: number): void {
+  pagination.pageSize = pageSize;
+  pagination.page = 1;
+  void loadRuns();
 }
 
 const columns = computed<DataTableColumns<TestRunRead>>(() => [
@@ -123,6 +147,7 @@ const columns = computed<DataTableColumns<TestRunRead>>(() => [
 ]);
 
 watch(pid, () => {
+  pagination.page = 1;
   void loadRuns();
 });
 
@@ -141,11 +166,15 @@ onMounted(() => {
     </template>
 
     <NDataTable
+      remote
       :columns="columns"
       :data="runs"
       :loading="loading"
+      :pagination="pagination"
       :row-key="(row: TestRunRead) => row.id"
       :scroll-x="960"
+      @update:page="handlePageChange"
+      @update:page-size="handlePageSizeChange"
     />
   </NCard>
 </template>

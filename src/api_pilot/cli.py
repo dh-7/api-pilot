@@ -22,6 +22,8 @@ from sqlalchemy.orm import Session, sessionmaker
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import create_db_engine, init_db
 from api_pilot.core.migrations import MIGRATIONS, get_migration_status
+from api_pilot.core.observability import configure_logging
+from api_pilot.core.security import safe_load_yaml_bounded
 from api_pilot.engine.test_executor import execute_run
 from api_pilot.models import ApiEndpoint, CaseResult, Environment, TestCase, TestRun, TestSuite
 from api_pilot.models.base import utc_now
@@ -49,7 +51,7 @@ from api_pilot.services.report_exporter import (
     export_run_html_report,
     export_run_junit_xml,
 )
-from api_pilot.services.worker_service import run_worker_loop
+from api_pilot.services.worker_service import resolve_worker_health_file, run_worker_loop
 
 # 统一退出码规范：0 全通过 | 1 用例失败/异常 | 2 参数/配置/文件错误 | 3 超时/中止
 EXIT_SUCCESS = 0
@@ -94,20 +96,22 @@ def _execute_run_with_timeout(
         raise ValueError("--timeout must be greater than 0")
 
     with tempfile.TemporaryDirectory(prefix="apipilot_cli_run_") as tmp_dir:
-        in_path = Path(tmp_dir) / "input.json"
         out_path = Path(tmp_dir) / "output.json"
-        in_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        stdin_payload = json.dumps(payload, ensure_ascii=False)
         try:
             proc = subprocess.run(
                 [
                     sys.executable,
                     "-m",
                     "api_pilot.engine.test_executor",
-                    str(in_path),
+                    "-",
                     str(out_path),
                 ],
+                input=stdin_payload,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout_seconds,
                 check=False,
             )
@@ -294,7 +298,7 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
                     timeout_seconds=getattr(args, "timeout", None),
                 )
             except RunTimeoutError as exc:
-                run.status = "cancelled"
+                run.status = "timed_out"
                 run.finished_at = utc_now()
                 db.commit()
                 print(f"Error: {exc}", file=sys.stderr)
@@ -367,7 +371,10 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
 
 
 def _load_yaml_mapping(path: Path) -> dict[str, Any]:
-    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    try:
+        loaded = safe_load_yaml_bounded(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML in {path}: {exc}") from exc
     if not isinstance(loaded, dict):
         raise ValueError(f"Expected YAML mapping in {path}")
     return loaded
@@ -384,7 +391,10 @@ def _load_dataset_from_project_dir(project_dir: Path, data_file: str) -> list[di
     target = (data_dir / normalized).resolve()
     if not target.is_relative_to(data_dir) or not target.is_file():
         raise CaseYamlError(f"Data file not found in project_dir/data: {data_file!r}")
-    loaded = yaml.safe_load(target.read_text(encoding="utf-8"))
+    try:
+        loaded = safe_load_yaml_bounded(target.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError, ValueError) as exc:
+        raise CaseYamlError(f"Failed to read data file '{data_file}': {exc}") from exc
     return _parse_dataset_rows(loaded, source_label=data_file)
 
 
@@ -779,7 +789,13 @@ def _cmd_trigger_remote(args: argparse.Namespace) -> int:
                     print(f"Poll failed ({resp.status_code}): {resp.text}", file=sys.stderr)
                     return EXIT_CONFIG_ERROR
                 detail = resp.json()
-                if detail["status"] in {"completed", "failed", "cancelled"}:
+                if detail["status"] in {
+                    "completed",
+                    "failed",
+                    "cancelled",
+                    "timed_out",
+                    "interrupted",
+                }:
                     break
                 time.sleep(0.5)
             else:
@@ -807,7 +823,7 @@ def _cmd_trigger_remote(args: argparse.Namespace) -> int:
                 f"Remote Run #{run_id}: status={detail['status']}, "
                 f"passed={detail['passed']}/{detail['total']}, failed={detail['failed']}"
             )
-            if detail["status"] == "cancelled":
+            if detail["status"] in {"cancelled", "timed_out", "interrupted"}:
                 return EXIT_TIMEOUT_OR_CANCELLED
             return (
                 EXIT_SUCCESS
@@ -898,9 +914,13 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     active_settings = (
         base_settings.model_copy(update=update_fields) if update_fields else base_settings
     )
+    configure_logging(app_env=active_settings.app_env)
 
     engine = create_db_engine(active_settings.database_url)
-    init_db(engine)
+    if active_settings.auto_migrate_on_startup:
+        init_db(engine)
+    else:
+        import api_pilot.models  # noqa: F401
     factory = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
 
     async def _run() -> None:
@@ -927,6 +947,82 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     finally:
         engine.dispose()
     return EXIT_SUCCESS
+
+
+def _cmd_worker_health(args: argparse.Namespace) -> int:
+    from sqlalchemy import text
+
+    from api_pilot.core.redis_coord import get_coordinator
+
+    base_settings = get_settings()
+    update_fields: dict[str, Any] = {}
+    if getattr(args, "database_url", None):
+        update_fields["database_url"] = str(args.database_url)
+    if getattr(args, "redis_url", None):
+        update_fields["redis_url"] = str(args.redis_url)
+    if getattr(args, "health_file", None):
+        update_fields["worker_health_file"] = str(args.health_file)
+    active_settings = (
+        base_settings.model_copy(update=update_fields) if update_fields else base_settings
+    )
+    max_age = max(1.0, float(args.max_age_seconds))
+    checks: dict[str, Any] = {}
+    healthy = True
+
+    if not args.skip_heartbeat_file:
+        health_path = resolve_worker_health_file(active_settings)
+        if not health_path.is_file():
+            checks["heartbeat_file"] = {
+                "ok": False,
+                "path": str(health_path),
+                "error": "heartbeat_file_missing",
+            }
+            healthy = False
+        else:
+            try:
+                raw = json.loads(health_path.read_text(encoding="utf-8"))
+                updated_at = float(raw.get("updated_at", 0.0))
+                age_s = max(0.0, time.time() - updated_at)
+                fresh = age_s <= max_age
+                checks["heartbeat_file"] = {
+                    "ok": fresh,
+                    "path": str(health_path),
+                    "age_seconds": round(age_s, 3),
+                    "worker_id": raw.get("worker_id"),
+                }
+                if not fresh:
+                    healthy = False
+            except Exception as exc:
+                checks["heartbeat_file"] = {
+                    "ok": False,
+                    "path": str(health_path),
+                    "error": f"invalid_heartbeat_file: {exc}",
+                }
+                healthy = False
+
+    engine = create_db_engine(active_settings.database_url)
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        checks["database"] = {"ok": True}
+    except Exception as exc:
+        checks["database"] = {"ok": False, "error": str(exc)}
+        healthy = False
+    finally:
+        engine.dispose()
+
+    if active_settings.redis_url.strip():
+        try:
+            ping_ok, latency_ms = get_coordinator(active_settings).ping()
+            checks["redis"] = {"ok": bool(ping_ok), "latency_ms": latency_ms}
+            if not ping_ok:
+                healthy = False
+        except Exception as exc:
+            checks["redis"] = {"ok": False, "error": str(exc)}
+            healthy = False
+
+    print(json.dumps({"healthy": healthy, "checks": checks}, ensure_ascii=False))
+    return EXIT_SUCCESS if healthy else EXIT_TEST_FAILED
 
 
 def _cmd_migrate(args: argparse.Namespace) -> int:
@@ -1122,6 +1218,16 @@ def build_parser() -> argparse.ArgumentParser:
     worker_p.add_argument("--redis-url", type=str, default=None)
     worker_p.add_argument("--enable-scheduler", action="store_true")
 
+    wh_p = sub.add_parser(
+        "worker-health",
+        help="Probe worker heartbeat freshness, database connectivity, and Redis health",
+    )
+    wh_p.add_argument("--max-age-seconds", type=float, default=60.0)
+    wh_p.add_argument("--skip-heartbeat-file", action="store_true")
+    wh_p.add_argument("--health-file", type=str, default=None)
+    wh_p.add_argument("--database-url", type=str, default=None)
+    wh_p.add_argument("--redis-url", type=str, default=None)
+
     eval_p = sub.add_parser(
         "eval-llm",
         help="Run golden benchmark evaluation for AI case generation and diagnosis quality",
@@ -1178,6 +1284,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_import_legacy_cases(args)
     if args.command == "worker":
         return _cmd_worker(args)
+    if args.command == "worker-health":
+        return _cmd_worker_health(args)
     if args.command == "eval-llm":
         return _cmd_eval_llm(args)
     if args.command == "migrate":

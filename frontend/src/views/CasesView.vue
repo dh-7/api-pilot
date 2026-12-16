@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref, watch } from 'vue';
+import { computed, h, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import {
   NButton,
@@ -30,7 +30,7 @@ import {
   exportProjectCasesYaml,
   getCaseYaml,
   importProjectCasesYaml,
-  listCases,
+  listCasesPaged,
 } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
 import { listDataFiles } from '@/api/dataFiles';
@@ -99,42 +99,74 @@ const reviewStatusOptions: SelectOption[] = [
   { label: '已驳回', value: 'rejected' },
 ];
 
-const filteredCases = computed(() => {
-  const kw = filterKeyword.value.trim().toLowerCase();
-  return cases.value.filter((item) => {
-    if (filterCaseType.value && item.case_type !== filterCaseType.value) {
-      return false;
-    }
-    if (kw) {
-      const target = `${item.case_code} ${item.module} ${formatModuleLabel(item.module)} ${item.name} ${formatCaseTypeLabel(item.case_type)} ${item.request.path}`.toLowerCase();
-      if (!target.includes(kw)) {
-        return false;
-      }
-    }
-    return true;
-  });
+const pagination = reactive({
+  page: 1,
+  pageSize: 20,
+  itemCount: 0,
+  showSizePicker: true,
+  pageSizes: [20, 50, 100],
+  prefix: ({ itemCount }: { itemCount?: number }) => `共 ${itemCount ?? 0} 条`,
 });
 
-async function loadAll(): Promise<void> {
+async function loadSupportData(): Promise<void> {
+  if (!Number.isInteger(pid.value) || pid.value <= 0) {
+    return;
+  }
+  try {
+    const [epList, fileList] = await Promise.all([
+      listEndpoints(pid.value),
+      listDataFiles(pid.value),
+    ]);
+    endpoints.value = epList;
+    dataFiles.value = fileList;
+  } catch {
+    // 辅助下拉列表失败不阻断用例表渲染
+  }
+}
+
+async function loadCasesPage(): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) {
     return;
   }
   loading.value = true;
   try {
-    const [caseList, epList, fileList] = await Promise.all([
-      listCases(pid.value, filterEndpointId.value, filterReviewStatus.value),
-      listEndpoints(pid.value),
-      listDataFiles(pid.value),
-    ]);
-    cases.value = caseList;
-    endpoints.value = epList;
-    dataFiles.value = fileList;
+    const res = await listCasesPaged(pid.value, {
+      endpointId: filterEndpointId.value,
+      caseType: filterCaseType.value,
+      reviewStatus: filterReviewStatus.value,
+      keyword: filterKeyword.value,
+      limit: pagination.pageSize,
+      offset: (pagination.page - 1) * pagination.pageSize,
+      hydrateYaml: false,
+    });
+    cases.value = res.items;
+    pagination.itemCount = res.total;
     checkedRowKeys.value = [];
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {
     loading.value = false;
   }
+}
+
+async function loadAll(): Promise<void> {
+  await Promise.all([loadCasesPage(), loadSupportData()]);
+}
+
+function handleFilterChange(): void {
+  pagination.page = 1;
+  void loadCasesPage();
+}
+
+function handlePageChange(page: number): void {
+  pagination.page = page;
+  void loadCasesPage();
+}
+
+function handlePageSizeChange(pageSize: number): void {
+  pagination.pageSize = pageSize;
+  pagination.page = 1;
+  void loadCasesPage();
 }
 
 function openCreateForm(): void {
@@ -172,7 +204,7 @@ async function handleBatchReview(targetStatus: CaseReviewStatus): Promise<void> 
       review_status: targetStatus,
     });
     message.success(`已完成 ${res.updated} 条用例审核：${formatReviewStatusLabel(res.review_status)}`);
-    await loadAll();
+    await loadCasesPage();
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {
@@ -184,7 +216,10 @@ async function handleDeleteCase(row: TestCaseRead): Promise<void> {
   try {
     await deleteCase(row.id);
     message.success(`已删除用例「${row.name}」`);
-    await loadAll();
+    if (cases.value.length <= 1 && pagination.page > 1) {
+      pagination.page -= 1;
+    }
+    await loadCasesPage();
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   }
@@ -318,7 +353,18 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
 ]);
 
 watch(pid, () => {
+  pagination.page = 1;
   void loadAll();
+});
+
+let keywordTimer: ReturnType<typeof setTimeout> | null = null;
+watch(filterKeyword, () => {
+  if (keywordTimer) {
+    clearTimeout(keywordTimer);
+  }
+  keywordTimer = setTimeout(() => {
+    handleFilterChange();
+  }, 250);
 });
 
 watch(
@@ -371,7 +417,7 @@ onMounted(() => {
           clearable
           filterable
           style="width: 240px"
-          @update:value="loadAll"
+          @update:value="handleFilterChange"
         />
         <NSelect
           v-model:value="filterCaseType"
@@ -379,6 +425,7 @@ onMounted(() => {
           placeholder="按用例类型过滤"
           clearable
           style="width: 150px"
+          @update:value="handleFilterChange"
         />
         <NSelect
           v-model:value="filterReviewStatus"
@@ -386,13 +433,14 @@ onMounted(() => {
           placeholder="按审核状态过滤"
           clearable
           style="width: 150px"
-          @update:value="loadAll"
+          @update:value="handleFilterChange"
         />
         <NInput
           v-model:value="filterKeyword"
-          placeholder="搜索编号 / 模块 / 标题 / 路径"
+          placeholder="搜索编号 / 模块 / 标题"
           clearable
           style="width: 240px"
+          @keyup.enter="handleFilterChange"
         />
         <NButton
           v-if="checkedRowKeys.length > 0"
@@ -418,11 +466,15 @@ onMounted(() => {
 
       <NDataTable
         v-model:checked-row-keys="checkedRowKeys"
+        remote
         :columns="columns"
-        :data="filteredCases"
+        :data="cases"
         :loading="loading"
+        :pagination="pagination"
         :row-key="(row: TestCaseRead) => row.id"
         :scroll-x="1260"
+        @update:page="handlePageChange"
+        @update:page-size="handlePageSizeChange"
       />
     </NCard>
 

@@ -7,6 +7,7 @@ from collections.abc import Iterator
 import pytest
 
 from api_pilot.core.config import get_settings
+from api_pilot.core.llm_client import reset_llm_circuit_breakers
 from api_pilot.core.redis_coord import reset_coordinator
 
 
@@ -17,6 +18,8 @@ def _default_offline_test_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
     monkeypatch.setenv("ALLOW_PRIVATE_NETWORK_URLS", "true")
     get_settings.cache_clear()
     reset_coordinator()
+    reset_llm_circuit_breakers()
     yield
     get_settings.cache_clear()
     reset_coordinator()
+    reset_llm_circuit_breakers()

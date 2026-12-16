@@ -19,22 +19,30 @@ spec:
         app.kubernetes.io/name: apipilot
         app.kubernetes.io/component: worker
     spec:
+      serviceAccountName: apipilot-sa
       securityContext:
         runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
       terminationGracePeriodSeconds: 60
       containers:
         - name: worker
-          image: apipilot:latest
+          image: ghcr.io/your-org/api-pilot:0.2.0
+          imagePullPolicy: IfNotPresent
           command:
-            - uv
-            - run
-            - --no-sync
-            - api-pilot
+            - /app/.venv/bin/api-pilot
             - worker
             - --concurrency
             - "4"
             - --enable-scheduler
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           envFrom:
             - configMapRef:
                 name: apipilot-config
@@ -47,10 +55,34 @@ spec:
             limits:
               cpu: "2"
               memory: "2Gi"
+          livenessProbe:
+            exec:
+              command:
+                - /app/.venv/bin/api-pilot
+                - worker-health
+                - --max-age-seconds
+                - "60"
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command:
+                - /app/.venv/bin/api-pilot
+                - worker-health
+                - --max-age-seconds
+                - "60"
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
           volumeMounts:
             - name: shared-storage
               mountPath: /data
+            - name: tmp-dir
+              mountPath: /tmp
       volumes:
         - name: shared-storage
           persistentVolumeClaim:
             claimName: apipilot-shared-pvc
+        - name: tmp-dir
+          emptyDir: {}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException, Request, status
@@ -38,7 +39,18 @@ def get_llm_client(settings: Annotated[Settings, Depends(get_settings)]) -> LLMC
     return LLMClient(settings=settings)
 
 
+_MUST_CHANGE_PASSWORD_ALLOWLIST = frozenset(
+    {
+        "/api/v1/auth/me",
+        "/api/v1/auth/change-password",
+        "/api/v1/auth/logout",
+        "/api/v1/auth/status",
+    }
+)
+
+
 def get_current_principal(
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
@@ -57,7 +69,17 @@ def get_current_principal(
                 detail="Authorization header must use Bearer scheme",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        return resolve_bearer_principal(db, parts[1], settings=settings)
+        principal = resolve_bearer_principal(db, parts[1], settings=settings)
+        if (
+            principal.auth_method == "jwt"
+            and principal.must_change_password
+            and request.url.path not in _MUST_CHANGE_PASSWORD_ALLOWLIST
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Password change required before accessing platform APIs",
+            )
+        return principal
 
     if settings.auth_enabled:
         raise HTTPException(
@@ -102,11 +124,21 @@ def enforce_llm_rate_limit(
     principal: AuthPrincipal,
     settings: Settings,
 ) -> None:
-    """Apply per-user/IP sliding-window rate limit on LLM endpoints."""
+    """双维度（操作主体 + 客户端 IP）限流 LLM 接口，防换出口 IP 放大配额。"""
     proxies = parse_csv_list(settings.trusted_proxy_ips)
-    key = f"{principal.username}:{get_client_ip(request, trusted_proxies=proxies) or 'local'}"
-    get_coordinator(settings).check_rate_limit(
-        "llm",
-        key,
-        limit_per_minute=settings.rate_limit_llm_per_minute,
-    )
+    client_ip = get_client_ip(request, trusted_proxies=proxies) or "local"
+    limit = int(settings.rate_limit_llm_per_minute)
+    coord = get_coordinator(settings)
+    actor_id = principal.user_id if principal.user_id is not None else principal.username
+    actor_key = f"actor:{actor_id}"
+    coord.check_rate_limit("llm", actor_key, limit_per_minute=limit)
+    coord.check_rate_limit("llm_ip", f"ip:{client_ip}", limit_per_minute=max(limit * 2, limit))
+
+
+async def enforce_llm_rate_limit_async(
+    request: Request,
+    principal: AuthPrincipal,
+    settings: Settings,
+) -> None:
+    """在异步路由中通过工作线程执行同步限流检查，避免阻塞 FastAPI 事件循环。"""
+    await asyncio.to_thread(enforce_llm_rate_limit, request, principal, settings)

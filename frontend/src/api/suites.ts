@@ -1,6 +1,7 @@
-import { apiClient } from './client';
+import { apiClient, parseTotalCountHeader } from './client';
 import type {
   DeleteResponse,
+  PaginatedResult,
   TestSuiteCreate,
   TestSuiteRead,
   TestSuiteRunRequest,
@@ -12,6 +13,19 @@ import type {
 export async function listSuites(pid: number): Promise<TestSuiteRead[]> {
   const { data } = await apiClient.get<TestSuiteRead[]>(`/api/v1/projects/${pid}/suites`);
   return data;
+}
+
+export async function listSuitesPaged(
+  pid: number,
+  options: { limit: number; offset: number },
+): Promise<PaginatedResult<TestSuiteRead>> {
+  const resp = await apiClient.get<TestSuiteRead[]>(`/api/v1/projects/${pid}/suites`, {
+    params: { limit: options.limit, offset: options.offset },
+  });
+  return {
+    items: resp.data,
+    total: parseTotalCountHeader(resp.headers, resp.data.length),
+  };
 }
 
 export async function getSuite(sid: number): Promise<TestSuiteRead> {

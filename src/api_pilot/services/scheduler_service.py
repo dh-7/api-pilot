@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -11,8 +13,8 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.redis_coord import get_coordinator
-from api_pilot.core.security import validate_outbound_url
+from api_pilot.core.redis_coord import CoordinatorBackend, get_coordinator
+from api_pilot.core.security import parse_csv_list, validate_outbound_url
 from api_pilot.models import Environment, RegressionSchedule, TestRun, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.services.case_storage import resolve_cases_dir
@@ -21,6 +23,7 @@ from api_pilot.services.maintenance_service import cleanup_expired_runs, create_
 from api_pilot.services.runner_service import (
     SuiteRunValidationError,
     create_and_schedule_suite_run,
+    create_and_schedule_suite_run_async,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,6 +68,7 @@ def _validate_schedule_targets(
             validate_outbound_url(
                 notify_webhook_url.strip(),
                 allow_private_networks=allow_private_networks,
+                allowed_hosts=parse_csv_list(get_settings().allowed_target_hosts),
             )
         except ValueError as exc:
             raise ScheduleValidationError(f"Invalid notify_webhook_url: {exc}") from exc
@@ -190,6 +194,49 @@ def trigger_schedule_now(
 
     active_settings = settings or get_settings()
     run = create_and_schedule_suite_run(
+        db,
+        suite,
+        env,
+        runs_dir=Path(active_settings.runs_dir),
+        cases_dir=resolve_cases_dir(active_settings),
+        callback_url=sched.notify_webhook_url,
+        callback_meta={
+            "trigger_source": "schedule",
+            "schedule_id": sched.id,
+            "schedule_name": sched.name,
+        },
+        max_concurrent_runs=active_settings.max_concurrent_runs,
+        mask_request_headers=active_settings.mask_request_headers,
+        allow_private_network_urls=active_settings.allow_private_network_urls,
+        trigger_source="schedule",
+        schedule_id=sched.id,
+        allow_draft=False,
+        settings=active_settings,
+    )
+    sched.last_run_id = run.id
+    sched.last_triggered_at = utc_now()
+    db.add(sched)
+    db.commit()
+    return run
+
+
+async def trigger_schedule_now_async(
+    db: Session,
+    schedule_id: int,
+    *,
+    settings: Settings | None = None,
+) -> TestRun:
+    """异步路由专用的手工立即触发定时回归入口。"""
+    sched = db.get(RegressionSchedule, schedule_id)
+    if sched is None:
+        raise ScheduleNotFoundError(f"Regression schedule {schedule_id} not found")
+    suite = db.get(TestSuite, sched.suite_id)
+    env = db.get(Environment, sched.env_id)
+    if suite is None or env is None:
+        raise ScheduleValidationError("Schedule references missing suite or environment")
+
+    active_settings = settings or get_settings()
+    run = await create_and_schedule_suite_run_async(
         db,
         suite,
         env,
@@ -348,6 +395,48 @@ def _dispatch_due_schedules_locked(
     return triggered_run_ids
 
 
+def _run_with_renewed_lock(
+    coord: CoordinatorBackend,
+    exec_lock_key: str,
+    *,
+    ttl_seconds: int,
+    fn: Callable[[], None],
+) -> bool:
+    """持有分布式互斥锁执行维护任务，并启后台守护线程每 ttl/3 自动续期防长任务锁过期。"""
+    lock_token = coord.acquire_lock(exec_lock_key, ttl_seconds=ttl_seconds)
+    if lock_token is None:
+        return False
+
+    stop_event = threading.Event()
+    renew_interval = max(0.05, float(ttl_seconds) / 3.0)
+
+    def _renew_loop() -> None:
+        while not stop_event.wait(renew_interval):
+            try:
+                if not coord.renew_lock(exec_lock_key, lock_token, ttl_seconds=ttl_seconds):
+                    logger.warning(
+                        "Failed to renew maintenance lock %s; stopping renewer",
+                        exec_lock_key,
+                    )
+                    break
+            except Exception:
+                logger.debug("Maintenance lock renewal error for %s", exec_lock_key)
+
+    renewer = threading.Thread(
+        target=_renew_loop,
+        name=f"apipilot-lock-renew-{exec_lock_key}",
+        daemon=True,
+    )
+    renewer.start()
+    try:
+        fn()
+        return True
+    finally:
+        stop_event.set()
+        renewer.join(timeout=2.0)
+        coord.release_lock(exec_lock_key, lock_token)
+
+
 class MaintenanceTicker:
     """基于 Cron 表达式的轻量自动备份与数据保留清理调度器。"""
 
@@ -368,52 +457,78 @@ class MaintenanceTicker:
             logger.warning("Ignoring invalid maintenance cron %r: %s", cleaned, exc)
             return None
 
+    @staticmethod
+    def _slot_key(due_at: datetime) -> str:
+        aware = due_at.replace(tzinfo=UTC) if due_at.tzinfo is None else due_at.astimezone(UTC)
+        return aware.strftime("%Y%m%d%H%M")
+
     def tick(
         self,
         session_factory: sessionmaker[Session],
         *,
         now: datetime | None = None,
     ) -> dict[str, bool]:
-        """检查并执行到期的自动备份与清理任务。"""
+        """检查并执行到期的自动备份与清理任务（按计划分钟槽位幂等防多节点重入）。"""
         current = now or datetime.now(UTC)
         if current.tzinfo is None:
             current = current.replace(tzinfo=UTC)
         ran = {"backup": False, "retention": False}
 
         if self.next_backup_at is not None and current >= self.next_backup_at:
+            due_backup_at = self.next_backup_at
             self.next_backup_at = self._init_next(self._settings.auto_backup_cron, current)
             coord = get_coordinator(self._settings)
-            lock_token = coord.acquire_lock("maintenance:backup", ttl_seconds=120)
-            if lock_token is not None:
-                try:
-                    record = create_online_backup(settings=self._settings)
-                    logger.info("Scheduled online backup created: %s", record.filename)
-                    ran["backup"] = True
-                except Exception:
-                    logger.exception("Scheduled online backup failed")
-                finally:
-                    coord.release_lock("maintenance:backup", lock_token)
+            slot_key = self._slot_key(due_backup_at)
+            # 周期幂等槽位键不主动释放，靠 3600s TTL 自然过期阻断多节点同周期重复触发
+            if (
+                coord.acquire_lock(f"maintenance:backup:slot:{slot_key}", ttl_seconds=3600)
+                is not None
+            ):
+                def _do_backup() -> None:
+                    try:
+                        record = create_online_backup(settings=self._settings)
+                        logger.info("Scheduled online backup created: %s", record.filename)
+                        ran["backup"] = True
+                    except Exception:
+                        logger.exception("Scheduled online backup failed")
+
+                _run_with_renewed_lock(
+                    coord,
+                    "maintenance:backup:exec",
+                    ttl_seconds=120,
+                    fn=_do_backup,
+                )
 
         if self.next_retention_at is not None and current >= self.next_retention_at:
+            due_retention_at = self.next_retention_at
             self.next_retention_at = self._init_next(self._settings.auto_retention_cron, current)
             coord = get_coordinator(self._settings)
-            lock_token = coord.acquire_lock("maintenance:retention", ttl_seconds=120)
-            if lock_token is not None:
-                try:
-                    with session_factory() as db:
-                        res = cleanup_expired_runs(db, settings=self._settings)
-                    logger.info(
-                        "Scheduled retention cleanup finished: runs=%d dirs=%d audit=%d llm=%d",
-                        res.deleted_runs,
-                        res.deleted_run_dirs,
-                        res.deleted_audit_logs,
-                        res.deleted_llm_usage_logs,
-                    )
-                    ran["retention"] = True
-                except Exception:
-                    logger.exception("Scheduled retention cleanup failed")
-                finally:
-                    coord.release_lock("maintenance:retention", lock_token)
+            slot_key = self._slot_key(due_retention_at)
+            if (
+                coord.acquire_lock(f"maintenance:retention:slot:{slot_key}", ttl_seconds=3600)
+                is not None
+            ):
+                def _do_retention() -> None:
+                    try:
+                        with session_factory() as db:
+                            res = cleanup_expired_runs(db, settings=self._settings)
+                        logger.info(
+                            "Scheduled retention cleanup finished: runs=%d dirs=%d audit=%d llm=%d",
+                            res.deleted_runs,
+                            res.deleted_run_dirs,
+                            res.deleted_audit_logs,
+                            res.deleted_llm_usage_logs,
+                        )
+                        ran["retention"] = True
+                    except Exception:
+                        logger.exception("Scheduled retention cleanup failed")
+
+                _run_with_renewed_lock(
+                    coord,
+                    "maintenance:retention:exec",
+                    ttl_seconds=120,
+                    fn=_do_retention,
+                )
 
         return ran
 

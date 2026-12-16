@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ProjectRole = Literal["admin", "maintainer", "viewer"]
 
@@ -23,6 +23,12 @@ class LoginRequest(BaseModel):
 
     username: str = Field(min_length=1, max_length=100)
     password: str = Field(min_length=1, max_length=200)
+
+
+class OidcExchangeRequest(BaseModel):
+    """One-time OIDC code exchange payload for POST /api/v1/auth/oidc/exchange."""
+
+    code: str = Field(min_length=8, max_length=256)
 
 
 class UserRead(BaseModel):
@@ -49,11 +55,27 @@ class LoginResponse(BaseModel):
     user: UserRead
 
 
+def _validate_password_strength(value: str) -> str:
+    """校验密码强度：至少 8 位且同时包含至少 1 个字母与 1 个数字。"""
+    if len(value) < 8:
+        raise ValueError("Password must be at least 8 characters long")
+    has_alpha = any(ch.isascii() and ch.isalpha() for ch in value)
+    has_digit = any(ch.isdigit() for ch in value)
+    if not (has_alpha and has_digit):
+        raise ValueError("Password must contain at least one letter and one digit")
+    return value
+
+
 class ChangePasswordRequest(BaseModel):
     """Payload for a user changing their own password."""
 
     current_password: str = Field(min_length=1, max_length=200)
-    new_password: str = Field(min_length=6, max_length=200)
+    new_password: str = Field(min_length=8, max_length=200)
+
+    @field_validator("new_password")
+    @classmethod
+    def _check_new_password(cls, value: str) -> str:
+        return _validate_password_strength(value)
 
 
 class UserCreate(BaseModel):
@@ -61,18 +83,30 @@ class UserCreate(BaseModel):
 
     username: str = Field(min_length=2, max_length=100)
     email: str | None = Field(default=None, max_length=255)
-    password: str = Field(min_length=6, max_length=200)
+    password: str = Field(min_length=8, max_length=200)
     is_superadmin: bool = False
     is_active: bool = True
+
+    @field_validator("password")
+    @classmethod
+    def _check_create_password(cls, value: str) -> str:
+        return _validate_password_strength(value)
 
 
 class UserUpdate(BaseModel):
     """Superadmin payload to update user attributes or reset password."""
 
     email: str | None = Field(default=None, max_length=255)
-    password: str | None = Field(default=None, min_length=6, max_length=200)
+    password: str | None = Field(default=None, min_length=8, max_length=200)
     is_superadmin: bool | None = None
     is_active: bool | None = None
+
+    @field_validator("password")
+    @classmethod
+    def _check_update_password(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_password_strength(value)
 
 
 class ProjectMemberCreate(BaseModel):

@@ -11,13 +11,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import get_settings
+from api_pilot.core.db import session_factory_from_db
 from api_pilot.core.llm_client import (
     LLMClient,
     LLMClientError,
+    LLMQuotaExceededError,
+    LLMServiceUnavailableError,
     check_daily_token_quota,
-    record_llm_usage,
-    resolve_llm_config,
 )
+from api_pilot.core.security import redact_sensitive_payload
 from api_pilot.engine.extractor import find_unresolved_placeholders
 from api_pilot.models import ApiEndpoint, CaseResult, TestCase, TestRun
 from api_pilot.services.runner_service import TestRunNotFoundError
@@ -313,9 +315,13 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         if context.contract_drift
         else ""
     )
+    safe_history = redact_sensitive_payload(
+        context.recent_history,
+        mask_sensitive_keys=True,
+    )
     history_section = (
         "## 6. 最近历史执行记录 (最近 5 次)\n"
-        f"{json.dumps(context.recent_history, ensure_ascii=False, indent=2)}\n\n"
+        f"{json.dumps(safe_history, ensure_ascii=False, indent=2)}\n\n"
         if context.recent_history
         else ""
     )
@@ -323,6 +329,23 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         f"- Description: {context.endpoint_description}\n"
         if context.endpoint_description
         else ""
+    )
+    safe_actual_req = redact_sensitive_payload(
+        context.actual_request,
+        mask_sensitive_keys=True,
+    )
+    safe_actual_resp = redact_sensitive_payload(
+        context.actual_response,
+        mask_sensitive_keys=True,
+    )
+    safe_assertions = redact_sensitive_payload(
+        context.assertion_results,
+        mask_sensitive_keys=True,
+    )
+    safe_err_msg = (
+        redact_sensitive_payload(context.error_msg, mask_sensitive_keys=True)
+        if context.error_msg
+        else "(none)"
     )
     user_content = (
         "请对以下失败的 API 测试用例执行结果进行 7 类归因根因诊断：\n\n"
@@ -346,13 +369,13 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         f"- Expected Assertions:\n"
         f"{json.dumps(context.expected_assertions, ensure_ascii=False, indent=2)}\n\n"
         "## 3. 实际请求报文 (actual_request)\n"
-        f"{json.dumps(context.actual_request, ensure_ascii=False, indent=2)}\n\n"
+        f"{json.dumps(safe_actual_req, ensure_ascii=False, indent=2)}\n\n"
         "## 4. 实际响应报文 (actual_response)\n"
-        f"{json.dumps(context.actual_response, ensure_ascii=False, indent=2)}\n\n"
+        f"{json.dumps(safe_actual_resp, ensure_ascii=False, indent=2)}\n\n"
         "## 5. 断言失败详情与错误信息\n"
-        f"- Error Message: {context.error_msg or '(none)'}\n"
+        f"- Error Message: {safe_err_msg}\n"
         f"- Assertion Results:\n"
-        f"{json.dumps(context.assertion_results, ensure_ascii=False, indent=2)}\n\n"
+        f"{json.dumps(safe_assertions, ensure_ascii=False, indent=2)}\n\n"
         f"{history_section}"
         "请严格按照 7 类归因枚举输出原始 JSON（包含 category, confidence, "
         "is_repairable_by_case_update, root_cause, evidence, suggestion），"
@@ -540,11 +563,7 @@ async def diagnose_run_failed_cases(
         )
 
     active_client = llm_client or LLMClient()
-    resolved_config = resolve_llm_config(
-        db,
-        llm_config_id=llm_config_id,
-        settings=active_client._settings or get_settings(),
-    )
+    active_settings = active_client._settings or get_settings()
 
     failed_results = list(
         db.scalars(
@@ -589,8 +608,12 @@ async def diagnose_run_failed_cases(
         )
 
     batch_project_id = test_run.suite.project_id if test_run.suite is not None else None
-    check_daily_token_quota(db, project_id=batch_project_id)
+    check_daily_token_quota(db, project_id=batch_project_id, settings=active_settings)
 
+    item_session_factory = session_factory_from_db(db)
+    # 并发调用外部 LLM 前释放请求级数据库连接池事务，防止长耗时 IDLE IN TRANSACTION
+    if db.in_transaction():
+        db.commit()
     semaphore = asyncio.Semaphore(max(1, concurrency))
 
     async def _run_one(
@@ -598,21 +621,26 @@ async def diagnose_run_failed_cases(
         context: DiagnosisContext,
         messages: list[dict[str, str]],
         mock_context: dict[str, Any],
-    ) -> tuple[CaseResult, str | None, str | None, str | None, Any]:
+    ) -> tuple[CaseResult, str | None, str | None, Exception | None]:
         async with semaphore:
             try:
-                completion = await active_client.complete_with_config(
-                    resolved_config,
-                    messages,
-                    mock_context=mock_context,
-                )
+                with item_session_factory() as item_db:
+                    completion = await active_client.chat_completion(
+                        item_db,
+                        messages,
+                        llm_config_id=llm_config_id,
+                        mock_context=mock_context,
+                        operation_type="diagnose_batch",
+                        project_id=batch_project_id,
+                        user_id=user_id,
+                    )
                 norm_text, cat = _normalize_diagnosis_output(
                     completion.content,
                     contract_verified_unchanged=context.contract_verified_unchanged,
                 )
-                return case_result, norm_text, cat, None, completion
+                return case_result, norm_text, cat, None
             except Exception as exc:
-                return case_result, None, None, str(exc), None
+                return case_result, None, None, exc
 
     outcomes = await asyncio.gather(
         *[_run_one(cr, ctx, msgs, mctx) for cr, ctx, msgs, mctx in targets]
@@ -620,49 +648,35 @@ async def diagnose_run_failed_cases(
 
     diagnosed_count = 0
     failed_diagnoses: list[dict[str, Any]] = []
-    for case_result, diagnosis_text, category, err_msg, completion_obj in outcomes:
+    first_fatal_exc: Exception | None = None
+    for case_result, diagnosis_text, category, item_exc in outcomes:
         if diagnosis_text is not None:
             case_result.ai_diagnosis = diagnosis_text
             case_result.diagnosis_category = category or "indeterminate"
             db.add(case_result)
             diagnosed_count += 1
-            if completion_obj is not None:
-                record_llm_usage(
-                    db,
-                    resolved=resolved_config,
-                    operation_type="diagnose_batch",
-                    project_id=batch_project_id,
-                    user_id=user_id,
-                    prompt_tokens=completion_obj.prompt_tokens,
-                    completion_tokens=completion_obj.completion_tokens,
-                    total_tokens=completion_obj.total_tokens,
-                    latency_ms=completion_obj.latency_ms,
-                    status="success",
-                )
         else:
-            record_llm_usage(
-                db,
-                resolved=resolved_config,
-                operation_type="diagnose_batch",
-                project_id=batch_project_id,
-                user_id=user_id,
-                status="error",
-                error_msg=err_msg,
-            )
+            if first_fatal_exc is None and isinstance(
+                item_exc, (LLMQuotaExceededError, LLMServiceUnavailableError, LLMClientError)
+            ):
+                first_fatal_exc = item_exc
+            err_msg = str(item_exc) if item_exc is not None else "Unknown diagnosis error"
             failed_diagnoses.append(
                 {
                     "case_result_id": case_result.id,
                     "case_name": case_result.case_name,
-                    "error": err_msg or "Unknown diagnosis error",
+                    "error": err_msg,
                 }
             )
 
     if diagnosed_count > 0:
         db.commit()
-        for cr, diagnosis_text, _cat, _err, _comp in outcomes:
+        for cr, diagnosis_text, _cat, _exc in outcomes:
             if diagnosis_text is not None:
                 db.refresh(cr)
     elif failed_diagnoses:
+        if first_fatal_exc is not None:
+            raise first_fatal_exc
         raise LLMClientError(
             f"Failed to diagnose all {len(failed_diagnoses)} case(s): "
             f"{failed_diagnoses[0]['error']}"

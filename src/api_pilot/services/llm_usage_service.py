@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.db import db_utc_datetime
 from api_pilot.models import LLMUsageLog
 from api_pilot.schemas.auth import (
     LLMUsageLogRead,
@@ -31,10 +32,8 @@ def get_llm_usage_summary(
     if project_id is not None:
         stmt = stmt.where(LLMUsageLog.project_id == project_id)
     if days > 0:
-        from datetime import timedelta
-
-        since_naive = (datetime.now(UTC) - timedelta(days=days)).replace(tzinfo=None)
-        stmt = stmt.where(LLMUsageLog.created_at >= since_naive)
+        since_dt = db_utc_datetime(db, datetime.now(UTC) - timedelta(days=days))
+        stmt = stmt.where(LLMUsageLog.created_at >= since_dt)
 
     rows = list(db.scalars(stmt).all())
 
@@ -64,8 +63,9 @@ def get_llm_usage_summary(
         for op_type, items in sorted(by_op_buckets.items())
     ]
 
-    day_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0).replace(
-        tzinfo=None
+    day_start = db_utc_datetime(
+        db,
+        datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0),
     )
     today_stmt = select(func.coalesce(func.sum(LLMUsageLog.total_tokens), 0)).where(
         LLMUsageLog.created_at >= day_start

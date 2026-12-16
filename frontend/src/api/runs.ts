@@ -1,8 +1,9 @@
-import { apiClient } from './client';
+import { apiClient, parseTotalCountHeader } from './client';
 import type {
   CaseResultRead,
   DiagnoseFailedRequest,
   DiagnoseRequest,
+  PaginatedResult,
   RunBatchDiagnoseResponse,
   RunComparisonRead,
   TestRunDetailRead,
@@ -13,6 +14,19 @@ import type {
 export async function listProjectRuns(pid: number): Promise<TestRunRead[]> {
   const { data } = await apiClient.get<TestRunRead[]>(`/api/v1/projects/${pid}/runs`);
   return data;
+}
+
+export async function listProjectRunsPaged(
+  pid: number,
+  options: { limit: number; offset: number },
+): Promise<PaginatedResult<TestRunRead>> {
+  const resp = await apiClient.get<TestRunRead[]>(`/api/v1/projects/${pid}/runs`, {
+    params: { limit: options.limit, offset: options.offset },
+  });
+  return {
+    items: resp.data,
+    total: parseTotalCountHeader(resp.headers, resp.data.length),
+  };
 }
 
 export async function getRunDetail(rid: number): Promise<TestRunDetailRead> {

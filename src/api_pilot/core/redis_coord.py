@@ -34,9 +34,28 @@ redis.call('PEXPIRE', key, ttl_ms)
 return 1
 """
 
+_RATE_LIMIT_PEEK_LUA = """
+local key = KEYS[1]
+local cutoff = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+local count = redis.call('ZCARD', key)
+if count >= limit then
+    return 0
+end
+return 1
+"""
+
 _RELEASE_LOCK_LUA = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
     return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+_RENEW_LOCK_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('PEXPIRE', KEYS[1], ARGV[2])
 end
 return 0
 """
@@ -57,7 +76,18 @@ class CoordinatorBackend(Protocol):
         window_seconds: float = 60.0,
     ) -> None: ...
 
+    def ensure_not_rate_limited(
+        self,
+        scope: str,
+        key: str,
+        *,
+        limit_per_minute: int,
+        window_seconds: float = 60.0,
+    ) -> None: ...
+
     def acquire_lock(self, lock_key: str, *, ttl_seconds: int = 30) -> str | None: ...
+
+    def renew_lock(self, lock_key: str, token: str, *, ttl_seconds: int = 30) -> bool: ...
 
     def release_lock(self, lock_key: str, token: str) -> None: ...
 
@@ -152,6 +182,31 @@ class InMemoryCoordinator:
                 )
             q.append(now)
 
+    def ensure_not_rate_limited(
+        self,
+        scope: str,
+        key: str,
+        *,
+        limit_per_minute: int,
+        window_seconds: float = 60.0,
+    ) -> None:
+        if limit_per_minute <= 0:
+            return
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        composite = (scope, key or "anonymous")
+        with self._lock:
+            q = self._windows.get(composite)
+            if not q:
+                return
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit_per_minute:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Rate limit exceeded for {scope} (limit={limit_per_minute}/min)",
+                )
+
     def acquire_lock(self, lock_key: str, *, ttl_seconds: int = 30) -> str | None:
         now = time.monotonic()
         token = secrets.token_hex(12)
@@ -161,6 +216,15 @@ class InMemoryCoordinator:
                 return None
             self._locks[lock_key] = (token, now + max(1, int(ttl_seconds)))
             return token
+
+    def renew_lock(self, lock_key: str, token: str, *, ttl_seconds: int = 30) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            existing = self._locks.get(lock_key)
+            if existing is None or existing[0] != token or existing[1] <= now:
+                return False
+            self._locks[lock_key] = (token, now + max(1, int(ttl_seconds)))
+            return True
 
     def release_lock(self, lock_key: str, token: str) -> None:
         with self._lock:
@@ -269,14 +333,28 @@ class RedisCoordinator:
 
     def __init__(self, redis_url: str) -> None:
         import redis
+        from redis.exceptions import RedisError
 
         self._url = redis_url
+        self._redis_error_cls = RedisError
+        self._fallback = InMemoryCoordinator()
+        self._last_err_log_lock = threading.Lock()
+        self._last_err_log_at: dict[str, float] = {}
         self._client = redis.Redis.from_url(
             redis_url,
             decode_responses=True,
             socket_timeout=3.0,
             socket_connect_timeout=3.0,
         )
+
+    def _log_redis_error(self, op: str, exc: Exception, *, level: int = logging.WARNING) -> None:
+        now = time.monotonic()
+        with self._last_err_log_lock:
+            last = self._last_err_log_at.get(op, 0.0)
+            if now - last < 15.0:
+                return
+            self._last_err_log_at[op] = now
+        logger.log(level, "Redis %s failed (%s); applying safe fallback", op, exc)
 
     def check_rate_limit(
         self,
@@ -293,18 +371,67 @@ class RedisCoordinator:
         cutoff_ms = now_ms - window_ms
         redis_key = f"apipilot:rl:{scope}:{key or 'anonymous'}"
         member = f"{now_ms}:{secrets.token_hex(6)}"
-        allowed = int(
-            self._client.eval(  # type: ignore[arg-type]
-                _RATE_LIMIT_LUA,
-                1,
-                redis_key,
-                str(now_ms),
-                str(cutoff_ms),
-                str(int(limit_per_minute)),
-                str(window_ms + 5000),
-                member,
+        try:
+            allowed = int(
+                self._client.eval(  # type: ignore[arg-type]
+                    _RATE_LIMIT_LUA,
+                    1,
+                    redis_key,
+                    str(now_ms),
+                    str(cutoff_ms),
+                    str(int(limit_per_minute)),
+                    str(window_ms + 5000),
+                    member,
+                )
             )
-        )
+        except self._redis_error_cls as exc:
+            self._log_redis_error("check_rate_limit", exc, level=logging.ERROR)
+            self._fallback.check_rate_limit(
+                scope,
+                key,
+                limit_per_minute=limit_per_minute,
+                window_seconds=window_seconds,
+            )
+            return
+        if allowed == 0:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Rate limit exceeded for {scope} (limit={limit_per_minute}/min)",
+            )
+
+    def ensure_not_rate_limited(
+        self,
+        scope: str,
+        key: str,
+        *,
+        limit_per_minute: int,
+        window_seconds: float = 60.0,
+    ) -> None:
+        if limit_per_minute <= 0:
+            return
+        now_ms = int(time.time() * 1000)
+        window_ms = max(1000, int(window_seconds * 1000))
+        cutoff_ms = now_ms - window_ms
+        redis_key = f"apipilot:rl:{scope}:{key or 'anonymous'}"
+        try:
+            allowed = int(
+                self._client.eval(  # type: ignore[arg-type]
+                    _RATE_LIMIT_PEEK_LUA,
+                    1,
+                    redis_key,
+                    str(cutoff_ms),
+                    str(int(limit_per_minute)),
+                )
+            )
+        except self._redis_error_cls as exc:
+            self._log_redis_error("ensure_not_rate_limited", exc, level=logging.ERROR)
+            self._fallback.ensure_not_rate_limited(
+                scope,
+                key,
+                limit_per_minute=limit_per_minute,
+                window_seconds=window_seconds,
+            )
+            return
         if allowed == 0:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -313,13 +440,32 @@ class RedisCoordinator:
 
     def acquire_lock(self, lock_key: str, *, ttl_seconds: int = 30) -> str | None:
         token = secrets.token_hex(12)
-        ok = self._client.set(
-            f"apipilot:lock:{lock_key}",
-            token,
-            nx=True,
-            ex=max(1, int(ttl_seconds)),
-        )
+        try:
+            ok = self._client.set(
+                f"apipilot:lock:{lock_key}",
+                token,
+                nx=True,
+                ex=max(1, int(ttl_seconds)),
+            )
+        except self._redis_error_cls as exc:
+            self._log_redis_error("acquire_lock", exc)
+            return None
         return token if ok else None
+
+    def renew_lock(self, lock_key: str, token: str, *, ttl_seconds: int = 30) -> bool:
+        ttl_ms = max(1, int(ttl_seconds)) * 1000
+        try:
+            res = self._client.eval(  # type: ignore[arg-type]
+                _RENEW_LOCK_LUA,
+                1,
+                f"apipilot:lock:{lock_key}",
+                token,
+                str(ttl_ms),
+            )
+            return int(res or 0) == 1
+        except self._redis_error_cls as exc:
+            self._log_redis_error("renew_lock", exc)
+            return False
 
     def release_lock(self, lock_key: str, token: str) -> None:
         try:
@@ -329,31 +475,45 @@ class RedisCoordinator:
 
     def publish_run_cancel(self, run_id: int, *, ttl_seconds: int = 3600) -> None:
         key = f"apipilot:run:cancel:{run_id}"
-        self._client.set(key, "1", ex=max(10, int(ttl_seconds)))
         try:
+            self._client.set(key, "1", ex=max(10, int(ttl_seconds)))
             self._client.publish("apipilot:run:cancel", str(run_id))
-        except Exception:
-            logger.debug("Redis pubsub publish failed for run %s", run_id)
+        except Exception as exc:
+            self._log_redis_error("publish_run_cancel", exc)
 
     def is_cancel_signaled(self, run_id: int) -> bool:
-        return bool(self._client.exists(f"apipilot:run:cancel:{run_id}"))
+        try:
+            return bool(self._client.exists(f"apipilot:run:cancel:{run_id}"))
+        except self._redis_error_cls as exc:
+            self._log_redis_error("is_cancel_signaled", exc)
+            return False
 
     def clear_cancel_signal(self, run_id: int) -> None:
-        self._client.delete(f"apipilot:run:cancel:{run_id}")
+        try:
+            self._client.delete(f"apipilot:run:cancel:{run_id}")
+        except self._redis_error_cls as exc:
+            self._log_redis_error("clear_cancel_signal", exc)
 
     def publish_ai_job_cancel(self, job_id: int, *, ttl_seconds: int = 3600) -> None:
         key = f"apipilot:ai_job:cancel:{job_id}"
-        self._client.set(key, "1", ex=max(10, int(ttl_seconds)))
         try:
+            self._client.set(key, "1", ex=max(10, int(ttl_seconds)))
             self._client.publish("apipilot:ai_job:cancel", str(job_id))
-        except Exception:
-            logger.debug("Redis pubsub publish failed for ai job %s", job_id)
+        except Exception as exc:
+            self._log_redis_error("publish_ai_job_cancel", exc)
 
     def is_ai_job_cancel_signaled(self, job_id: int) -> bool:
-        return bool(self._client.exists(f"apipilot:ai_job:cancel:{job_id}"))
+        try:
+            return bool(self._client.exists(f"apipilot:ai_job:cancel:{job_id}"))
+        except self._redis_error_cls as exc:
+            self._log_redis_error("is_ai_job_cancel_signaled", exc)
+            return False
 
     def clear_ai_job_cancel_signal(self, job_id: int) -> None:
-        self._client.delete(f"apipilot:ai_job:cancel:{job_id}")
+        try:
+            self._client.delete(f"apipilot:ai_job:cancel:{job_id}")
+        except self._redis_error_cls as exc:
+            self._log_redis_error("clear_ai_job_cancel_signal", exc)
 
     def set_ephemeral(
         self,
@@ -377,16 +537,26 @@ class RedisCoordinator:
     def heartbeat_worker(self, worker_id: str, *, ttl_seconds: int = 30) -> None:
         now = time.time()
         exp = now + max(5, int(ttl_seconds))
-        self._client.zadd("apipilot:workers", {worker_id: exp})
-        self._client.zremrangebyscore("apipilot:workers", "-inf", now)
+        try:
+            self._client.zadd("apipilot:workers", {worker_id: exp})
+            self._client.zremrangebyscore("apipilot:workers", "-inf", now)
+        except self._redis_error_cls as exc:
+            self._log_redis_error("heartbeat_worker", exc)
 
     def remove_worker(self, worker_id: str) -> None:
-        self._client.zrem("apipilot:workers", worker_id)
+        try:
+            self._client.zrem("apipilot:workers", worker_id)
+        except self._redis_error_cls as exc:
+            self._log_redis_error("remove_worker", exc)
 
     def count_online_workers(self) -> int:
         now = time.time()
-        self._client.zremrangebyscore("apipilot:workers", "-inf", now)
-        return int(self._client.zcard("apipilot:workers") or 0)
+        try:
+            self._client.zremrangebyscore("apipilot:workers", "-inf", now)
+            return int(self._client.zcard("apipilot:workers") or 0)
+        except self._redis_error_cls as exc:
+            self._log_redis_error("count_online_workers", exc)
+            return 0
 
     def ping(self) -> tuple[bool, float | None]:
         t0 = time.perf_counter()

@@ -49,6 +49,7 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "cases_dir": str(tmp_path / "cases"),
         "backups_dir": str(tmp_path / "backups"),
         "llm_mode": "mock",
+        "redis_url": "",
         "auth_enabled": True,
         "allow_private_network_urls": True,
         "apipilot_secret_key": "test-m5-m6-enterprise-secret-key-32-bytes",
@@ -221,6 +222,7 @@ async def test_oidc_pkce_rs256_sso_login_and_status(
         return real_async_client(*args, **kwargs)
 
     monkeypatch.setattr(oidc_service.httpx, "AsyncClient", _patched_async_client)
+    monkeypatch.setattr(oidc_service, "validate_outbound_url", lambda url, **_kw: url)
     app.dependency_overrides[get_db] = _override_db
     app.dependency_overrides[get_settings] = lambda: oidc_settings
 
@@ -251,7 +253,22 @@ async def test_oidc_pkce_rs256_sso_login_and_status(
             location = cb_resp.headers["location"]
             parsed_loc = urlparse(location)
             assert parsed_loc.path == "/login"
-            oidc_jwt = parse_qs(parsed_loc.query)["oidc_token"][0]
+            assert "oidc_token" not in parsed_loc.query
+            oidc_code = parse_qs(parsed_loc.query)["oidc_code"][0]
+
+            exch_resp = await test_client.post(
+                "/api/v1/auth/oidc/exchange",
+                json={"code": oidc_code},
+            )
+            assert exch_resp.status_code == 200, exch_resp.text
+            oidc_jwt = exch_resp.json()["access_token"]
+
+            # 一次性交换码不可重放
+            exch_replay = await test_client.post(
+                "/api/v1/auth/oidc/exchange",
+                json={"code": oidc_code},
+            )
+            assert exch_replay.status_code == 401
 
             me_resp = await test_client.get(
                 "/api/v1/auth/me",

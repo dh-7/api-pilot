@@ -6,21 +6,23 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import time
 import weakref
-from contextlib import suppress
+from contextlib import AbstractAsyncContextManager, nullcontext, suppress
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.db import session_factory_from_db
 from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.core.security import (
     SSRFBlockedError,
@@ -64,28 +66,71 @@ class InvalidRunCancelStateError(ValueError):
     """Raised when cancellation is requested for a run already in terminal state."""
 
 
+def _subprocess_group_kwargs() -> dict[str, Any]:
+    """Return platform-specific Popen/create_subprocess_exec kwargs for isolated process groups."""
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"creationflags": creationflags} if creationflags else {}
+    return {"start_new_session": True}
+
+
+def _terminate_subprocess_tree(
+    proc: asyncio.subprocess.Process | subprocess.Popen[str] | None,
+) -> None:
+    """Terminate a subprocess and its process group cleanly across POSIX and Windows."""
+    if proc is None:
+        return
+    pid = getattr(proc, "pid", None)
+    is_running = (
+        getattr(proc, "returncode", None) is None
+        if isinstance(proc, asyncio.subprocess.Process)
+        else proc.poll() is None
+    )
+    if not is_running:
+        return
+    killpg_fn = getattr(os, "killpg", None)
+    sigkill_val = getattr(signal, "SIGKILL", None)
+    if (
+        os.name != "nt"
+        and callable(killpg_fn)
+        and isinstance(sigkill_val, int)
+        and isinstance(pid, int)
+        and pid > 0
+    ):
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            killpg_fn(pid, sigkill_val)
+            return
+    with suppress(ProcessLookupError, OSError):
+        proc.kill()
+
+
 @dataclass(slots=True)
 class _ActiveRunHandle:
     """In-memory handle used to terminate an active suite subprocess on cancellation."""
 
     run_id: int
     cancel_requested: bool = False
+    shutdown_requested: bool = False
     async_proc: asyncio.subprocess.Process | None = None
     sync_proc: subprocess.Popen[str] | None = None
     task: asyncio.Task[None] | None = None
 
     def request_cancel(self) -> None:
         self.cancel_requested = True
-        if self.async_proc is not None and self.async_proc.returncode is None:
-            try:
-                self.async_proc.kill()
-            except ProcessLookupError:
-                pass
-        if self.sync_proc is not None and self.sync_proc.poll() is None:
-            try:
-                self.sync_proc.kill()
-            except OSError:
-                pass
+        _terminate_subprocess_tree(self.async_proc)
+        _terminate_subprocess_tree(self.sync_proc)
+        if (
+            self.task is not None
+            and not self.task.done()
+            and self.async_proc is None
+            and self.sync_proc is None
+        ):
+            self.task.cancel()
+
+    def request_shutdown(self) -> None:
+        self.shutdown_requested = True
+        _terminate_subprocess_tree(self.async_proc)
+        _terminate_subprocess_tree(self.sync_proc)
         if (
             self.task is not None
             and not self.task.done()
@@ -152,16 +197,17 @@ def _renew_run_lease(
     session_factory: sessionmaker[Session],
     run_id: int,
     *,
+    worker_id: str | None = None,
     lease_seconds: int = 45,
 ) -> bool:
-    """续约运行租约并检查远端是否已发出取消指令（返回 False 表示已取消）。"""
+    """续约运行租约并校验归属权与取消状态（返回 False 表示已失效或被收割）。"""
     now = utc_now()
     lease_exp = now + timedelta(seconds=max(10, int(lease_seconds)))
     with session_factory() as session:
         run = session.get(TestRun, run_id)
-        if run is None or run.status == "cancelled":
+        if run is None or run.status in _TERMINAL_RUN_STATUSES:
             return False
-        if run.status in _TERMINAL_RUN_STATUSES:
+        if worker_id and run.worker_id and run.worker_id != worker_id:
             return False
         run.heartbeat_at = _db_time(session, now)
         run.lease_expires_at = _db_time(session, lease_exp)
@@ -169,11 +215,24 @@ def _renew_run_lease(
         return True
 
 
-def _mark_run_failed(session_factory: sessionmaker[Session], run_id: int) -> None:
+def _mark_run_failed(
+    session_factory: sessionmaker[Session],
+    run_id: int,
+    *,
+    worker_id: str | None = None,
+) -> None:
     """Transition a TestRun record to failed when subprocess orchestration breaks."""
     with session_factory() as session:
         run = session.get(TestRun, run_id)
-        if run is None or run.status == "cancelled":
+        if run is None or run.status in _TERMINAL_RUN_STATUSES:
+            return
+        if worker_id and run.worker_id and run.worker_id != worker_id:
+            logger.warning(
+                "Skipping failed mark for run %s: owned by %s instead of %s",
+                run_id,
+                run.worker_id,
+                worker_id,
+            )
             return
         now = _db_time(session, utc_now())
         if run.started_at is None:
@@ -294,12 +353,45 @@ def finalize_incomplete_run(
     terminal_status: str,
     skip_reason_msg: str,
     planned_items: list[dict[str, Any]] | None = None,
-) -> None:
-    """在超时、崩溃或租约过期后保留已落库用例结果，并将剩余计划项补记为 skipped。"""
+    expected_status: str | None = None,
+    expected_worker_id: str | None = None,
+    require_expired_before: datetime | None = None,
+) -> bool:
+    """在超时、崩溃或租约过期后原子抢占终态转换，保留已落库用例结果并补齐 skipped。"""
+    now_utc = utc_now()
     with session_factory() as session:
+        now = _db_time(session, now_utc)
+        conds: list[Any] = [
+            TestRun.id == run_id,
+            TestRun.status.notin_(list(_TERMINAL_RUN_STATUSES)),
+        ]
+        if expected_status is not None:
+            conds.append(TestRun.status == expected_status)
+        if expected_worker_id is not None:
+            conds.append(TestRun.worker_id == expected_worker_id)
+        if require_expired_before is not None:
+            db_before = _db_time(session, require_expired_before)
+            conds.append(TestRun.lease_expires_at.is_not(None))
+            conds.append(TestRun.lease_expires_at < db_before)
+
+        upd = session.execute(
+            update(TestRun)
+            .where(*conds)
+            .values(
+                status=terminal_status,
+                lease_expires_at=None,
+                finished_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if int(getattr(upd, "rowcount", 0) or 0) != 1:
+            session.rollback()
+            return False
+
         run = session.get(TestRun, run_id)
         if run is None:
-            return
+            session.rollback()
+            return False
         existing = list(
             session.scalars(
                 select(CaseResult)
@@ -348,14 +440,10 @@ def finalize_incomplete_run(
                 recorded_keys.add(key)
 
         _recompute_run_counts(session, run)
-        now = _db_time(session, utc_now())
         if run.started_at is None:
             run.started_at = now
-        if run.status != "cancelled":
-            run.status = terminal_status
-        run.lease_expires_at = None
-        run.finished_at = now
         session.commit()
+        return True
 
 
 def _auto_approve_trial_cases_in_session(session: Session, run: TestRun) -> int:
@@ -414,15 +502,48 @@ def _maybe_auto_approve_trial_cases(
             session.commit()
 
 
+def _load_owned_active_run(
+    session: Session,
+    run_id: int,
+    *,
+    worker_id: str | None,
+) -> TestRun | None:
+    bind = session.get_bind()
+    is_pg = bind is not None and bind.dialect.name == "postgresql"
+    stmt = select(TestRun).where(TestRun.id == run_id)
+    if is_pg:
+        stmt = stmt.with_for_update()
+    run = session.scalars(stmt).first()
+    if run is None:
+        return None
+    if run.status in _TERMINAL_RUN_STATUSES:
+        logger.warning(
+            "Skipping terminal update for run %s: already in state '%s'",
+            run_id,
+            run.status,
+        )
+        return None
+    if worker_id and run.worker_id and run.worker_id != worker_id:
+        logger.warning(
+            "Skipping terminal update for run %s: owned by %s instead of %s",
+            run_id,
+            run.worker_id,
+            worker_id,
+        )
+        return None
+    return run
+
+
 def _finalize_streamed_run(
     session_factory: sessionmaker[Session],
     run_id: int,
     *,
     result_payload: dict[str, Any] | None,
+    worker_id: str | None = None,
 ) -> None:
     with session_factory() as session:
-        run = session.get(TestRun, run_id)
-        if run is None or run.status == "cancelled":
+        run = _load_owned_active_run(session, run_id, worker_id=worker_id)
+        if run is None:
             return
         _recompute_run_counts(session, run)
         if isinstance(result_payload, dict) and isinstance(result_payload.get("duration_ms"), int):
@@ -440,11 +561,13 @@ def _persist_run_result(
     session_factory: sessionmaker[Session],
     run_id: int,
     result_payload: dict[str, Any] | None,
+    *,
+    worker_id: str | None = None,
 ) -> None:
     """Persist subprocess execution metrics and CaseResult rows in an isolated session."""
     with session_factory() as session:
-        run = session.get(TestRun, run_id)
-        if run is None or run.status == "cancelled":
+        run = _load_owned_active_run(session, run_id, worker_id=worker_id)
+        if run is None:
             return
         if run.started_at is None:
             run.started_at = _db_time(session, utc_now())
@@ -590,15 +713,18 @@ def _run_pytest_subprocess_sync(
         text=True,
         encoding="utf-8",
         errors="replace",
+        **_subprocess_group_kwargs(),
     )
     handle.sync_proc = proc
     if handle.cancel_requested:
         handle.request_cancel()
+    elif handle.shutdown_requested:
+        handle.request_shutdown()
 
     try:
         stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _terminate_subprocess_tree(proc)
         proc.communicate()
         raise
     return proc.returncode, stdout_text, stderr_text
@@ -677,6 +803,7 @@ async def _dispatch_run_callback(
             payload=payload,
             timeout_seconds=10.0,
             allow_private_networks=allow_private_networks,
+            allowed_hosts=parse_csv_list(get_settings().allowed_target_hosts),
         )
         if resp.status_code >= 400:
             logger.warning(
@@ -736,13 +863,16 @@ async def _execute_run_in_background(
     worker_id: str | None = None,
     lease_seconds: int = 45,
     heartbeat_interval_seconds: float = 10.0,
+    use_local_semaphore: bool = True,
     settings: Settings | None = None,
 ) -> None:
     """Run Pytest subprocess with NDJSON streaming, lease heartbeat, and cancel watch."""
     active_handle = handle or _ActiveRunHandle(run_id=run_id)
     active_settings = settings or get_settings()
     coord = get_coordinator(active_settings)
-    sem = _get_run_semaphore(max_concurrent_runs)
+    sem: AbstractAsyncContextManager[Any] = (
+        _get_run_semaphore(max_concurrent_runs) if use_local_semaphore else nullcontext()
+    )
     consumed_lines = 0
     stop_monitor = asyncio.Event()
     drain_lock = asyncio.Lock()
@@ -768,8 +898,12 @@ async def _execute_run_in_background(
                 consumed_lines = new_idx
             return len(items)
 
+    def _check_remote_cancel() -> bool:
+        return bool(coord.is_cancel_signaled(run_id))
+
     async def _monitor_loop() -> None:
         last_hb = time.monotonic()
+        last_cancel_check = 0.0
         hb_interval = max(1.0, float(heartbeat_interval_seconds))
         while not stop_monitor.is_set():
             try:
@@ -778,15 +912,20 @@ async def _execute_run_in_background(
             except TimeoutError:
                 pass
             await _drain_stream()
-            if coord.is_cancel_signaled(run_id):
-                active_handle.request_cancel()
-                return
             now_mono = time.monotonic()
+            if active_handle.cancel_requested:
+                return
+            if now_mono - last_cancel_check >= 0.6:
+                last_cancel_check = now_mono
+                if await asyncio.to_thread(_check_remote_cancel):
+                    active_handle.request_cancel()
+                    return
             if now_mono - last_hb >= hb_interval:
                 still_ok = await asyncio.to_thread(
                     _renew_run_lease,
                     session_factory,
                     run_id,
+                    worker_id=worker_id,
                     lease_seconds=lease_seconds,
                 )
                 if not still_ok:
@@ -796,7 +935,7 @@ async def _execute_run_in_background(
 
     try:
         async with sem:
-            if active_handle.cancel_requested or coord.is_cancel_signaled(run_id):
+            if active_handle.cancel_requested or await asyncio.to_thread(_check_remote_cancel):
                 await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
                 return
 
@@ -823,6 +962,8 @@ async def _execute_run_in_background(
                 "-m",
                 "pytest",
                 str(EXECUTOR_PATH),
+                "-p",
+                "no:cacheprovider",
                 *(["-s"] if use_stdin else []),
                 "-q",
                 "--tb=short",
@@ -843,10 +984,13 @@ async def _execute_run_in_background(
                         stdin=asyncio.subprocess.PIPE if use_stdin else None,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
+                        **_subprocess_group_kwargs(),
                     )
                     active_handle.async_proc = proc
                     if active_handle.cancel_requested:
                         active_handle.request_cancel()
+                    elif active_handle.shutdown_requested:
+                        active_handle.request_shutdown()
                 except NotImplementedError:
                     try:
                         returncode, stdout_text, stderr_text = await asyncio.to_thread(
@@ -875,9 +1019,14 @@ async def _execute_run_in_background(
                         stderr_text = stderr_bytes.decode("utf-8", errors="replace")
                     except TimeoutError:
                         timed_out = True
-                        proc.kill()
+                        _terminate_subprocess_tree(proc)
                         with suppress(Exception):
                             await proc.communicate()
+                    except asyncio.CancelledError:
+                        _terminate_subprocess_tree(proc)
+                        with suppress(Exception):
+                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        raise
                     finally:
                         _close_async_subprocess_transport(proc)
                         active_handle.async_proc = None
@@ -890,7 +1039,23 @@ async def _execute_run_in_background(
 
             await _drain_stream()
 
-            if active_handle.cancel_requested or coord.is_cancel_signaled(run_id):
+            if active_handle.shutdown_requested and not active_handle.cancel_requested:
+                await asyncio.to_thread(
+                    finalize_incomplete_run,
+                    session_factory,
+                    run_id,
+                    terminal_status="interrupted",
+                    skip_reason_msg="Skipped: worker shutting down",
+                    planned_items=planned_items,
+                    expected_status="running",
+                    expected_worker_id=worker_id,
+                )
+                return
+
+            if active_handle.cancel_requested:
+                await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+                return
+            if await asyncio.to_thread(_check_remote_cancel):
                 await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
                 return
 
@@ -908,6 +1073,8 @@ async def _execute_run_in_background(
                     terminal_status="timed_out",
                     skip_reason_msg=f"Skipped: run timed out after {int(timeout_seconds)}s",
                     planned_items=planned_items,
+                    expected_status="running",
+                    expected_worker_id=worker_id,
                 )
                 return
 
@@ -940,6 +1107,8 @@ async def _execute_run_in_background(
                             f"Skipped: execution interrupted (executor exited {returncode})"
                         ),
                         planned_items=planned_items,
+                        expected_status="running",
+                        expected_worker_id=worker_id,
                     )
                 else:
                     await asyncio.to_thread(
@@ -947,24 +1116,45 @@ async def _execute_run_in_background(
                         session_factory,
                         run_id,
                         result_payload=result_payload,
+                        worker_id=worker_id,
                     )
             else:
                 await asyncio.to_thread(
-                    _persist_run_result, session_factory, run_id, result_payload
+                    _persist_run_result,
+                    session_factory,
+                    run_id,
+                    result_payload,
+                    worker_id=worker_id,
                 )
     except asyncio.CancelledError:
-        await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+        if active_handle.shutdown_requested and not active_handle.cancel_requested:
+            await asyncio.shield(
+                asyncio.to_thread(
+                    finalize_incomplete_run,
+                    session_factory,
+                    run_id,
+                    terminal_status="interrupted",
+                    skip_reason_msg="Skipped: worker shutting down",
+                    planned_items=planned_items,
+                    expected_status="running",
+                    expected_worker_id=worker_id,
+                )
+            )
+        else:
+            await asyncio.shield(
+                asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+            )
     except Exception:
-        if active_handle.cancel_requested or coord.is_cancel_signaled(run_id):
+        if active_handle.cancel_requested or await asyncio.to_thread(_check_remote_cancel):
             await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
             return
         logger.exception("Background suite run %s failed unexpectedly", run_id)
-        await asyncio.to_thread(_mark_run_failed, session_factory, run_id)
+        await asyncio.to_thread(_mark_run_failed, session_factory, run_id, worker_id=worker_id)
     finally:
         _close_async_subprocess_transport(active_handle.async_proc)
         active_handle.async_proc = None
         _active_runs.pop(run_id, None)
-        coord.clear_cancel_signal(run_id)
+        await asyncio.to_thread(coord.clear_cancel_signal, run_id)
         await asyncio.sleep(0)
         await asyncio.to_thread(_sanitize_run_input_file, input_path, secret_keys)
         if callback_url:
@@ -1222,28 +1412,32 @@ def cancel_suite_run(
     return run
 
 
-def create_and_schedule_suite_run(
+def _write_sanitized_input_sync(input_path: Path, sanitized_payload: dict[str, Any]) -> None:
+    input_path.parent.mkdir(parents=True, exist_ok=True)
+    input_path.write_text(
+        json.dumps(sanitized_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _prepare_pending_suite_run(
     db: Session,
     suite: TestSuite,
     env: Environment,
     *,
-    runs_dir: Path,
-    cases_dir: Path | None = None,
-    callback_url: str | None = None,
-    callback_meta: dict[str, Any] | None = None,
-    max_concurrent_runs: int = 4,
-    mask_request_headers: bool = True,
-    allow_private_network_urls: bool = True,
-    trigger_source: str = "manual",
-    schedule_id: int | None = None,
-    allow_draft: bool = True,
-    case_id_filter: list[int] | None = None,
-    parent_run_id: int | None = None,
-    timeout_seconds: int | None = None,
-    settings: Settings | None = None,
-) -> TestRun:
-    """创建 pending 执行批次：worker 模式纯事务入队，embedded 模式附带内存级异步执行。"""
-    runtime_settings = settings or get_settings()
+    cases_dir: Path | None,
+    callback_url: str | None,
+    callback_meta: dict[str, Any] | None,
+    mask_request_headers: bool,
+    allow_private_network_urls: bool,
+    trigger_source: str,
+    schedule_id: int | None,
+    allow_draft: bool,
+    case_id_filter: list[int] | None,
+    timeout_seconds: int | None,
+    parent_run_id: int | None,
+    runtime_settings: Settings,
+) -> tuple[TestRun, dict[str, Any], dict[str, Any], list[dict[str, Any]], tuple[str, ...], float]:
     input_payload, sanitized_payload, planned_items, secret_keys_tuple = (
         build_run_execution_context(
             db,
@@ -1290,37 +1484,47 @@ def create_and_schedule_suite_run(
 
     input_payload["run_id"] = test_run.id
     sanitized_payload["run_id"] = test_run.id
+    return (
+        test_run,
+        input_payload,
+        sanitized_payload,
+        planned_items,
+        secret_keys_tuple,
+        float(effective_timeout),
+    )
 
-    if runtime_settings.run_dispatch_mode == "worker":
-        return test_run
 
-    run_dir = runs_dir / str(test_run.id)
-    run_dir.mkdir(parents=True, exist_ok=True)
+def _schedule_embedded_run_task(
+    db: Session,
+    *,
+    test_run_id: int,
+    runs_dir: Path,
+    input_payload: dict[str, Any],
+    planned_items: list[dict[str, Any]],
+    secret_keys_tuple: tuple[str, ...],
+    timeout_seconds: float,
+    callback_url: str | None,
+    callback_meta: dict[str, Any] | None,
+    max_concurrent_runs: int,
+    allow_private_network_urls: bool,
+    runtime_settings: Settings,
+) -> None:
+    run_dir = runs_dir / str(test_run_id)
     input_path = run_dir / "input.json"
     output_path = run_dir / "result.json"
     stream_path = run_dir / "stream.ndjson"
-    input_path.write_text(
-        json.dumps(sanitized_payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
-    session_factory = sessionmaker(
-        bind=db.get_bind(),
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-    handle = _ActiveRunHandle(run_id=test_run.id)
-    _active_runs[test_run.id] = handle
+    session_factory = session_factory_from_db(db)
+    handle = _ActiveRunHandle(run_id=test_run_id)
+    _active_runs[test_run_id] = handle
     stdin_json = json.dumps(input_payload, ensure_ascii=False)
     task = asyncio.create_task(
         _execute_run_in_background(
-            run_id=test_run.id,
+            run_id=test_run_id,
             input_path=input_path,
             output_path=output_path,
             session_factory=session_factory,
             handle=handle,
-            timeout_seconds=float(effective_timeout),
+            timeout_seconds=timeout_seconds,
             callback_url=callback_url,
             callback_meta=callback_meta,
             max_concurrent_runs=max_concurrent_runs,
@@ -1339,6 +1543,142 @@ def create_and_schedule_suite_run(
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
 
+
+def create_and_schedule_suite_run(
+    db: Session,
+    suite: TestSuite,
+    env: Environment,
+    *,
+    runs_dir: Path,
+    cases_dir: Path | None = None,
+    callback_url: str | None = None,
+    callback_meta: dict[str, Any] | None = None,
+    max_concurrent_runs: int = 4,
+    mask_request_headers: bool = True,
+    allow_private_network_urls: bool = True,
+    trigger_source: str = "manual",
+    schedule_id: int | None = None,
+    allow_draft: bool = True,
+    case_id_filter: list[int] | None = None,
+    parent_run_id: int | None = None,
+    timeout_seconds: int | None = None,
+    settings: Settings | None = None,
+) -> TestRun:
+    """创建 pending 执行批次：worker 模式纯事务入队，embedded 模式附带内存级异步执行。"""
+    runtime_settings = settings or get_settings()
+    (
+        test_run,
+        input_payload,
+        sanitized_payload,
+        planned_items,
+        secret_keys_tuple,
+        effective_timeout,
+    ) = _prepare_pending_suite_run(
+        db,
+        suite,
+        env,
+        cases_dir=cases_dir,
+        callback_url=callback_url,
+        callback_meta=callback_meta,
+        mask_request_headers=mask_request_headers,
+        allow_private_network_urls=allow_private_network_urls,
+        trigger_source=trigger_source,
+        schedule_id=schedule_id,
+        allow_draft=allow_draft,
+        case_id_filter=case_id_filter,
+        timeout_seconds=timeout_seconds,
+        parent_run_id=parent_run_id,
+        runtime_settings=runtime_settings,
+    )
+
+    if runtime_settings.run_dispatch_mode == "worker":
+        return test_run
+
+    input_path = runs_dir / str(test_run.id) / "input.json"
+    _write_sanitized_input_sync(input_path, sanitized_payload)
+    _schedule_embedded_run_task(
+        db,
+        test_run_id=test_run.id,
+        runs_dir=runs_dir,
+        input_payload=input_payload,
+        planned_items=planned_items,
+        secret_keys_tuple=secret_keys_tuple,
+        timeout_seconds=effective_timeout,
+        callback_url=callback_url,
+        callback_meta=callback_meta,
+        max_concurrent_runs=max_concurrent_runs,
+        allow_private_network_urls=allow_private_network_urls,
+        runtime_settings=runtime_settings,
+    )
+    return test_run
+
+
+async def create_and_schedule_suite_run_async(
+    db: Session,
+    suite: TestSuite,
+    env: Environment,
+    *,
+    runs_dir: Path,
+    cases_dir: Path | None = None,
+    callback_url: str | None = None,
+    callback_meta: dict[str, Any] | None = None,
+    max_concurrent_runs: int = 4,
+    mask_request_headers: bool = True,
+    allow_private_network_urls: bool = True,
+    trigger_source: str = "manual",
+    schedule_id: int | None = None,
+    allow_draft: bool = True,
+    case_id_filter: list[int] | None = None,
+    parent_run_id: int | None = None,
+    timeout_seconds: int | None = None,
+    settings: Settings | None = None,
+) -> TestRun:
+    """异步路由专用的批次创建与调度入口：将 input.json 落盘卸载至工作线程。"""
+    runtime_settings = settings or get_settings()
+    (
+        test_run,
+        input_payload,
+        sanitized_payload,
+        planned_items,
+        secret_keys_tuple,
+        effective_timeout,
+    ) = _prepare_pending_suite_run(
+        db,
+        suite,
+        env,
+        cases_dir=cases_dir,
+        callback_url=callback_url,
+        callback_meta=callback_meta,
+        mask_request_headers=mask_request_headers,
+        allow_private_network_urls=allow_private_network_urls,
+        trigger_source=trigger_source,
+        schedule_id=schedule_id,
+        allow_draft=allow_draft,
+        case_id_filter=case_id_filter,
+        timeout_seconds=timeout_seconds,
+        parent_run_id=parent_run_id,
+        runtime_settings=runtime_settings,
+    )
+
+    if runtime_settings.run_dispatch_mode == "worker":
+        return test_run
+
+    input_path = runs_dir / str(test_run.id) / "input.json"
+    await asyncio.to_thread(_write_sanitized_input_sync, input_path, sanitized_payload)
+    _schedule_embedded_run_task(
+        db,
+        test_run_id=test_run.id,
+        runs_dir=runs_dir,
+        input_payload=input_payload,
+        planned_items=planned_items,
+        secret_keys_tuple=secret_keys_tuple,
+        timeout_seconds=effective_timeout,
+        callback_url=callback_url,
+        callback_meta=callback_meta,
+        max_concurrent_runs=max_concurrent_runs,
+        allow_private_network_urls=allow_private_network_urls,
+        runtime_settings=runtime_settings,
+    )
     return test_run
 
 
@@ -1382,17 +1722,22 @@ def recover_interrupted_runs(
     session_factory: sessionmaker[Session] | None = None,
     *,
     runs_dir: Path | None = None,
+    settings: Settings | None = None,
 ) -> int:
     """Mark leftover pending/running TestRun records as failed on embedded single-node startup."""
     from api_pilot.core.db import SessionLocal
 
-    active_runs_dir = (runs_dir or Path(get_settings().runs_dir)).resolve()
+    active_settings = settings or get_settings()
+    active_runs_dir = (runs_dir or Path(active_settings.runs_dir)).resolve()
     sanitized_count = sanitize_stale_run_inputs(active_runs_dir)
     if sanitized_count > 0:
         logger.warning(
             "Sanitized plaintext secrets from %d leftover run input file(s)",
             sanitized_count,
         )
+
+    if active_settings.run_dispatch_mode != "embedded":
+        return 0
 
     active_factory = session_factory or SessionLocal
     now = utc_now()

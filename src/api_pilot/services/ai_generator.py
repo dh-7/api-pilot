@@ -32,8 +32,9 @@ from api_pilot.schemas.test_case import (
 from api_pilot.services.case_hygiene import apply_case_hygiene
 from api_pilot.services.case_storage import (
     apply_spec_to_case,
-    save_cases_yaml_batch,
-    save_project_data_file,
+    prepare_cases_yaml_batch,
+    prepare_project_data_file_write,
+    write_yaml_mirrors_sync,
 )
 from api_pilot.services.coverage_planner import (
     build_baseline_request,
@@ -45,7 +46,7 @@ from api_pilot.services.coverage_planner import (
     synthesize_ddt_matrices,
     synthesize_protocol_and_non_functional_cases,
 )
-from api_pilot.services.portable_yaml import sync_project_suites_yaml
+from api_pilot.services.portable_yaml import build_project_suites_yaml_write
 from api_pilot.services.response_probe import (
     ProbeObservation,
     extract_schema_jsonpaths,
@@ -884,6 +885,7 @@ async def _run_generation_with_repair(
             operation_type=operation_type,
             project_id=project_id,
             user_id=user_id,
+            max_retries_override=1 if attempt > 0 else None,
         )
         last_completion = completion
         strict_8 = (
@@ -1237,8 +1239,8 @@ def _persist_generated_cases(
     specs: Sequence[TestCaseSpec],
     *,
     cases_dir: Path | None = None,
-) -> list[TestCase]:
-    """Persist validated TestCaseSpec items into DB (default draft) and YAML mirror."""
+) -> tuple[list[TestCase], list[tuple[Path, str, Path | None]]]:
+    """Persist validated TestCaseSpec items into DB (default draft) and pending YAML writes."""
     rows: list[TestCase] = []
     for spec, ep_id in zip(specs, endpoint_ids, strict=True):
         row = TestCase(project_id=project_id, endpoint_id=ep_id)
@@ -1246,8 +1248,8 @@ def _persist_generated_cases(
         row.review_status = "draft"
         rows.append(row)
 
-    save_cases_yaml_batch(db, rows, cases_dir=cases_dir)
-    return rows
+    _paths, pending_writes = prepare_cases_yaml_batch(db, rows, cases_dir=cases_dir)
+    return rows, pending_writes
 
 
 async def generate_test_cases_for_endpoint(
@@ -1499,25 +1501,31 @@ async def generate_test_cases_for_endpoint(
 
     saved_cases: list[TestCase] = []
     if save:
+        pending_disk_writes: list[tuple[Path, str, Path | None]] = []
         async with AsyncExitStack() as stack:
             if persist_lock is not None:
                 await stack.enter_async_context(persist_lock)
             for matrix in pending_matrices:
-                save_project_data_file(
+                _summary, matrix_write = prepare_project_data_file_write(
                     endpoint.project_id,
                     matrix.filename,
                     matrix.rows,
                     db=db,
                     cases_dir=cases_dir,
                 )
+                if matrix_write is not None:
+                    pending_disk_writes.append(matrix_write)
                 data_files_created.append(matrix.data_file)
-            saved_cases = _persist_generated_cases(
+            saved_cases, case_writes = _persist_generated_cases(
                 db,
                 endpoint.project_id,
                 [endpoint.id] * len(specs),
                 specs,
                 cases_dir=cases_dir,
             )
+            pending_disk_writes.extend(case_writes)
+        if pending_disk_writes:
+            await asyncio.to_thread(write_yaml_mirrors_sync, pending_disk_writes)
         coverage_rep = evaluate_endpoint_coverage(
             db,
             endpoint,
@@ -1757,16 +1765,18 @@ async def generate_flow_for_endpoints(
     saved_cases: list[TestCase] = []
     suite_id: int | None = None
     if save:
+        pending_disk_writes: list[tuple[Path, str, Path | None]] = []
         async with AsyncExitStack() as stack:
             if persist_lock is not None:
                 await stack.enter_async_context(persist_lock)
-            saved_cases = _persist_generated_cases(
+            saved_cases, case_writes = _persist_generated_cases(
                 db,
                 project_id,
                 matched_ep_ids,
                 specs,
                 cases_dir=cases_dir,
             )
+            pending_disk_writes.extend(case_writes)
             if create_suite and saved_cases:
                 resolved_suite_name = suite_name or (
                     f"AI Flow ({flow_mode}): {scenario[:60]}"
@@ -1782,7 +1792,11 @@ async def generate_flow_for_endpoints(
                 db.commit()
                 db.refresh(suite)
                 suite_id = suite.id
-                sync_project_suites_yaml(db, project_id, cases_dir=cases_dir)
+                pending_disk_writes.append(
+                    build_project_suites_yaml_write(db, project_id, cases_dir=cases_dir)
+                )
+        if pending_disk_writes:
+            await asyncio.to_thread(write_yaml_mirrors_sync, pending_disk_writes)
 
     return AIFlowGenerationResult(
         project_id=project_id,

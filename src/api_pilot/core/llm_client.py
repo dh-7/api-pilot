@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import logging
 import random
+import re
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
+import weakref
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import Any, Literal
-from urllib.parse import urlsplit
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from typing import Any, Literal, cast
+from urllib.parse import quote, urlsplit
 
 from openai import (
     AsyncOpenAI,
@@ -24,11 +29,19 @@ from openai import (
     PermissionDeniedError,
     UnprocessableEntityError,
 )
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.db import db_utc_datetime, session_factory_from_db
 from api_pilot.core.mock_llm import generate_mock_completion
+from api_pilot.core.observability import metrics_registry
+from api_pilot.core.security import (
+    SSRFBlockedError,
+    create_ssrf_safe_async_httpx_client,
+    parse_csv_list,
+    validate_outbound_url,
+)
 from api_pilot.models import LLMConfig, LLMUsageLog
 
 ConfigSource = Literal["explicit", "db_default", "env_fallback"]
@@ -47,17 +60,31 @@ AsyncClientFactory = Callable[["ResolvedLLMConfig"], Any]
 class LLMClientError(RuntimeError):
     """Base error raised by LLM client operations."""
 
+    status_code: int = 502
+
 
 class LLMConfigNotFoundError(LLMClientError):
     """Raised when an explicitly requested llm_config_id does not exist."""
+
+    status_code: int = 404
 
 
 class LLMInvocationError(LLMClientError):
     """Raised when an upstream LLM call fails, times out, or returns an invalid payload."""
 
+    status_code: int = 502
+
 
 class LLMQuotaExceededError(LLMClientError):
     """Raised when daily LLM token consumption reaches or exceeds the configured quota."""
+
+    status_code: int = 429
+
+
+class LLMServiceUnavailableError(LLMClientError):
+    """Raised when transient coordination contention blocks safe LLM execution."""
+
+    status_code: int = 503
 
 
 @dataclass(slots=True, frozen=True)
@@ -117,7 +144,312 @@ _OPENCODE_DEFAULT_USER_AGENT = "ApiPilot/0.2.0"
 # OpenCode Go 要求携带稳定会话 ID 以维持路由一致性与提示词缓存命中
 _OPENCODE_SESSION_ID = f"ses_apipilot_{uuid.uuid4().hex[:16]}"
 _quota_lock = threading.Lock()
+_PENDING_QUOTA_STALE_MIN_SECONDS = 600
+_MAX_RETRY_AFTER_SECONDS = 30.0
+_MAX_CLIENT_POOL_SIZE = 16
+_SK_SECRET_RE = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
+_BEARER_SECRET_RE = re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]+")
 logger = logging.getLogger(__name__)
+
+PoolKey = tuple[str, str, str, int, bool, tuple[str, ...]]
+@dataclass(slots=True)
+class _PooledClientEntry:
+    client: Any
+    in_flight: int = 0
+    retired: bool = False
+
+
+_pool_lock = threading.Lock()
+_loop_client_pools: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, OrderedDict[PoolKey, _PooledClientEntry]
+] = weakref.WeakKeyDictionary()
+
+
+@dataclass(slots=True)
+class _CircuitState:
+    consecutive_failures: int = 0
+    opened_until: float = 0.0
+    half_open_in_flight: bool = False
+
+
+_cb_lock = threading.Lock()
+_circuit_breakers: dict[tuple[str, str, str], _CircuitState] = {}
+
+
+def reset_llm_circuit_breakers() -> None:
+    """清理内存中的 LLM 断路器状态（供单元测试隔离使用）。"""
+    with _cb_lock:
+        _circuit_breakers.clear()
+
+
+def _circuit_key(resolved: ResolvedLLMConfig) -> tuple[str, str, str]:
+    return (
+        (resolved.provider or "").strip().lower(),
+        (resolved.base_url or "").strip(),
+        (resolved.model or "").strip(),
+    )
+
+
+def _check_circuit_breaker(resolved: ResolvedLLMConfig, settings: Settings) -> bool:
+    """检查断路器状态：冷却期内拒绝；半开窗口严格仅放行单个并发探针。"""
+    threshold = int(getattr(settings, "llm_circuit_breaker_threshold", 5) or 0)
+    if threshold <= 0:
+        return False
+    key = _circuit_key(resolved)
+    now = time.monotonic()
+    with _cb_lock:
+        state = _circuit_breakers.get(key)
+        if state is None:
+            return False
+        if state.opened_until > now:
+            raise LLMServiceUnavailableError(
+                f"LLM circuit breaker open for {resolved.provider}/{resolved.model}"
+            )
+        if state.opened_until > 0.0:
+            if state.half_open_in_flight:
+                raise LLMServiceUnavailableError(
+                    f"LLM circuit breaker half-open probe in progress for "
+                    f"{resolved.provider}/{resolved.model}"
+                )
+            state.half_open_in_flight = True
+            return True
+    return False
+
+
+def _release_half_open_probe(resolved: ResolvedLLMConfig) -> None:
+    key = _circuit_key(resolved)
+    with _cb_lock:
+        state = _circuit_breakers.get(key)
+        if state is not None:
+            state.half_open_in_flight = False
+
+
+def _record_circuit_success(resolved: ResolvedLLMConfig) -> None:
+    key = _circuit_key(resolved)
+    with _cb_lock:
+        state = _circuit_breakers.get(key)
+        if state is not None:
+            state.consecutive_failures = 0
+            state.opened_until = 0.0
+            state.half_open_in_flight = False
+
+
+def _record_circuit_retryable_failure(resolved: ResolvedLLMConfig, settings: Settings) -> bool:
+    """记录一次可重试故障，达到阈值则打开断路器并返回 True。"""
+    threshold = int(getattr(settings, "llm_circuit_breaker_threshold", 5) or 0)
+    if threshold <= 0:
+        return False
+    cooldown = max(0.05, float(getattr(settings, "llm_circuit_breaker_cooldown_seconds", 30.0)))
+    key = _circuit_key(resolved)
+    now = time.monotonic()
+    with _cb_lock:
+        state = _circuit_breakers.get(key)
+        if state is None:
+            state = _CircuitState()
+            _circuit_breakers[key] = state
+        # 若此前处于半开探测期失败，直接重置开启状态；否则累加连续失败计数
+        if state.opened_until > 0.0 and now >= state.opened_until:
+            state.consecutive_failures = threshold
+            state.opened_until = now + cooldown
+            state.half_open_in_flight = False
+            return True
+        state.consecutive_failures += 1
+        if state.consecutive_failures >= threshold:
+            state.opened_until = now + cooldown
+            state.half_open_in_flight = False
+            return True
+        return False
+
+
+def sanitize_llm_error_message(
+    raw_error: object,
+    api_key: str | None = None,
+    *,
+    max_len: int = 1000,
+) -> str:
+    """擦除上游 LLM 异常文本中的明文 API Key、URL 编码密钥及 Bearer 凭据。"""
+    text_msg = str(raw_error or "").strip()
+    if not text_msg:
+        return "Unknown LLM error"
+    cleaned_key = (api_key or "").strip()
+    if cleaned_key:
+        text_msg = text_msg.replace(cleaned_key, "***")
+        encoded_key = quote(cleaned_key, safe="")
+        if encoded_key:
+            text_msg = text_msg.replace(encoded_key, "***")
+    text_msg = _SK_SECRET_RE.sub("sk-***", text_msg)
+    text_msg = _BEARER_SECRET_RE.sub("Bearer ***", text_msg)
+    if max_len > 0 and len(text_msg) > max_len:
+        return text_msg[:max_len]
+    return text_msg
+
+
+def _parse_retry_after_seconds(exc: Exception) -> float | None:
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return None
+    raw_val: str | None = None
+    if hasattr(headers, "get"):
+        raw_val = headers.get("Retry-After") or headers.get("retry-after")
+    if not raw_val or not isinstance(raw_val, str):
+        return None
+    stripped = raw_val.strip()
+    if not stripped:
+        return None
+    try:
+        seconds = float(stripped)
+        return max(0.0, min(seconds, _MAX_RETRY_AFTER_SECONDS))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(stripped)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delta = (dt - datetime.now(UTC)).total_seconds()
+        return max(0.0, min(delta, _MAX_RETRY_AFTER_SECONDS))
+    except (TypeError, ValueError):
+        return None
+
+
+async def _safe_close_client(client: Any) -> None:
+    """安全关闭 AsyncOpenAI / httpx 客户端，彻底消除协程二次 await RuntimeError。"""
+    if client is None or not hasattr(client, "close") or not callable(client.close):
+        return
+    close_res = client.close()
+    if inspect.isawaitable(close_res):
+        close_task = asyncio.ensure_future(close_res)
+        try:
+            await asyncio.shield(close_task)
+        except asyncio.CancelledError:
+            with suppress(BaseException):
+                await close_task
+            raise
+        except Exception:
+            pass
+
+
+async def _acquire_pooled_entry(
+    resolved: ResolvedLLMConfig,
+    *,
+    allow_private_networks: bool,
+    allowed_hosts: tuple[str, ...],
+    increment_in_flight: bool = False,
+) -> _PooledClientEntry:
+    """获取或创建 Event Loop 隔离客户端条目（淘汰满池项时保留仍在飞行的引用直至完成）。"""
+    loop = asyncio.get_running_loop()
+    key_hash = hashlib.sha256((resolved.api_key or "").encode("utf-8")).hexdigest()
+    pool_key: PoolKey = (
+        resolved.provider,
+        resolved.base_url,
+        key_hash,
+        int(resolved.timeout_seconds),
+        bool(allow_private_networks),
+        allowed_hosts,
+    )
+    evicted_entry: _PooledClientEntry | None = None
+    with _pool_lock:
+        pool = _loop_client_pools.get(loop)
+        if pool is None:
+            pool = OrderedDict()
+            _loop_client_pools[loop] = pool
+        existing = pool.get(pool_key)
+        if existing is not None:
+            pool.move_to_end(pool_key)
+            if increment_in_flight:
+                existing.in_flight += 1
+            return existing
+    new_client = create_async_openai_client(
+        api_key=resolved.api_key,
+        base_url=resolved.base_url,
+        timeout=resolved.timeout_seconds,
+        provider=resolved.provider,
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
+    )
+    new_entry = _PooledClientEntry(client=new_client)
+    with _pool_lock:
+        pool = _loop_client_pools.get(loop)
+        if pool is None:
+            pool = OrderedDict()
+            _loop_client_pools[loop] = pool
+        existing = pool.get(pool_key)
+        if existing is not None:
+            pool.move_to_end(pool_key)
+            if increment_in_flight:
+                existing.in_flight += 1
+            evicted_entry = new_entry
+            entry_to_use = existing
+        else:
+            if increment_in_flight:
+                new_entry.in_flight = 1
+            pool[pool_key] = new_entry
+            if len(pool) > _MAX_CLIENT_POOL_SIZE:
+                _k, evicted_entry = pool.popitem(last=False)
+                evicted_entry.retired = True
+            entry_to_use = new_entry
+    if evicted_entry is not None and evicted_entry.in_flight <= 0:
+        await _safe_close_client(evicted_entry.client)
+    return entry_to_use
+
+
+async def _get_or_create_pooled_client(
+    resolved: ResolvedLLMConfig,
+    *,
+    allow_private_networks: bool,
+    allowed_hosts: tuple[str, ...],
+) -> Any:
+    """按当前 Event Loop 隔离复用默认 AsyncOpenAI 客户端（LRU 上限 16）。"""
+    entry = await _acquire_pooled_entry(
+        resolved,
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
+        increment_in_flight=False,
+    )
+    return entry.client
+
+
+@asynccontextmanager
+async def _lease_pooled_client(
+    resolved: ResolvedLLMConfig,
+    *,
+    allow_private_networks: bool,
+    allowed_hosts: tuple[str, ...],
+) -> AsyncIterator[Any]:
+    """安全借用池化客户端，防止淘汰或停机在途关闭引发 ClientClosed RuntimeError。"""
+    entry = await _acquire_pooled_entry(
+        resolved,
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
+        increment_in_flight=True,
+    )
+    try:
+        yield entry.client
+    finally:
+        should_close = False
+        with _pool_lock:
+            entry.in_flight = max(0, entry.in_flight - 1)
+            if entry.in_flight == 0 and entry.retired:
+                should_close = True
+                entry.retired = False
+        if should_close:
+            await _safe_close_client(entry.client)
+
+
+async def aclose_cached_llm_clients() -> None:
+    """关闭当前 Event Loop 下全部缓存的 LLM 客户端（仍在飞行的标记 retired 后延关闭）。"""
+    loop = asyncio.get_running_loop()
+    with _pool_lock:
+        pool = _loop_client_pools.pop(loop, None)
+        entries = list(pool.values()) if pool else []
+        idle_clients: list[Any] = []
+        for entry in entries:
+            entry.retired = True
+            if entry.in_flight <= 0:
+                entry.retired = False
+                idle_clients.append(entry.client)
+    for client in idle_clients:
+        await _safe_close_client(client)
 
 
 def build_openai_default_headers(
@@ -149,8 +481,16 @@ def create_async_openai_client(
     base_url: str,
     timeout: float | int,
     provider: str = "",
+    allow_private_networks: bool = True,
+    allowed_hosts: Sequence[str] = (),
 ) -> AsyncOpenAI:
-    """统一创建 AsyncOpenAI 客户端并禁用 SDK 内置重试（由上层统一控制退避重试）。"""
+    """统一创建 AsyncOpenAI 客户端并禁用 SDK 内置重试与重定向（内置 SSRF 建连防护）。"""
+    http_client = create_ssrf_safe_async_httpx_client(
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
+        follow_redirects=False,
+        timeout=timeout,
+    )
     default_headers = build_openai_default_headers(base_url=base_url, provider=provider)
     if default_headers:
         return AsyncOpenAI(
@@ -159,12 +499,14 @@ def create_async_openai_client(
             timeout=timeout,
             max_retries=0,
             default_headers=default_headers,
+            http_client=cast(Any, http_client),
         )
     return AsyncOpenAI(
         api_key=api_key,
         base_url=base_url,
         timeout=timeout,
         max_retries=0,
+        http_client=cast(Any, http_client),
     )
 
 
@@ -178,7 +520,49 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
     return True
 
 
-def _reserve_quota_if_needed(
+def _stale_pending_cutoff(
+    db: Session,
+    *,
+    now_utc: datetime,
+    settings: Settings,
+) -> datetime:
+    stale_seconds = max(
+        _PENDING_QUOTA_STALE_MIN_SECONDS,
+        int(settings.llm_timeout_seconds or 180) + 120,
+    )
+    cutoff = now_utc - timedelta(seconds=stale_seconds)
+    return db_utc_datetime(db, cutoff)
+
+
+def _abandon_stale_pending_quota_rows(
+    db: Session,
+    *,
+    project_id: int | None,
+    settings: Settings,
+) -> int:
+    cutoff = _stale_pending_cutoff(db, now_utc=datetime.now(UTC), settings=settings)
+    conds: list[Any] = [
+        LLMUsageLog.status == "pending",
+        LLMUsageLog.created_at < cutoff,
+    ]
+    if project_id is not None:
+        conds.append(LLMUsageLog.project_id == project_id)
+    res = db.execute(
+        update(LLMUsageLog)
+        .where(*conds)
+        .values(
+            status="abandoned",
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            error_msg="Abandoned stale pending quota reservation",
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return int(getattr(res, "rowcount", 0) or 0)
+
+
+def _create_pending_quota_reservation(
     db: Session,
     *,
     resolved: ResolvedLLMConfig,
@@ -187,8 +571,64 @@ def _reserve_quota_if_needed(
     user_id: int | None,
     estimated_prompt_tokens: int,
     settings: Settings,
-) -> LLMUsageLog | None:
-    """在互斥锁内校验每日配额并预占估算额度，消除并发场景下的配额竞态超支。"""
+) -> LLMUsageLog:
+    with _quota_lock:
+        _abandon_stale_pending_quota_rows(db, project_id=project_id, settings=settings)
+        check_daily_token_quota(db, project_id=project_id, settings=settings)
+        reserved = LLMUsageLog(
+            project_id=project_id,
+            user_id=user_id,
+            llm_config_id=resolved.config_id,
+            provider=resolved.provider,
+            model=resolved.model,
+            operation_type=operation_type,
+            prompt_tokens=max(0, int(estimated_prompt_tokens)),
+            completion_tokens=0,
+            total_tokens=max(0, int(estimated_prompt_tokens)),
+            latency_ms=0,
+            status="pending",
+            error_msg=None,
+        )
+        db.add(reserved)
+        db.commit()
+        db.refresh(reserved)
+        return reserved
+
+
+def _create_pending_quota_reservation_in_factory(
+    factory: Any,
+    *,
+    resolved: ResolvedLLMConfig,
+    operation_type: str,
+    project_id: int | None,
+    user_id: int | None,
+    estimated_prompt_tokens: int,
+    settings: Settings,
+) -> int:
+    with factory() as sub_db:
+        row = _create_pending_quota_reservation(
+            sub_db,
+            resolved=resolved,
+            operation_type=operation_type,
+            project_id=project_id,
+            user_id=user_id,
+            estimated_prompt_tokens=estimated_prompt_tokens,
+            settings=settings,
+        )
+        return int(row.id)
+
+
+async def _reserve_quota_if_needed_async(
+    db: Session,
+    *,
+    resolved: ResolvedLLMConfig,
+    operation_type: str,
+    project_id: int | None,
+    user_id: int | None,
+    estimated_prompt_tokens: int,
+    settings: Settings,
+) -> int | None:
+    """异步非阻塞分布式配额预占（子线程开独立 Session，绝不跨线程共享活动连接）。"""
     quota = int(settings.llm_daily_token_quota or 0)
     if quota <= 0:
         return None
@@ -197,35 +637,30 @@ def _reserve_quota_if_needed(
     coord = get_coordinator(settings)
     lock_key = f"llm_quota:{project_id or 'global'}"
     dist_token: str | None = None
-    for _ in range(20):
-        dist_token = coord.acquire_lock(lock_key, ttl_seconds=5)
+    for _ in range(25):
+        dist_token = await asyncio.to_thread(coord.acquire_lock, lock_key, ttl_seconds=8)
         if dist_token is not None:
             break
-        time.sleep(0.02)
+        await asyncio.sleep(0.03 + random.uniform(0.0, 0.02))
+    if dist_token is None:
+        raise LLMServiceUnavailableError("LLM quota lock contention, please retry")
+    factory = session_factory_from_db(db)
+    # 提前提交主线程只读隐式事务，避免跨线程/SQLite 写锁竞争
+    if db.in_transaction():
+        db.commit()
     try:
-        with _quota_lock:
-            check_daily_token_quota(db, project_id=project_id, settings=settings)
-            reserved = LLMUsageLog(
-                project_id=project_id,
-                user_id=user_id,
-                llm_config_id=resolved.config_id,
-                provider=resolved.provider,
-                model=resolved.model,
-                operation_type=operation_type,
-                prompt_tokens=max(0, int(estimated_prompt_tokens)),
-                completion_tokens=0,
-                total_tokens=max(0, int(estimated_prompt_tokens)),
-                latency_ms=0,
-                status="pending",
-                error_msg=None,
-            )
-            db.add(reserved)
-            db.commit()
-            db.refresh(reserved)
-            return reserved
+        return await asyncio.to_thread(
+            _create_pending_quota_reservation_in_factory,
+            factory,
+            resolved=resolved,
+            operation_type=operation_type,
+            project_id=project_id,
+            user_id=user_id,
+            estimated_prompt_tokens=estimated_prompt_tokens,
+            settings=settings,
+        )
     finally:
-        if dist_token is not None:
-            coord.release_lock(lock_key, dist_token)
+        await asyncio.to_thread(coord.release_lock, lock_key, dist_token)
 
 
 def check_daily_token_quota(
@@ -240,12 +675,20 @@ def check_daily_token_quota(
     if quota <= 0:
         return
     now_utc = datetime.now(UTC)
-    day_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
-    bind = db.get_bind()
-    if bind is not None and bind.dialect.name == "sqlite":
-        day_start = day_start.replace(tzinfo=None)
+    day_start = db_utc_datetime(
+        db,
+        now_utc.replace(hour=0, minute=0, second=0, microsecond=0),
+    )
+    stale_cutoff = _stale_pending_cutoff(db, now_utc=now_utc, settings=active_settings)
     stmt = select(func.coalesce(func.sum(LLMUsageLog.total_tokens), 0)).where(
-        LLMUsageLog.created_at >= day_start
+        LLMUsageLog.created_at >= day_start,
+        or_(
+            LLMUsageLog.status != "pending",
+            and_(
+                LLMUsageLog.status == "pending",
+                LLMUsageLog.created_at >= stale_cutoff,
+            ),
+        ),
     )
     if project_id is not None:
         stmt = stmt.where(LLMUsageLog.project_id == project_id)
@@ -384,6 +827,7 @@ class LLMClient:
         operation_type: str = "completion",
         project_id: int | None = None,
         user_id: int | None = None,
+        max_retries_override: int | None = None,
     ) -> LLMCompletionResult:
         """Execute a chat completion using resolved DB/.env config and configured mode."""
         active_settings = self._settings or get_settings()
@@ -393,7 +837,7 @@ class LLMClient:
             settings=active_settings,
         )
         est_prompt = _estimate_messages_tokens(messages)
-        reserved_row = _reserve_quota_if_needed(
+        reserved_id = await _reserve_quota_if_needed_async(
             db,
             resolved=resolved,
             operation_type=operation_type,
@@ -403,7 +847,7 @@ class LLMClient:
             settings=active_settings,
         )
         # 在进入长耗时 LLM 网络请求前释放只读隐式事务，归还连接池连接
-        if reserved_row is None and db.in_transaction():
+        if reserved_id is None and db.in_transaction():
             db.commit()
         started = time.perf_counter()
         try:
@@ -413,31 +857,36 @@ class LLMClient:
                 temperature=temperature,
                 max_tokens=max_tokens,
                 mock_context=mock_context,
+                max_retries_override=max_retries_override,
             )
         except asyncio.CancelledError:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
-            if reserved_row is not None:
+            if reserved_id is not None:
                 try:
-                    reserved_row.prompt_tokens = 0
-                    reserved_row.completion_tokens = 0
-                    reserved_row.total_tokens = 0
-                    reserved_row.latency_ms = max(0, elapsed_ms)
-                    reserved_row.status = "cancelled"
-                    reserved_row.error_msg = "Cancelled by user"
-                    db.commit()
+                    reserved_row = db.get(LLMUsageLog, reserved_id)
+                    if reserved_row is not None:
+                        reserved_row.prompt_tokens = 0
+                        reserved_row.completion_tokens = 0
+                        reserved_row.total_tokens = 0
+                        reserved_row.latency_ms = max(0, elapsed_ms)
+                        reserved_row.status = "cancelled"
+                        reserved_row.error_msg = "Cancelled by user"
+                        db.commit()
                 except Exception:
                     with suppress(Exception):
                         db.rollback()
             raise
         except Exception as exc:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
+            safe_err = sanitize_llm_error_message(exc, api_key=resolved.api_key)
+            reserved_row = db.get(LLMUsageLog, reserved_id) if reserved_id is not None else None
             if reserved_row is not None:
                 reserved_row.prompt_tokens = est_prompt
                 reserved_row.completion_tokens = 0
                 reserved_row.total_tokens = est_prompt
                 reserved_row.latency_ms = max(0, elapsed_ms)
                 reserved_row.status = "error"
-                reserved_row.error_msg = str(exc)[:1000]
+                reserved_row.error_msg = safe_err
                 db.commit()
             else:
                 record_llm_usage(
@@ -451,10 +900,11 @@ class LLMClient:
                     total_tokens=est_prompt,
                     latency_ms=elapsed_ms,
                     status="error",
-                    error_msg=str(exc),
+                    error_msg=safe_err,
                 )
             raise
 
+        reserved_row = db.get(LLMUsageLog, reserved_id) if reserved_id is not None else None
         if reserved_row is not None:
             reserved_row.prompt_tokens = max(0, int(result.prompt_tokens))
             reserved_row.completion_tokens = max(0, int(result.completion_tokens))
@@ -486,11 +936,13 @@ class LLMClient:
         temperature: float = 0.2,
         max_tokens: int | None = None,
         mock_context: dict[str, Any] | None = None,
+        max_retries_override: int | None = None,
     ) -> LLMCompletionResult:
         """Execute a chat completion with an already-resolved LLM config (DB-free)."""
         active_settings = self._settings or get_settings()
         started = time.perf_counter()
         prompt_est = _estimate_messages_tokens(messages)
+        metrics_registry.record_llm_request()
 
         if self._transport is not None:
             raw_reply = self._transport(messages, resolved)
@@ -539,6 +991,7 @@ class LLMClient:
             messages,
             temperature=temperature,
             max_tokens=max_tokens,
+            max_retries_override=max_retries_override,
         )
         return LLMCompletionResult(
             content=content,
@@ -557,22 +1010,17 @@ class LLMClient:
         *,
         temperature: float,
         max_tokens: int | None,
+        max_retries_override: int | None = None,
     ) -> tuple[str, int, int, int]:
         active_settings = self._settings or get_settings()
-        max_retries = max(0, int(active_settings.llm_max_retries))
+        is_half_open_probe = _check_circuit_breaker(resolved, active_settings)
+        raw_retries = (
+            max_retries_override
+            if max_retries_override is not None
+            else active_settings.llm_max_retries
+        )
+        max_retries = max(0, int(raw_retries))
         backoff_base_s = max(0.01, float(active_settings.llm_retry_backoff_ms) / 1000.0)
-
-        created_client = False
-        if self._client_factory is not None:
-            client = self._client_factory(resolved)
-        else:
-            client = create_async_openai_client(
-                api_key=resolved.api_key,
-                base_url=resolved.base_url,
-                timeout=resolved.timeout_seconds,
-                provider=resolved.provider,
-            )
-            created_client = True
 
         effective_temp = resolved.temperature if resolved.temperature is not None else temperature
         effective_max_tokens = max_tokens if max_tokens is not None else resolved.max_tokens
@@ -586,15 +1034,15 @@ class LLMClient:
         if resolved.reasoning_effort:
             kwargs["reasoning_effort"] = resolved.reasoning_effort
 
-        response: Any = None
-        last_exc: Exception | None = None
-        try:
+        async def _execute_with_client(client: Any) -> Any:
+            response_obj: Any = None
+            last_exc: Exception | None = None
             for attempt in range(max_retries + 1):
                 downgraded_reasoning = False
                 downgraded_temp = False
                 while True:
                     try:
-                        response = await client.chat.completions.create(**kwargs)
+                        response_obj = await client.chat.completions.create(**kwargs)
                         last_exc = None
                         break
                     except (BadRequestError, UnprocessableEntityError, TypeError) as exc:
@@ -610,7 +1058,7 @@ class LLMClient:
                                 "retrying without temperature (%s)",
                                 resolved.provider,
                                 resolved.model,
-                                exc,
+                                sanitize_llm_error_message(exc, api_key=resolved.api_key),
                             )
                             kwargs.pop("temperature", None)
                             downgraded_temp = True
@@ -622,7 +1070,7 @@ class LLMClient:
                                 resolved.provider,
                                 resolved.model,
                                 kwargs.get("reasoning_effort"),
-                                exc,
+                                sanitize_llm_error_message(exc, api_key=resolved.api_key),
                             )
                             kwargs.pop("reasoning_effort", None)
                             downgraded_reasoning = True
@@ -634,28 +1082,55 @@ class LLMClient:
                         break
 
                 if last_exc is None:
+                    _record_circuit_success(resolved)
                     break
-                if not _is_retryable_llm_error(last_exc) or attempt >= max_retries:
+                if not _is_retryable_llm_error(last_exc):
                     break
-                delay_s = backoff_base_s * (2**attempt)
-                jitter_s = random.uniform(0.0, min(0.05, delay_s * 0.1))
-                await asyncio.sleep(delay_s + jitter_s)
+                opened = _record_circuit_retryable_failure(resolved, active_settings)
+                if opened or attempt >= max_retries:
+                    break
+                retry_after = _parse_retry_after_seconds(last_exc)
+                if retry_after is not None:
+                    delay_s = retry_after
+                else:
+                    base_delay = backoff_base_s * (2**attempt)
+                    delay_s = random.uniform(0.5 * base_delay, 1.5 * base_delay)
+                await asyncio.sleep(delay_s)
+
             if last_exc is not None:
+                safe_msg = sanitize_llm_error_message(last_exc, api_key=resolved.api_key)
                 raise LLMInvocationError(
-                    f"LLM completion failed ({resolved.provider}/{resolved.model}): {last_exc}"
+                    f"LLM completion failed ({resolved.provider}/{resolved.model}): {safe_msg}"
                 ) from last_exc
+            return response_obj
+
+        try:
+            if self._client_factory is not None:
+                client = self._client_factory(resolved)
+                response = await _execute_with_client(client)
+            else:
+                allowed_hosts = parse_csv_list(active_settings.allowed_target_hosts)
+                try:
+                    validate_outbound_url(
+                        resolved.base_url,
+                        allow_private_networks=active_settings.allow_private_network_urls,
+                        allowed_hosts=allowed_hosts,
+                    )
+                except SSRFBlockedError as exc:
+                    safe_ssrf_msg = sanitize_llm_error_message(exc, api_key=resolved.api_key)
+                    raise LLMInvocationError(
+                        f"Blocked LLM base_url ({resolved.provider}/{resolved.model}): "
+                        f"{safe_ssrf_msg}"
+                    ) from exc
+                async with _lease_pooled_client(
+                    resolved,
+                    allow_private_networks=active_settings.allow_private_network_urls,
+                    allowed_hosts=allowed_hosts,
+                ) as pooled_client:
+                    response = await _execute_with_client(pooled_client)
         finally:
-            if created_client and hasattr(client, "close") and callable(client.close):
-                close_res = client.close()
-                if inspect.isawaitable(close_res):
-                    try:
-                        await asyncio.shield(close_res)
-                    except asyncio.CancelledError:
-                        with suppress(BaseException):
-                            await close_res
-                        raise
-                    except Exception:
-                        pass
+            if is_half_open_probe:
+                _release_half_open_probe(resolved)
 
         choices = getattr(response, "choices", None)
         if not choices:
@@ -692,12 +1167,16 @@ __all__ = [
     "LLMConfigNotFoundError",
     "LLMInvocationError",
     "LLMQuotaExceededError",
+    "LLMServiceUnavailableError",
     "MockHandler",
     "ResolvedLLMConfig",
+    "aclose_cached_llm_clients",
     "build_openai_default_headers",
     "check_daily_token_quota",
     "create_async_openai_client",
     "generate_mock_completion",
     "record_llm_usage",
+    "reset_llm_circuit_breakers",
     "resolve_llm_config",
+    "sanitize_llm_error_message",
 ]

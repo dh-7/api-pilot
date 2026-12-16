@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from sqlalchemy import inspect
 
-from alembic import op
+from alembic import context, op
 
 revision: str = "V009"
 down_revision: str | Sequence[str] | None = "V008"
@@ -23,15 +23,24 @@ depends_on: str | Sequence[str] | None = None
 def upgrade() -> None:
     """幂等向 api_endpoints 添加可空 description 列并同步 schema_migrations 账本。"""
     bind = op.get_bind()
-    inspector = inspect(bind)
-    if inspector.has_table("api_endpoints"):
-        existing = {col["name"] for col in inspector.get_columns("api_endpoints")}
-        if "description" not in existing:
-            op.add_column("api_endpoints", sa.Column("description", sa.Text(), nullable=True))
+    if context.is_offline_mode():
+        op.add_column("api_endpoints", sa.Column("description", sa.Text(), nullable=True))
+    else:
+        inspector = inspect(bind)
+        if inspector.has_table("api_endpoints"):
+            existing = {col["name"] for col in inspector.get_columns("api_endpoints")}
+            if "description" not in existing:
+                op.add_column(
+                    "api_endpoints", sa.Column("description", sa.Text(), nullable=True)
+                )
 
     from api_pilot.core.migrations import sync_schema_migrations_ledger
 
-    sync_schema_migrations_ledger(bind)
+    sync_schema_migrations_ledger(
+        bind,
+        up_to_version="V009",
+        offline=context.is_offline_mode(),
+    )
 
 
 def downgrade() -> None:

@@ -78,6 +78,7 @@ from api_pilot.services.openapi_service import (
     import_openapi_for_project,
     import_openapi_url_for_project,
     list_project_endpoints,
+    list_project_endpoints_paginated,
     upsert_parsed_endpoints,
 )
 from api_pilot.services.portable_yaml import (
@@ -104,6 +105,7 @@ from api_pilot.services.runner_service import (
     TestRunNotFoundError,
     cancel_suite_run,
     create_and_schedule_suite_run,
+    create_and_schedule_suite_run_async,
     recover_interrupted_runs,
     wait_for_run_completion,
 )
@@ -139,6 +141,7 @@ __all__ = [
     "cancel_suite_run",
     "claim_next_pending_ai_job",
     "create_and_schedule_suite_run",
+    "create_and_schedule_suite_run_async",
     "delete_case_yaml",
     "delete_project_cases_dir",
     "delete_project_data_file",
@@ -172,6 +175,7 @@ __all__ = [
     "import_suites_yaml",
     "list_project_data_files",
     "list_project_endpoints",
+    "list_project_endpoints_paginated",
     "load_case_execution_payload",
     "load_case_spec_from_yaml",
     "parse_and_validate_cases",

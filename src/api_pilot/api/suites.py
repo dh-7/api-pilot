@@ -35,7 +35,7 @@ from api_pilot.schemas import (
 from api_pilot.services import (
     PortableYamlError,
     SuiteRunValidationError,
-    create_and_schedule_suite_run,
+    create_and_schedule_suite_run_async,
     export_suites_yaml,
     import_suites_yaml,
     resolve_cases_dir,
@@ -287,7 +287,7 @@ async def run_suite(
     runs_dir = _resolve_runs_dir(settings)
     cases_dir = resolve_cases_dir(settings)
     try:
-        test_run = create_and_schedule_suite_run(
+        test_run = await create_and_schedule_suite_run_async(
             db,
             suite,
             env,

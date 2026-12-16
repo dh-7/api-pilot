@@ -1,16 +1,19 @@
 """Service layer for importing OpenAPI/Swagger specs, diff sync, and querying endpoint assets."""
 
+import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from api_pilot.core.config import get_settings
 from api_pilot.core.security import (
     SSRFBlockedError,
     UploadSizeExceededError,
     fetch_bytes_with_safe_redirects,
+    parse_csv_list,
 )
 from api_pilot.models import ApiEndpoint, TestCase
 from api_pilot.schemas.endpoint import EndpointDiffItem, OpenAPIDiffResult
@@ -45,15 +48,22 @@ async def fetch_openapi_from_url(
     timeout_seconds: float = 15.0,
     allow_private_networks: bool = True,
     max_response_bytes: int = 20 * 1024 * 1024,
+    allowed_hosts: tuple[str, ...] | None = None,
 ) -> bytes:
     """Fetch a remote OpenAPI/Swagger JSON or YAML document over HTTP(S) with SSRF guards."""
     cleaned = url.strip()
+    effective_hosts = (
+        allowed_hosts
+        if allowed_hosts is not None
+        else parse_csv_list(get_settings().allowed_target_hosts)
+    )
     try:
         status_code, content = await fetch_bytes_with_safe_redirects(
             cleaned,
             headers=headers,
             timeout_seconds=timeout_seconds,
             allow_private_networks=allow_private_networks,
+            allowed_hosts=effective_hosts,
             max_response_bytes=max_response_bytes,
         )
     except (SSRFBlockedError, UploadSizeExceededError) as exc:
@@ -105,6 +115,8 @@ async def import_openapi_url_for_project(
     cases_dir: Path | None = None,
 ) -> EndpointUpsertSummary:
     """Fetch a remote OpenAPI 3.x or Swagger 2.0 URL and upsert project endpoints."""
+    if db.in_transaction():
+        db.rollback()
     raw_bytes = await fetch_openapi_from_url(
         url,
         headers=headers,
@@ -112,7 +124,7 @@ async def import_openapi_url_for_project(
         allow_private_networks=allow_private_networks,
         max_response_bytes=max_response_bytes,
     )
-    parsed_endpoints = parse_swagger_or_openapi_bytes(raw_bytes)
+    parsed_endpoints = await asyncio.to_thread(parse_swagger_or_openapi_bytes, raw_bytes)
     return upsert_parsed_endpoints(
         db,
         project_id,
@@ -254,6 +266,8 @@ async def diff_openapi_url_for_project(
     max_response_bytes: int = 20 * 1024 * 1024,
 ) -> OpenAPIDiffResult:
     """Fetch remote OpenAPI/Swagger URL and preview endpoint diff."""
+    if db.in_transaction():
+        db.rollback()
     raw_bytes = await fetch_openapi_from_url(
         url,
         headers=headers,
@@ -261,7 +275,7 @@ async def diff_openapi_url_for_project(
         allow_private_networks=allow_private_networks,
         max_response_bytes=max_response_bytes,
     )
-    parsed_endpoints = parse_swagger_or_openapi_bytes(raw_bytes)
+    parsed_endpoints = await asyncio.to_thread(parse_swagger_or_openapi_bytes, raw_bytes)
     return diff_parsed_endpoints(db, project_id, parsed_endpoints)
 
 
@@ -362,28 +376,60 @@ def list_project_endpoints(
     keyword: str | None = None,
 ) -> list[ApiEndpoint]:
     """List endpoints belonging to a project with optional method, tag, and keyword filters."""
-    stmt = (
-        select(ApiEndpoint)
-        .where(ApiEndpoint.project_id == project_id)
-        .order_by(ApiEndpoint.id)
+    items, _total = list_project_endpoints_paginated(
+        db,
+        project_id,
+        method=method,
+        tag=tag,
+        keyword=keyword,
+        limit=None,
+        offset=0,
     )
-    if method is not None and method.strip():
-        stmt = stmt.where(ApiEndpoint.method == method.strip().upper())
+    return items
 
-    endpoints = list(db.scalars(stmt).all())
+
+def list_project_endpoints_paginated(
+    db: Session,
+    project_id: int,
+    *,
+    method: str | None = None,
+    tag: str | None = None,
+    keyword: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> tuple[list[ApiEndpoint], int]:
+    """SQL 层分页查询项目接口资产，返回 (当前页列表, 匹配总条数)。"""
+    filters = [ApiEndpoint.project_id == project_id]
+    if method is not None and method.strip():
+        filters.append(ApiEndpoint.method == method.strip().upper())
+    if keyword is not None and keyword.strip():
+        pattern = f"%{keyword.strip()}%"
+        filters.append(
+            or_(
+                ApiEndpoint.path.ilike(pattern),
+                ApiEndpoint.summary.ilike(pattern),
+                ApiEndpoint.description.ilike(pattern),
+            )
+        )
+
+    stmt = select(ApiEndpoint).where(*filters).order_by(ApiEndpoint.id)
 
     if tag is not None and tag.strip():
         target_tag = tag.strip()
-        endpoints = [ep for ep in endpoints if target_tag in (ep.tags or [])]
-
-    if keyword is not None and keyword.strip():
-        kw = keyword.strip().lower()
-        endpoints = [
-            ep
-            for ep in endpoints
-            if kw in ep.path.lower()
-            or (ep.summary is not None and kw in ep.summary.lower())
-            or (ep.description is not None and kw in ep.description.lower())
+        matched = [
+            ep for ep in db.scalars(stmt).all() if target_tag in (ep.tags or [])
         ]
+        total_count = len(matched)
+        sliced = matched[offset:] if offset > 0 else matched
+        if limit is not None:
+            sliced = sliced[:limit]
+        return sliced, total_count
 
-    return endpoints
+    total_count = int(
+        db.scalar(select(func.count(ApiEndpoint.id)).where(*filters)) or 0
+    )
+    if offset > 0:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    return list(db.scalars(stmt).all()), total_count

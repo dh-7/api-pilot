@@ -1,0 +1,25 @@
+# ApiPilot Kubernetes Namespace 与共享存储 PVC 模板
+# 注意：多副本 API + 多副本 Worker 跨节点共享 /data 时，StorageClass 必须支持 ReadWriteMany (RWX)，
+# 例如 NFS / CephFS / AWS EFS / Azure Files；若无 RWX 存储，请设置 YAML_MIRROR_ENABLED=false
+# 并将 Deployment 中的 persistentVolumeClaim 替换为 emptyDir（运行产物与镜像目录为无状态临时目录）。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: apipilot
+  labels:
+    app.kubernetes.io/name: apipilot
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: apipilot-shared-pvc
+  namespace: apipilot
+  labels:
+    app.kubernetes.io/name: apipilot
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 20Gi
+  # storageClassName: nfs-client

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
+import hmac
 import re
 import secrets
 from typing import Any
@@ -16,12 +18,44 @@ from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.redis_coord import get_coordinator
-from api_pilot.core.security import SSRFBlockedError, validate_outbound_url
+from api_pilot.core.security import (
+    SSRFBlockedError,
+    create_ssrf_safe_async_httpx_client,
+    parse_csv_list,
+    validate_outbound_url,
+)
 from api_pilot.models import User
 from api_pilot.models.base import utc_now
 from api_pilot.services.auth_service import create_access_token
 
 _USERNAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_REAL_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_ALLOWED_OIDC_ALGS = frozenset(
+    {
+        "RS256",
+        "RS384",
+        "RS512",
+        "ES256",
+        "ES384",
+        "ES512",
+        "PS256",
+        "PS384",
+        "PS512",
+        "EdDSA",
+    }
+)
+_OIDC_ALG_TO_KTY: dict[str, str] = {
+    "RS256": "RSA",
+    "RS384": "RSA",
+    "RS512": "RSA",
+    "PS256": "RSA",
+    "PS384": "RSA",
+    "PS512": "RSA",
+    "ES256": "EC",
+    "ES384": "EC",
+    "ES512": "EC",
+    "EdDSA": "OKP",
+}
 
 
 class OIDCAuthError(RuntimeError):
@@ -37,6 +71,21 @@ def _pkce_s256_challenge(code_verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
+def _build_oidc_http_client(
+    settings: Settings,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> httpx.AsyncClient:
+    if transport is not None or httpx.AsyncClient is not _REAL_HTTPX_ASYNC_CLIENT:
+        return httpx.AsyncClient(transport=transport, follow_redirects=False, timeout=10.0)
+    return create_ssrf_safe_async_httpx_client(
+        allow_private_networks=settings.allow_private_network_urls,
+        allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
+        follow_redirects=False,
+        timeout=10.0,
+    )
+
+
 async def _fetch_oidc_discovery(
     settings: Settings,
     *,
@@ -50,11 +99,12 @@ async def _fetch_oidc_discovery(
             validate_outbound_url(
                 url,
                 allow_private_networks=settings.allow_private_network_urls,
+                allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
             )
         except SSRFBlockedError as exc:
             raise OIDCAuthError(f"Blocked OIDC discovery URL: {exc}", status_code=400) from exc
 
-    async with httpx.AsyncClient(transport=transport, timeout=10.0) as client:
+    async with _build_oidc_http_client(settings, transport=transport) as client:
         resp = await client.get(url)
     if resp.status_code >= 400:
         raise OIDCAuthError(
@@ -71,38 +121,55 @@ async def build_oidc_authorization_url(
     settings: Settings | None = None,
     *,
     redirect_uri: str | None = None,
+    binding_hash: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, str]:
-    """拉取 OIDC Discovery 文档，生成 PKCE 与防重放 state 并返回授权跳转 URL。"""
+    """拉取 OIDC Discovery 文档，生成 PKCE 与防重放/防 Login CSRF state 并返回授权跳转 URL。"""
     active = settings or get_settings()
     if not active.oidc_enabled:
         raise OIDCAuthError("OIDC authentication is disabled", status_code=400)
     if not (active.oidc_client_id or "").strip():
         raise OIDCAuthError("OIDC_CLIENT_ID is not configured", status_code=400)
 
+    configured_redirect = (active.oidc_redirect_uri or "").strip()
+    if not configured_redirect:
+        raise OIDCAuthError("OIDC_REDIRECT_URI is required", status_code=400)
+    if (
+        redirect_uri is not None
+        and redirect_uri.strip()
+        and redirect_uri.strip() != configured_redirect
+    ):
+        raise OIDCAuthError(
+            "OIDC redirect_uri does not match configured callback",
+            status_code=400,
+        )
+    eff_redirect = configured_redirect
+
     discovery = await _fetch_oidc_discovery(active, transport=transport)
-    eff_redirect = (redirect_uri or active.oidc_redirect_uri or "").strip()
-    if not eff_redirect:
-        raise OIDCAuthError("OIDC redirect_uri is required", status_code=400)
 
     state = secrets.token_urlsafe(24)
     nonce = secrets.token_urlsafe(24)
     code_verifier = secrets.token_urlsafe(48)
     challenge = _pkce_s256_challenge(code_verifier)
 
-    get_coordinator(active).set_ephemeral(
+    state_payload: dict[str, Any] = {
+        "nonce": nonce,
+        "code_verifier": code_verifier,
+        "redirect_uri": eff_redirect,
+        "discovery": {
+            "issuer": discovery.get("issuer", ""),
+            "token_endpoint": discovery.get("token_endpoint", ""),
+            "jwks_uri": discovery.get("jwks_uri", ""),
+        },
+    }
+    if binding_hash:
+        state_payload["binding_hash"] = binding_hash
+
+    await asyncio.to_thread(
+        get_coordinator(active).set_ephemeral,
         "oidc_state",
         state,
-        {
-            "nonce": nonce,
-            "code_verifier": code_verifier,
-            "redirect_uri": eff_redirect,
-            "discovery": {
-                "issuer": discovery.get("issuer", ""),
-                "token_endpoint": discovery.get("token_endpoint", ""),
-                "jwks_uri": discovery.get("jwks_uri", ""),
-            },
-        },
+        state_payload,
         ttl_seconds=300,
     )
 
@@ -147,17 +214,32 @@ async def complete_oidc_callback(
     *,
     code: str,
     state: str,
+    binding_cookie: str | None = None,
     settings: Settings | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[User, str, int]:
-    """校验 state、以授权码与 PKCE 换取并验签 ID Token，自动匹配或建号后签发平台 JWT。"""
+    """校验 state 与 Cookie 绑定、以授权码与 PKCE 换取并验签 ID Token 后签发平台 JWT。"""
     active = settings or get_settings()
     if not active.oidc_enabled:
         raise OIDCAuthError("OIDC authentication is disabled", status_code=400)
 
-    state_data = get_coordinator(active).pop_ephemeral("oidc_state", state)
+    if db.in_transaction():
+        db.rollback()
+    state_data = await asyncio.to_thread(
+        get_coordinator(active).pop_ephemeral,
+        "oidc_state",
+        state,
+    )
     if state_data is None:
         raise OIDCAuthError("Invalid or expired OIDC state", status_code=401)
+
+    expected_binding = str(state_data.get("binding_hash") or "")
+    if expected_binding:
+        if not binding_cookie:
+            raise OIDCAuthError("Missing OIDC state binding cookie", status_code=401)
+        actual_binding = hashlib.sha256(binding_cookie.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(actual_binding, expected_binding):
+            raise OIDCAuthError("OIDC state binding mismatch", status_code=401)
 
     discovery = dict(state_data.get("discovery") or {})
     token_ep = str(discovery.get("token_endpoint") or "")
@@ -167,11 +249,13 @@ async def complete_oidc_callback(
         raise OIDCAuthError("Incomplete OIDC discovery metadata", status_code=502)
 
     if transport is None:
+        allowed_hosts = parse_csv_list(active.allowed_target_hosts)
         for ep_url in (token_ep, jwks_uri):
             try:
                 validate_outbound_url(
                     ep_url,
                     allow_private_networks=active.allow_private_network_urls,
+                    allowed_hosts=allowed_hosts,
                 )
             except SSRFBlockedError as exc:
                 raise OIDCAuthError(f"Blocked OIDC URL: {exc}", status_code=400) from exc
@@ -186,7 +270,7 @@ async def complete_oidc_callback(
     if (active.oidc_client_secret or "").strip():
         token_form["client_secret"] = active.oidc_client_secret.strip()
 
-    async with httpx.AsyncClient(transport=transport, timeout=10.0) as client:
+    async with _build_oidc_http_client(active, transport=transport) as client:
         tok_resp = await client.post(token_ep, data=token_form)
         if tok_resp.status_code >= 400:
             raise OIDCAuthError(
@@ -216,10 +300,19 @@ async def complete_oidc_callback(
         raise OIDCAuthError(f"Malformed OIDC id_token header: {exc}", status_code=401) from exc
 
     kid = header.get("kid")
-    alg = str(header.get("alg") or "RS256")
+    alg = str(header.get("alg") or "")
+    if alg not in _ALLOWED_OIDC_ALGS:
+        raise OIDCAuthError(f"Unsupported OIDC id_token algorithm: {alg!r}", status_code=401)
+    expected_kty = _OIDC_ALG_TO_KTY[alg]
     selected_jwk: dict[str, Any] | None = None
     for candidate in keys:
-        if isinstance(candidate, dict) and (not kid or candidate.get("kid") == kid):
+        if not isinstance(candidate, dict):
+            continue
+        if candidate.get("use") not in (None, "sig"):
+            continue
+        if candidate.get("kty") and str(candidate.get("kty")) != expected_kty:
+            continue
+        if not kid or candidate.get("kid") == kid:
             selected_jwk = candidate
             break
     if selected_jwk is None:
@@ -286,4 +379,52 @@ async def complete_oidc_callback(
     db.commit()
     db.refresh(user)
     token, ttl_seconds = create_access_token(user, settings=active)
+    return user, token, ttl_seconds
+
+
+def create_oidc_exchange_code(
+    settings: Settings | None,
+    *,
+    user_id: int,
+    access_token: str,
+    expires_in_seconds: int,
+    ttl_seconds: int = 30,
+) -> str:
+    """生成短期一次性 OIDC 登录交换码（防止在 URL Query 中暴露长效 JWT）。"""
+    active = settings or get_settings()
+    exchange_code = secrets.token_urlsafe(32)
+    get_coordinator(active).set_ephemeral(
+        "oidc_exchange",
+        exchange_code,
+        {
+            "user_id": int(user_id),
+            "access_token": access_token,
+            "expires_in_seconds": int(expires_in_seconds),
+        },
+        ttl_seconds=max(5, int(ttl_seconds)),
+    )
+    return exchange_code
+
+
+def consume_oidc_exchange_code(
+    db: Session,
+    *,
+    exchange_code: str,
+    settings: Settings | None = None,
+) -> tuple[User, str, int]:
+    """原子消费一次性 OIDC 登录交换码并签发标准登录载荷。"""
+    active = settings or get_settings()
+    if not active.oidc_enabled:
+        raise OIDCAuthError("OIDC authentication is disabled", status_code=400)
+    payload = get_coordinator(active).pop_ephemeral("oidc_exchange", exchange_code.strip())
+    if payload is None:
+        raise OIDCAuthError("Invalid or expired OIDC exchange code", status_code=401)
+    raw_uid = payload.get("user_id")
+    token = str(payload.get("access_token") or "")
+    ttl_seconds = int(payload.get("expires_in_seconds") or 0)
+    if not isinstance(raw_uid, int) or not token:
+        raise OIDCAuthError("Malformed OIDC exchange payload", status_code=401)
+    user = db.get(User, raw_uid)
+    if user is None or not user.is_active:
+        raise OIDCAuthError("OIDC user account is missing or disabled", status_code=403)
     return user, token, ttl_seconds

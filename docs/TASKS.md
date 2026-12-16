@@ -283,3 +283,36 @@
 - [x] **P11-5: 前端「AI 生成任务中心」、控量选项与模型调优 UI 及全量门禁验收**
   - **Scope**: `frontend/src/*`、`tests/test_phase11_async_ai_jobs.py`、`docs/*`
   - **Acceptance Criteria**: 完成 Pinia 任务中心轮询抽屉、批量生成多选、模型调优表单与专项测试，`scripts/verify.ps1` 前后端全绿。
+
+## Phase 12 生产级 P0 阻断项清零专项（ADR-024）
+
+- [x] **P12-1: 集群调度可靠性、启动迁移锁、优雅停机与 LLM 配额闭环**
+  - **Scope**: `src/api_pilot/core/{config,db,migrations,redis_coord,llm_client}.py`、`src/api_pilot/services/{runner_service,worker_service,ai_job_service,isolated_executor,ai_diagnoser}.py`、`src/api_pilot/{main,cli}.py`
+  - **Acceptance Criteria**: `recover_interrupted_runs` 仅限 `embedded`、并发启动迁移加 `pg_advisory_lock`、租约回收 CAS 与终态 `worker_id` 校验、Worker 槽位对齐、Redis `RedisError` 容错与异步化、子进程树清理与 `interrupted` 语义、LLM 配额锁 Fail-Closed `503` 与全路径闭环。
+- [x] **P12-2: SSRF 建连防护、API Token 回收、凭据全链路脱敏与 OIDC 加固**
+  - **Scope**: `src/api_pilot/core/security.py`、`src/api_pilot/engine/test_executor.py`、`src/api_pilot/services/{auth_service,oidc_service,ai_diagnoser,ai_repairer}.py`、`src/api_pilot/api/auth.py`、`src/api_pilot/schemas/auth.py`
+  - **Acceptance Criteria**: 封禁 CGNAT/云元数据/IPv6 嵌入地址、DNS 失败 Fail-Closed 与 `httpcore` IP Pinning；项目 Token 联动成员回收；响应/断言/报错/LLM/跨源重定向全链路脱敏；OIDC 算法白名单/Cookie 防 CSRF/`oidc_code` 一次性交换。
+- [x] **P12-3: PostgreSQL 灾备一致性、前端 Fail-Closed 与核心列表服务端分页**
+  - **Scope**: `src/api_pilot/services/{maintenance_service,openapi_service}.py`、`src/api_pilot/api/{endpoints,cases}.py`、`src/api_pilot/main.py`、`frontend/src/*`
+  - **Acceptance Criteria**: `PGPASSWORD` + 超时、PG 一致性流式快照、自引用两阶段恢复、`cases/` 原子替换；前端 `/auth/status` 异常 Fail-Closed；`CORS` 暴露分页头、SQL 分页下推及 4 大核心视图接入服务端分页。
+- [x] **P12-4: 真实 PG16/Redis7 集成测试、K8s/Docker 对齐与全量验收**
+  - **Scope**: `Dockerfile`、`docker-compose.yml`、`.env.production.example`、`deploy/k8s/*`、`.github/workflows/ci.yml`、`tests/test_pg_redis_integration.py`、`tests/test_phase12_p0_production_hardening.py`、`frontend/src/__tests__/authSecurity.test.ts`、`docs/*`
+  - **Acceptance Criteria**: 修复容器 UID 与 K8s 迁移 Job/PVC 清单；补齐真实 PG16 + Redis7 集成套件与 Phase 12 专项前后端回归测试，通过 `scripts/verify.ps1`。
+
+## Phase 13 生产级 P1 问题清零专项（ADR-025）
+
+- [x] **P13-1: Alembic 离线 `--sql` 账本对齐、时区/会话工厂归一化与异步热路径脱敏解耦（工作包 A）**
+  - **Scope**: `alembic/versions/0001~0004`、`src/api_pilot/core/{db,migrations,redis_coord}.py`、`src/api_pilot/services/{maintenance_service,llm_usage_service,scheduler_service,case_storage,portable_yaml,ai_generator,runner_service,ai_job_service,ai_diagnoser,ai_repairer,openapi_service,oidc_service}.py`、`src/api_pilot/api/{webhooks,llm_configs,endpoints,runs,repairs,suites,schedules,ai_jobs,auth,deps}.py`、`src/api_pilot/cli.py`
+  - **Acceptance Criteria**: `alembic upgrade head --sql` 在双库零报错且无 `VALUES (NULL`；`db_utc_datetime` 与 `session_factory_from_db` 全量替换；周期维护具备分钟级分布式槽位锁与 `renew_lock`、200 条分批及孤儿目录清理；磁盘 `fsync`/YAML/Redis 与长 `await` 解除共享 `Session` 阻塞；CLI 支持 `stdin` 传参并识别 `timed_out`/`interrupted`。
+- [x] **P13-2: LLM 断路器/Retry-After/Loop 池化与只读可观测闭环（工作包 B）**
+  - **Scope**: `src/api_pilot/core/{config,llm_client,observability,migrations}.py`、`src/api_pilot/services/ai_generator.py`、`src/api_pilot/{main,cli}.py`、`tests/conftest.py`
+  - **Acceptance Criteria**: 上线跨请求断路器、Full Jitter + `Retry-After`、自修复 `max_retries_override=1` 与 `WeakKeyDictionary` Event Loop 隔离客户端池及关闭排干；`/metrics` 输出请求耗时 Histogram 与精确 `gauge`/`counter`；`get_migration_status` 完全只读；`/health/ready` 在 `prod` 脱敏异常/路径并在 `worker` 模式输出 `online_workers`；Worker 日志与 API 统一 JSON 化。
+- [x] **P13-3: 纵深防 DoS、认证收敛与生产安全响应头加固（工作包 C）**
+  - **Scope**: `src/api_pilot/core/security.py`、`src/api_pilot/engine/{extractor,test_executor}.py`、`src/api_pilot/services/auth_service.py`、`src/api_pilot/schemas/auth.py`、`src/api_pilot/api/{deps,auth,llm_configs,runs}.py`、`src/api_pilot/main.py`、`src/api_pilot/specs/openapi_parser.py`
+  - **Acceptance Criteria**: `_BoundedSafeLoader` 阻断 YAML 别名炸弹；`extractor` 拦截嵌套量词与 1MiB 膨胀；执行器隔离非法 Base64、`load_profile`×DDT 放大与 >512 KiB 落库；认证实现三层登录限流、哑哈希防枚举、`must_change_password` 拦截、强密码复杂度与 JWT/ProjectToken 隔离、IPv4-mapped 可信代理；下发全局 CSP/HSTS/`no-store`、隔离沙箱报告与严格生产密钥校验。
+- [x] **P13-4: 前端 401 互斥防风暴、全局错误边界与 48 条 Vitest 扩容（工作包 D）**
+  - **Scope**: `frontend/vitest.config.ts`、`frontend/src/{api/client,router/index,main,App}.ts`、`frontend/src/stores/{auth,app,project}.ts`、`frontend/src/composables/useGlobalErrorBoundary.ts`、`frontend/src/components/layout/AppShell.vue`、`frontend/src/__tests__/*`
+  - **Acceptance Criteria**: 落地 401 互斥锁、`clearLocalSession()`、`useGlobalErrorBoundary`、Node 安全的 `localStorage` 守卫与 `createAppRouter` 工厂；测试扩容至 6 文件 48 条并通过 `npm run lint`、`npm run test`、`npm run build`。
+- [x] **P13-5: 只读容器、Worker 心跳探针、K8s/CI 供应链安全、0.2.0 版本对齐与全量验收（工作包 E）**
+  - **Scope**: `Dockerfile`、`docker-compose.yml`、`.env.production.example`、`deploy/*`、`.github/workflows/{ci,release}.yml`、`pyproject.toml`、`uv.lock`、`frontend/package*.json`、`src/api_pilot/{__init__,services/worker_service,services/runner_service,cli,core/config}.py`、`tests/test_phase13_{p1_hardening,fault_injection_and_perf}.py`、`docs/*`
+  - **Acceptance Criteria**: `pytest` 子进程禁用 `no:cacheprovider`、新增 `worker-health` 心跳文件探测、K8s `ServiceAccount`/`PDB`/`NetworkPolicy`/`ServiceMonitor`、Trivy/CI/Release 门禁及 `0.2.0` 对齐；补齐 Phase 13 专项/故障注入/性能基准测试并通过 `scripts/verify.ps1`。

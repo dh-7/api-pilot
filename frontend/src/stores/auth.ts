@@ -1,11 +1,16 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
-import { AUTH_TOKEN_STORAGE_KEY } from '@/api/client';
+import {
+  AUTH_TOKEN_STORAGE_KEY,
+  extractApiErrorMessage,
+  resetUnauthorizedGuard,
+} from '@/api/client';
 import { fetchAuthStatus, fetchCurrentUser, loginWithPassword, logoutSession } from '@/api/auth';
 import type { UserRead } from '@/api/types';
 
 export const useAuthStore = defineStore('auth', () => {
   const initialized = ref(false);
+  const bootstrapError = ref('');
   const authEnabled = ref(false);
   const authenticated = ref(false);
   const oidcEnabled = ref(false);
@@ -23,25 +28,27 @@ export const useAuthStore = defineStore('auth', () => {
     }
     try {
       const status = await fetchAuthStatus();
+      bootstrapError.value = '';
       authEnabled.value = status.auth_enabled;
       authenticated.value = status.authenticated;
       oidcEnabled.value = Boolean(status.oidc_enabled);
       oidcProviderName.value = status.oidc_provider_name || 'Enterprise SSO';
       user.value = status.user;
-    } catch {
-      authEnabled.value = false;
-      authenticated.value = true;
-    } finally {
       initialized.value = true;
+    } catch (err) {
+      // Fail-Closed：认证服务不可达时禁止默认放行，允许用户重试探测
+      authEnabled.value = true;
+      authenticated.value = false;
+      user.value = null;
+      initialized.value = false;
+      bootstrapError.value = extractApiErrorMessage(err);
     }
   }
 
   async function login(username: string, password: string): Promise<UserRead> {
     const res = await loginWithPassword(username, password);
-    token.value = res.access_token;
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, res.access_token);
-    }
+    bootstrapError.value = '';
+    setToken(res.access_token);
     authenticated.value = true;
     user.value = res.user;
     initialized.value = true;
@@ -52,6 +59,7 @@ export const useAuthStore = defineStore('auth', () => {
     setToken(nextToken);
     try {
       const current = await fetchCurrentUser();
+      bootstrapError.value = '';
       authenticated.value = true;
       user.value = current;
       initialized.value = true;
@@ -66,6 +74,9 @@ export const useAuthStore = defineStore('auth', () => {
 
   function setToken(nextToken: string): void {
     token.value = nextToken;
+    if (nextToken) {
+      resetUnauthorizedGuard();
+    }
     if (typeof window !== 'undefined') {
       if (nextToken) {
         window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, nextToken);
@@ -75,11 +86,7 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  function logout(): void {
-    if (authEnabled.value && token.value) {
-      // 尽量通知服务端递增 token_version 以吊销旧 JWT，同时立即清理本地凭据
-      void logoutSession().catch(() => undefined);
-    }
+  function clearLocalSession(): void {
     setToken('');
     if (authEnabled.value) {
       authenticated.value = false;
@@ -87,8 +94,21 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  async function logout(): Promise<void> {
+    if (authEnabled.value && token.value) {
+      // 先携带当前有效 Bearer Token 吊销服务端会话，再清空本地凭据避免无头请求
+      try {
+        await logoutSession();
+      } catch {
+        // 忽略远端吊销异常，确保本地会话始终彻底清理
+      }
+    }
+    clearLocalSession();
+  }
+
   return {
     initialized,
+    bootstrapError,
     authEnabled,
     authenticated,
     oidcEnabled,
@@ -100,6 +120,7 @@ export const useAuthStore = defineStore('auth', () => {
     login,
     loginWithToken,
     setToken,
+    clearLocalSession,
     logout,
   };
 });

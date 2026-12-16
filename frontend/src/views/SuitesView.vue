@@ -30,7 +30,7 @@ import {
   deleteSuite,
   exportSuitesYaml,
   importSuitesYaml,
-  listSuites,
+  listSuitesPaged,
   runSuite,
   updateSuite,
 } from '@/api/suites';
@@ -47,6 +47,15 @@ const loading = ref(false);
 const suites = ref<TestSuiteRead[]>([]);
 const cases = ref<TestCaseRead[]>([]);
 const environments = ref<EnvironmentRead[]>([]);
+
+const pagination = reactive({
+  page: 1,
+  pageSize: 20,
+  itemCount: 0,
+  showSizePicker: true,
+  pageSizes: [20, 50, 100],
+  prefix: ({ itemCount }: { itemCount?: number }) => `共 ${itemCount ?? 0} 条`,
+});
 
 const modalVisible = ref(false);
 const saving = ref(false);
@@ -87,11 +96,15 @@ async function loadAll(): Promise<void> {
   loading.value = true;
   try {
     const [suiteRes, caseRes, envRes] = await Promise.all([
-      listSuites(pid.value),
+      listSuitesPaged(pid.value, {
+        limit: pagination.pageSize,
+        offset: (pagination.page - 1) * pagination.pageSize,
+      }),
       listCases(pid.value),
       listEnvironments(pid.value),
     ]);
-    suites.value = suiteRes;
+    suites.value = suiteRes.items;
+    pagination.itemCount = suiteRes.total;
     cases.value = caseRes;
     environments.value = envRes;
   } catch (error) {
@@ -99,6 +112,17 @@ async function loadAll(): Promise<void> {
   } finally {
     loading.value = false;
   }
+}
+
+function handlePageChange(page: number): void {
+  pagination.page = page;
+  void loadAll();
+}
+
+function handlePageSizeChange(pageSize: number): void {
+  pagination.pageSize = pageSize;
+  pagination.page = 1;
+  void loadAll();
 }
 
 function openCreateModal(): void {
@@ -152,6 +176,9 @@ async function handleDeleteSuite(row: TestSuiteRead): Promise<void> {
   try {
     await deleteSuite(row.id);
     message.success(`已删除测试集「${row.name}」`);
+    if (suites.value.length <= 1 && pagination.page > 1) {
+      pagination.page -= 1;
+    }
     await loadAll();
   } catch (error) {
     message.error(extractApiErrorMessage(error));
@@ -277,6 +304,7 @@ const columns = computed<DataTableColumns<TestSuiteRead>>(() => [
 ]);
 
 watch(pid, () => {
+  pagination.page = 1;
   void loadAll();
 });
 
@@ -312,11 +340,15 @@ onMounted(() => {
       </template>
 
       <NDataTable
+        remote
         :columns="columns"
         :data="suites"
         :loading="loading"
+        :pagination="pagination"
         :row-key="(row: TestSuiteRead) => row.id"
         :scroll-x="960"
+        @update:page="handlePageChange"
+        @update:page-size="handlePageSizeChange"
       />
     </NCard>
 

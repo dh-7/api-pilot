@@ -1,5 +1,12 @@
 name: ApiPilot CI
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [main, master]
@@ -63,10 +70,15 @@ jobs:
         env:
           DATABASE_URL: postgresql+psycopg://apipilot:apipilot_ci_password@127.0.0.1:5432/apipilot_test
         run: uv run alembic upgrade head
-      - name: Run enterprise M1-M6 tests with PostgreSQL & Redis
+      - name: Run real PostgreSQL 16 + Redis 7 integration suite
+        env:
+          APIPILOT_TEST_PG_URL: postgresql+psycopg://apipilot:apipilot_ci_password@127.0.0.1:5432/apipilot_test
+          APIPILOT_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          LLM_MODE: mock
+        run: uv run pytest tests/test_pg_redis_integration.py -v
+      - name: Run enterprise M1-M6 regression tests
         env:
           DATABASE_URL: postgresql+psycopg://apipilot:apipilot_ci_password@127.0.0.1:5432/apipilot_test
-          REDIS_URL: redis://127.0.0.1:6379/0
           LLM_MODE: mock
         run: >-
           uv run pytest
@@ -100,14 +112,71 @@ jobs:
       - name: Production bundle build
         run: npm run build
 
+  security-and-manifests:
+    name: Dependency Audit & K8s/Compose Manifest Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install backend deps
+        run: uv sync --frozen
+      - name: Python dependency vulnerability audit
+        run: |
+          uv export --frozen --no-dev --no-hashes -o /tmp/apipilot-prod-req.txt
+          uvx pip-audit -r /tmp/apipilot-prod-req.txt
+      - name: Frontend production dependency audit
+        working-directory: frontend
+        run: npm audit --omit=dev --audit-level=high
+      - name: Validate K8s & Docker Compose manifests (no :latest)
+        run: |
+          uv run python - <<'PY'
+          import pathlib
+          import yaml
+
+          def check_images(doc, src):
+              if isinstance(doc, dict):
+                  for k, v in doc.items():
+                      if k == "image" and isinstance(v, str):
+                          assert not v.endswith(":latest"), f"Forbidden :latest image in {src}: {v}"
+                      else:
+                          check_images(v, src)
+              elif isinstance(doc, list):
+                  for item in doc:
+                      check_images(item, src)
+
+          files = [pathlib.Path("docker-compose.yml"), *sorted(pathlib.Path("deploy/k8s").glob("*.yaml"))]
+          for f in files:
+              docs = list(yaml.safe_load_all(f.read_text(encoding="utf-8")))
+              assert docs, f"Empty YAML manifest: {f}"
+              for d in docs:
+                  check_images(d, str(f))
+          print(f"Validated {len(files)} manifest files cleanly.")
+          PY
+
   docker-smoke:
     name: Docker Multi-Stage Build & Runtime Smoke
     runs-on: ubuntu-latest
-    needs: [backend, frontend]
+    needs: [backend, frontend, security-and-manifests]
     steps:
       - uses: actions/checkout@v4
       - name: Build production image
         run: docker build -t apipilot:ci .
+      - name: Trivy image vulnerability scan (CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: apipilot:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
       - name: Run container and verify readiness + auth guards
         run: |
           docker run -d --name apipilot-smoke -p 18000:8000 \
@@ -128,7 +197,10 @@ jobs:
             sleep 1
           done
           curl -fsS http://127.0.0.1:18000/health/ready
+          test "$(docker exec apipilot-smoke id -u)" = "1000"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/)" = "200"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/api/v1/projects)" = "401"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/metrics)" = "401"
           test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer ci-metrics-token-secret' http://127.0.0.1:18000/metrics)" = "200"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/docs)" = "404"
+          docker exec apipilot-smoke api-pilot worker-health --skip-heartbeat-file

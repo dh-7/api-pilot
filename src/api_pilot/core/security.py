@@ -13,11 +13,14 @@ import socket
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
+import anyio
+import httpcore
 import httpx
+import yaml
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import HTTPException, UploadFile, status
 
@@ -46,6 +49,40 @@ _SENSITIVE_HEADER_NAMES = frozenset(
         "x-webhook-token",
     }
 )
+_CROSS_ORIGIN_STRIP_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-access-token",
+    }
+)
+_SENSITIVE_KEY_SUBSTRINGS = (
+    "authorization",
+    "cookie",
+    "password",
+    "secret",
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "private_key",
+    "client_secret",
+    "token",
+)
+_ALWAYS_BLOCKED_NETWORKS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.100.100.200/32"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("::/128"),
+)
+_NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
 _AUTH_SCHEME_RE = re.compile(r"^(Bearer|Basic|Token|ApiKey)\s+(.+)$", re.IGNORECASE)
 _PLACEHOLDER_RE = re.compile(r"\{\{[^{}]+\}\}")
 
@@ -420,12 +457,35 @@ def _is_host_allowlisted(
     return False
 
 
+def _extract_embedded_ipv4s(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> list[ipaddress.IPv4Address]:
+    """提取 IPv6 中内嵌的 IPv4 地址（4-mapped、6to4、Teredo、NAT64）。"""
+    if not isinstance(ip, ipaddress.IPv6Address):
+        return []
+    embedded: list[ipaddress.IPv4Address] = []
+    if ip.ipv4_mapped is not None:
+        embedded.append(ip.ipv4_mapped)
+    if ip.sixtofour is not None:
+        embedded.append(ip.sixtofour)
+    if ip.teredo is not None:
+        embedded.extend(ip.teredo)
+    if ip in _NAT64_NETWORK:
+        embedded.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+    return embedded
+
+
 def _is_always_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str | None:
     """始终禁止的云元数据/链路本地/未指定/组播地址（不可被白名单豁免）。"""
     if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
         return f"blocked link-local/metadata/multicast IP {ip}"
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return _is_always_blocked_ip(ip.ipv4_mapped)
+    for net in _ALWAYS_BLOCKED_NETWORKS:
+        if ip.version == net.version and ip in net:
+            return f"blocked metadata/reserved IP {ip}"
+    for sub_ip in _extract_embedded_ipv4s(ip):
+        reason = _is_always_blocked_ip(sub_ip)
+        if reason is not None:
+            return f"blocked embedded IP {sub_ip} ({reason})"
     return None
 
 
@@ -436,24 +496,100 @@ def _is_blocked_ip(
     hostname: str = "",
     allowed_hosts: Sequence[str] = (),
 ) -> str | None:
-    """Return block reason if IP is link-local/metadata or (when disallowed) private/loopback."""
+    """Return block reason if IP is link-local/metadata or (when disallowed) non-global/private."""
     always_reason = _is_always_blocked_ip(ip)
     if always_reason is not None:
         return always_reason
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+    for sub_ip in _extract_embedded_ipv4s(ip):
         mapped_reason = _is_blocked_ip(
-            ip.ipv4_mapped,
+            sub_ip,
             allow_private_networks=allow_private_networks,
             hostname=hostname,
             allowed_hosts=allowed_hosts,
         )
         if mapped_reason is not None:
             return mapped_reason
-    if not allow_private_networks and (ip.is_private or ip.is_loopback or ip.is_reserved):
+    if not allow_private_networks and not ip.is_global:
         if _is_host_allowlisted(hostname, ip, allowed_hosts):
             return None
-        return f"blocked private/loopback IP {ip}"
+        return f"blocked non-global/private IP {ip}"
     return None
+
+
+def _parse_ip_literal(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    cleaned = (raw_host or "").strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+
+
+def resolve_and_pin_host(
+    hostname: str,
+    port: int,
+    *,
+    allow_private_networks: bool = True,
+    allowed_hosts: Sequence[str] = (),
+) -> str:
+    """解析并全量校验目标主机 IP，返回首个安全可连接的固定 IP（消除 DNS Rebinding）。"""
+    clean_host = (hostname or "").strip().lower().rstrip(".")
+    if not clean_host:
+        raise SSRFBlockedError("Outbound host is empty")
+    if clean_host in _BLOCKED_METADATA_HOSTS:
+        raise SSRFBlockedError(f"Blocked metadata host: {clean_host!r}")
+
+    ip_literal = _parse_ip_literal(clean_host)
+    if ip_literal is not None:
+        reason = _is_blocked_ip(
+            ip_literal,
+            allow_private_networks=allow_private_networks,
+            hostname=clean_host,
+            allowed_hosts=allowed_hosts,
+        )
+        if reason:
+            raise SSRFBlockedError(f"Outbound IP rejected ({reason}): {clean_host!r}")
+        return str(ip_literal)
+
+    if not allow_private_networks and (
+        clean_host == "localhost"
+        or clean_host.endswith(".localhost")
+        or clean_host.endswith(".internal")
+    ):
+        if not _is_host_allowlisted(clean_host, None, allowed_hosts):
+            raise SSRFBlockedError(f"Blocked private/local host: {clean_host!r}")
+
+    try:
+        infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise SSRFBlockedError(
+            f"Outbound URL DNS resolution failed for {clean_host!r}"
+        ) from exc
+
+    pinned_ips: list[str] = []
+    for info in infos:
+        raw_ip = str(info[4][0])
+        resolved_ip = _parse_ip_literal(raw_ip)
+        if resolved_ip is None:
+            continue
+        reason = _is_blocked_ip(
+            resolved_ip,
+            allow_private_networks=allow_private_networks,
+            hostname=clean_host,
+            allowed_hosts=allowed_hosts,
+        )
+        if reason:
+            raise SSRFBlockedError(
+                f"Outbound URL '{clean_host}' resolved to {reason}"
+            )
+        pinned_ips.append(str(resolved_ip))
+
+    if not pinned_ips:
+        raise SSRFBlockedError(f"No valid IP addresses resolved for host: {clean_host!r}")
+    return pinned_ips[0]
 
 
 def validate_outbound_url(
@@ -462,7 +598,7 @@ def validate_outbound_url(
     allow_private_networks: bool = True,
     allowed_hosts: Sequence[str] = (),
 ) -> str:
-    """Validate an outbound HTTP(S) URL against SSRF and cloud metadata targets."""
+    """Validate an outbound HTTP(S) URL against SSRF and cloud metadata targets (Fail-Closed)."""
     cleaned = (url or "").strip()
     parsed = urlsplit(cleaned)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
@@ -471,55 +607,161 @@ def validate_outbound_url(
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
         raise SSRFBlockedError(f"Outbound URL missing hostname: {url!r}")
-    if hostname in _BLOCKED_METADATA_HOSTS:
-        raise SSRFBlockedError(f"Blocked metadata host: {hostname!r}")
-
-    try:
-        ip_literal = ipaddress.ip_address(hostname)
-    except ValueError:
-        ip_literal = None
-
-    if ip_literal is not None:
-        reason = _is_blocked_ip(
-            ip_literal,
-            allow_private_networks=allow_private_networks,
-            hostname=hostname,
-            allowed_hosts=allowed_hosts,
-        )
-        if reason:
-            raise SSRFBlockedError(f"Outbound URL rejected ({reason}): {cleaned!r}")
-        return cleaned
-
-    if not allow_private_networks and (
-        hostname == "localhost" or hostname.endswith(".localhost") or hostname.endswith(".internal")
-    ):
-        if not _is_host_allowlisted(hostname, None, allowed_hosts):
-            raise SSRFBlockedError(f"Blocked private/local host: {hostname!r}")
-
-    try:
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        infos = socket.getaddrinfo(hostname, port)
-    except socket.gaierror:
-        # Leave unresolvable hostnames to fail naturally during HTTP transport.
-        return cleaned
-
-    for info in infos:
-        raw_ip = info[4][0]
-        try:
-            resolved_ip = ipaddress.ip_address(raw_ip)
-        except ValueError:
-            continue
-        reason = _is_blocked_ip(
-            resolved_ip,
-            allow_private_networks=allow_private_networks,
-            hostname=hostname,
-            allowed_hosts=allowed_hosts,
-        )
-        if reason:
-            raise SSRFBlockedError(
-                f"Outbound URL '{hostname}' resolved to {reason}"
-            )
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    resolve_and_pin_host(
+        hostname,
+        port,
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
+    )
     return cleaned
+
+
+class SSRFSafeSyncBackend(httpcore.SyncBackend):
+    """建连期强制执行 SSRF DNS 解析校验与 IP Pinning 的同步网络后端。"""
+
+    def __init__(
+        self,
+        *,
+        allow_private_networks: bool = True,
+        allowed_hosts: Sequence[str] = (),
+    ) -> None:
+        super().__init__()
+        self.allow_private_networks = allow_private_networks
+        self.allowed_hosts = tuple(allowed_hosts)
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.NetworkStream:
+        pinned_ip = resolve_and_pin_host(
+            host,
+            port,
+            allow_private_networks=self.allow_private_networks,
+            allowed_hosts=self.allowed_hosts,
+        )
+        return super().connect_tcp(
+            pinned_ip,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+
+class SSRFSafeAsyncBackend(httpcore.AnyIOBackend):
+    """建连期强制执行 SSRF DNS 解析校验与 IP Pinning 的异步网络后端。"""
+
+    def __init__(
+        self,
+        *,
+        allow_private_networks: bool = True,
+        allowed_hosts: Sequence[str] = (),
+    ) -> None:
+        super().__init__()
+        self.allow_private_networks = allow_private_networks
+        self.allowed_hosts = tuple(allowed_hosts)
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        def _pin() -> str:
+            return resolve_and_pin_host(
+                host,
+                port,
+                allow_private_networks=self.allow_private_networks,
+                allowed_hosts=self.allowed_hosts,
+            )
+
+        pinned_ip = await anyio.to_thread.run_sync(_pin)
+        return await super().connect_tcp(
+            pinned_ip,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+
+def create_ssrf_safe_httpx_client(
+    *,
+    allow_private_networks: bool = True,
+    allowed_hosts: Sequence[str] = (),
+    limits: httpx.Limits | None = None,
+    transport: httpx.BaseTransport | None = None,
+    **client_kwargs: Any,
+) -> httpx.Client:
+    """创建具备建连期 IP Pinning 与 SSRF 防护的同步 httpx.Client。"""
+    if transport is not None:
+        return httpx.Client(transport=transport, **client_kwargs)
+    safe_transport = (
+        httpx.HTTPTransport(limits=limits) if limits is not None else httpx.HTTPTransport()
+    )
+    pool = getattr(safe_transport, "_pool", None)
+    if pool is not None and hasattr(pool, "_network_backend"):
+        pool._network_backend = SSRFSafeSyncBackend(
+            allow_private_networks=allow_private_networks,
+            allowed_hosts=allowed_hosts,
+        )
+    return httpx.Client(transport=safe_transport, **client_kwargs)
+
+
+def create_ssrf_safe_async_httpx_client(
+    *,
+    allow_private_networks: bool = True,
+    allowed_hosts: Sequence[str] = (),
+    limits: httpx.Limits | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    **client_kwargs: Any,
+) -> httpx.AsyncClient:
+    """创建具备建连期 IP Pinning 与 SSRF 防护的异步 httpx.AsyncClient。"""
+    if transport is not None:
+        return httpx.AsyncClient(transport=transport, **client_kwargs)
+    safe_transport = (
+        httpx.AsyncHTTPTransport(limits=limits)
+        if limits is not None
+        else httpx.AsyncHTTPTransport()
+    )
+    pool = getattr(safe_transport, "_pool", None)
+    if pool is not None and hasattr(pool, "_network_backend"):
+        pool._network_backend = SSRFSafeAsyncBackend(
+            allow_private_networks=allow_private_networks,
+            allowed_hosts=allowed_hosts,
+        )
+    return httpx.AsyncClient(transport=safe_transport, **client_kwargs)
+
+
+def is_same_origin(url_a: str, url_b: str) -> bool:
+    """判断两个 URL 是否属于同一 Origin（scheme/host/port 全一致）。"""
+    pa = urlsplit((url_a or "").strip())
+    pb = urlsplit((url_b or "").strip())
+    sa = pa.scheme.lower()
+    sb = pb.scheme.lower()
+    ha = (pa.hostname or "").strip().lower().rstrip(".")
+    hb = (pb.hostname or "").strip().lower().rstrip(".")
+    porta = pa.port or (443 if sa == "https" else 80)
+    portb = pb.port or (443 if sb == "https" else 80)
+    return bool(sa and sb and sa == sb and ha == hb and porta == portb)
+
+
+def strip_cross_origin_headers(headers: dict[str, Any] | None) -> dict[str, Any]:
+    """跨源重定向时剥离 Authorization、Cookie、Proxy-Authorization 等敏感认证头。"""
+    if not isinstance(headers, dict):
+        return {}
+    return {
+        k: v
+        for k, v in headers.items()
+        if str(k).strip().lower() not in _CROSS_ORIGIN_STRIP_HEADERS
+    }
 
 
 async def fetch_bytes_with_safe_redirects(
@@ -532,35 +774,45 @@ async def fetch_bytes_with_safe_redirects(
     max_redirects: int = 5,
     max_response_bytes: int = 20 * 1024 * 1024,
 ) -> tuple[int, bytes]:
-    """Perform an HTTP GET with manual per-hop SSRF validation on every redirect."""
+    """Perform HTTP GET with per-hop SSRF validation, origin header stripping & size cap."""
     current_url = validate_outbound_url(
         url,
         allow_private_networks=allow_private_networks,
         allowed_hosts=allowed_hosts,
     )
-    async with httpx.AsyncClient(
+    current_headers: dict[str, str] | None = dict(headers) if headers else None
+    async with create_ssrf_safe_async_httpx_client(
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
         follow_redirects=False,
         timeout=timeout_seconds,
     ) as client:
         for _hop in range(max_redirects + 1):
-            response = await client.get(current_url, headers=headers or None)
-            if response.status_code in _REDIRECT_STATUSES:
-                location = response.headers.get("location")
-                if not location:
-                    break
-                next_url = urljoin(current_url, location.strip())
-                current_url = validate_outbound_url(
-                    next_url,
-                    allow_private_networks=allow_private_networks,
-                    allowed_hosts=allowed_hosts,
-                )
-                continue
-            content = bytes(response.content)
-            if len(content) > max_response_bytes:
-                raise UploadSizeExceededError(
-                    f"Remote response exceeded maximum allowed size of {max_response_bytes} bytes"
-                )
-            return response.status_code, content
+            async with client.stream("GET", current_url, headers=current_headers) as response:
+                if response.status_code in _REDIRECT_STATUSES:
+                    location = response.headers.get("location")
+                    if not location:
+                        break
+                    next_url = validate_outbound_url(
+                        urljoin(current_url, location.strip()),
+                        allow_private_networks=allow_private_networks,
+                        allowed_hosts=allowed_hosts,
+                    )
+                    if current_headers and not is_same_origin(current_url, next_url):
+                        current_headers = strip_cross_origin_headers(current_headers)
+                    current_url = next_url
+                    continue
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in response.aiter_bytes():
+                    total += len(chunk)
+                    if total > max_response_bytes:
+                        raise UploadSizeExceededError(
+                            f"Remote response exceeded maximum allowed size of "
+                            f"{max_response_bytes} bytes"
+                        )
+                    chunks.append(chunk)
+                return response.status_code, b"".join(chunks)
     raise SSRFBlockedError(f"Too many redirects (>{max_redirects}) while fetching {url!r}")
 
 
@@ -579,7 +831,9 @@ async def post_json_with_safe_redirects(
         allow_private_networks=allow_private_networks,
         allowed_hosts=allowed_hosts,
     )
-    async with httpx.AsyncClient(
+    async with create_ssrf_safe_async_httpx_client(
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
         follow_redirects=False,
         timeout=timeout_seconds,
     ) as client:
@@ -718,3 +972,166 @@ def sanitize_response_headers_snapshot(
 ) -> dict[str, Any]:
     """Sanitize sensitive response headers (e.g. Set-Cookie) without touching response JSON."""
     return sanitize_headers_snapshot(response_headers, mask_headers=mask_headers)
+
+
+def _is_sensitive_key_name(key: str) -> bool:
+    lowered = key.strip().lower()
+    if lowered in _SENSITIVE_HEADER_NAMES:
+        return True
+    return any(part in lowered for part in _SENSITIVE_KEY_SUBSTRINGS)
+
+
+_INLINE_BEARER_OR_BASIC_RE = re.compile(
+    r"(?i)\b(Bearer|Basic)\s+(?!\{\{)([A-Za-z0-9._~+/=-]{8,})"
+)
+_INLINE_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
+_INLINE_KV_SECRET_RE = re.compile(
+    r"(?i)\b(authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"password|passwd|secret|token)\b(\s*[:=]\s*)([\"']?)(?!\{\{)([^\s,'\";}\]]{4,})\3"
+)
+
+
+def _redact_inline_secret_text(text: str) -> str:
+    if not text or _PLACEHOLDER_RE.fullmatch(text.strip()):
+        return text
+    out = _INLINE_BEARER_OR_BASIC_RE.sub(r"\1 ***", text)
+    out = _INLINE_SK_KEY_RE.sub("***", out)
+    out = _INLINE_KV_SECRET_RE.sub(r"\1\2\3***\3", out)
+    return out
+
+
+def _mask_sensitive_field_value(val: Any) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        return val if _PLACEHOLDER_RE.search(val) else "***"
+    if isinstance(val, (int, float)):
+        return "***"
+    if isinstance(val, list):
+        return [_mask_sensitive_field_value(item) for item in val]
+    if isinstance(val, dict):
+        return {k: _mask_sensitive_field_value(v) for k, v in val.items()}
+    return val
+
+
+def redact_sensitive_payload(
+    data: Any,
+    sensitive_values: Sequence[str] = (),
+    *,
+    mask_sensitive_keys: bool = False,
+) -> Any:
+    """递归擦除响应、断言、报错与外部 LLM 上下文中的明文凭据（含 URL 编码与内联形式）。"""
+    cleaned_secrets: list[str] = []
+    for raw in sensitive_values:
+        val = str(raw) if raw is not None else ""
+        if len(val) >= 4 and not _PLACEHOLDER_RE.search(val):
+            cleaned_secrets.append(val)
+            encoded = quote(val, safe="")
+            if encoded != val and len(encoded) >= 4:
+                cleaned_secrets.append(encoded)
+    cleaned_secrets.sort(key=len, reverse=True)
+
+    def _walk(obj: Any) -> Any:
+        if isinstance(obj, str):
+            out = obj
+            for secret in cleaned_secrets:
+                if secret in out:
+                    out = out.replace(secret, "***")
+            if mask_sensitive_keys:
+                out = _redact_inline_secret_text(out)
+            return out
+        if isinstance(obj, list):
+            return [_walk(item) for item in obj]
+        if isinstance(obj, dict):
+            result: dict[Any, Any] = {}
+            for k, v in obj.items():
+                key_str = str(k)
+                if mask_sensitive_keys and _is_sensitive_key_name(key_str) and v is not None:
+                    result[k] = _mask_sensitive_field_value(v)
+                    continue
+                result[k] = _walk(v)
+            return result
+        return obj
+
+    if not cleaned_secrets and not mask_sensitive_keys:
+        return data
+    return _walk(data)
+
+
+class _BoundedSafeLoader(yaml.SafeLoader):
+    """限制 YAML 别名数与展开节点估算总量的安全加载器，拦截 Billion Laughs 指数炸弹。"""
+
+    def __init__(
+        self,
+        stream: Any,
+        *,
+        max_aliases: int = 200,
+        max_nodes: int = 50_000,
+    ) -> None:
+        super().__init__(stream)
+        self._max_aliases = max(1, int(max_aliases))
+        self._max_nodes = max(1, int(max_nodes))
+        self._alias_count = 0
+        self._expanded_nodes = 0
+        self._node_weights: dict[int, int] = {}
+
+    def compose_node(self, parent: yaml.nodes.Node | None, index: Any) -> yaml.nodes.Node:
+        if self.check_event(yaml.AliasEvent):
+            event = self.peek_event()
+            anchor = getattr(event, "anchor", None)
+            self._alias_count += 1
+            if self._alias_count > self._max_aliases:
+                raise ValueError("YAML alias/node expansion limit exceeded")
+            target = self.anchors.get(anchor)
+            weight = self._node_weights.get(id(target), 1) if target is not None else 1
+            self._expanded_nodes += weight
+            if self._expanded_nodes > self._max_nodes:
+                raise ValueError("YAML alias/node expansion limit exceeded")
+            return super().compose_node(parent, index)
+
+        self._expanded_nodes += 1
+        if self._expanded_nodes > self._max_nodes:
+            raise ValueError("YAML alias/node expansion limit exceeded")
+        before = self._expanded_nodes
+        node = super().compose_node(parent, index)
+        self._node_weights[id(node)] = max(1, self._expanded_nodes - before + 1)
+        return node
+
+
+def safe_load_yaml_bounded(
+    stream_or_text: str | bytes,
+    *,
+    max_aliases: int = 200,
+    max_nodes: int = 50_000,
+) -> Any:
+    """带别名数量与节点展开上限的 YAML 安全解析器。"""
+    loader = _BoundedSafeLoader(
+        stream_or_text,
+        max_aliases=max_aliases,
+        max_nodes=max_nodes,
+    )
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
+
+
+def safe_load_all_yaml_bounded(
+    stream_or_text: str | bytes,
+    *,
+    max_aliases: int = 200,
+    max_nodes: int = 50_000,
+) -> list[Any]:
+    """带别名数量与节点展开上限的多文档 YAML 安全解析器。"""
+    loader = _BoundedSafeLoader(
+        stream_or_text,
+        max_aliases=max_aliases,
+        max_nodes=max_nodes,
+    )
+    try:
+        docs: list[Any] = []
+        while loader.check_data():
+            docs.append(loader.get_data())
+        return docs
+    finally:
+        loader.dispose()

@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     app_name: str = "ApiPilot"
     app_env: str = "dev"
     database_url: str = "sqlite:///./api_pilot.db"
+    auto_migrate_on_startup: bool = True
     db_pool_size: int = 10
     db_max_overflow: int = 20
     runs_dir: str = "./runs"
@@ -29,6 +30,8 @@ class Settings(BaseSettings):
     llm_max_retries: int = 2
     llm_retry_backoff_ms: int = 300
     llm_daily_token_quota: int = 0
+    llm_circuit_breaker_threshold: int = 5
+    llm_circuit_breaker_cooldown_seconds: float = 30.0
     webhook_secret: str = ""
 
     max_concurrent_runs: int = 4
@@ -36,6 +39,7 @@ class Settings(BaseSettings):
     max_run_timeout_seconds: int = 7200
     worker_lease_seconds: int = 45
     worker_heartbeat_interval_seconds: float = 10.0
+    worker_health_file: str = ""
     max_concurrent_ai_jobs: int = 2
     ai_batch_endpoint_concurrency: int = 2
     ai_batch_max_endpoints: int = 20

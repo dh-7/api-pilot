@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
-    enforce_llm_rate_limit,
+    enforce_llm_rate_limit_async,
     get_current_principal,
     get_llm_client,
     require_project_access,
@@ -93,7 +93,7 @@ async def submit_endpoint_cases_async(
             detail=f"Endpoint {eid} not found",
         )
     require_project_access(db, principal, endpoint.project_id, min_role="maintainer")
-    enforce_llm_rate_limit(request, principal, settings)
+    await enforce_llm_rate_limit_async(request, principal, settings)
 
     req = payload or GenerateCasesRequest()
     try:
@@ -150,7 +150,7 @@ async def submit_flow_async(
 ) -> AiGenerationJob:
     """异步提交多接口串联场景流生成任务，立即返回 202（maintainer+）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
-    enforce_llm_rate_limit(request, principal, settings)
+    await enforce_llm_rate_limit_async(request, principal, settings)
 
     try:
         job = submit_flow_generation_job(
@@ -210,7 +210,7 @@ async def submit_batch_generate_async(
 ) -> AiGenerationJob:
     """异步提交多选接口受控并发批量 AI 生成任务，立即返回 202（maintainer+）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
-    enforce_llm_rate_limit(request, principal, settings)
+    await enforce_llm_rate_limit_async(request, principal, settings)
 
     try:
         job = submit_batch_endpoints_generation_job(

@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import api_pilot.models  # noqa: F401
-from alembic import op
+from alembic import context, op
 from api_pilot.core.db import Base
 
 revision: str = "V007"
@@ -20,9 +20,12 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    """确保基线 ORM 表结构存在（幂等建表，兼容从空库起步）。"""
+    """确保基线 ORM 表结构存在（幂等建表，兼容从空库起步与 --sql 离线模式）。"""
     bind = op.get_bind()
-    Base.metadata.create_all(bind=bind)
+    if context.is_offline_mode():
+        Base.metadata.create_all(bind=bind, checkfirst=False)
+    else:
+        Base.metadata.create_all(bind=bind)
 
 
 def downgrade() -> None:

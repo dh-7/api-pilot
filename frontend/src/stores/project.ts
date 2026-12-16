@@ -5,12 +5,23 @@ import type { ProjectRead } from '@/api/types';
 
 const ACTIVE_PROJECT_STORAGE_KEY = 'apipilot_active_project_id';
 
+function resolveSafeStorage(): Storage | null {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    return window.localStorage;
+  }
+  if (typeof globalThis.localStorage !== 'undefined') {
+    return globalThis.localStorage;
+  }
+  return null;
+}
+
 export const useProjectStore = defineStore('project', () => {
   const projects = ref<ProjectRead[]>([]);
   const loading = ref(false);
   const loadError = ref<string | null>(null);
 
-  const storedId = Number(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY));
+  const rawStored = resolveSafeStorage()?.getItem(ACTIVE_PROJECT_STORAGE_KEY) ?? null;
+  const storedId = rawStored ? Number(rawStored) : NaN;
   const activeProjectId = ref<number | null>(Number.isFinite(storedId) && storedId > 0 ? storedId : null);
 
   const activeProject = computed<ProjectRead | null>(() => {
@@ -34,10 +45,14 @@ export const useProjectStore = defineStore('project', () => {
 
   function setActiveProjectId(pid: number | null): void {
     activeProjectId.value = pid;
+    const storage = resolveSafeStorage();
+    if (!storage) {
+      return;
+    }
     if (pid === null) {
-      localStorage.removeItem(ACTIVE_PROJECT_STORAGE_KEY);
+      storage.removeItem(ACTIVE_PROJECT_STORAGE_KEY);
     } else {
-      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, String(pid));
+      storage.setItem(ACTIVE_PROJECT_STORAGE_KEY, String(pid));
     }
   }
 

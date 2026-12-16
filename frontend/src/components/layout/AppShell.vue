@@ -227,14 +227,17 @@ function handleUserMenuSelect(key: string): void {
   }
   if (key === 'logout') {
     aiJobsStore.clear();
-    authStore.logout();
-    void router.replace('/login');
+    void authStore.logout().finally(() => {
+      void router.replace('/login');
+    });
   }
 }
 
 async function handleChangePassword(): Promise<void> {
-  if (!pwdForm.current || pwdForm.next.length < 6) {
-    message.warning('请输入原密码及至少 6 位新密码');
+  const hasLetter = /[A-Za-z]/.test(pwdForm.next);
+  const hasDigit = /\d/.test(pwdForm.next);
+  if (!pwdForm.current || pwdForm.next.length < 8 || !hasLetter || !hasDigit) {
+    message.warning('请输入原密码及至少 8 位且同时包含字母与数字的新密码');
     return;
   }
   pwdSaving.value = true;
@@ -293,7 +296,7 @@ onBeforeUnmount(() => {
         <div class="brand" role="button" tabindex="0" @click="router.push('/projects')">
           <Rocket :size="20" class="brand-icon" />
           <span class="brand-name">ApiPilot</span>
-          <NTag v-if="!isCompactHeader" size="tiny" :bordered="false" type="success">v0.1</NTag>
+          <NTag v-if="!isCompactHeader" size="tiny" :bordered="false" type="success">v0.2.0</NTag>
         </div>
 
         <NSelect
@@ -491,7 +494,7 @@ onBeforeUnmount(() => {
         <NFormItem label="当前密码">
           <NInput v-model:value="pwdForm.current" type="password" show-password-on="click" />
         </NFormItem>
-        <NFormItem label="新密码（至少 6 位）">
+        <NFormItem label="新密码（至少 8 位，须含字母与数字）">
           <NInput v-model:value="pwdForm.next" type="password" show-password-on="click" />
         </NFormItem>
         <NSpace justify="end">

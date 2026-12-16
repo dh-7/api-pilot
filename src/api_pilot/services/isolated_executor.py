@@ -14,13 +14,22 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.security import parse_csv_list
 from api_pilot.models import Environment
-from api_pilot.services.runner_service import PROJECT_ROOT, _build_subprocess_env
+from api_pilot.services.runner_service import (
+    PROJECT_ROOT,
+    _build_subprocess_env,
+    _close_async_subprocess_transport,
+    _subprocess_group_kwargs,
+    _terminate_subprocess_tree,
+)
 
 
 def build_env_execution_payload(
@@ -74,34 +83,46 @@ async def run_isolated_executor(
     *,
     timeout_seconds: float = 60.0,
 ) -> dict[str, Any]:
-    """在最小环境变量白名单隔离的子进程中通过 stdin 注入执行载荷并返回结果 JSON。"""
+    """在最小环境变量白名单隔离的子进程中通过 stdin 注入执行载荷，支持即时取消与进程树清理。"""
     safe_timeout = max(1.0, float(timeout_seconds))
     serialized_input = json.dumps(payload, ensure_ascii=False)
 
-    def _invoke() -> dict[str, Any]:
+    def _invoke_sync(cancel_evt: threading.Event) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="apipilot_isolated_exec_") as tmp_dir:
             out_path = Path(tmp_dir) / "output.json"
             proc_env = _build_subprocess_env(None, out_path, use_stdin=True)
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "api_pilot.engine.test_executor",
-                    "-",
-                    str(out_path),
-                ],
+            cmd = [sys.executable, "-m", "api_pilot.engine.test_executor", "-", str(out_path)]
+            proc = subprocess.Popen(
+                cmd,
                 cwd=str(PROJECT_ROOT),
                 env=proc_env,
-                input=serialized_input,
-                capture_output=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=safe_timeout,
-                check=False,
+                **_subprocess_group_kwargs(),
             )
+            assert proc.stdin is not None
+            try:
+                proc.stdin.write(serialized_input)
+                proc.stdin.close()
+            except OSError:
+                pass
+            deadline = time.monotonic() + safe_timeout
+            while proc.poll() is None:
+                if cancel_evt.is_set() or time.monotonic() >= deadline:
+                    _terminate_subprocess_tree(proc)
+                    with suppress(Exception):
+                        proc.communicate(timeout=2.0)
+                    if cancel_evt.is_set():
+                        raise RuntimeError("Isolated executor cancelled")
+                    raise subprocess.TimeoutExpired(cmd, safe_timeout)
+                time.sleep(0.05)
+            stdout_text, stderr_text = proc.communicate()
             if proc.returncode != 0 or not out_path.is_file():
-                err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+                err_tail = (stderr_text or stdout_text or "").strip()[-400:]
                 raise RuntimeError(
                     f"Isolated executor subprocess failed (code={proc.returncode}): {err_tail}"
                 )
@@ -110,7 +131,59 @@ async def run_isolated_executor(
                 raise RuntimeError("Invalid isolated executor output JSON")
             return loaded
 
-    return await asyncio.to_thread(_invoke)
+    with tempfile.TemporaryDirectory(prefix="apipilot_isolated_exec_") as tmp_dir:
+        out_path = Path(tmp_dir) / "output.json"
+        proc_env = _build_subprocess_env(None, out_path, use_stdin=True)
+        cmd = [sys.executable, "-m", "api_pilot.engine.test_executor", "-", str(out_path)]
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(PROJECT_ROOT),
+                env=proc_env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **_subprocess_group_kwargs(),
+            )
+        except NotImplementedError:
+            cancel_evt = threading.Event()
+            try:
+                return await asyncio.to_thread(_invoke_sync, cancel_evt)
+            except asyncio.CancelledError:
+                cancel_evt.set()
+                raise
+
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(input=serialized_input.encode("utf-8")),
+                timeout=safe_timeout,
+            )
+        except TimeoutError as exc:
+            _terminate_subprocess_tree(proc)
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            raise subprocess.TimeoutExpired(cmd, safe_timeout) from exc
+        except asyncio.CancelledError:
+            _terminate_subprocess_tree(proc)
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            raise
+        finally:
+            _close_async_subprocess_transport(proc)
+            await asyncio.sleep(0)
+
+        stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+        stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+        if proc.returncode != 0 or not out_path.is_file():
+            err_tail = (stderr_text or stdout_text or "").strip()[-400:]
+            raise RuntimeError(
+                f"Isolated executor subprocess failed (code={proc.returncode}): {err_tail}"
+            )
+        loaded = json.loads(out_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise RuntimeError("Invalid isolated executor output JSON")
+        return loaded
 
 
 __all__ = [

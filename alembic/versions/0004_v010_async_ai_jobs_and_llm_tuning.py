@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from sqlalchemy import inspect
 
-from alembic import op
+from alembic import context, op
 from api_pilot.models.ai_generation_job import AiGenerationJob
 
 revision: str = "V010"
@@ -26,6 +26,9 @@ def _ensure_column(
     col_name: str,
     column: sa.Column[object],
 ) -> None:
+    if context.is_offline_mode():
+        op.add_column(table_name, column)
+        return
     bind = op.get_bind()
     inspector = inspect(bind)
     if not inspector.has_table(table_name):
@@ -40,6 +43,9 @@ def _ensure_index(
     index_name: str,
     columns: list[str],
 ) -> None:
+    if context.is_offline_mode():
+        op.create_index(index_name, table_name, columns, unique=False)
+        return
     bind = op.get_bind()
     inspector = inspect(bind)
     if not inspector.has_table(table_name):
@@ -54,23 +60,30 @@ def upgrade() -> None:
     from api_pilot.core.db import Base
 
     bind = op.get_bind()
-    inspector = inspect(bind)
-    if not inspector.has_table(AiGenerationJob.__tablename__):
+    if context.is_offline_mode():
         Base.metadata.create_all(
             bind=bind,
             tables=[Base.metadata.tables[AiGenerationJob.__tablename__]],
+            checkfirst=False,
         )
+    else:
+        inspector = inspect(bind)
+        if not inspector.has_table(AiGenerationJob.__tablename__):
+            Base.metadata.create_all(
+                bind=bind,
+                tables=[Base.metadata.tables[AiGenerationJob.__tablename__]],
+            )
 
-    _ensure_index(
-        AiGenerationJob.__tablename__,
-        "ix_ai_jobs_project_created_at",
-        ["project_id", "created_at"],
-    )
-    _ensure_index(
-        AiGenerationJob.__tablename__,
-        "ix_ai_jobs_status_lease",
-        ["status", "lease_expires_at"],
-    )
+        _ensure_index(
+            AiGenerationJob.__tablename__,
+            "ix_ai_jobs_project_created_at",
+            ["project_id", "created_at"],
+        )
+        _ensure_index(
+            AiGenerationJob.__tablename__,
+            "ix_ai_jobs_status_lease",
+            ["status", "lease_expires_at"],
+        )
 
     _ensure_column(
         "llm_configs",
@@ -95,7 +108,11 @@ def upgrade() -> None:
 
     from api_pilot.core.migrations import sync_schema_migrations_ledger
 
-    sync_schema_migrations_ledger(bind)
+    sync_schema_migrations_ledger(
+        bind,
+        up_to_version="V010",
+        offline=context.is_offline_mode(),
+    )
 
 
 def downgrade() -> None:

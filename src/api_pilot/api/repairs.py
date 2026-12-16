@@ -6,7 +6,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
-    enforce_llm_rate_limit,
+    enforce_llm_rate_limit_async,
     get_current_principal,
     get_llm_client,
     require_project_access,
@@ -86,7 +86,9 @@ async def create_repair_proposal(
                 require_project_access(
                     db, principal, run_row.suite.project_id, min_role="maintainer"
                 )
-    enforce_llm_rate_limit(request, principal, settings)
+    if db.in_transaction():
+        db.rollback()
+    await enforce_llm_rate_limit_async(request, principal, settings)
     req = payload or CreateRepairProposalRequest()
     try:
         return await generate_repair_proposal(
@@ -107,7 +109,10 @@ async def create_repair_proposal(
     except RepairNotAllowedError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except LLMClientError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=getattr(exc, "status_code", status.HTTP_502_BAD_GATEWAY),
+            detail=str(exc),
+        ) from exc
 
 
 @router.get("/cases/{cid}/repair-proposals", response_model=list[RepairProposalRead])

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.llm_client import LLMClient, LLMClientError
+from api_pilot.core.security import redact_sensitive_payload
 from api_pilot.models import (
     ApiEndpoint,
     CaseRepairProposal,
@@ -269,6 +270,23 @@ async def generate_repair_proposal(
         if endpoint is not None
         else {}
     )
+    safe_actual_req = redact_sensitive_payload(
+        dict(case_result.actual_request or {}),
+        mask_sensitive_keys=True,
+    )
+    safe_actual_resp = redact_sensitive_payload(
+        dict(case_result.actual_response or {}),
+        mask_sensitive_keys=True,
+    )
+    safe_assertions = redact_sensitive_payload(
+        list(case_result.assertion_results or []),
+        mask_sensitive_keys=True,
+    )
+    safe_error_msg = (
+        redact_sensitive_payload(case_result.error_msg, mask_sensitive_keys=True)
+        if case_result.error_msg
+        else None
+    )
     mock_context: dict[str, Any] = {
         "task": "repair_case",
         "target_scope": target_scope,
@@ -277,10 +295,10 @@ async def generate_repair_proposal(
         "dataset_row": target_data_row,
         "dataset_row_index": dataset_row_index,
         "endpoint": endpoint_ctx,
-        "actual_request": dict(case_result.actual_request or {}),
-        "actual_response": dict(case_result.actual_response or {}),
-        "assertion_results": list(case_result.assertion_results or []),
-        "error_msg": case_result.error_msg,
+        "actual_request": safe_actual_req,
+        "actual_response": safe_actual_resp,
+        "assertion_results": safe_assertions,
+        "error_msg": safe_error_msg,
     }
     messages = [
         {"role": "system", "content": _REPAIR_SYSTEM_PROMPT},
@@ -295,9 +313,9 @@ async def generate_repair_proposal(
                 f"Target dataset row (if data_file): "
                 f"{json.dumps(target_data_row, ensure_ascii=False)}\n\n"
                 f"Actual response:\n"
-                f"{json.dumps(case_result.actual_response or {}, ensure_ascii=False, indent=2)}\n\n"
+                f"{json.dumps(safe_actual_resp, ensure_ascii=False, indent=2)}\n\n"
                 f"Assertion results:\n"
-                f"{json.dumps(case_result.assertion_results or [], ensure_ascii=False, indent=2)}\n"
+                f"{json.dumps(safe_assertions, ensure_ascii=False, indent=2)}\n"
             ),
         },
     ]
@@ -509,20 +527,28 @@ async def verify_repair_proposal(
         run_id=0,
         override_vars=override_vars,
     )
+    target_case_id = int(test_case.id)
+    prereq_count = len(prereq_cases)
+    # 启动长达 60s 的隔离子进程验证前释放 DB 事务，归还连接池连接
+    if db.in_transaction():
+        db.rollback()
     exec_result = await _run_isolated_executor_subprocess(verify_payload)
 
     target_results = [
-        r for r in exec_result.get("case_results") or [] if r.get("case_id") == test_case.id
+        r for r in exec_result.get("case_results") or [] if r.get("case_id") == target_case_id
     ]
     target_passed = bool(target_results) and all(
         r.get("status") == "passed" for r in target_results
     )
 
-    proposal.status = "verified" if target_passed else "verification_failed"
-    proposal.verification_result = {
+    refreshed_proposal = db.get(CaseRepairProposal, proposal_id)
+    if refreshed_proposal is None:
+        raise RepairNotFoundError(f"Repair proposal {proposal_id} not found")
+    refreshed_proposal.status = "verified" if target_passed else "verification_failed"
+    refreshed_proposal.verification_result = {
         "env_id": env_id,
         "replay_prerequisites": replay_prerequisites,
-        "prerequisites_replayed": len(prereq_cases),
+        "prerequisites_replayed": prereq_count,
         "target_passed": target_passed,
         "target_results": target_results,
         "total": exec_result.get("total", 0),
@@ -530,21 +556,21 @@ async def verify_repair_proposal(
         "failed": exec_result.get("failed", 0),
         "duration_ms": exec_result.get("duration_ms", 0),
     }
-    audit = list(proposal.audit_log or [])
+    audit = list(refreshed_proposal.audit_log or [])
     audit.append(
         {
             "action": "verified" if target_passed else "verification_failed",
             "timestamp": utc_now().isoformat(),
             "env_id": env_id,
-            "prerequisites_replayed": len(prereq_cases),
+            "prerequisites_replayed": prereq_count,
             "target_passed": target_passed,
         }
     )
-    proposal.audit_log = audit
-    db.add(proposal)
+    refreshed_proposal.audit_log = audit
+    db.add(refreshed_proposal)
     db.commit()
-    db.refresh(proposal)
-    return proposal
+    db.refresh(refreshed_proposal)
+    return refreshed_proposal
 
 
 def apply_repair_proposal(

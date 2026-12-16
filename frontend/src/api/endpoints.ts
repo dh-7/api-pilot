@@ -1,4 +1,4 @@
-import { apiClient } from './client';
+import { apiClient, parseTotalCountHeader } from './client';
 import type {
   CurlImportRequest,
   CurlImportResponse,
@@ -12,6 +12,7 @@ import type {
   OpenAPIImportResult,
   OpenAPIUrlDiffRequest,
   OpenAPIUrlImportRequest,
+  PaginatedResult,
   PostmanImportResponse,
   ProjectCoverageReport,
 } from './types';
@@ -113,6 +114,32 @@ export async function listEndpoints(
     params: query,
   });
   return data;
+}
+
+export async function listEndpointsPaged(
+  pid: number,
+  params: ListEndpointsParams & { limit: number; offset: number },
+): Promise<PaginatedResult<EndpointRead>> {
+  const query: Record<string, unknown> = {
+    limit: params.limit,
+    offset: params.offset,
+  };
+  if (params.method?.trim()) {
+    query.method = params.method.trim();
+  }
+  if (params.tag?.trim()) {
+    query.tag = params.tag.trim();
+  }
+  if (params.keyword?.trim()) {
+    query.keyword = params.keyword.trim();
+  }
+  const resp = await apiClient.get<EndpointRead[]>(`/api/v1/projects/${pid}/endpoints`, {
+    params: query,
+  });
+  return {
+    items: resp.data,
+    total: parseTotalCountHeader(resp.headers, resp.data.length),
+  };
 }
 
 export async function generateCasesForEndpoint(

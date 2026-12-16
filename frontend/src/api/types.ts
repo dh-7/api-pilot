@@ -1139,6 +1139,11 @@ export interface BatchGenerateEndpointsRequest {
   suite_name?: string | null;
 }
 
+export interface PaginatedResult<T> {
+  items: T[];
+  total: number;
+}
+
 export interface MigrationStatusResponse {
   head_version: string;
   current_version: string | null;

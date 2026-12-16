@@ -13,7 +13,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import get_current_principal, require_project_access
@@ -24,6 +24,7 @@ from api_pilot.models import ApiEndpoint, TestCase
 from api_pilot.models.base import utc_now
 from api_pilot.schemas import (
     CaseReviewStatus,
+    CaseType,
     DataFileRead,
     DataFileSummary,
     DataFileUpsert,
@@ -91,10 +92,12 @@ def list_cases(
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     endpoint_id: Annotated[int | None, Query(description="Filter by endpoint ID")] = None,
+    case_type: Annotated[CaseType | None, Query(description="Filter by case type")] = None,
     review_status: Annotated[
         CaseReviewStatus | None,
         Query(description="Filter by AI review status (draft | approved | rejected)"),
     ] = None,
+    keyword: Annotated[str | None, Query(description="Filter by code, module or name")] = None,
     limit: Annotated[int | None, Query(ge=1, le=500, description="Page size")] = None,
     offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
     hydrate_yaml: Annotated[
@@ -103,11 +106,22 @@ def list_cases(
 ) -> list[TestCase]:
     """List test cases belonging to a project with optional pagination (viewer+)."""
     require_project_access(db, principal, pid, min_role="viewer")
-    base_where = [TestCase.project_id == pid]
+    base_where: list[Any] = [TestCase.project_id == pid]
     if endpoint_id is not None:
         base_where.append(TestCase.endpoint_id == endpoint_id)
+    if case_type is not None:
+        base_where.append(TestCase.case_type == case_type)
     if review_status is not None:
         base_where.append(TestCase.review_status == review_status)
+    if keyword is not None and keyword.strip():
+        pattern = f"%{keyword.strip()}%"
+        base_where.append(
+            or_(
+                TestCase.case_code.ilike(pattern),
+                TestCase.module.ilike(pattern),
+                TestCase.name.ilike(pattern),
+            )
+        )
 
     total_count = int(
         db.scalar(select(func.count(TestCase.id)).where(*base_where)) or 0

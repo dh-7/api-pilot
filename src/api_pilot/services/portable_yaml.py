@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from api_pilot.core.security import safe_load_yaml_bounded
 from api_pilot.models import ApiEndpoint, Environment, Project, TestCase, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.schemas.environment import EnvironmentCreate
@@ -59,8 +60,8 @@ def _load_yaml_mapping(raw_bytes: bytes, *, label: str) -> dict[str, Any]:
     except UnicodeDecodeError as exc:
         raise PortableYamlError(f"{label} YAML file must be valid UTF-8 text") from exc
     try:
-        parsed = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+        parsed = safe_load_yaml_bounded(text)
+    except (yaml.YAMLError, ValueError) as exc:
         raise PortableYamlError(f"Invalid {label} YAML syntax: {exc}") from exc
     if not isinstance(parsed, dict):
         raise PortableYamlError(f"{label} YAML root must be a mapping object")
@@ -258,6 +259,17 @@ def export_suites_yaml(db: Session, project_id: int) -> str:
     return _dump_yaml(build_suites_yaml_payload(db, project_id, suites))
 
 
+def build_project_suites_yaml_write(
+    db: Session,
+    project_id: int,
+    *,
+    cases_dir: Path | None = None,
+) -> tuple[Path, str, Path | None]:
+    """构造 suites.yaml 目标路径与最新 YAML 内容，供异步路径在工作线程写盘。"""
+    target = _project_yaml_dir(project_id, cases_dir=cases_dir) / "suites.yaml"
+    return target, export_suites_yaml(db, project_id), None
+
+
 def sync_project_suites_yaml(
     db: Session,
     project_id: int,
@@ -265,8 +277,12 @@ def sync_project_suites_yaml(
     cases_dir: Path | None = None,
 ) -> Path:
     """Write the latest project suites snapshot to suites.yaml."""
-    target = _project_yaml_dir(project_id, cases_dir=cases_dir) / "suites.yaml"
-    atomic_write_text(target, export_suites_yaml(db, project_id))
+    target, yaml_text, _old = build_project_suites_yaml_write(
+        db,
+        project_id,
+        cases_dir=cases_dir,
+    )
+    atomic_write_text(target, yaml_text)
     return target
 
 

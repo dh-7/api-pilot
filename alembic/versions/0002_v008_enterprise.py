@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from sqlalchemy import inspect
 
-from alembic import op
+from alembic import context, op
 from api_pilot.models.base import JsonVariant
 from api_pilot.models.data_file import ProjectDataFile
 
@@ -27,6 +27,9 @@ def _ensure_column(
     col_name: str,
     column: sa.Column[object],
 ) -> None:
+    if context.is_offline_mode():
+        op.add_column(table_name, column)
+        return
     bind = op.get_bind()
     inspector = inspect(bind)
     if not inspector.has_table(table_name):
@@ -43,6 +46,9 @@ def _ensure_index(
     *,
     unique: bool = False,
 ) -> None:
+    if context.is_offline_mode():
+        op.create_index(index_name, table_name, columns, unique=unique)
+        return
     bind = op.get_bind()
     inspector = inspect(bind)
     if not inspector.has_table(table_name):
@@ -52,17 +58,63 @@ def _ensure_index(
         op.create_index(index_name, table_name, columns, unique=unique)
 
 
+def _ensure_foreign_key(
+    source_table: str,
+    constraint_name: str,
+    referent_table: str,
+    local_cols: list[str],
+    remote_cols: list[str],
+    *,
+    ondelete: str = "SET NULL",
+) -> None:
+    """在 PostgreSQL 在线模式下幂等补齐外键约束，避免与匿名建表外键重复。"""
+    if context.is_offline_mode():
+        return
+    bind = op.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
+    inspector = inspect(bind)
+    if not inspector.has_table(source_table) or not inspector.has_table(referent_table):
+        return
+    existing_cols = {col["name"] for col in inspector.get_columns(source_table)}
+    if not all(col in existing_cols for col in local_cols):
+        return
+    for fk in inspector.get_foreign_keys(source_table):
+        if fk.get("name") == constraint_name:
+            return
+        if (
+            fk.get("referred_table") == referent_table
+            and list(fk.get("constrained_columns") or []) == local_cols
+        ):
+            return
+    op.create_foreign_key(
+        constraint_name,
+        source_table,
+        referent_table,
+        local_cols,
+        remote_cols,
+        ondelete=ondelete,
+    )
+
+
 def upgrade() -> None:
-    """幂等创建 project_data_files 表并补齐企业级列与索引。"""
+    """幂等创建 project_data_files 表并补齐企业级列、索引与 PostgreSQL 外键。"""
     from api_pilot.core.db import Base
 
     bind = op.get_bind()
-    inspector = inspect(bind)
-    if not inspector.has_table(ProjectDataFile.__tablename__):
+    if context.is_offline_mode():
         Base.metadata.create_all(
             bind=bind,
             tables=[Base.metadata.tables[ProjectDataFile.__tablename__]],
+            checkfirst=False,
         )
+    else:
+        inspector = inspect(bind)
+        if not inspector.has_table(ProjectDataFile.__tablename__):
+            Base.metadata.create_all(
+                bind=bind,
+                tables=[Base.metadata.tables[ProjectDataFile.__tablename__]],
+            )
 
     _ensure_column(
         "projects",
@@ -84,6 +136,14 @@ def upgrade() -> None:
         "test_cases",
         "reviewed_by",
         sa.Column("reviewed_by", sa.Integer(), nullable=True),
+    )
+    _ensure_foreign_key(
+        "test_cases",
+        "fk_test_cases_reviewed_by_users",
+        "users",
+        ["reviewed_by"],
+        ["id"],
+        ondelete="SET NULL",
     )
     _ensure_column(
         "test_cases",
@@ -137,6 +197,14 @@ def upgrade() -> None:
     _ensure_column(
         "test_runs", "parent_run_id", sa.Column("parent_run_id", sa.Integer(), nullable=True)
     )
+    _ensure_foreign_key(
+        "test_runs",
+        "fk_test_runs_parent_run_id",
+        "test_runs",
+        ["parent_run_id"],
+        ["id"],
+        ondelete="SET NULL",
+    )
     _ensure_column(
         "test_runs", "callback_url", sa.Column("callback_url", sa.String(1000), nullable=True)
     )
@@ -166,7 +234,11 @@ def upgrade() -> None:
 
     from api_pilot.core.migrations import sync_schema_migrations_ledger
 
-    sync_schema_migrations_ledger(bind)
+    sync_schema_migrations_ledger(
+        bind,
+        up_to_version="V008",
+        offline=context.is_offline_mode(),
+    )
 
 
 def downgrade() -> None:

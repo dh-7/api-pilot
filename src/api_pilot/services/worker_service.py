@@ -7,6 +7,8 @@ import json
 import logging
 import os
 import socket
+import tempfile
+import time
 import uuid
 from contextlib import suppress
 from datetime import timedelta
@@ -46,6 +48,43 @@ def default_worker_id() -> str:
     """生成可读的分布式 Worker 节点唯一标识。"""
     host = socket.gethostname()[:32]
     return f"worker-{host}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+
+
+def resolve_worker_health_file(settings: Settings | None = None) -> Path:
+    """解析 Worker 本地健康心跳文件路径（未配置时默认置于系统临时目录）。"""
+    active = settings or get_settings()
+    raw = (active.worker_health_file or "").strip()
+    if raw:
+        return Path(raw)
+    return Path(tempfile.gettempdir()) / "apipilot-worker-health.json"
+
+
+def _write_worker_health_file(path: Path, *, worker_id: str) -> None:
+    """原子更新 Worker 健康心跳文件，供 Kubernetes/Docker 探针离线核查。"""
+    payload = json.dumps(
+        {
+            "worker_id": worker_id,
+            "pid": os.getpid(),
+            "updated_at": time.time(),
+        },
+        ensure_ascii=False,
+    )
+    with suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=str(path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_path, path)
+        except Exception:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
 
 
 def claim_next_pending_run(
@@ -162,11 +201,11 @@ async def execute_claimed_run(
         prepared = await asyncio.to_thread(_prepare)
     except SuiteRunValidationError as exc:
         logger.warning("Worker failed to prepare run %s: %s", run_id, exc)
-        await asyncio.to_thread(_mark_run_failed, session_factory, run_id)
+        await asyncio.to_thread(_mark_run_failed, session_factory, run_id, worker_id=worker_id)
         return
 
     if prepared is None:
-        await asyncio.to_thread(_mark_run_failed, session_factory, run_id)
+        await asyncio.to_thread(_mark_run_failed, session_factory, run_id, worker_id=worker_id)
         return
 
     input_payload, sanitized_payload, planned_items, secret_keys, run = prepared
@@ -179,6 +218,7 @@ async def execute_claimed_run(
         json.dumps(sanitized_payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    stdin_payload_json = json.dumps(input_payload, ensure_ascii=False)
 
     handle = _ActiveRunHandle(run_id=run_id)
     _active_runs[run_id] = handle
@@ -194,12 +234,13 @@ async def execute_claimed_run(
         max_concurrent_runs=active_settings.max_concurrent_runs,
         allow_private_network_urls=active_settings.allow_private_network_urls,
         secret_keys=secret_keys,
-        stdin_payload_json=json.dumps(input_payload, ensure_ascii=False),
+        stdin_payload_json=stdin_payload_json,
         stream_path=stream_path,
         planned_items=planned_items,
         worker_id=worker_id,
         lease_seconds=active_settings.worker_lease_seconds,
         heartbeat_interval_seconds=active_settings.worker_heartbeat_interval_seconds,
+        use_local_semaphore=False,
         settings=active_settings,
     )
 
@@ -212,67 +253,78 @@ async def reap_expired_leases(
     """回收心跳超时的僵尸运行批次，保留已流式写入的用例结果并补齐 skipped。"""
     active_settings = settings or get_settings()
     active_cases_dir = resolve_cases_dir(active_settings)
+    coord = get_coordinator(active_settings)
+    lock_token = await asyncio.to_thread(coord.acquire_lock, "reaper:test_runs", ttl_seconds=15)
+    if lock_token is None:
+        return 0
     now = utc_now()
 
-    def _find_expired() -> list[
-        tuple[int, list[dict[str, Any]] | None, str | None, dict[str, Any] | None]
-    ]:
-        expired_items: list[
+    try:
+        def _find_expired() -> list[
             tuple[int, list[dict[str, Any]] | None, str | None, dict[str, Any] | None]
-        ] = []
-        with session_factory() as db:
-            db_now = _db_time(db, now)
-            runs = list(
-                db.scalars(
-                    select(TestRun).where(
-                        TestRun.status == "running",
-                        TestRun.lease_expires_at.is_not(None),
-                        TestRun.lease_expires_at < db_now,
-                    )
-                ).all()
-            )
-            for run in runs:
-                planned: list[dict[str, Any]] | None = None
-                suite = db.get(TestSuite, run.suite_id)
-                env = db.get(Environment, run.env_id) if run.env_id is not None else None
-                if suite is not None and env is not None:
-                    with suppress(SuiteRunValidationError):
-                        _inp, _san, planned, _sk = build_run_execution_context(
-                            db,
-                            suite,
-                            env,
-                            run_id=run.id,
-                            cases_dir=active_cases_dir,
-                            allow_draft=bool(run.allow_draft),
-                            case_id_filter=run.case_id_filter,
-                            settings=active_settings,
+        ]:
+            expired_items: list[
+                tuple[int, list[dict[str, Any]] | None, str | None, dict[str, Any] | None]
+            ] = []
+            with session_factory() as db:
+                db_now = _db_time(db, now)
+                runs = list(
+                    db.scalars(
+                        select(TestRun).where(
+                            TestRun.status == "running",
+                            TestRun.lease_expires_at.is_not(None),
+                            TestRun.lease_expires_at < db_now,
                         )
-                expired_items.append((run.id, planned, run.callback_url, run.callback_meta))
-        return expired_items
+                    ).all()
+                )
+                for run in runs:
+                    planned: list[dict[str, Any]] | None = None
+                    suite = db.get(TestSuite, run.suite_id)
+                    env = db.get(Environment, run.env_id) if run.env_id is not None else None
+                    if suite is not None and env is not None:
+                        with suppress(SuiteRunValidationError):
+                            _inp, _san, planned, _sk = build_run_execution_context(
+                                db,
+                                suite,
+                                env,
+                                run_id=run.id,
+                                cases_dir=active_cases_dir,
+                                allow_draft=bool(run.allow_draft),
+                                case_id_filter=run.case_id_filter,
+                                settings=active_settings,
+                            )
+                    expired_items.append((run.id, planned, run.callback_url, run.callback_meta))
+            return expired_items
 
-    expired_runs = await asyncio.to_thread(_find_expired)
-    reaped = 0
-    for run_id, planned, cb_url, cb_meta in expired_runs:
-        await asyncio.to_thread(
-            finalize_incomplete_run,
-            session_factory,
-            run_id,
-            terminal_status="interrupted",
-            skip_reason_msg="Skipped: execution interrupted (worker lease expired)",
-            planned_items=planned,
-        )
-        reaped += 1
-        if cb_url:
-            await _dispatch_run_callback(
+        expired_runs = await asyncio.to_thread(_find_expired)
+        reaped = 0
+        for run_id, planned, cb_url, cb_meta in expired_runs:
+            did_reap = await asyncio.to_thread(
+                finalize_incomplete_run,
                 session_factory,
                 run_id,
-                cb_url,
-                callback_meta=cb_meta,
-                allow_private_networks=active_settings.allow_private_network_urls,
+                terminal_status="interrupted",
+                skip_reason_msg="Skipped: execution interrupted (worker lease expired)",
+                planned_items=planned,
+                expected_status="running",
+                require_expired_before=now,
             )
-    if reaped > 0:
-        logger.warning("Reaped %d expired-lease test run(s) as interrupted", reaped)
-    return reaped
+            if not did_reap:
+                continue
+            reaped += 1
+            if cb_url:
+                await _dispatch_run_callback(
+                    session_factory,
+                    run_id,
+                    cb_url,
+                    callback_meta=cb_meta,
+                    allow_private_networks=active_settings.allow_private_network_urls,
+                )
+        if reaped > 0:
+            logger.warning("Reaped %d expired-lease test run(s) as interrupted", reaped)
+        return reaped
+    finally:
+        await asyncio.to_thread(coord.release_lock, "reaper:test_runs", lock_token)
 
 
 async def run_worker_loop(
@@ -296,12 +348,14 @@ async def run_worker_loop(
     max_ai_slots = max(1, int(resolved_ai_conc))
     in_flight: set[asyncio.Task[None]] = set()
     ai_in_flight: set[asyncio.Task[None]] = set()
+    claimed_run_ids: set[int] = set()
     maintenance_ticker = (
         MaintenanceTicker(active_settings) if active_settings.enable_scheduler else None
     )
     last_reap_at = 0.0
     last_sched_at = 0.0
     poll_s = max(0.1, float(poll_interval))
+    health_file = resolve_worker_health_file(active_settings)
 
     logger.info(
         "ApiPilot worker %s started (concurrency=%d, ai_concurrency=%d, coord=%s)",
@@ -311,22 +365,31 @@ async def run_worker_loop(
         coord.mode,
     )
     try:
+        _write_worker_health_file(health_file, worker_id=wid)
         while stop_event is None or not stop_event.is_set():
-            coord.heartbeat_worker(
+            await asyncio.to_thread(
+                coord.heartbeat_worker,
                 wid,
                 ttl_seconds=max(20, int(active_settings.worker_lease_seconds)),
             )
+            _write_worker_health_file(health_file, worker_id=wid)
 
             now_mono = asyncio.get_running_loop().time()
             if now_mono - last_reap_at >= 10.0:
-                with suppress(Exception):
+                try:
                     await reap_expired_leases(session_factory, settings=active_settings)
-                with suppress(Exception):
+                except Exception as exc:
+                    logger.warning("Worker reap_expired_leases failed: %s", exc, exc_info=True)
+                try:
                     await reap_expired_ai_job_leases(session_factory, settings=active_settings)
+                except Exception as exc:
+                    logger.warning(
+                        "Worker reap_expired_ai_job_leases failed: %s", exc, exc_info=True
+                    )
                 last_reap_at = now_mono
 
             if active_settings.enable_scheduler and now_mono - last_sched_at >= 15.0:
-                with suppress(Exception):
+                try:
                     await asyncio.to_thread(
                         dispatch_due_schedules,
                         session_factory,
@@ -334,6 +397,10 @@ async def run_worker_loop(
                     )
                     if maintenance_ticker is not None:
                         await asyncio.to_thread(maintenance_ticker.tick, session_factory)
+                except Exception as exc:
+                    logger.warning(
+                        "Worker scheduler/maintenance tick failed: %s", exc, exc_info=True
+                    )
                 last_sched_at = now_mono
 
             while len(in_flight) < max_slots:
@@ -345,6 +412,7 @@ async def run_worker_loop(
                 )
                 if claimed_id is None:
                     break
+                claimed_run_ids.add(claimed_id)
                 task = asyncio.create_task(
                     execute_claimed_run(
                         session_factory,
@@ -355,6 +423,11 @@ async def run_worker_loop(
                 )
                 in_flight.add(task)
                 task.add_done_callback(in_flight.discard)
+
+                def _discard_claimed(_t: asyncio.Task[None], rid: int = claimed_id) -> None:
+                    claimed_run_ids.discard(rid)
+
+                task.add_done_callback(_discard_claimed)
 
             while len(ai_in_flight) < max_ai_slots:
                 claimed_ai_id = await asyncio.to_thread(
@@ -370,6 +443,7 @@ async def run_worker_loop(
                         session_factory,
                         claimed_ai_id,
                         worker_id=wid,
+                        use_local_semaphore=False,
                         settings=active_settings,
                     )
                 )
@@ -381,9 +455,15 @@ async def run_worker_loop(
         all_tasks = in_flight | ai_in_flight
         if all_tasks:
             await asyncio.wait(all_tasks, timeout=active_settings.graceful_shutdown_timeout_seconds)
+            for rid in list(claimed_run_ids):
+                handle = _active_runs.get(rid)
+                if handle is not None:
+                    handle.request_shutdown()
             for t in list(all_tasks):
                 if not t.done():
                     t.cancel()
             await asyncio.gather(*all_tasks, return_exceptions=True)
-        coord.remove_worker(wid)
+        await asyncio.to_thread(coord.remove_worker, wid)
+        with suppress(OSError):
+            health_file.unlink(missing_ok=True)
         logger.info("ApiPilot worker %s stopped cleanly", wid)

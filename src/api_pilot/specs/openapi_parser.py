@@ -11,6 +11,7 @@ from urllib.parse import unquote
 
 import yaml
 
+from api_pilot.core.security import safe_load_yaml_bounded
 from api_pilot.specs.schema_utils import compute_contract_hash
 
 HTTP_METHODS: frozenset[str] = frozenset(
@@ -540,8 +541,8 @@ def parse_openapi_yaml(raw_yaml: str, *, max_depth: int = 64) -> list[ParsedEndp
     if not raw_yaml.strip():
         raise OpenAPIParseError("OpenAPI document is empty")
     try:
-        parsed = yaml.safe_load(raw_yaml)
-    except yaml.YAMLError as exc:
+        parsed = safe_load_yaml_bounded(raw_yaml)
+    except (yaml.YAMLError, ValueError) as exc:
         raise OpenAPIParseError(f"Invalid YAML in OpenAPI document: {exc}") from exc
 
     if not isinstance(parsed, dict):
@@ -791,9 +792,9 @@ def parse_swagger_or_openapi_bytes(
         loaded = (
             json.loads(text)
             if stripped.startswith(("{", "["))
-            else _normalize_yaml_value(yaml.safe_load(text))
+            else _normalize_yaml_value(safe_load_yaml_bounded(text))
         )
-    except (json.JSONDecodeError, yaml.YAMLError) as exc:
+    except (json.JSONDecodeError, yaml.YAMLError, ValueError) as exc:
         raise OpenAPIParseError(f"Invalid JSON/YAML in OpenAPI/Swagger document: {exc}") from exc
 
     if not isinstance(loaded, dict):

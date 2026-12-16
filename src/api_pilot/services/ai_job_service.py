@@ -6,7 +6,7 @@ import asyncio
 import logging
 import weakref
 from collections.abc import Sequence
-from contextlib import suppress
+from contextlib import AbstractAsyncContextManager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -16,6 +16,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.db import session_factory_from_db
 from api_pilot.core.llm_client import (
     LLMClient,
     LLMConfigNotFoundError,
@@ -182,12 +183,7 @@ def _schedule_embedded_job(
     if settings.run_dispatch_mode == "worker":
         return
 
-    session_factory = sessionmaker(
-        bind=db.get_bind(),
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
+    session_factory = session_factory_from_db(db)
     handle = _ActiveAiJobHandle(job_id=job.id, cancel_event=asyncio.Event())
     _active_ai_jobs[job.id] = handle
     task = asyncio.create_task(
@@ -554,6 +550,7 @@ def _renew_ai_job_lease(
     session_factory: sessionmaker[Session],
     job_id: int,
     *,
+    worker_id: str | None = None,
     lease_seconds: int,
 ) -> bool:
     now = utc_now()
@@ -561,6 +558,8 @@ def _renew_ai_job_lease(
     with session_factory() as session:
         job = session.get(AiGenerationJob, job_id)
         if job is None or job.status in _TERMINAL_AI_JOB_STATUSES:
+            return False
+        if worker_id and job.worker_id and job.worker_id != worker_id:
             return False
         if job.cancel_requested_at is not None:
             return False
@@ -608,11 +607,32 @@ def _finalize_ai_job(
     progress_completed: int | None = None,
     result_summary: dict[str, Any] | None = None,
     error_msg: str | None = None,
+    expected_worker_id: str | None = None,
 ) -> None:
     now = utc_now()
     with session_factory() as session:
-        job = session.get(AiGenerationJob, job_id)
+        bind = session.get_bind()
+        is_pg = bind is not None and bind.dialect.name == "postgresql"
+        stmt = select(AiGenerationJob).where(AiGenerationJob.id == job_id)
+        if is_pg:
+            stmt = stmt.with_for_update()
+        job = session.scalars(stmt).first()
         if job is None:
+            return
+        if job.status in _TERMINAL_AI_JOB_STATUSES:
+            logger.warning(
+                "Skipping terminal update for AI job %s: already in state '%s'",
+                job_id,
+                job.status,
+            )
+            return
+        if expected_worker_id and job.worker_id and job.worker_id != expected_worker_id:
+            logger.warning(
+                "Skipping terminal update for AI job %s: owned by %s instead of %s",
+                job_id,
+                job.worker_id,
+                expected_worker_id,
+            )
             return
         db_now = _db_time(session, now)
         if job.started_at is None:
@@ -639,6 +659,7 @@ def _flush_batch_progress(
     *,
     total: int,
     stage_message: str | None = None,
+    expected_worker_id: str | None = None,
 ) -> None:
     now = utc_now()
     saved_ids: list[int] = []
@@ -655,6 +676,8 @@ def _flush_batch_progress(
     with session_factory() as session:
         job = session.get(AiGenerationJob, job_id)
         if job is None or job.status in _TERMINAL_AI_JOB_STATUSES:
+            return
+        if expected_worker_id and job.worker_id and job.worker_id != expected_worker_id:
             return
         db_now = _db_time(session, now)
         job.progress_completed = len(completed_items)
@@ -705,6 +728,7 @@ async def execute_ai_generation_job(
     job_id: int,
     *,
     worker_id: str = "embedded",
+    use_local_semaphore: bool = True,
     settings: Settings | None = None,
     llm_client: LLMClient | None = None,
     cases_dir: Path | None = None,
@@ -730,13 +754,15 @@ async def execute_ai_generation_job(
         _active_ai_jobs.pop(job_id, None)
         return
 
-    sem = _get_ai_job_semaphore(active_settings.max_concurrent_ai_jobs)
+    sem: AbstractAsyncContextManager[Any] = (
+        _get_ai_job_semaphore(active_settings.max_concurrent_ai_jobs)
+        if use_local_semaphore
+        else nullcontext()
+    )
     persist_lock = _get_project_persist_lock(project_id)
 
     def _is_cancelled() -> bool:
-        return bool(
-            local_handle.cancel_requested or coord.is_ai_job_cancel_signaled(job_id)
-        )
+        return bool(local_handle.cancel_requested)
 
     batch_item_slots: list[dict[str, Any] | None] = []
     batch_preview_specs: list[dict[str, Any]] = []
@@ -746,7 +772,8 @@ async def execute_ai_generation_job(
 
     try:
         async with sem:
-            if _is_cancelled():
+            if _is_cancelled() or await asyncio.to_thread(coord.is_ai_job_cancel_signaled, job_id):
+                local_handle.request_cancel()
                 raise asyncio.CancelledError("Cancelled before slot execution")
 
             marked = await asyncio.to_thread(
@@ -766,7 +793,9 @@ async def execute_ai_generation_job(
                 loop_time = asyncio.get_running_loop().time
                 last_hb = loop_time()
                 while not stop_monitor.is_set():
-                    if _is_cancelled():
+                    if _is_cancelled() or await asyncio.to_thread(
+                        coord.is_ai_job_cancel_signaled, job_id
+                    ):
                         local_handle.request_cancel()
                         return
                     now_mono = loop_time()
@@ -775,6 +804,7 @@ async def execute_ai_generation_job(
                             _renew_ai_job_lease,
                             session_factory,
                             job_id,
+                            worker_id=worker_id,
                             lease_seconds=active_settings.ai_job_lease_seconds,
                         )
                         last_hb = now_mono
@@ -889,6 +919,7 @@ async def execute_ai_generation_job(
                             stage_message=f"生成完成（共 {count} 条用例）",
                             progress_completed=1,
                             result_summary=summary,
+                            expected_worker_id=worker_id,
                         )
 
                     work = asyncio.create_task(_run_endpoint())
@@ -981,6 +1012,7 @@ async def execute_ai_generation_job(
                             stage_message=f"串联流生成完成（共 {count} 条用例）",
                             progress_completed=1,
                             result_summary=summary,
+                            expected_worker_id=worker_id,
                         )
 
                     work = asyncio.create_task(_run_flow())
@@ -1121,6 +1153,7 @@ async def execute_ai_generation_job(
                                     stage_message=(
                                         f"已完成 {len(done_items)}/{len(indexed_eps)} 个接口"
                                     ),
+                                    expected_worker_id=worker_id,
                                 )
 
                     async def _run_batch_coordinator() -> None:
@@ -1214,6 +1247,7 @@ async def execute_ai_generation_job(
                             progress_completed=len(final_items),
                             result_summary=summary,
                             error_msg=err,
+                            expected_worker_id=worker_id,
                         )
 
                     work = asyncio.create_task(_run_batch_coordinator())
@@ -1240,15 +1274,18 @@ async def execute_ai_generation_job(
             if job_type == "batch_endpoints"
             else None
         )
-        await asyncio.to_thread(
-            _finalize_ai_job,
-            session_factory,
-            job_id,
-            status="cancelled",
-            stage="done",
-            stage_message="任务已取消",
-            progress_completed=len(done_items) if job_type == "batch_endpoints" else None,
-            result_summary=cancel_summary,
+        await asyncio.shield(
+            asyncio.to_thread(
+                _finalize_ai_job,
+                session_factory,
+                job_id,
+                status="cancelled",
+                stage="done",
+                stage_message="任务已取消",
+                progress_completed=len(done_items) if job_type == "batch_endpoints" else None,
+                result_summary=cancel_summary,
+                expected_worker_id=worker_id,
+            )
         )
     except Exception as exc:
         logger.exception("AI generation job %s failed", job_id)
@@ -1260,9 +1297,10 @@ async def execute_ai_generation_job(
             stage="done",
             stage_message=f"生成失败：{str(exc)[:200]}",
             error_msg=str(exc),
+            expected_worker_id=worker_id,
         )
     finally:
-        coord.clear_ai_job_cancel_signal(job_id)
+        await asyncio.to_thread(coord.clear_ai_job_cancel_signal, job_id)
         _active_ai_jobs.pop(job_id, None)
 
 
@@ -1306,7 +1344,7 @@ async def cancel_ai_generation_job(
         )
         db.commit()
         if int(getattr(res, "rowcount", 0) or 0) == 1:
-            coord.publish_ai_job_cancel(job_id)
+            await asyncio.to_thread(coord.publish_ai_job_cancel, job_id)
             handle = _active_ai_jobs.get(job_id)
             if handle is not None:
                 handle.request_cancel()
@@ -1329,7 +1367,7 @@ async def cancel_ai_generation_job(
         .execution_options(synchronize_session=False)
     )
     db.commit()
-    coord.publish_ai_job_cancel(job_id)
+    await asyncio.to_thread(coord.publish_ai_job_cancel, job_id)
 
     handle = _active_ai_jobs.get(job_id)
     if handle is not None:
@@ -1396,8 +1434,12 @@ async def reap_expired_ai_job_leases(
     *,
     settings: Settings | None = None,
 ) -> int:
-    """回收心跳超时的僵尸 AI 生成任务（已请求取消归为 cancelled，否则归为 interrupted）。"""
-    _ = settings
+    """回收心跳超时的僵尸 AI 生成任务（分布式锁 + 原子条件更新防多 Worker 重复回收）。"""
+    active_settings = settings or get_settings()
+    coord = get_coordinator(active_settings)
+    lock_token = await asyncio.to_thread(coord.acquire_lock, "reaper:ai_jobs", ttl_seconds=15)
+    if lock_token is None:
+        return 0
     now = utc_now()
 
     def _reap() -> int:
@@ -1414,25 +1456,47 @@ async def reap_expired_ai_job_leases(
             )
             if not expired:
                 return 0
+            reaped_count = 0
             for job in expired:
                 if job.cancel_requested_at is not None:
-                    job.status = "cancelled"
-                    job.stage_message = "任务已取消（租约回收）"
+                    term_status = "cancelled"
+                    stage_msg = "任务已取消（租约回收）"
+                    err_msg = job.error_msg
                 else:
-                    job.status = "interrupted"
-                    job.stage_message = "执行中断（Worker 租约超时）"
-                    job.error_msg = job.error_msg or "Worker lease expired before completion"
-                job.current_stage = "done"
-                job.lease_expires_at = None
-                job.finished_at = db_now
-                job.updated_at = db_now
+                    term_status = "interrupted"
+                    stage_msg = "执行中断（Worker 租约超时）"
+                    err_msg = job.error_msg or "Worker lease expired before completion"
+                upd = db.execute(
+                    update(AiGenerationJob)
+                    .where(
+                        AiGenerationJob.id == job.id,
+                        AiGenerationJob.status == "running",
+                        AiGenerationJob.lease_expires_at.is_not(None),
+                        AiGenerationJob.lease_expires_at < db_now,
+                    )
+                    .values(
+                        status=term_status,
+                        current_stage="done",
+                        stage_message=stage_msg,
+                        error_msg=err_msg,
+                        lease_expires_at=None,
+                        finished_at=db_now,
+                        updated_at=db_now,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if int(getattr(upd, "rowcount", 0) or 0) == 1:
+                    reaped_count += 1
             db.commit()
-            return len(expired)
+            return reaped_count
 
-    reaped = await asyncio.to_thread(_reap)
-    if reaped > 0:
-        logger.warning("Reaped %d expired-lease AI generation job(s)", reaped)
-    return reaped
+    try:
+        reaped = await asyncio.to_thread(_reap)
+        if reaped > 0:
+            logger.warning("Reaped %d expired-lease AI generation job(s)", reaped)
+        return reaped
+    finally:
+        await asyncio.to_thread(coord.release_lock, "reaper:ai_jobs", lock_token)
 
 
 def get_active_ai_job_count() -> int:

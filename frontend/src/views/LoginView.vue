@@ -14,7 +14,7 @@ import {
   useMessage,
 } from 'naive-ui';
 import { Lock, Rocket } from 'lucide-vue-next';
-import { getOidcAuthorizeUrl } from '@/api/auth';
+import { exchangeOidcCode, getOidcAuthorizeUrl } from '@/api/auth';
 import { extractApiErrorMessage } from '@/api/client';
 import { useAuthStore } from '@/stores/auth';
 import { useProjectStore } from '@/stores/project';
@@ -30,7 +30,20 @@ const form = reactive({
   password: '',
 });
 const submitting = ref(false);
+const retryingStatus = ref(false);
 const errorText = ref('');
+
+async function handleRetryBootstrap(): Promise<void> {
+  retryingStatus.value = true;
+  try {
+    await authStore.bootstrap(true);
+    if (!authStore.bootstrapError && (!authStore.authEnabled || authStore.authenticated)) {
+      await router.replace('/projects');
+    }
+  } finally {
+    retryingStatus.value = false;
+  }
+}
 
 async function handleSubmit(): Promise<void> {
   if (!form.username.trim() || !form.password) {
@@ -44,7 +57,8 @@ async function handleSubmit(): Promise<void> {
     message.success(`欢迎回来，${user.username}`);
     void projectStore.loadProjects();
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/projects';
-    await router.replace(redirect.startsWith('/') ? redirect : '/projects');
+    const safeRedirect = redirect.startsWith('/') && !redirect.startsWith('//') ? redirect : '/projects';
+    await router.replace(safeRedirect);
   } catch (err) {
     errorText.value = extractApiErrorMessage(err);
   } finally {
@@ -58,16 +72,20 @@ function handleSsoLogin(): void {
 
 onMounted(async () => {
   await authStore.bootstrap();
-  const rawOidcToken =
-    typeof route.query.oidc_token === 'string' ? route.query.oidc_token.trim() : '';
-  if (!rawOidcToken) {
+  const rawOidcCode =
+    typeof route.query.oidc_code === 'string' ? route.query.oidc_code.trim() : '';
+  if (!rawOidcCode) {
     return;
+  }
+  if (typeof window !== 'undefined') {
+    window.history.replaceState({}, '', '/login');
   }
   submitting.value = true;
   errorText.value = '';
   try {
-    const user = await authStore.loginWithToken(rawOidcToken);
-    message.success(`SSO 登录成功，欢迎 ${user.username}`);
+    const loginRes = await exchangeOidcCode(rawOidcCode);
+    await authStore.loginWithToken(loginRes.access_token);
+    message.success(`SSO 登录成功，欢迎 ${loginRes.user.username}`);
     void projectStore.loadProjects();
     await router.replace('/projects');
   } catch (err) {
@@ -88,6 +106,25 @@ onMounted(async () => {
         <h1 class="login-title">ApiPilot</h1>
         <NText depth="3">AI 驱动的接口自动化测试与质量治理平台</NText>
       </div>
+
+      <NAlert
+        v-if="authStore.bootstrapError"
+        type="warning"
+        :bordered="false"
+        style="margin-bottom: 16px"
+      >
+        <div>服务鉴权状态探测失败（已安全阻断未认证访问）：{{ authStore.bootstrapError }}</div>
+        <NButton
+          size="tiny"
+          type="warning"
+          secondary
+          :loading="retryingStatus"
+          style="margin-top: 8px"
+          @click="handleRetryBootstrap"
+        >
+          重新检测服务
+        </NButton>
+      </NAlert>
 
       <NAlert v-if="errorText" type="error" :bordered="false" style="margin-bottom: 16px">
         {{ errorText }}

@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from api_pilot.api.deps import (
-    enforce_llm_rate_limit,
+    enforce_llm_rate_limit_async,
     get_current_principal,
     get_llm_client,
     require_project_access,
@@ -43,7 +43,7 @@ from api_pilot.services import (
     TestRunNotFoundError,
     build_report_payload_from_run,
     cancel_suite_run,
-    create_and_schedule_suite_run,
+    create_and_schedule_suite_run_async,
     diagnose_case_result,
     diagnose_run_failed_cases,
     evaluate_project_coverage,
@@ -254,7 +254,7 @@ async def rerun_incomplete_run(
 
     runs_dir = Path(settings.runs_dir).resolve()
     try:
-        new_run = create_and_schedule_suite_run(
+        new_run = await create_and_schedule_suite_run_async(
             db,
             suite,
             env,
@@ -303,7 +303,9 @@ async def diagnose_run_failed(
     test_run = db.get(TestRun, rid)
     if test_run is not None:
         _assert_run_project_access(db, principal, test_run, min_role="maintainer")
-    enforce_llm_rate_limit(request, principal, settings)
+    if db.in_transaction():
+        db.rollback()
+    await enforce_llm_rate_limit_async(request, principal, settings)
     req = payload or DiagnoseFailedRequest()
     try:
         result = await diagnose_run_failed_cases(
@@ -331,7 +333,7 @@ async def diagnose_run_failed(
         ) from exc
     except LLMClientError as exc:
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
+            status_code=getattr(exc, "status_code", status.HTTP_502_BAD_GATEWAY),
             detail=str(exc),
         ) from exc
 
@@ -465,7 +467,13 @@ def export_run_html_report_route(
     headers = (
         {"Content-Disposition": f'attachment; filename="run_{rid}_report.html"'}
         if download
-        else {}
+        else {
+            "Content-Security-Policy": (
+                "sandbox allow-scripts; default-src 'none'; "
+                "style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:"
+            ),
+            "X-Content-Type-Options": "nosniff",
+        }
     )
     return Response(
         content=html_content,
@@ -490,7 +498,9 @@ async def diagnose_case(
         run_row = db.get(TestRun, cr.run_id)
         if run_row is not None:
             _assert_run_project_access(db, principal, run_row, min_role="maintainer")
-    enforce_llm_rate_limit(request, principal, settings)
+    if db.in_transaction():
+        db.rollback()
+    await enforce_llm_rate_limit_async(request, principal, settings)
     req = payload or DiagnoseRequest()
     try:
         return await diagnose_case_result(
@@ -517,6 +527,6 @@ async def diagnose_case(
         ) from exc
     except LLMClientError as exc:
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
+            status_code=getattr(exc, "status_code", status.HTTP_502_BAD_GATEWAY),
             detail=str(exc),
         ) from exc

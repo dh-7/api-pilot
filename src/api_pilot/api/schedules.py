@@ -19,7 +19,7 @@ from api_pilot.services.scheduler_service import (
     ScheduleNotFoundError,
     ScheduleValidationError,
     create_schedule,
-    trigger_schedule_now,
+    trigger_schedule_now_async,
     update_schedule,
 )
 
@@ -165,7 +165,7 @@ async def trigger_schedule_immediately(
     if sched is not None:
         require_project_access(db, principal, sched.project_id, min_role="maintainer")
     try:
-        run = trigger_schedule_now(db, sid, settings=settings)
+        run = await trigger_schedule_now_async(db, sid, settings=settings)
     except ScheduleNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except (ScheduleValidationError, SuiteRunValidationError) as exc:

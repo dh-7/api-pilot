@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import http.cookiejar
 import json
 import math
@@ -29,8 +30,13 @@ if str(_SRC_ROOT) not in sys.path:
 
 from api_pilot.core.security import (  # noqa: E402
     SSRFBlockedError,
+    create_ssrf_safe_async_httpx_client,
+    create_ssrf_safe_httpx_client,
+    is_same_origin,
+    redact_sensitive_payload,
     sanitize_request_snapshot,
     sanitize_response_headers_snapshot,
+    strip_cross_origin_headers,
     validate_outbound_url,
 )
 from api_pilot.engine.extractor import (  # noqa: E402
@@ -73,6 +79,26 @@ def _build_target_url(base_url: str, path: str) -> str:
     return f"{clean_base}/{clean_path}" if clean_path else clean_base
 
 
+_MAX_MULTIPART_B64_CHARS = 14_000_000
+_MAX_DDT_ROWS = 1000
+_MAX_DDT_LOAD_ROWS = 5
+_MAX_PERSISTED_JSON_CHARS = 512 * 1024
+_MAX_REPEAT_RESPONSES_STORED = 20
+
+
+def _bound_persisted_json(response_json: Any, resp_text_full: str) -> Any:
+    """限制入库 actual_response['json'] 体积，超 512 KiB 时降级为预览摘要以防 DB/OOM 膨胀。"""
+    if response_json is None:
+        return None
+    try:
+        encoded = json.dumps(response_json, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return {"_truncated": True, "preview": resp_text_full[:4096]}
+    if len(encoded) > _MAX_PERSISTED_JSON_CHARS:
+        return {"_truncated": True, "preview": resp_text_full[:4096]}
+    return response_json
+
+
 def _build_multipart_payload(
     multipart_body: dict[str, Any],
 ) -> tuple[dict[str, str], dict[str, tuple[str, bytes, str]], dict[str, Any]]:
@@ -89,7 +115,18 @@ def _build_multipart_payload(
             filename = str(raw_val.get("filename") or f"{key}.bin")
             content_type = str(raw_val.get("content_type") or "application/octet-stream")
             if "content_base64" in raw_val and raw_val["content_base64"] is not None:
-                raw_bytes = base64.b64decode(str(raw_val["content_base64"]))
+                raw_b64 = str(raw_val["content_base64"])
+                if len(raw_b64) > _MAX_MULTIPART_B64_CHARS:
+                    raise ValueError(
+                        f"Multipart field '{key}' content_base64 exceeds max limit "
+                        f"({_MAX_MULTIPART_B64_CHARS} chars)"
+                    )
+                try:
+                    raw_bytes = base64.b64decode(raw_b64, validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise ValueError(
+                        f"Multipart field '{key}' has invalid content_base64: {exc}"
+                    ) from exc
             else:
                 text_content = raw_val.get("content")
                 raw_bytes = ("" if text_content is None else str(text_content)).encode("utf-8")
@@ -266,8 +303,16 @@ async def _async_send_bounded_request(
                         allow_private_networks=allow_private_networks,
                         allowed_hosts=allowed_target_hosts,
                     )
+                    if not is_same_origin(current_url, next_url):
+                        if isinstance(current_kwargs.get("headers"), dict):
+                            current_kwargs["headers"] = strip_cross_origin_headers(
+                                current_kwargs["headers"]
+                            )
+                        current_kwargs.pop("cookies", None)
+                        async_client.cookies.clear()
                     current_url = next_url
                     current_kwargs["url"] = next_url
+                    current_kwargs.pop("params", None)
                     if resp.status_code in {301, 302, 303} and str(
                         current_kwargs.get("method", "GET")
                     ).upper() not in {"GET", "HEAD"}:
@@ -330,8 +375,16 @@ def _send_bounded_request(
                         allow_private_networks=allow_private_networks,
                         allowed_hosts=allowed_target_hosts,
                     )
+                    if not is_same_origin(current_url, next_url):
+                        if isinstance(current_kwargs.get("headers"), dict):
+                            current_kwargs["headers"] = strip_cross_origin_headers(
+                                current_kwargs["headers"]
+                            )
+                        current_kwargs.pop("cookies", None)
+                        client.cookies.clear()
                     current_url = next_url
                     current_kwargs["url"] = next_url
+                    current_kwargs.pop("params", None)
                     if resp.status_code in {301, 302, 303} and str(
                         current_kwargs.get("method", "GET")
                     ).upper() not in {"GET", "HEAD"}:
@@ -388,23 +441,29 @@ async def _run_concurrent_load(
     first_err_response: httpx.Response | None = None
     first_actual_request: dict[str, Any] = {}
 
-    async with httpx.AsyncClient(timeout=timeout_seconds) as async_client:
+    async with create_ssrf_safe_async_httpx_client(
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_target_hosts,
+        timeout=timeout_seconds,
+    ) as async_client:
         _disable_cookie_persistence(async_client)
 
         async def _send_one(idx: int) -> None:
             nonlocal network_errors, first_ok_response, first_err_response, first_actual_request
-            rendered = render_request_spec(
-                raw_request,
-                context_vars=effective_context,
-                global_vars=global_vars,
-            )
-            unresolved = find_unresolved_placeholders(rendered)
-            req_kwargs, req_snapshot = _prepare_request_kwargs(base_url, rendered, unresolved)
-            if idx == 0:
-                first_actual_request = req_snapshot
             async with semaphore:
                 req_start = time.perf_counter()
                 try:
+                    rendered = render_request_spec(
+                        raw_request,
+                        context_vars=effective_context,
+                        global_vars=global_vars,
+                    )
+                    unresolved = find_unresolved_placeholders(rendered)
+                    req_kwargs, req_snapshot = _prepare_request_kwargs(
+                        base_url, rendered, unresolved
+                    )
+                    if idx == 0 and not first_actual_request:
+                        first_actual_request = req_snapshot
                     resp = await _async_send_bounded_request(
                         async_client,
                         req_kwargs,
@@ -659,7 +718,7 @@ def execute_single_case(
                 response_headers,
                 mask_headers=mask_request_headers,
             ),
-            "json": response_json,
+            "json": _bound_persisted_json(response_json, resp_text),
             "text": resp_text,
             "duration_ms": duration_ms,
             "load_metrics": load_metrics,
@@ -683,6 +742,21 @@ def execute_single_case(
             unresolved_vars,
             extra_errors=extraction_errors,
         )
+        safe_response = (
+            redact_sensitive_payload(actual_response, active_sensitive)
+            if active_sensitive
+            else actual_response
+        )
+        safe_assertions = (
+            redact_sensitive_payload(assertion_results, active_sensitive)
+            if active_sensitive
+            else assertion_results
+        )
+        safe_error_msg = (
+            redact_sensitive_payload(error_msg, active_sensitive)
+            if active_sensitive and error_msg is not None
+            else error_msg
+        )
         return {
             "case_id": case_id,
             "case_name": case_name,
@@ -693,12 +767,12 @@ def execute_single_case(
                 mask_headers=mask_request_headers,
                 sensitive_values=active_sensitive,
             ),
-            "actual_response": actual_response,
-            "assertion_results": assertion_results,
+            "actual_response": safe_response,
+            "assertion_results": safe_assertions,
             "coverage_points": effective_coverage_points,
             "attempts": 1,
             "dataset_row_index": dataset_row_index,
-            "error_msg": error_msg,
+            "error_msg": safe_error_msg,
         }
 
     render_errors: list[str] = []
@@ -709,11 +783,35 @@ def execute_single_case(
         render_errors=render_errors,
     )
     unresolved_vars = find_unresolved_placeholders(rendered_request)
-    request_kwargs, actual_request = _prepare_request_kwargs(
-        base_url,
-        rendered_request,
-        unresolved_vars,
-    )
+    try:
+        request_kwargs, actual_request = _prepare_request_kwargs(
+            base_url,
+            rendered_request,
+            unresolved_vars,
+        )
+    except ValueError as prep_exc:
+        err_msg = f"Invalid request specification: {prep_exc}"
+        return {
+            "case_id": case_id,
+            "case_name": case_name,
+            "status": "error",
+            "duration_ms": 0,
+            "actual_request": sanitize_request_snapshot(
+                dict(rendered_request),
+                mask_headers=mask_request_headers,
+                sensitive_values=active_sensitive,
+            ),
+            "actual_response": {},
+            "assertion_results": [],
+            "coverage_points": effective_coverage_points,
+            "attempts": 1,
+            "dataset_row_index": dataset_row_index,
+            "error_msg": (
+                redact_sensitive_payload(err_msg, active_sensitive)
+                if active_sensitive
+                else err_msg
+            ),
+        }
     delay_before_ms = rendered_request.get("delay_before_ms")
     if isinstance(delay_before_ms, (int, float)) and delay_before_ms > 0:
         time.sleep(float(delay_before_ms) / 1000.0)
@@ -739,7 +837,7 @@ def execute_single_case(
         until_rules = list(poll_cfg.get("until_assertions") or [])
         deadline = time.monotonic() + timeout_s
         while True:
-            resp, exc, tries, hist, blocked = _send_with_safe_retry(
+            resp, send_exc, tries, hist, blocked = _send_with_safe_retry(
                 client,
                 request_kwargs,
                 retry_cfg,
@@ -752,7 +850,7 @@ def execute_single_case(
             if blocked:
                 retry_blocked_reason = blocked
             response = resp
-            req_exc = exc
+            req_exc = send_exc
             if resp is not None:
                 poll_json: Any = None
                 try:
@@ -792,12 +890,16 @@ def execute_single_case(
                     render_errors=render_errors,
                 )
                 unresolved_vars = find_unresolved_placeholders(rendered_request)
-                request_kwargs, actual_request = _prepare_request_kwargs(
-                    base_url,
-                    rendered_request,
-                    unresolved_vars,
-                )
-            resp, exc, tries, hist, blocked = _send_with_safe_retry(
+                try:
+                    request_kwargs, actual_request = _prepare_request_kwargs(
+                        base_url,
+                        rendered_request,
+                        unresolved_vars,
+                    )
+                except ValueError as prep_exc:
+                    req_exc = prep_exc
+                    break
+            resp, send_exc, tries, hist, blocked = _send_with_safe_retry(
                 client,
                 request_kwargs,
                 retry_cfg,
@@ -810,18 +912,28 @@ def execute_single_case(
             if blocked:
                 retry_blocked_reason = blocked
             response = resp
-            req_exc = exc
-            if exc is not None or resp is None:
+            req_exc = send_exc
+            if send_exc is not None or resp is None:
                 break
             repeat_statuses.append(resp.status_code)
-            try:
-                repeat_responses_json.append(resp.json())
-            except ValueError:
-                repeat_responses_json.append(None)
+            if len(repeat_responses_json) < _MAX_REPEAT_RESPONSES_STORED:
+                try:
+                    repeat_responses_json.append(resp.json())
+                except ValueError:
+                    repeat_responses_json.append(None)
 
     duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
 
     if req_exc is not None or response is None:
+        raw_err_response = (
+            {
+                "attempts": total_attempts or 1,
+                "attempt_history": attempt_history,
+            }
+            if total_attempts > 1 or retry_blocked_reason
+            else {}
+        )
+        raw_err_msg = f"HTTP request failed: {req_exc}"
         return {
             "case_id": case_id,
             "case_name": case_name,
@@ -832,17 +944,20 @@ def execute_single_case(
                 mask_headers=mask_request_headers,
                 sensitive_values=active_sensitive,
             ),
-            "actual_response": {
-                "attempts": total_attempts or 1,
-                "attempt_history": attempt_history,
-            }
-            if total_attempts > 1 or retry_blocked_reason
-            else {},
+            "actual_response": (
+                redact_sensitive_payload(raw_err_response, active_sensitive)
+                if active_sensitive and raw_err_response
+                else raw_err_response
+            ),
             "assertion_results": [],
             "coverage_points": effective_coverage_points,
             "attempts": total_attempts or 1,
             "dataset_row_index": dataset_row_index,
-            "error_msg": f"HTTP request failed: {req_exc}",
+            "error_msg": (
+                redact_sensitive_payload(raw_err_msg, active_sensitive)
+                if active_sensitive
+                else raw_err_msg
+            ),
         }
 
     response_json = None
@@ -860,7 +975,7 @@ def execute_single_case(
             response_headers,
             mask_headers=mask_request_headers,
         ),
-        "json": response_json,
+        "json": _bound_persisted_json(response_json, resp_text_full),
         "text": resp_text_full[:_MAX_TEXT_PREVIEW],
         "duration_ms": duration_ms,
     }
@@ -916,6 +1031,22 @@ def execute_single_case(
         extra_errors=extra_errors,
     )
 
+    safe_response = (
+        redact_sensitive_payload(actual_response, active_sensitive)
+        if active_sensitive
+        else actual_response
+    )
+    safe_assertions = (
+        redact_sensitive_payload(assertion_results, active_sensitive)
+        if active_sensitive
+        else assertion_results
+    )
+    safe_error_msg = (
+        redact_sensitive_payload(error_msg, active_sensitive)
+        if active_sensitive and error_msg is not None
+        else error_msg
+    )
+
     return {
         "case_id": case_id,
         "case_name": case_name,
@@ -926,12 +1057,12 @@ def execute_single_case(
             mask_headers=mask_request_headers,
             sensitive_values=active_sensitive,
         ),
-        "actual_response": actual_response,
-        "assertion_results": assertion_results,
+        "actual_response": safe_response,
+        "assertion_results": safe_assertions,
         "coverage_points": effective_coverage_points,
         "attempts": total_attempts or 1,
         "dataset_row_index": dataset_row_index,
-        "error_msg": error_msg,
+        "error_msg": safe_error_msg,
     }
 
 
@@ -962,6 +1093,60 @@ def _execute_case_entry(
         if isinstance(raw_rows, list)
         else []
     )
+    if len(dataset_rows) > _MAX_DDT_ROWS:
+        err_item: dict[str, Any] = {
+            "case_id": (
+                case_payload.get("case_id")
+                if case_payload.get("case_id") is not None
+                else case_payload.get("id")
+            ),
+            "case_name": str(case_payload.get("name", "")),
+            "status": "error",
+            "duration_ms": 0,
+            "actual_request": {},
+            "actual_response": {},
+            "assertion_results": [],
+            "coverage_points": list(case_payload.get("coverage_points") or []),
+            "attempts": 1,
+            "dataset_row_index": None,
+            "error_msg": (
+                f"DDT dataset_rows count ({len(dataset_rows)}) exceeds limit ({_MAX_DDT_ROWS})"
+            ),
+        }
+        case_results.append(err_item)
+        if on_result is not None:
+            on_result(err_item)
+        return "failed"
+
+    lp_cfg = case_payload.get("load_profile")
+    if isinstance(lp_cfg, dict) and len(dataset_rows) > _MAX_DDT_LOAD_ROWS:
+        effective_reqs = int(lp_cfg.get("total_requests", 10) or 10)
+        if effective_reqs > 1:
+            err_item = {
+                "case_id": (
+                    case_payload.get("case_id")
+                    if case_payload.get("case_id") is not None
+                    else case_payload.get("id")
+                ),
+                "case_name": str(case_payload.get("name", "")),
+                "status": "error",
+                "duration_ms": 0,
+                "actual_request": {},
+                "actual_response": {},
+                "assertion_results": [],
+                "coverage_points": list(case_payload.get("coverage_points") or []),
+                "attempts": 1,
+                "dataset_row_index": None,
+                "error_msg": (
+                    f"Combined load_profile with > {_MAX_DDT_LOAD_ROWS} DDT rows "
+                    f"({len(dataset_rows)}) is blocked to prevent amplification"
+                ),
+            }
+            case_results.append(err_item)
+            if on_result is not None:
+                on_result(err_item)
+            return "failed"
+
     if not dataset_rows:
         if effective_skip is not None:
             res = _make_skipped_result(case_payload, reason=effective_skip)
@@ -1121,13 +1306,14 @@ def execute_run(
     ]
     max_load_concurrency = max(1, int(input_payload.get("max_load_concurrency_limit", 200)))
     max_load_requests = max(1, int(input_payload.get("max_load_requests_limit", 5000)))
+    per_case_concurrency_cap = max(1, max_load_concurrency // max(1, parallelism))
     for case_item in cases:
         lp = case_item.get("load_profile")
         if isinstance(lp, dict):
-            if "concurrency" in lp:
-                lp["concurrency"] = min(max_load_concurrency, max(1, int(lp["concurrency"])))
-            if "total_requests" in lp:
-                lp["total_requests"] = min(max_load_requests, max(1, int(lp["total_requests"])))
+            raw_conc = int(lp.get("concurrency", 5) or 5)
+            lp["concurrency"] = min(per_case_concurrency_cap, max(1, raw_conc))
+            raw_reqs = int(lp.get("total_requests", 10) or 10)
+            lp["total_requests"] = min(max_load_requests, max(1, raw_reqs))
     case_results: list[dict[str, Any]] = []
     status_by_code: dict[str, str] = {}
     setup_failed_name: str | None = None
@@ -1192,7 +1378,12 @@ def execute_run(
         max_connections=max(20, parallelism * 4),
         max_keepalive_connections=max(10, parallelism * 2),
     )
-    with httpx.Client(timeout=30.0, limits=client_limits) as client:
+    with create_ssrf_safe_httpx_client(
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_target_hosts,
+        timeout=30.0,
+        limits=client_limits,
+    ) as client:
         _disable_cookie_persistence(client)
         try:
             # 1. Setup phase (if a setup step fails, fail-fast remaining setup & main cases)
@@ -1296,6 +1487,11 @@ def execute_run(
                         on_result=_emit_stream_result,
                     )
                 except Exception as exc:
+                    safe_td_err = redact_sensitive_payload(
+                        f"Teardown execution failed: {exc}",
+                        sensitive_values,
+                        mask_sensitive_keys=True,
+                    )
                     err_item = {
                         "case_id": case_payload.get("case_id"),
                         "case_name": str(case_payload.get("name", "")),
@@ -1307,7 +1503,7 @@ def execute_run(
                         "coverage_points": list(case_payload.get("coverage_points") or []),
                         "attempts": 1,
                         "dataset_row_index": None,
-                        "error_msg": f"Teardown execution failed: {exc}",
+                        "error_msg": str(safe_td_err),
                     }
                     case_results.append(err_item)
                     _emit_stream_result(err_item)

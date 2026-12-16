@@ -1,7 +1,9 @@
-import { apiClient } from './client';
+import { apiClient, parseTotalCountHeader } from './client';
 import type {
   CaseReviewStatus,
+  CaseType,
   DeleteResponse,
+  PaginatedResult,
   TestCaseBatchReviewRequest,
   TestCaseBatchReviewResponse,
   TestCaseCreate,
@@ -9,6 +11,44 @@ import type {
   TestCaseUpdate,
   TestCaseYamlImportResult,
 } from './types';
+
+export interface ListCasesPagedParams {
+  endpointId?: number | null;
+  caseType?: CaseType | string | null;
+  reviewStatus?: CaseReviewStatus | null;
+  keyword?: string | null;
+  limit: number;
+  offset: number;
+  hydrateYaml?: boolean;
+}
+
+export async function listCasesPaged(
+  pid: number,
+  options: ListCasesPagedParams,
+): Promise<PaginatedResult<TestCaseRead>> {
+  const params: Record<string, unknown> = {
+    limit: options.limit,
+    offset: options.offset,
+    hydrate_yaml: options.hydrateYaml ?? false,
+  };
+  if (options.endpointId) {
+    params.endpoint_id = options.endpointId;
+  }
+  if (options.caseType) {
+    params.case_type = options.caseType;
+  }
+  if (options.reviewStatus) {
+    params.review_status = options.reviewStatus;
+  }
+  if (options.keyword?.trim()) {
+    params.keyword = options.keyword.trim();
+  }
+  const resp = await apiClient.get<TestCaseRead[]>(`/api/v1/projects/${pid}/cases`, { params });
+  return {
+    items: resp.data,
+    total: parseTotalCountHeader(resp.headers, resp.data.length),
+  };
+}
 
 export async function listCases(
   pid: number,
