@@ -1,5 +1,8 @@
 name: ApiPilot Real LLM Golden Evaluation
 
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
     inputs:
@@ -14,7 +17,6 @@ jobs:
   llm-golden-eval:
     name: Real LLM Quality Gate (Target App Golden Benchmark)
     runs-on: ubuntu-latest
-    if: ${{ secrets.LLM_API_KEY != '' || github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5

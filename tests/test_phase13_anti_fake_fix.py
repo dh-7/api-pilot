@@ -368,18 +368,19 @@ async def test_p1_fix5_circuit_breaker_half_open_single_probe_and_pool_in_flight
             config_id=None,
             name=f"c{idx}",
             provider="deepseek",
-            base_url=f"https://example{idx}.com/v1",
+            base_url=f"http://127.0.0.1:{18080 + idx}/v1",
             api_key=f"sk-pool-{idx}",
             model="m",
             timeout_seconds=10,
             source="env_fallback",
         )
 
+    task0: asyncio.Task[Any] | None = None
     try:
         task0 = asyncio.create_task(
             pool_client.complete_with_config(_cfg(0), [{"role": "user", "content": "0"}])
         )
-        await first_entered.wait()
+        await asyncio.wait_for(first_entered.wait(), timeout=2.0)
         await pool_client.complete_with_config(_cfg(1), [{"role": "user", "content": "1"}])
         # 第 3 个条目触发淘汰 idx=0，但 idx=0 仍在飞行，禁止立即关闭
         await pool_client.complete_with_config(_cfg(2), [{"role": "user", "content": "2"}])
@@ -389,6 +390,10 @@ async def test_p1_fix5_circuit_breaker_half_open_single_probe_and_pool_in_flight
         assert 0 in closed_ids
         assert inflight_closed_prematurely == []
     finally:
+        release_first.set()
+        if task0 is not None and not task0.done():
+            task0.cancel()
+            await asyncio.gather(task0, return_exceptions=True)
         await aclose_cached_llm_clients()
 
 

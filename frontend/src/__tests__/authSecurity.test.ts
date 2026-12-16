@@ -1,10 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
-import { AUTH_TOKEN_STORAGE_KEY, ApiClientError, apiClient, extractApiErrorMessage } from '@/api/client';
+import {
+  AUTH_TOKEN_STORAGE_KEY,
+  ApiClientError,
+  apiClient,
+  extractApiErrorMessage,
+  parseTotalCountHeader,
+  resetUnauthorizedGuard,
+} from '@/api/client';
+import { exchangeOidcCode, getOidcAuthorizeUrl } from '@/api/auth';
 import { useAuthStore } from '@/stores/auth';
 
 describe('auth & api client security baseline', () => {
   afterEach(() => {
+    resetUnauthorizedGuard();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -98,13 +107,93 @@ describe('auth & api client security baseline', () => {
       created_at: '2026-01-01T00:00:00Z',
     };
 
-    authStore.logout();
-    await Promise.resolve();
+    await authStore.logout();
 
     expect(postSpy).toHaveBeenCalledWith('/api/v1/auth/logout');
     expect(authStore.token).toBe('');
     expect(authStore.authenticated).toBe(false);
     expect(authStore.user).toBeNull();
     expect(store.has(AUTH_TOKEN_STORAGE_KEY)).toBe(false);
+  });
+
+  it('clearLocalSession wipes auth state without firing /auth/logout', () => {
+    const store = new Map<string, string>([[AUTH_TOKEN_STORAGE_KEY, 'jwt-expired']]);
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+    });
+    const postSpy = vi.spyOn(apiClient, 'post');
+
+    setActivePinia(createPinia());
+    const authStore = useAuthStore();
+    authStore.authEnabled = true;
+    authStore.authenticated = true;
+    authStore.setToken('jwt-expired');
+
+    authStore.clearLocalSession();
+
+    expect(postSpy).not.toHaveBeenCalled();
+    expect(authStore.token).toBe('');
+    expect(authStore.authenticated).toBe(false);
+    expect(authStore.user).toBeNull();
+    expect(store.has(AUTH_TOKEN_STORAGE_KEY)).toBe(false);
+  });
+
+  it('loginWithToken cleans up token when /auth/me fails', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+    });
+    vi.spyOn(apiClient, 'get').mockRejectedValueOnce(new ApiClientError('Unauthorized', 401));
+
+    setActivePinia(createPinia());
+    const authStore = useAuthStore();
+    await expect(authStore.loginWithToken('bad-token')).rejects.toThrow('Unauthorized');
+    expect(authStore.token).toBe('');
+    expect(authStore.authenticated).toBe(false);
+    expect(store.has(AUTH_TOKEN_STORAGE_KEY)).toBe(false);
+  });
+
+  it('fails closed when /auth/status probe fails and allows retry', async () => {
+    vi.spyOn(apiClient, 'get').mockRejectedValueOnce(new ApiClientError('Bad Gateway', 502));
+    setActivePinia(createPinia());
+    const authStore = useAuthStore();
+    await authStore.bootstrap();
+
+    expect(authStore.authEnabled).toBe(true);
+    expect(authStore.authenticated).toBe(false);
+    expect(authStore.initialized).toBe(false);
+    expect(authStore.bootstrapError).toBe('Bad Gateway');
+  });
+
+  it('uses redirect=true for OIDC authorize and exchanges one-time oidc_code', async () => {
+    expect(getOidcAuthorizeUrl()).toBe('/api/v1/auth/oidc/authorize?redirect=true');
+    const postSpy = vi.spyOn(apiClient, 'post').mockResolvedValueOnce({
+      data: { access_token: 'mock-jwt-from-exchange', token_type: 'bearer', expires_in_seconds: 3600 },
+    });
+    const res = await exchangeOidcCode('one-time-code-xyz');
+    expect(postSpy).toHaveBeenCalledWith('/api/v1/auth/oidc/exchange', { code: 'one-time-code-xyz' });
+    expect(res.access_token).toBe('mock-jwt-from-exchange');
+  });
+
+  it('parses X-Total-Count response header with fallback', () => {
+    expect(parseTotalCountHeader({ 'x-total-count': '42' }, 5)).toBe(42);
+    expect(parseTotalCountHeader({ 'X-Total-Count': 18 }, 5)).toBe(18);
+    expect(parseTotalCountHeader({}, 5)).toBe(5);
   });
 });
