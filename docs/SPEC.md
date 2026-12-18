@@ -230,6 +230,34 @@ assertions:
   - 前端收敛至 `0.2.0` 与后端对齐，具备单次 401 互斥防风暴守卫、`clearLocalSession()` 与 `useGlobalErrorBoundary` 全局异常兜底，扩展 Vitest 覆盖至 6 文件 48 条测试；
   - Pytest 执行子进程禁用 `-p no:cacheprovider` 兼容只读根文件系统，Worker 周期写入原子心跳文件并提供 `api-pilot worker-health` 探针，补齐 K8s `ServiceAccount`/`PDB`/`NetworkPolicy`/`ServiceMonitor`、Trivy/CI 供应链门禁与标签发布工作流。
 
+### 4.10 Phase 14 标准 REST/HTTP+JSON 接口完备覆盖与契约 Mock 网关（`V011`，ADR-026）
+- **V011 双轨迁移与结构扩展（`V011` + Alembic `0005`）**：
+  - `environments` 新增 `default_headers`（JSON `{}`）、`verify_tls`（bool `True`）、`service_urls`（JSON `{}`，`@service_alias/path` 多微服务基址映射）与 `auth_config`（JSON，受 `extra="forbid"` + 密钥占位符约束的 `oauth2_client_credentials` / `http_login` 判别式配置）。
+  - `test_cases` 新增 `skip_if`（`left`/`operator`/`right`/`reason` 声明式跳过）与 `for_each`（`items_var`/`item_alias`/`index_alias`/`max_iterations`，与 DDT/`load_profile` 严格互斥）；`test_suites` 新增 `setup_suite_id`（自引用外键，最大链深 `3`，成环拦截返回 `400`）与 `persist_cookies`（跨步骤 Cookie 会话保留）；`regression_schedules` 新增 `timezone`（默认 `UTC`，支持 IANA 时区与夏令时校准）。
+  - 新增 `mock_stubs` 表（`id`、`project_id`、`endpoint_id`、`name`、`method`、`path_pattern`、`match_query`、`match_headers`、`status_code`、`response_headers`、`response_body`、`delay_ms`、`enabled`、`hit_count`、`created_at`/`updated_at`）。
+- **断言、多模式提取与安全内置函数扩容**：
+  - 断言类型扩容至 **32 类**：新增 `jsonpath_ne`、`jsonpath_all_eq`、`jsonpath_any_eq`、`jsonpath_len_eq`、`jsonpath_len_gte`、`jsonpath_len_lte`、`jsonpath_regex`（沿用线性 ReDoS 拦截）、`jsonpath_type`、`body_contains`、`binary_sha256_eq`、`binary_size_gte`。
+  - `ExtractRule` 扩展 `match_mode`（`first | all | count | last`）与第 6 提取源 `source="binary"`（`sha256 | byte_length | filename`），并支持点路径 Token 解析。
+  - `functions.py` 新增 `$url_encode`、`$url_decode`、`$hmac_sha1`、`$hmac_sha512`、`$canonical_query`、`$aes_gcm_encrypt` 及零 `eval/exec` 纯 AST 四则表达式函数 `$calc`（<=500 字符、<=64 AST 节点，严格白名单 `round` 与基础算术）。
+- **执行闭环、并发 401 刷新与多源资产导入**：
+  - `test_executor.py` 支持 `@service_alias` 路由、同字段多文件上传、`default_headers` 合并、`_EnvAuthManager`（启动前握手 + 并发单飞 401 刷新锁 + 预期 401/静态覆盖豁免）、`persist_cookies`、`skip_if` 与 `for_each`（单条目聚合保留 `TestRun.total == stream_lines` 四态流式不变量）；CLI / `runner_service` / `rerun-incomplete` / `ai_repairer` / `isolated_executor` / `portable_yaml` 全入口透传对齐。
+  - 新增 `POST /api/v1/projects/{pid}/import/har`（HAR 1.2 静态资源过滤、HTTP/2 伪头与 `Cookie` 剥离、`Authorization`/请求敏感字段占位符化脱敏，以及轻量响应契约推演）；`openapi/import` 与 `openapi/diff` 支持 `.zip` 多文件跨文件相对 `$ref` 合并解析与流式 20MB Zip Bomb / 节点预算 / 路径穿越 / 符号链接阻断。
+- **项目级契约 Mock 网关与生产 Ops 加固**：
+  - 新增 `/api/v1/projects/{pid}/mocks` CRUD、`/api/v1/projects/{pid}/mocks/token`（`viewer+`，`Cache-Control: no-store`）与无状态运行时网关 `/mock/{pid}/...`（挂载于 SPA 路由之前；`AUTH_ENABLED=true` 且 `MOCK_GATEWAY_ALLOW_ANONYMOUS=false` 时强制校验项目 HMAC Mock Token 或项目 `viewer+` Bearer；短事务释放 DB 后异步 `delay_ms`；采用单遍无递归平衡模板渲染防 SSTI 并剥离 `Set-Cookie`/`Location`/`Refresh`/CORS 等危险头；未命中 Stub 回退 OpenAPI `response_schema` 示例合成；严禁读取/泄露 `Environment.secret_vars`；强制 `Content-Security-Policy: sandbox`、`X-Content-Type-Options: nosniff` 及 HTML/SVG/XML/JS 响应降级 `text/plain`）。
+  - 加固 SSRF Fail-Closed 与双栈多安全 IP 建连回退、`RedisCoordinator` `ephemeral` 故障本地回退、`oidc_service` Discovery/JWKS 300s TTL 缓存 + 未知 `kid` 强制刷新、`docker-compose.yml` `--workers 1` 指标对齐与 `networkpolicy.yaml` 双栈 `ipBlock` 屏蔽云元数据；同步升级前端 32 类断言表单、HAR/ZIP/Mock UI 及 52 条 Vitest 用例。
+
+### 4.11 Phase 15 极致测试 UX 工作台（零 Schema 变更，ADR-027）
+- **交互式单用例调试与环境鉴权自检底座（100% 隔离子进程）**：
+  - 保持数据库 `V011` 表结构与依赖零变更，[isolated_executor.py](file:///d:/Projects/api-pilot/src/api_pilot/services/isolated_executor.py) 新增纯字典 `build_raw_env_execution_payload`（在 `db.rollback()` 归还连接池前提取 ORM 属性），[debug_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/debug_service.py) 使用 `WeakKeyDictionary[AbstractEventLoop, ...]` 按事件循环隔离并发信号量并复用 `enforce_debug_rate_limit_async`（`RATE_LIMIT_DEBUG_PER_MINUTE=60`）。
+  - 新增 `POST /api/v1/projects/{pid}/cases/debug`（`maintainer+`，`Cache-Control: no-store`）：支持已存用例或未保存草稿、0~5 条前置链路串跑（强行归置 `setup -> main` + 哨兵 `case_id=-1` 防 `phase` 乱序）、`persist_cookies`、单行 `dataset_row_index` DDT 调试；前置与目标全量拦截 `load_profile`（`422`）并封顶 `repeat <= 5`、`retry <= 2`、`delay_before_ms <= 5000`、`timeout_ms <= 30000`、`poll_until <= 30000`、`for_each <= 10`；`test_executor.py` 通过可选 `include_extracted_vars` 回传 4 重强制脱敏提取变量预览（含 `<4` 字符敏感提取与 `for_each` 全迭代合并），并返回基于脱敏快照生成的 POSIX cURL。
+  - 新增 `POST /api/v1/projects/{pid}/environments/test-auth`（`maintainer+`，`Cache-Control: no-store`）：支持未入库草稿或已存环境合并测试，保留 `secret_vars_masked` 对应的库内密文、按运行时 `ALLOW_PRIVATE_NETWORK_URLS` / `ALLOWED_TARGET_HOSTS` 执行 `base_url`/`service_urls`/`@alias` SSRF 静态预检，走 `test_executor.py` `mode="test_auth"`（20s 客户端 / 30s 子进程超时）仅返回 `status_code`、`duration_ms` 与 `token_preview: "*** (len=N)"`（绝不泄露明文 Token）。
+- **模块目录树与一键克隆**：
+  - `GET /api/v1/projects/{pid}/cases` 新增精确 `module` 过滤参数；新增 `GET /api/v1/projects/{pid}/cases/modules`（`viewer+`）按模块聚合总条数与 `draft`/`approved`/`rejected` 分布。
+  - 新增 `POST /api/v1/cases/{cid}/clone`（`maintainer+`，`201`）：深拷贝全量字段并将 `yaml_path` 置 `None`（防覆盖原用例磁盘 YAML）、`version=1`、`contract_fingerprint=None`、`review_status="draft"`，自动生成唯一 `case_code` 与独立 YAML 并写入 `case.clone` 审计日志。
+- **前端一体化调试与可视化工作台**：
+  - 全局上下文：`project.ts` 按项目维度记忆 `activeEnvId`（登出/401 自动清理），`AppShell.vue` 顶栏内置环境切换器与环境变量速览 Popover（点击一键复制 `{{var}}` / `@alias/`）。
+  - 双栏即时试跑与点选：[CaseFormDrawer.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/CaseFormDrawer.vue) 与 [EndpointsView.vue](file:///d:/Projects/api-pilot/frontend/src/views/EndpointsView.vue) 集成 [ResponseInspector.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/ResponseInspector.vue) 与 [JsonTreePicker.vue](file:///d:/Projects/api-pilot/frontend/src/components/common/JsonTreePicker.vue)，支持 `Ctrl+Enter` 试跑、悬停响应 JSON/Header 一键 `+ 提取` / `+ 断言`（对 `jsonpath_*` 混合断言中的纯数字字符串通过双引号字面量保持类型无损，同时零污染纯字符串断言）、YAML 模式同步调试与回写；新增 [AuthConfigEditor.vue](file:///d:/Projects/api-pilot/frontend/src/components/environments/AuthConfigEditor.vue)、[MultipartBodyEditor.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/MultipartBodyEditor.vue)、[CaseAdvancedPanel.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/CaseAdvancedPanel.vue)、21 动态函数助手 [TemplateInsertPopover.vue](file:///d:/Projects/api-pilot/frontend/src/components/common/TemplateInsertPopover.vue) 及 [CasesView.vue](file:///d:/Projects/api-pilot/frontend/src/views/CasesView.vue) 左树右表/一键克隆/批量加入测试集。
+
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。
 - 不包含前端 UI 自动化（Playwright / Selenium / Appium）。

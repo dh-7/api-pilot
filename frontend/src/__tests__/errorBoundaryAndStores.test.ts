@@ -147,6 +147,29 @@ describe('useGlobalErrorBoundary, useAppStore & useProjectStore', () => {
     expect(projectStore.loadError).toBe('Load projects failed');
   });
 
+  it('clears stale activeProjectId from localStorage when missing in loaded projects', async () => {
+    const store = stubWindowStorage({ apipilot_active_project_id: '99' });
+    setActivePinia(createPinia());
+    const projectStore = useProjectStore();
+    expect(projectStore.activeProjectId).toBe(99);
+
+    vi.spyOn(apiClient, 'get').mockResolvedValueOnce({
+      data: [
+        {
+          id: 1,
+          name: 'Demo',
+          description: '',
+          auto_approve_on_trial_pass: false,
+          created_at: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+
+    await projectStore.loadProjects();
+    expect(projectStore.activeProjectId).toBeNull();
+    expect(store.has('apipilot_active_project_id')).toBe(false);
+  });
+
   it('works safely in bare Node environment without global window or localStorage', () => {
     setActivePinia(createPinia());
     const appStore = useAppStore();

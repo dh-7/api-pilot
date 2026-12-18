@@ -10,6 +10,7 @@ from api_pilot.api.endpoints import endpoint_actions_router
 from api_pilot.api.endpoints import router as endpoints_router
 from api_pilot.api.environments import router as environments_router
 from api_pilot.api.llm_configs import router as llm_configs_router
+from api_pilot.api.mocks import router as mocks_router
 from api_pilot.api.projects import router as projects_router
 from api_pilot.api.repairs import router as repairs_router
 from api_pilot.api.runs import router as runs_router
@@ -23,6 +24,7 @@ api_router.include_router(admin_router)
 api_router.include_router(projects_router)
 api_router.include_router(environments_router)
 api_router.include_router(llm_configs_router)
+api_router.include_router(mocks_router)
 api_router.include_router(endpoints_router)
 api_router.include_router(endpoint_actions_router)
 api_router.include_router(ai_jobs_router)

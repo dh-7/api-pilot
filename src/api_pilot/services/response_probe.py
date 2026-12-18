@@ -322,7 +322,16 @@ async def probe_endpoints(
     probe_cases: list[dict[str, Any]] = []
     ep_by_id: dict[int, ApiEndpoint] = {}
 
-    effective_vars = env.effective_global_vars
+    effective_vars = dict(env.effective_global_vars)
+    service_urls = getattr(env, "service_urls", None) or {}
+    if isinstance(service_urls, dict) and service_urls:
+        effective_vars.setdefault("service_urls", dict(service_urls))
+    runtime_auth_vars: set[str] = set()
+    auth_cfg = getattr(env, "auth_config", None)
+    if isinstance(auth_cfg, dict) and auth_cfg.get("type"):
+        export_var = str(auth_cfg.get("export_var") or "access_token").strip()
+        if export_var:
+            runtime_auth_vars.add(export_var)
     sensitive_values = [v for v in env.decrypted_secret_vars.values() if v]
 
     for idx, ep in enumerate(endpoints):
@@ -350,10 +359,14 @@ async def probe_endpoints(
 
         baseline = build_baseline_request(ep)
         probe_req = _baseline_to_probe_request(baseline)
-        # 预渲染检查是否存在未解析占位符，避免带着字面量 {{auth_token}} 发无效探测
+        # 预渲染检查是否存在未解析占位符（运行期由 auth_config 产出的 export_var 不算缺失）
         try:
             rendered = render_request_spec(probe_req, global_vars=effective_vars)
-            unresolved = find_unresolved_placeholders(rendered)
+            unresolved = [
+                tok
+                for tok in find_unresolved_placeholders(rendered)
+                if tok not in runtime_auth_vars
+            ]
         except Exception as exc:
             observations[ep.id] = ProbeObservation(
                 endpoint_id=ep.id,

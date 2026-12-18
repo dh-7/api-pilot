@@ -15,7 +15,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from typing import Any
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, quote_plus, urljoin, urlsplit
 
 import anyio
 import httpcore
@@ -528,14 +528,14 @@ def _parse_ip_literal(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Ad
         return None
 
 
-def resolve_and_pin_host(
+def resolve_and_pin_host_ips(
     hostname: str,
     port: int,
     *,
     allow_private_networks: bool = True,
     allowed_hosts: Sequence[str] = (),
-) -> str:
-    """解析并全量校验目标主机 IP，返回首个安全可连接的固定 IP（消除 DNS Rebinding）。"""
+) -> tuple[str, ...]:
+    """解析并全量校验目标主机 IP，返回有序去重的安全固定 IP 元组（防 DNS Rebinding 与双栈回退）。"""
     clean_host = (hostname or "").strip().lower().rstrip(".")
     if not clean_host:
         raise SSRFBlockedError("Outbound host is empty")
@@ -552,7 +552,7 @@ def resolve_and_pin_host(
         )
         if reason:
             raise SSRFBlockedError(f"Outbound IP rejected ({reason}): {clean_host!r}")
-        return str(ip_literal)
+        return (str(ip_literal),)
 
     if not allow_private_networks and (
         clean_host == "localhost"
@@ -570,6 +570,7 @@ def resolve_and_pin_host(
         ) from exc
 
     pinned_ips: list[str] = []
+    seen: set[str] = set()
     for info in infos:
         raw_ip = str(info[4][0])
         resolved_ip = _parse_ip_literal(raw_ip)
@@ -585,11 +586,69 @@ def resolve_and_pin_host(
             raise SSRFBlockedError(
                 f"Outbound URL '{clean_host}' resolved to {reason}"
             )
-        pinned_ips.append(str(resolved_ip))
+        ip_str = str(resolved_ip)
+        if ip_str not in seen:
+            seen.add(ip_str)
+            pinned_ips.append(ip_str)
 
     if not pinned_ips:
         raise SSRFBlockedError(f"No valid IP addresses resolved for host: {clean_host!r}")
-    return pinned_ips[0]
+    return tuple(pinned_ips)
+
+
+def resolve_and_pin_host(
+    hostname: str,
+    port: int,
+    *,
+    allow_private_networks: bool = True,
+    allowed_hosts: Sequence[str] = (),
+) -> str:
+    """解析并全量校验目标主机 IP，返回首个安全可连接的固定 IP（消除 DNS Rebinding）。"""
+    return resolve_and_pin_host_ips(
+        hostname,
+        port,
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
+    )[0]
+
+
+def validate_static_outbound_url(
+    url: str,
+    *,
+    allow_private_networks: bool = True,
+    allowed_hosts: Sequence[str] = (),
+) -> str:
+    """无网络 I/O 的静态 URL 安全预检（防元数据/保留 IP 与非法协议，不阻塞内网域名）。"""
+    cleaned = (url or "").strip()
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise SSRFBlockedError(f"Invalid outbound URL (expected http/https): {url!r}")
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        raise SSRFBlockedError(f"Outbound URL missing hostname: {url!r}")
+    if hostname in _BLOCKED_METADATA_HOSTS:
+        raise SSRFBlockedError(f"Blocked metadata host: {hostname!r}")
+
+    ip_literal = _parse_ip_literal(hostname)
+    if ip_literal is not None:
+        reason = _is_blocked_ip(
+            ip_literal,
+            allow_private_networks=allow_private_networks,
+            hostname=hostname,
+            allowed_hosts=allowed_hosts,
+        )
+        if reason:
+            raise SSRFBlockedError(f"Outbound IP rejected ({reason}): {hostname!r}")
+    elif not allow_private_networks and (
+        hostname == "localhost"
+        or hostname.endswith(".localhost")
+        or hostname.endswith(".internal")
+    ):
+        if not _is_host_allowlisted(hostname, None, allowed_hosts):
+            raise SSRFBlockedError(f"Blocked private/local host: {hostname!r}")
+
+    return cleaned
 
 
 def validate_outbound_url(
@@ -638,19 +697,28 @@ class SSRFSafeSyncBackend(httpcore.SyncBackend):
         local_address: str | None = None,
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.NetworkStream:
-        pinned_ip = resolve_and_pin_host(
+        pinned_ips = resolve_and_pin_host_ips(
             host,
             port,
             allow_private_networks=self.allow_private_networks,
             allowed_hosts=self.allowed_hosts,
         )
-        return super().connect_tcp(
-            pinned_ip,
-            port,
-            timeout=timeout,
-            local_address=local_address,
-            socket_options=socket_options,
-        )
+        last_exc: Exception | None = None
+        for idx, pinned_ip in enumerate(pinned_ips):
+            try:
+                return super().connect_tcp(
+                    pinned_ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if idx == len(pinned_ips) - 1:
+                    raise
+        assert last_exc is not None
+        raise last_exc
 
 
 class SSRFSafeAsyncBackend(httpcore.AnyIOBackend):
@@ -674,22 +742,31 @@ class SSRFSafeAsyncBackend(httpcore.AnyIOBackend):
         local_address: str | None = None,
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        def _pin() -> str:
-            return resolve_and_pin_host(
+        def _pin() -> tuple[str, ...]:
+            return resolve_and_pin_host_ips(
                 host,
                 port,
                 allow_private_networks=self.allow_private_networks,
                 allowed_hosts=self.allowed_hosts,
             )
 
-        pinned_ip = await anyio.to_thread.run_sync(_pin)
-        return await super().connect_tcp(
-            pinned_ip,
-            port,
-            timeout=timeout,
-            local_address=local_address,
-            socket_options=socket_options,
-        )
+        pinned_ips = await anyio.to_thread.run_sync(_pin)
+        last_exc: Exception | None = None
+        for idx, pinned_ip in enumerate(pinned_ips):
+            try:
+                return await super().connect_tcp(
+                    pinned_ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if idx == len(pinned_ips) - 1:
+                    raise
+        assert last_exc is not None
+        raise last_exc
 
 
 def create_ssrf_safe_httpx_client(
@@ -697,22 +774,26 @@ def create_ssrf_safe_httpx_client(
     allow_private_networks: bool = True,
     allowed_hosts: Sequence[str] = (),
     limits: httpx.Limits | None = None,
+    verify: bool = True,
     transport: httpx.BaseTransport | None = None,
     **client_kwargs: Any,
 ) -> httpx.Client:
-    """创建具备建连期 IP Pinning 与 SSRF 防护的同步 httpx.Client。"""
+    """创建具备建连期 IP Pinning 与 SSRF 防护的同步 httpx.Client（Fail-Closed）。"""
     if transport is not None:
         return httpx.Client(transport=transport, **client_kwargs)
     safe_transport = (
-        httpx.HTTPTransport(limits=limits) if limits is not None else httpx.HTTPTransport()
+        httpx.HTTPTransport(limits=limits, verify=verify)
+        if limits is not None
+        else httpx.HTTPTransport(verify=verify)
     )
     pool = getattr(safe_transport, "_pool", None)
-    if pool is not None and hasattr(pool, "_network_backend"):
-        pool._network_backend = SSRFSafeSyncBackend(
-            allow_private_networks=allow_private_networks,
-            allowed_hosts=allowed_hosts,
-        )
-    return httpx.Client(transport=safe_transport, **client_kwargs)
+    if pool is None or not hasattr(pool, "_network_backend"):
+        raise RuntimeError("Failed to attach SSRF IP-pinning network backend")
+    pool._network_backend = SSRFSafeSyncBackend(
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
+    )
+    return httpx.Client(transport=safe_transport, verify=verify, **client_kwargs)
 
 
 def create_ssrf_safe_async_httpx_client(
@@ -720,24 +801,26 @@ def create_ssrf_safe_async_httpx_client(
     allow_private_networks: bool = True,
     allowed_hosts: Sequence[str] = (),
     limits: httpx.Limits | None = None,
+    verify: bool = True,
     transport: httpx.AsyncBaseTransport | None = None,
     **client_kwargs: Any,
 ) -> httpx.AsyncClient:
-    """创建具备建连期 IP Pinning 与 SSRF 防护的异步 httpx.AsyncClient。"""
+    """创建具备建连期 IP Pinning 与 SSRF 防护的异步 httpx.AsyncClient（Fail-Closed）。"""
     if transport is not None:
         return httpx.AsyncClient(transport=transport, **client_kwargs)
     safe_transport = (
-        httpx.AsyncHTTPTransport(limits=limits)
+        httpx.AsyncHTTPTransport(limits=limits, verify=verify)
         if limits is not None
-        else httpx.AsyncHTTPTransport()
+        else httpx.AsyncHTTPTransport(verify=verify)
     )
     pool = getattr(safe_transport, "_pool", None)
-    if pool is not None and hasattr(pool, "_network_backend"):
-        pool._network_backend = SSRFSafeAsyncBackend(
-            allow_private_networks=allow_private_networks,
-            allowed_hosts=allowed_hosts,
-        )
-    return httpx.AsyncClient(transport=safe_transport, **client_kwargs)
+    if pool is None or not hasattr(pool, "_network_backend"):
+        raise RuntimeError("Failed to attach SSRF IP-pinning async network backend")
+    pool._network_backend = SSRFSafeAsyncBackend(
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
+    )
+    return httpx.AsyncClient(transport=safe_transport, verify=verify, **client_kwargs)
 
 
 def is_same_origin(url_a: str, url_b: str) -> bool:
@@ -921,19 +1004,33 @@ def sanitize_headers_snapshot(
     return sanitized
 
 
-def _mask_values_in_obj(obj: Any, secrets: Sequence[str]) -> Any:
-    if not secrets:
+def _build_snapshot_mask_pairs(sensitive_values: Sequence[str]) -> list[tuple[str, str]]:
+    """构造过滤短串后的脱敏替换对（含原文、quote 与 quote_plus 编码变体，按长度降序）。"""
+    pairs: dict[str, str] = {}
+    for raw in sensitive_values:
+        val = str(raw) if raw is not None else ""
+        if len(val) < 4 or _PLACEHOLDER_RE.search(val):
+            continue
+        pairs.setdefault(val, mask_sensitive_value(val))
+        for encoded in (quote(val, safe=""), quote_plus(val)):
+            if encoded != val and len(encoded) >= 4:
+                pairs.setdefault(encoded, "***")
+    return sorted(pairs.items(), key=lambda item: len(item[0]), reverse=True)
+
+
+def _mask_values_in_obj(obj: Any, mask_pairs: Sequence[tuple[str, str]]) -> Any:
+    if not mask_pairs:
         return obj
     if isinstance(obj, str):
         masked = obj
-        for secret in secrets:
-            if secret and secret in masked and not _PLACEHOLDER_RE.search(secret):
-                masked = masked.replace(secret, mask_sensitive_value(secret))
+        for secret, replacement in mask_pairs:
+            if secret in masked:
+                masked = masked.replace(secret, replacement)
         return masked
     if isinstance(obj, list):
-        return [_mask_values_in_obj(item, secrets) for item in obj]
+        return [_mask_values_in_obj(item, mask_pairs) for item in obj]
     if isinstance(obj, dict):
-        return {k: _mask_values_in_obj(v, secrets) for k, v in obj.items()}
+        return {k: _mask_values_in_obj(v, mask_pairs) for k, v in obj.items()}
     return obj
 
 
@@ -956,10 +1053,11 @@ def sanitize_request_snapshot(
                 str(k): (mask_sensitive_value(str(v)) if v is not None else v)
                 for k, v in snapshot["cookies"].items()
             }
-    if sensitive_values:
+    mask_pairs = _build_snapshot_mask_pairs(sensitive_values)
+    if mask_pairs:
         # Preserve unresolved_vars metadata untouched
         saved_unresolved = snapshot.pop("unresolved_vars", None)
-        snapshot = _mask_values_in_obj(snapshot, sensitive_values)
+        snapshot = _mask_values_in_obj(snapshot, mask_pairs)
         if saved_unresolved is not None:
             snapshot["unresolved_vars"] = saved_unresolved
     return snapshot

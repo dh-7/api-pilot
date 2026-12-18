@@ -1,5 +1,8 @@
 import { apiClient, parseTotalCountHeader } from './client';
 import type {
+  CaseDebugRequest,
+  CaseDebugResponse,
+  CaseModuleSummary,
   CaseReviewStatus,
   CaseType,
   DeleteResponse,
@@ -14,6 +17,7 @@ import type {
 
 export interface ListCasesPagedParams {
   endpointId?: number | null;
+  module?: string | null;
   caseType?: CaseType | string | null;
   reviewStatus?: CaseReviewStatus | null;
   keyword?: string | null;
@@ -33,6 +37,9 @@ export async function listCasesPaged(
   };
   if (options.endpointId) {
     params.endpoint_id = options.endpointId;
+  }
+  if (options.module?.trim()) {
+    params.module = options.module.trim();
   }
   if (options.caseType) {
     params.case_type = options.caseType;
@@ -122,6 +129,30 @@ export async function importProjectCasesYaml(
   const { data } = await apiClient.post<TestCaseYamlImportResult>(
     `/api/v1/projects/${pid}/cases/import-yaml`,
     formData,
+  );
+  return data;
+}
+
+export async function listCaseModules(pid: number): Promise<CaseModuleSummary[]> {
+  const { data } = await apiClient.get<CaseModuleSummary[]>(
+    `/api/v1/projects/${pid}/cases/modules`,
+  );
+  return data;
+}
+
+export async function cloneCase(cid: number): Promise<TestCaseRead> {
+  const { data } = await apiClient.post<TestCaseRead>(`/api/v1/cases/${cid}/clone`);
+  return data;
+}
+
+export async function debugCase(
+  pid: number,
+  payload: CaseDebugRequest,
+): Promise<CaseDebugResponse> {
+  const { data } = await apiClient.post<CaseDebugResponse>(
+    `/api/v1/projects/${pid}/cases/debug`,
+    payload,
+    { timeout: 65000 },
   );
   return data;
 }

@@ -46,11 +46,13 @@ import type {
   ScheduleRead,
   TestSuiteRead,
 } from '@/api/types';
+import { useProjectStore } from '@/stores/project';
 import { formatDateTime } from '@/utils/format';
 
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
+const projectStore = useProjectStore();
 
 const pid = computed(() => Number(route.params.pid));
 const loading = ref(false);
@@ -69,8 +71,17 @@ const form = reactive({
   env_id: null as number | null,
   cron_expr: '0 2 * * *',
   enabled: true,
+  timezone: 'Asia/Shanghai',
   notify_webhook_url: '',
 });
+
+const timezoneOptions: SelectOption[] = [
+  { label: 'Asia/Shanghai (北京时间)', value: 'Asia/Shanghai' },
+  { label: 'UTC (标准协调时)', value: 'UTC' },
+  { label: 'America/New_York (美东)', value: 'America/New_York' },
+  { label: 'Europe/London (伦敦)', value: 'Europe/London' },
+  { label: 'Asia/Tokyo (东京)', value: 'Asia/Tokyo' },
+];
 
 const suiteMap = computed<Record<number, string>>(() =>
   Object.fromEntries(suites.value.map((s) => [s.id, s.name])),
@@ -111,8 +122,10 @@ async function loadAll(): Promise<void> {
 function openCreateModal(): void {
   form.name = '';
   form.suite_id = suites.value[0]?.id ?? null;
-  form.env_id = environments.value[0]?.id ?? null;
+  const activeEnv = environments.value.find((e) => e.id === projectStore.activeEnvId);
+  form.env_id = activeEnv?.id ?? environments.value[0]?.id ?? null;
   form.cron_expr = '0 2 * * *';
+  form.timezone = 'Asia/Shanghai';
   form.enabled = true;
   form.notify_webhook_url = '';
   modalVisible.value = true;
@@ -130,6 +143,7 @@ async function handleCreateSchedule(): Promise<void> {
       suite_id: form.suite_id,
       env_id: form.env_id,
       cron_expr: form.cron_expr.trim(),
+      timezone: form.timezone.trim() || 'UTC',
       enabled: form.enabled,
       notify_webhook_url: form.notify_webhook_url.trim() || null,
     });
@@ -187,10 +201,11 @@ const scheduleColumns = computed<DataTableColumns<ScheduleRead>>(() => [
     render: (row) => envMap.value[row.env_id] ?? `Env #${row.env_id}`,
   },
   {
-    title: 'Cron (UTC)',
+    title: 'Cron / 时区',
     key: 'cron_expr',
-    width: 130,
-    render: (row) => h('span', { class: 'mono-text' }, row.cron_expr),
+    width: 170,
+    render: (row) =>
+      h('span', { class: 'mono-text' }, `${row.cron_expr} (${row.timezone || 'UTC'})`),
   },
   {
     title: '启用',
@@ -355,7 +370,7 @@ onMounted(() => {
         <NTabs type="line">
           <NTabPane name="schedules" tab="定时回归调度">
             <NAlert type="info" style="margin-bottom: 12px">
-              内置轻量化单机 5 段 Cron 调度器（UTC 时间，支持 <code>ENABLE_SCHEDULER=true</code> 后台常驻，自带防重入锁与 SSRF 通知防护）。
+              内置轻量化单机 5 段 Cron 调度器（支持 IANA 时区与夏令时校准、<code>ENABLE_SCHEDULER=true</code> 后台常驻，自带防重入锁与 SSRF 通知防护）。
             </NAlert>
             <NDataTable
               :columns="scheduleColumns"
@@ -405,8 +420,17 @@ onMounted(() => {
         <NFormItem label="目标运行环境" required>
           <NSelect v-model:value="form.env_id" :options="envOptions" placeholder="选择环境" />
         </NFormItem>
-        <NFormItem label="5 段 Cron 表达式（UTC：分 时 日 月 周）" required>
+        <NFormItem label="5 段 Cron 表达式（分 时 日 月 周）" required>
           <NInput v-model:value="form.cron_expr" class="mono-text" placeholder="*/30 * * * *" />
+        </NFormItem>
+        <NFormItem label="调度时区 (IANA Timezone)">
+          <NSelect
+            v-model:value="form.timezone"
+            filterable
+            tag
+            :options="timezoneOptions"
+            placeholder="例如 Asia/Shanghai 或 UTC"
+          />
         </NFormItem>
         <NFormItem label="失败回调 Webhook URL（可选）">
           <NInput v-model:value="form.notify_webhook_url" placeholder="https://hooks.example.com/notify" />

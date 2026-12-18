@@ -152,6 +152,21 @@ class InMemoryCoordinator:
             self._windows.pop(oldest, None)
             self._last_seen.pop(oldest, None)
 
+    def _evict_expiring_map(
+        self,
+        store: dict[Any, Any],
+        now: float,
+        *,
+        exp_getter: Any,
+    ) -> None:
+        """清理过期条目并在超出 max_keys 时按最早到期时间驱逐，防内存无界增长。"""
+        stale = [k for k, v in store.items() if exp_getter(v) <= now]
+        for k in stale:
+            store.pop(k, None)
+        while len(store) >= self._max_keys:
+            oldest_key = min(store, key=lambda k: exp_getter(store[k]))
+            store.pop(oldest_key, None)
+
     def check_rate_limit(
         self,
         scope: str,
@@ -214,6 +229,7 @@ class InMemoryCoordinator:
             existing = self._locks.get(lock_key)
             if existing is not None and existing[1] > now:
                 return None
+            self._evict_expiring_map(self._locks, now, exp_getter=lambda v: v[1])
             self._locks[lock_key] = (token, now + max(1, int(ttl_seconds)))
             return token
 
@@ -233,8 +249,10 @@ class InMemoryCoordinator:
                 self._locks.pop(lock_key, None)
 
     def publish_run_cancel(self, run_id: int, *, ttl_seconds: int = 3600) -> None:
+        now = time.monotonic()
         with self._lock:
-            self._cancels[run_id] = time.monotonic() + max(10, int(ttl_seconds))
+            self._evict_expiring_map(self._cancels, now, exp_getter=lambda v: v)
+            self._cancels[run_id] = now + max(10, int(ttl_seconds))
 
     def is_cancel_signaled(self, run_id: int) -> bool:
         now = time.monotonic()
@@ -252,8 +270,10 @@ class InMemoryCoordinator:
             self._cancels.pop(run_id, None)
 
     def publish_ai_job_cancel(self, job_id: int, *, ttl_seconds: int = 3600) -> None:
+        now = time.monotonic()
         with self._lock:
-            self._ai_job_cancels[job_id] = time.monotonic() + max(10, int(ttl_seconds))
+            self._evict_expiring_map(self._ai_job_cancels, now, exp_getter=lambda v: v)
+            self._ai_job_cancels[job_id] = now + max(10, int(ttl_seconds))
 
     def is_ai_job_cancel_signaled(self, job_id: int) -> bool:
         now = time.monotonic()
@@ -278,10 +298,15 @@ class InMemoryCoordinator:
         *,
         ttl_seconds: int = 300,
     ) -> None:
+        now = time.monotonic()
         with self._lock:
+            if (namespace, key) not in self._ephemeral:
+                self._evict_expiring_map(self._ephemeral, now, exp_getter=lambda v: v[1])
+            elif len(self._ephemeral) >= self._max_keys:
+                self._evict_expiring_map(self._ephemeral, now, exp_getter=lambda v: v[1])
             self._ephemeral[(namespace, key)] = (
                 dict(data),
-                time.monotonic() + max(1, int(ttl_seconds)),
+                now + max(1, int(ttl_seconds)),
             )
 
     def pop_ephemeral(self, namespace: str, key: str) -> dict[str, Any] | None:
@@ -524,13 +549,31 @@ class RedisCoordinator:
         ttl_seconds: int = 300,
     ) -> None:
         rkey = f"apipilot:eph:{namespace}:{key}"
-        self._client.set(rkey, json.dumps(data, ensure_ascii=False), ex=max(1, int(ttl_seconds)))
+        try:
+            self._client.set(
+                rkey,
+                json.dumps(data, ensure_ascii=False),
+                ex=max(1, int(ttl_seconds)),
+            )
+        except self._redis_error_cls as exc:
+            self._log_redis_error("set_ephemeral", exc, level=logging.ERROR)
+            self._fallback.set_ephemeral(
+                namespace,
+                key,
+                data,
+                ttl_seconds=ttl_seconds,
+            )
 
     def pop_ephemeral(self, namespace: str, key: str) -> dict[str, Any] | None:
         rkey = f"apipilot:eph:{namespace}:{key}"
-        raw = self._client.getdel(rkey)
+        try:
+            raw = self._client.getdel(rkey)
+        except self._redis_error_cls as exc:
+            self._log_redis_error("pop_ephemeral", exc, level=logging.ERROR)
+            return self._fallback.pop_ephemeral(namespace, key)
         if not raw:
-            return None
+            # 闪断期间降级写入了本地内存，恢复后需兜底尝试消费 _fallback
+            return self._fallback.pop_ephemeral(namespace, key)
         loaded = json.loads(str(raw))
         return dict(loaded) if isinstance(loaded, dict) else None
 
@@ -568,6 +611,7 @@ class RedisCoordinator:
             return False, None
 
     def reset(self) -> None:
+        self._fallback.reset()
         prefixes = (
             "apipilot:rl:*",
             "apipilot:lock:*",
@@ -575,11 +619,14 @@ class RedisCoordinator:
             "apipilot:run:cancel:*",
             "apipilot:ai_job:cancel:*",
         )
-        for prefix in prefixes:
-            keys = list(self._client.scan_iter(match=prefix, count=200))
-            if keys:
-                self._client.delete(*keys)
-        self._client.delete("apipilot:workers")
+        try:
+            for prefix in prefixes:
+                keys = list(self._client.scan_iter(match=prefix, count=200))
+                if keys:
+                    self._client.delete(*keys)
+            self._client.delete("apipilot:workers")
+        except self._redis_error_cls as exc:
+            self._log_redis_error("reset", exc)
 
 
 _coord_lock = threading.Lock()

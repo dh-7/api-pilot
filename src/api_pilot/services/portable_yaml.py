@@ -12,7 +12,11 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from api_pilot.core.security import safe_load_yaml_bounded
+from api_pilot.core.security import (
+    SSRFBlockedError,
+    safe_load_yaml_bounded,
+    validate_static_outbound_url,
+)
 from api_pilot.models import ApiEndpoint, Environment, Project, TestCase, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.schemas.environment import EnvironmentCreate
@@ -31,10 +35,30 @@ from api_pilot.services.case_storage import (
     resolve_cases_dir,
     save_cases_yaml_batch,
     save_project_data_file,
+    validate_suite_setup_chain,
 )
 from api_pilot.specs.schema_utils import compute_contract_hash
 
 _SECRET_KEY_RE = re.compile(r"(token|secret|password|passwd|api_key|apikey|auth)", re.IGNORECASE)
+_TEMPLATE_REF_RE = re.compile(r"\{\{.+?\}\}")
+_AUTH_META_KEYS: frozenset[str] = frozenset(
+    {
+        "type",
+        "method",
+        "path_or_url",
+        "token_url",
+        "client_id",
+        "client_secret_key",
+        "scope",
+        "audience",
+        "inject_header",
+        "token_prefix",
+        "export_var",
+        "extract_source",
+        "extract_expr",
+        "refresh_on_401",
+    }
+)
 
 
 class PortableYamlError(ValueError):
@@ -68,13 +92,87 @@ def _load_yaml_mapping(raw_bytes: bytes, *, label: str) -> dict[str, Any]:
     return parsed
 
 
+def _has_template_ref(val: Any) -> bool:
+    return isinstance(val, str) and bool(_TEMPLATE_REF_RE.search(val))
+
+
 def _mask_global_vars(global_vars: dict[str, Any], *, mask_secrets: bool) -> dict[str, Any]:
     if not mask_secrets:
         return dict(global_vars)
     return {
-        key: ("***" if _SECRET_KEY_RE.search(str(key)) else val)
+        key: ("***" if _SECRET_KEY_RE.search(str(key)) and not _has_template_ref(val) else val)
         for key, val in global_vars.items()
     }
+
+
+def _mask_sensitive_mapping(
+    obj: Any,
+    *,
+    mask_secrets: bool,
+    exempt_keys: frozenset[str] = frozenset(),
+    parent_sensitive: bool = False,
+) -> Any:
+    if not mask_secrets:
+        if isinstance(obj, dict):
+            return dict(obj)
+        if isinstance(obj, list):
+            return list(obj)
+        return obj
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if ks in exempt_keys:
+                out[k] = v
+                continue
+            is_sens = parent_sensitive or bool(_SECRET_KEY_RE.search(ks))
+            out[k] = _mask_sensitive_mapping(
+                v,
+                mask_secrets=True,
+                exempt_keys=frozenset(),
+                parent_sensitive=is_sens,
+            )
+        return out
+    if isinstance(obj, list):
+        return [
+            _mask_sensitive_mapping(
+                item,
+                mask_secrets=True,
+                exempt_keys=frozenset(),
+                parent_sensitive=parent_sensitive,
+            )
+            for item in obj
+        ]
+    if parent_sensitive and obj is not None and not _has_template_ref(obj):
+        return "***"
+    return obj
+
+
+def _validate_env_urls_static(
+    *,
+    base_url: str,
+    service_urls: dict[str, str],
+    auth_config: dict[str, Any] | None,
+) -> tuple[str, dict[str, str]]:
+    """对 YAML 导入的环境变量 URL 执行静态 SSRF 预检，拦云元数据与保留网段。"""
+    try:
+        clean_base = validate_static_outbound_url(base_url, allow_private_networks=True)
+        clean_services = {
+            alias: validate_static_outbound_url(str(raw_url), allow_private_networks=True)
+            for alias, raw_url in service_urls.items()
+        }
+        if isinstance(auth_config, dict):
+            if auth_config.get("type") == "oauth2_client_credentials":
+                raw_tok = str(auth_config.get("token_url") or "").strip()
+                if raw_tok.startswith(("http://", "https://")):
+                    validate_static_outbound_url(raw_tok, allow_private_networks=True)
+            elif auth_config.get("type") == "http_login":
+                raw_login = str(auth_config.get("path_or_url") or "").strip()
+                if raw_login.startswith(("http://", "https://")):
+                    validate_static_outbound_url(raw_login, allow_private_networks=True)
+    except SSRFBlockedError as exc:
+        raise PortableYamlError(str(exc)) from exc
+    return clean_base, clean_services
 
 
 def _project_yaml_dir(project_id: int, *, cases_dir: Path | None = None) -> Path:
@@ -99,7 +197,19 @@ def build_environments_yaml_payload(
                 dict(env.global_vars or {}),
                 mask_secrets=mask_secrets,
             ),
+            "default_headers": _mask_sensitive_mapping(
+                dict(getattr(env, "default_headers", None) or {}),
+                mask_secrets=mask_secrets,
+            ),
+            "verify_tls": bool(getattr(env, "verify_tls", True)),
+            "service_urls": dict(getattr(env, "service_urls", None) or {}),
         }
+        if getattr(env, "auth_config", None):
+            entry["auth_config"] = _mask_sensitive_mapping(
+                dict(env.auth_config or {}),
+                mask_secrets=mask_secrets,
+                exempt_keys=_AUTH_META_KEYS,
+            )
         secret_keys = env.secret_keys
         if secret_keys:
             # Never persist or export plaintext secret_vars to YAML files on disk
@@ -170,10 +280,20 @@ def _upsert_environments_from_items(
             for k, v in (spec.secret_vars or {}).items()
             if str(v).strip() not in {"", "***", "****"}
         }
+        auth_dict = spec.auth_config.model_dump() if spec.auth_config is not None else None
+        clean_base, clean_services = _validate_env_urls_static(
+            base_url=spec.base_url,
+            service_urls=dict(spec.service_urls),
+            auth_config=auth_dict,
+        )
         existing = existing_by_name.get(spec.name)
         if existing is not None:
-            existing.base_url = spec.base_url
+            existing.base_url = clean_base
             existing.global_vars = dict(spec.global_vars)
+            existing.default_headers = dict(spec.default_headers)
+            existing.verify_tls = bool(spec.verify_tls)
+            existing.service_urls = clean_services
+            existing.auth_config = auth_dict
             if cleaned_secrets:
                 merged_secrets = dict(existing.secret_vars or {})
                 merged_secrets.update(cleaned_secrets)
@@ -184,9 +304,13 @@ def _upsert_environments_from_items(
             env = Environment(
                 project_id=project_id,
                 name=spec.name,
-                base_url=spec.base_url,
+                base_url=clean_base,
                 global_vars=dict(spec.global_vars),
                 secret_vars=cleaned_secrets,
+                default_headers=dict(spec.default_headers),
+                verify_tls=bool(spec.verify_tls),
+                service_urls=clean_services,
+                auth_config=auth_dict,
             )
             db.add(env)
             existing_by_name[spec.name] = env
@@ -233,17 +357,24 @@ def build_suites_yaml_payload(
         hydrated = hydrate_case_from_yaml(tc)
         code_by_id[tc.id] = ensure_case_code(hydrated)
 
+    suites_by_id = {suite.id: suite for suite in suites}
     serialized: list[dict[str, Any]] = []
     for suite in suites:
         case_codes = [
             code_by_id[cid] for cid in (suite.case_ids or []) if cid in code_by_id
         ]
-        serialized.append(
-            {
-                "name": suite.name,
-                "case_codes": case_codes,
-            }
-        )
+        suite_doc: dict[str, Any] = {
+            "name": suite.name,
+            "case_codes": case_codes,
+            "parallelism": int(getattr(suite, "parallelism", 1) or 1),
+            "persist_cookies": bool(getattr(suite, "persist_cookies", False)),
+        }
+        if getattr(suite, "timeout_seconds", None) is not None:
+            suite_doc["timeout_seconds"] = suite.timeout_seconds
+        setup_sid = getattr(suite, "setup_suite_id", None)
+        if setup_sid is not None and setup_sid in suites_by_id:
+            suite_doc["setup_suite_name"] = suites_by_id[setup_sid].name
+        serialized.append(suite_doc)
     return {"suites": serialized}
 
 
@@ -350,9 +481,28 @@ def _upsert_suites_from_items(
                     )
                 resolved_case_ids.append(cid)
 
+        raw_parallelism = item.get("parallelism", 1)
+        try:
+            parallelism = max(1, min(20, int(raw_parallelism)))
+        except (TypeError, ValueError) as exc:
+            raise PortableYamlError(f"suites[{idx}].parallelism must be an integer") from exc
+        raw_timeout = item.get("timeout_seconds")
+        timeout_seconds: int | None = None
+        if raw_timeout is not None:
+            try:
+                timeout_seconds = max(10, min(86400, int(raw_timeout)))
+            except (TypeError, ValueError) as exc:
+                raise PortableYamlError(
+                    f"suites[{idx}].timeout_seconds must be an integer"
+                ) from exc
+        persist_cookies = bool(item.get("persist_cookies", False))
+
         existing = suites_by_name.get(clean_name)
         if existing is not None:
             existing.case_ids = resolved_case_ids
+            existing.parallelism = parallelism
+            existing.timeout_seconds = timeout_seconds
+            existing.persist_cookies = persist_cookies
             updated += 1
             touched.append(existing)
         else:
@@ -360,11 +510,50 @@ def _upsert_suites_from_items(
                 project_id=project_id,
                 name=clean_name,
                 case_ids=resolved_case_ids,
+                parallelism=parallelism,
+                timeout_seconds=timeout_seconds,
+                persist_cookies=persist_cookies,
             )
             db.add(suite)
             suites_by_name[clean_name] = suite
             created += 1
             touched.append(suite)
+
+    db.flush()
+
+    # 两阶段按名称回填 setup_suite_id，并执行图环路与链深校验
+    for idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            continue
+        clean_name = str(item.get("name") or "").strip()[:200]
+        target_suite = suites_by_name.get(clean_name)
+        if target_suite is None:
+            continue
+        if "setup_suite_name" in item:
+            raw_setup_name = item.get("setup_suite_name")
+            if raw_setup_name is None or str(raw_setup_name).strip() == "":
+                target_suite.setup_suite_id = None
+            else:
+                setup_name = str(raw_setup_name).strip()
+                setup_target = suites_by_name.get(setup_name)
+                if setup_target is None:
+                    raise PortableYamlError(
+                        f"suites[{idx}] references unknown setup_suite_name '{setup_name}' "
+                        f"in project {project_id}"
+                    )
+                target_suite.setup_suite_id = setup_target.id
+
+    db.flush()
+    for suite in touched:
+        try:
+            validate_suite_setup_chain(
+                db,
+                project_id=project_id,
+                suite_id=suite.id,
+                setup_suite_id=suite.setup_suite_id,
+            )
+        except ValueError as exc:
+            raise PortableYamlError(str(exc)) from exc
 
     db.commit()
     for suite in touched:

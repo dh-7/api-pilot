@@ -22,8 +22,13 @@ from api_pilot.services.portable_yaml import sync_project_contracts_yaml
 from api_pilot.specs.openapi_parser import (
     ParsedEndpoint,
     parse_openapi_bytes,
+    parse_openapi_zip_bytes,
     parse_swagger_or_openapi_bytes,
 )
+
+
+def _is_zip_archive(raw_bytes: bytes, filename: str | None = None) -> bool:
+    return raw_bytes.startswith(b"PK\x03\x04") or (filename or "").strip().lower().endswith(".zip")
 
 
 class OpenAPIUrlFetchError(RuntimeError):
@@ -85,12 +90,17 @@ def import_openapi_for_project(
     project_id: int,
     raw_bytes: bytes,
     *,
+    filename: str | None = None,
     sync_deprecated: bool = False,
     remove_deprecated: bool = False,
     cases_dir: Path | None = None,
 ) -> EndpointUpsertSummary:
-    """Parse an OpenAPI 3.x payload and idempotently upsert endpoints for a project."""
-    parsed_endpoints = parse_openapi_bytes(raw_bytes)
+    """Parse OpenAPI 3.x (or multi-file ZIP) and idempotently upsert project endpoints."""
+    parsed_endpoints = (
+        parse_openapi_zip_bytes(raw_bytes)
+        if _is_zip_archive(raw_bytes, filename)
+        else parse_openapi_bytes(raw_bytes)
+    )
     return upsert_parsed_endpoints(
         db,
         project_id,
@@ -249,9 +259,15 @@ def diff_openapi_for_project(
     db: Session,
     project_id: int,
     raw_bytes: bytes,
+    *,
+    filename: str | None = None,
 ) -> OpenAPIDiffResult:
-    """Preview endpoint diff from uploaded OpenAPI 3.x or Swagger 2.0 bytes."""
-    parsed_endpoints = parse_swagger_or_openapi_bytes(raw_bytes)
+    """Preview endpoint diff from uploaded OpenAPI 3.x, Swagger 2.0, or ZIP bundle bytes."""
+    parsed_endpoints = (
+        parse_openapi_zip_bytes(raw_bytes)
+        if _is_zip_archive(raw_bytes, filename)
+        else parse_swagger_or_openapi_bytes(raw_bytes)
+    )
     return diff_parsed_endpoints(db, project_id, parsed_endpoints)
 
 

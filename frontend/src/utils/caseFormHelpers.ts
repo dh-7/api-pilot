@@ -1,0 +1,315 @@
+import type {
+  AssertionType,
+  ExtractMatchMode,
+  ExtractRule,
+  ExtractSource,
+  PollConfig,
+  RequestSpec,
+  RetryPolicy,
+} from '@/api/types';
+
+const NUMERIC_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
+  'status_code',
+  'response_time_lt',
+  'jsonpath_gt',
+  'jsonpath_gte',
+  'jsonpath_lt',
+  'jsonpath_lte',
+  'jsonpath_len_eq',
+  'jsonpath_len_gte',
+  'jsonpath_len_lte',
+  'binary_size_gte',
+  'p95_latency_lt',
+  'p99_latency_lt',
+  'error_rate_lt',
+  'rps_gt',
+  'success_count_lte',
+]);
+
+// 以下断言期望值必须严格保留原始字符串（防纯数字 SHA-256 / 正则表达式 / 关键字被误转为 Number）
+const STRING_LITERAL_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
+  'header_eq',
+  'header_contains',
+  'body_contains',
+  'jsonpath_regex',
+  'jsonpath_type',
+  'binary_sha256_eq',
+]);
+
+// 混合类型断言：需要保留 string vs number/bool/null/object 差异的断言类型
+const TYPED_VALUE_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
+  'jsonpath_eq',
+  'jsonpath_ne',
+  'jsonpath_contains',
+  'jsonpath_all_eq',
+  'jsonpath_any_eq',
+]);
+
+function looksLikeNonStringLiteral(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (
+    trimmed === 'true' ||
+    trimmed === 'false' ||
+    trimmed === 'null' ||
+    /^-?\d+(\.\d+)?$/.test(trimmed)
+  ) {
+    return true;
+  }
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function formatExpectedForInput(val: unknown, type?: AssertionType): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') {
+    if (type && TYPED_VALUE_ASSERTION_TYPES.has(type) && looksLikeNonStringLiteral(val)) {
+      return JSON.stringify(val);
+    }
+    return val;
+  }
+  return JSON.stringify(val);
+}
+
+export function parseExpectedValue(raw: string, type: AssertionType): unknown {
+  const trimmed = raw.trim();
+  if (type === 'json_schema' && trimmed === '') {
+    return null;
+  }
+  if (type === 'body_not_contains') {
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (Array.isArray(parsed)) {
+          return parsed;
+        }
+      } catch {
+        return raw;
+      }
+    }
+    return raw;
+  }
+  if (STRING_LITERAL_ASSERTION_TYPES.has(type)) {
+    return raw;
+  }
+  if (NUMERIC_ASSERTION_TYPES.has(type)) {
+    const num = Number(trimmed);
+    if (!Number.isNaN(num) && trimmed !== '') return num;
+  }
+  if (type === 'jsonpath_exists' || type === 'header_exists') {
+    if (trimmed === 'false') return false;
+    if (trimmed === 'true' || trimmed === '') return true;
+  }
+  if (type === 'repeat_consistent_jsonpath' && trimmed === '') {
+    return null;
+  }
+  // 混合类型断言中显式用双引号包裹的字符串字面量（如 "20260001" / "true"）还原为 string
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (typeof parsed === 'string') {
+        return parsed;
+      }
+    } catch {
+      // 保留原始文本
+    }
+  }
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  if (trimmed === 'null') return null;
+  if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
+export function sanitizeExtractRules(rules: ExtractRule[]): ExtractRule[] {
+  const cleaned: ExtractRule[] = [];
+  for (const item of rules) {
+    const varName = (item.var_name ?? '').trim();
+    if (!varName) continue;
+    const source: ExtractSource = item.source ?? 'json';
+    const rawExpr = (item.expression ?? '').trim();
+    const rawJsonpath = (item.jsonpath ?? '').trim();
+    const expr = rawExpr || rawJsonpath;
+
+    // text 允许留空；binary 留空时默认回填为 'sha256'（与后端 ExtractRule 默认行为一致）
+    if (source !== 'text' && source !== 'binary' && !expr) {
+      continue;
+    }
+    const effectiveExpr = source === 'binary' && !expr ? 'sha256' : expr;
+
+    const matchMode: ExtractMatchMode = item.match_mode ?? 'first';
+    const normalized: ExtractRule = {
+      var_name: varName,
+      source,
+      match_mode: matchMode,
+      ...(source === 'json' ? { jsonpath: effectiveExpr } : {}),
+      ...(rawExpr || source !== 'json' ? { expression: effectiveExpr } : {}),
+      ...(item.required ? { required: true } : {}),
+      ...(item.default !== undefined && item.default !== null ? { default: item.default } : {}),
+      ...(item.sensitive ? { sensitive: true } : {}),
+    };
+    cleaned.push(normalized);
+  }
+  return cleaned;
+}
+
+export interface PreservedCaseExtras {
+  cookies: Record<string, unknown> | null;
+  repeatRerender: boolean;
+  delayBeforeMs: number | null;
+  retry: RetryPolicy | null;
+  pollUntil: PollConfig | null;
+  dependsOn: string[];
+  coveragePoints: string[];
+}
+
+export function clonePlainJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+export function extractPreservedCaseExtras(src?: {
+  request?: Partial<RequestSpec> | null;
+  depends_on?: string[] | null;
+  coverage_points?: string[] | null;
+} | null): PreservedCaseExtras {
+  const req = src?.request;
+  return {
+    cookies:
+      req?.cookies && typeof req.cookies === 'object' && Object.keys(req.cookies).length > 0
+        ? clonePlainJson(req.cookies)
+        : null,
+    repeatRerender: Boolean(req?.repeat_rerender),
+    delayBeforeMs: typeof req?.delay_before_ms === 'number' ? req.delay_before_ms : null,
+    retry: req?.retry && typeof req.retry === 'object' ? clonePlainJson(req.retry) : null,
+    pollUntil:
+      req?.poll_until && typeof req.poll_until === 'object'
+        ? clonePlainJson(req.poll_until)
+        : null,
+    dependsOn: Array.isArray(src?.depends_on) ? [...src.depends_on] : [],
+    coveragePoints: Array.isArray(src?.coverage_points) ? [...src.coverage_points] : [],
+  };
+}
+
+export function applyPreservedRequestExtras(extras: PreservedCaseExtras): Partial<RequestSpec> {
+  return {
+    ...(extras.cookies ? { cookies: clonePlainJson(extras.cookies) } : {}),
+    ...(extras.repeatRerender ? { repeat_rerender: true } : {}),
+    ...(extras.delayBeforeMs !== null ? { delay_before_ms: extras.delayBeforeMs } : {}),
+    ...(extras.retry ? { retry: clonePlainJson(extras.retry) } : {}),
+    ...(extras.pollUntil ? { poll_until: clonePlainJson(extras.pollUntil) } : {}),
+  };
+}
+
+export interface CaseConflictCheckInput {
+  hasLoadProfile: boolean;
+  hasRetry: boolean;
+  hasPollUntil: boolean;
+  repeat: number;
+  hasForEach: boolean;
+  hasParameters: boolean;
+  hasDataFile: boolean;
+}
+
+export function validateCaseFormConflicts(input: CaseConflictCheckInput): string[] {
+  const conflicts: string[] = [];
+  if (input.hasLoadProfile) {
+    if (input.hasRetry) conflicts.push('并发压测 (load_profile) 不能与自动重试 (retry) 同时启用');
+    if (input.hasPollUntil) conflicts.push('并发压测 (load_profile) 不能与异步轮询 (poll_until) 同时启用');
+    if (input.repeat > 1) conflicts.push('并发压测 (load_profile) 不能与重放次数 > 1 (repeat) 同时启用');
+    if (input.hasForEach) conflicts.push('并发压测 (load_profile) 不能与集合循环 (for_each) 同时启用');
+  }
+  if (input.hasPollUntil && input.repeat > 1) {
+    conflicts.push('异步轮询 (poll_until) 不能与重放次数 > 1 (repeat) 同时启用');
+  }
+  if (input.hasForEach && (input.hasParameters || input.hasDataFile)) {
+    conflicts.push('集合循环 (for_each) 不能与 DDT 数据驱动参数表或数据文件同时启用');
+  }
+  return conflicts;
+}
+
+export interface PollAssertionDraft {
+  type: AssertionType;
+  target: string;
+  expectedRaw: string;
+}
+
+export interface CaseAdvancedModel {
+  cookies: Record<string, unknown>;
+  delayBeforeMs: number | null;
+  repeat: number;
+  repeatRerender: boolean;
+  skipIf: {
+    left: string;
+    operator?: 'eq' | 'ne' | 'empty' | 'not_empty' | 'contains' | 'not_contains';
+    right?: unknown;
+    reason?: string | null;
+  } | null;
+  forEach: {
+    items_var: string;
+    item_alias?: string;
+    index_alias?: string;
+    max_iterations?: number;
+  } | null;
+  retry: RetryPolicy | null;
+  pollUntil: {
+    interval_ms: number;
+    timeout_ms: number;
+    until_assertions: PollAssertionDraft[];
+  } | null;
+  loadProfile: {
+    concurrency: number;
+    total_requests: number;
+    timeout_seconds?: number;
+  } | null;
+  dependsOn: string[];
+  coveragePoints: string[];
+}
+
+export function toPollConfigPayload(
+  draft: CaseAdvancedModel['pollUntil'],
+): PollConfig | null {
+  if (!draft) return null;
+  const rules = draft.until_assertions
+    .filter((r) => r.type)
+    .map((r) => ({
+      type: r.type,
+      target: r.target.trim(),
+      expected: parseExpectedValue(r.expectedRaw, r.type),
+    }));
+  if (rules.length === 0) return null;
+  return {
+    interval_ms: draft.interval_ms,
+    timeout_ms: draft.timeout_ms,
+    until_assertions: rules,
+  };
+}
+
+export function fromPollConfigPayload(
+  poll: PollConfig | null | undefined,
+): CaseAdvancedModel['pollUntil'] {
+  if (!poll) return null;
+  return {
+    interval_ms: poll.interval_ms ?? 500,
+    timeout_ms: poll.timeout_ms ?? 15000,
+    until_assertions: (poll.until_assertions ?? []).map((r) => ({
+      type: r.type,
+      target: r.target ?? '',
+      expectedRaw: formatExpectedForInput(r.expected, r.type),
+    })),
+  };
+}

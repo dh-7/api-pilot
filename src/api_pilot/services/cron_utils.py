@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 class CronExpressionError(ValueError):
@@ -132,34 +133,107 @@ def _matches_day(parsed: ParsedCron, dt: datetime) -> bool:
     return dom_ok or dow_ok
 
 
-def next_run_time(expr: str, *, after: datetime | None = None) -> datetime:
-    """计算指定 Cron 表达式在 after 之后的下一次 UTC 触发时间（精确到分钟）。"""
+def validate_timezone(tz_name: str | None) -> ZoneInfo:
+    """校验并返回 IANA 时区对象，缺省时默认为 UTC。"""
+    cleaned = (tz_name or "UTC").strip() or "UTC"
+    if cleaned.upper() == "UTC":
+        return ZoneInfo("UTC")
+    try:
+        return ZoneInfo(cleaned)
+    except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+        raise CronExpressionError(f"Unsupported timezone: {tz_name!r}") from exc
+
+
+def next_run_time(
+    expr: str,
+    *,
+    after: datetime | None = None,
+    tz_name: str = "UTC",
+) -> datetime:
+    """计算指定 Cron 表达式在目标时区下于 after 之后的下一次 UTC 触发时间（免疫 DST 空洞/回拨）。"""
     parsed = parse_cron_expr(expr)
+    tz = validate_timezone(tz_name)
     base = after if after is not None else datetime.now(UTC)
     if base.tzinfo is None:
         base = base.replace(tzinfo=UTC)
     else:
         base = base.astimezone(UTC)
 
-    cursor = base.replace(second=0, microsecond=0) + timedelta(minutes=1)
-    max_limit = cursor + timedelta(days=366 * 4)
+    base_minute_utc = base.replace(second=0, microsecond=0)
+    if str(tz) == "UTC":
+        cursor = base_minute_utc + timedelta(minutes=1)
+        max_limit = cursor + timedelta(days=366 * 4)
 
-    while cursor < max_limit:
-        if cursor.month not in parsed.months:
-            next_month = cursor.month + 1
-            next_year = cursor.year + (1 if next_month > 12 else 0)
-            next_month = 1 if next_month > 12 else next_month
-            cursor = cursor.replace(year=next_year, month=next_month, day=1, hour=0, minute=0)
-            continue
-        if not _matches_day(parsed, cursor):
-            cursor = (cursor + timedelta(days=1)).replace(hour=0, minute=0)
-            continue
-        if cursor.hour not in parsed.hours:
-            cursor = (cursor + timedelta(hours=1)).replace(minute=0)
-            continue
-        if cursor.minute not in parsed.minutes:
-            cursor = cursor + timedelta(minutes=1)
-            continue
-        return cursor
+        while cursor < max_limit:
+            if cursor.month not in parsed.months:
+                next_month = cursor.month + 1
+                next_year = cursor.year + (1 if next_month > 12 else 0)
+                next_month = 1 if next_month > 12 else next_month
+                cursor = cursor.replace(year=next_year, month=next_month, day=1, hour=0, minute=0)
+                continue
+            if not _matches_day(parsed, cursor):
+                cursor = (cursor + timedelta(days=1)).replace(hour=0, minute=0)
+                continue
+            if cursor.hour not in parsed.hours:
+                cursor = (cursor + timedelta(hours=1)).replace(minute=0)
+                continue
+            if cursor.minute not in parsed.minutes:
+                cursor = cursor + timedelta(minutes=1)
+                continue
+            return cursor
+    else:
+        # 从前推 2 小时的本地墙上时间起步，维护最早合法 best_utc 防 DST 回拨重叠小时跳步
+        start_local = (base_minute_utc - timedelta(hours=2)).astimezone(tz).replace(tzinfo=None)
+        naive_cursor = start_local
+        max_naive = start_local + timedelta(days=366 * 4)
+        best_utc: datetime | None = None
+        best_stop_naive: datetime | None = None
+
+        while naive_cursor < max_naive:
+            if best_stop_naive is not None and naive_cursor >= best_stop_naive:
+                assert best_utc is not None
+                return best_utc
+            if naive_cursor.month not in parsed.months:
+                next_month = naive_cursor.month + 1
+                next_year = naive_cursor.year + (1 if next_month > 12 else 0)
+                next_month = 1 if next_month > 12 else next_month
+                naive_cursor = naive_cursor.replace(
+                    year=next_year,
+                    month=next_month,
+                    day=1,
+                    hour=0,
+                    minute=0,
+                )
+                continue
+            if not _matches_day(parsed, naive_cursor):
+                naive_cursor = (naive_cursor + timedelta(days=1)).replace(hour=0, minute=0)
+                continue
+            if naive_cursor.hour not in parsed.hours:
+                naive_cursor = (naive_cursor + timedelta(hours=1)).replace(minute=0)
+                continue
+            if naive_cursor.minute not in parsed.minutes:
+                naive_cursor = naive_cursor + timedelta(minutes=1)
+                continue
+
+            for fold_val in (0, 1):
+                cand_local = naive_cursor.replace(tzinfo=tz, fold=fold_val)
+                cand_utc = cand_local.astimezone(UTC)
+                roundtrip = cand_utc.astimezone(tz)
+                if (
+                    roundtrip.year == naive_cursor.year
+                    and roundtrip.month == naive_cursor.month
+                    and roundtrip.day == naive_cursor.day
+                    and roundtrip.hour == naive_cursor.hour
+                    and roundtrip.minute == naive_cursor.minute
+                    and cand_utc > base_minute_utc
+                ):
+                    if best_utc is None or cand_utc < best_utc:
+                        best_utc = cand_utc
+                        best_stop_naive = naive_cursor + timedelta(hours=3)
+                    break
+            naive_cursor = naive_cursor + timedelta(minutes=1)
+
+        if best_utc is not None:
+            return best_utc
 
     raise CronExpressionError(f"Cron expression {expr!r} has no matching run time within 4 years")

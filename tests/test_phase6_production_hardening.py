@@ -616,10 +616,10 @@ async def test_t30_migrations_retention_cleanup_and_online_backup(
     mig_resp = await auth_client.get("/api/v1/admin/migrations", headers=admin_hdr)
     assert mig_resp.status_code == 200
     mig = mig_resp.json()
-    assert mig["head_version"] == "V010"
-    assert mig["current_version"] == "V010"
+    assert mig["head_version"] == "V011"
+    assert mig["current_version"] == "V011"
     assert mig["up_to_date"] is True
-    assert mig["applied_count"] == 10
+    assert mig["applied_count"] == 11
 
     # 2. Seed old run + 4 recent runs + 1 running run + corresponding runs/{rid} directories
     pid = (
@@ -766,7 +766,7 @@ async def test_t31_observability_readiness_metrics_and_graceful_shutdown(
     r_data = ready.json()
     assert r_data["status"] == "ready"
     assert r_data["checks"]["database"]["ok"] is True
-    assert r_data["checks"]["database"]["migration_version"] == "V010"
+    assert r_data["checks"]["database"]["migration_version"] == "V011"
     assert "X-Request-ID" in ready.headers
 
     unauth_metrics = await auth_client.get("/metrics")

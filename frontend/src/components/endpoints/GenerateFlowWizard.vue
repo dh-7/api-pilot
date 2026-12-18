@@ -28,6 +28,7 @@ import { ArrowDown, ArrowRight, ArrowUp, Plus, Sparkles, Trash2 } from 'lucide-v
 import { createCase } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
 import { useAiJobsStore } from '@/stores/aiJobs';
+import { useProjectStore } from '@/stores/project';
 import type {
   DroppedCaseInfo,
   EndpointRead,
@@ -64,6 +65,7 @@ const emit = defineEmits<{
 const router = useRouter();
 const message = useMessage();
 const aiJobsStore = useAiJobsStore();
+const projectStore = useProjectStore();
 
 const currentStep = ref(1);
 const searchKeyword = ref('');
@@ -152,7 +154,7 @@ watch(
     form.max_cases = null;
     form.business_rules = [];
     form.role_matrix = [];
-    form.env_id = null;
+    form.env_id = projectStore.activeEnvId ?? props.environments?.[0]?.id ?? null;
     form.probe = true;
     form.probe_unsafe_methods = false;
     form.llm_config_id = null;

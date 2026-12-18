@@ -32,6 +32,7 @@ class RegressionSchedule(Base):
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     cron_expr: Mapped[str] = mapped_column(String(100), nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), default="UTC", nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     notify_webhook_url: Mapped[str | None] = mapped_column(String(2000), nullable=True)
     # 仅保留 TestRun.schedule_id 单向外键，避免两表循环 FK 导致 drop_all 无法排序

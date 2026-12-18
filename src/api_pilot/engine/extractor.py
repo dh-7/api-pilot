@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 from typing import Any
+from urllib.parse import unquote
 
 from jsonpath_ng.ext import parse as parse_jsonpath
 from jsonschema import Draft202012Validator
@@ -24,71 +26,244 @@ OMIT_SENTINEL = "__APIPILOT_OMIT__"
 _MAX_RENDERED_STRING_CHARS = 1_048_576
 _MAX_REGEX_EXPRESSION_LEN = 500
 _MAX_REGEX_INPUT_CHARS = 65_536
-_DANGEROUS_NESTED_QUANTIFIER_RE = re.compile(
-    r"(\+|\*|\{[0-9,]+\})\s*\)(\+|\*|\?|\{)|"
-    r"\((?:[^()\\]|\\.)*?(?:\+|\*|\{[0-9,]+\})(?:[^()\\]|\\.)*?\)\s*(?:\+|\*|\{[0-9,]+\})"
-)
 
 
-def _is_quantifier_start(pattern: str, idx: int) -> bool:
+def _quantifier_bounds(pattern: str, idx: int) -> tuple[int, bool] | None:
+    """若 idx 处是正则量词，返回 (消费字符数, 是否无界 +/*/{m,})；? 或 {m}/{m,n} 为有界。"""
     if idx >= len(pattern):
-        return False
+        return None
     ch = pattern[idx]
     if ch in {"+", "*"}:
-        return True
+        extra = 1 if idx + 1 < len(pattern) and pattern[idx + 1] in {"?", "+"} else 0
+        return 1 + extra, True
+    if ch == "?":
+        extra = 1 if idx + 1 < len(pattern) and pattern[idx + 1] in {"?", "+"} else 0
+        return 1 + extra, False
     if ch == "{":
         close = pattern.find("}", idx + 1)
-        if close != -1 and all(c.isdigit() or c == "," for c in pattern[idx + 1 : close]):
-            return True
+        if close != -1:
+            body = pattern[idx + 1 : close]
+            if body and all(c.isdigit() or c == "," for c in body):
+                is_unbounded = False
+                if "," in body:
+                    min_part, max_part = body.split(",", 1)
+                    if min_part.isdigit() and max_part == "":
+                        is_unbounded = True
+                extra = 1 if close + 1 < len(pattern) and pattern[close + 1] in {"?", "+"} else 0
+                return (close - idx + 1) + extra, is_unbounded
+    return None
+
+
+def _atom_char_bucket(atom: str) -> str:
+    """归类单原子匹配集合，判断紧邻无界量词原子是否可能存在字符交叠。"""
+    if atom in {".", r"\w", r"\W", r"\s", r"\S", r"\d", r"\D"}:
+        return atom
+    if atom.startswith("[") and atom.endswith("]"):
+        return "class"
+    if atom.startswith(r"\1") or atom.startswith(r"\2") or atom.startswith(r"\3"):
+        return "wildcard"
+    if len(atom) == 2 and atom.startswith("\\"):
+        return f"lit:{atom[1]}"
+    if len(atom) == 1:
+        return f"lit:{atom}"
+    return "wildcard"
+
+
+def _buckets_can_overlap(b1: str, b2: str) -> bool:
+    if "wildcard" in {b1, b2} or "." in {b1, b2} or "class" in {b1, b2}:
+        return True
+    if b1 == b2:
+        return True
+    shorthand = {r"\w", r"\W", r"\s", r"\S", r"\d", r"\D"}
+    if b1 in shorthand and b2 in shorthand:
+        return not (
+            {b1, b2} == {r"\d", r"\s"}
+            or {b1, b2} == {r"\d", r"\W"}
+            or {b1, b2} == {r"\w", r"\s"}
+            or {b1, b2} == {r"\w", r"\W"}
+            or {b1, b2} == {r"\s", r"\S"}
+            or {b1, b2} == {r"\d", r"\D"}
+        )
+    if b1 in shorthand or b2 in shorthand:
+        return True
     return False
 
 
 def _is_unsafe_regex_pattern(pattern: str) -> bool:
-    """线性扫描检测存在指数级回溯风险的嵌套量词与重叠循环分支（拦截 ReDoS）。"""
-    if _DANGEROUS_NESTED_QUANTIFIER_RE.search(pattern):
-        return True
-    stack: list[dict[str, bool]] = []
+    """线性扫描检测嵌套量词、带量词反向引用及紧邻可交叠无界量词序列（拦截 ReDoS，放行合法正则）。"""
+    stack: list[dict[str, Any]] = []
     in_char_class = False
+    class_start = -1
+    prev_unbounded_bucket: str | None = None
     i = 0
     n = len(pattern)
+
     while i < n:
         ch = pattern[i]
-        if ch == "\\":
-            i += 2
-            continue
         if in_char_class:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
             if ch == "]":
                 in_char_class = False
+                atom_tok = pattern[class_start : i + 1]
+                q = _quantifier_bounds(pattern, i + 1)
+                if q is not None:
+                    q_len, unbounded = q
+                    if stack:
+                        if unbounded:
+                            stack[-1]["has_unbounded"] = True
+                        stack[-1]["has_quantifier"] = True
+                    bucket = _atom_char_bucket(atom_tok)
+                    if unbounded:
+                        if prev_unbounded_bucket is not None and _buckets_can_overlap(
+                            prev_unbounded_bucket, bucket
+                        ):
+                            return True
+                        prev_unbounded_bucket = bucket
+                    else:
+                        prev_unbounded_bucket = None
+                    i += 1 + q_len
+                    continue
+                prev_unbounded_bucket = None
             i += 1
             continue
+
         if ch == "[":
             in_char_class = True
+            class_start = i
             i += 1
             continue
+
         if ch == "(":
-            stack.append({"has_quantifier": False, "has_alt": False})
+            prev_unbounded_bucket = None
+            # 检查 (?P=name) 命名反向引用
+            if pattern[i : i + 4] == "(?P=":
+                close = pattern.find(")", i + 4)
+                if close != -1:
+                    q = _quantifier_bounds(pattern, close + 1)
+                    if q is not None and q[1]:
+                        return True
+                    if stack:
+                        stack[-1]["has_backref"] = True
+                    i = close + 1 + (q[0] if q is not None else 0)
+                    continue
+            stack.append(
+                {
+                    "has_quantifier": False,
+                    "has_unbounded": False,
+                    "has_alt": False,
+                    "has_backref": False,
+                }
+            )
+            # 跳过分组前缀 (?:/(?= 等标志避免 '?' 被误认为量词
+            if i + 1 < n and pattern[i + 1] == "?":
+                if pattern[i : i + 3] in {"(?:", "(?=", "(?!"}:
+                    i += 3
+                    continue
+                if pattern[i : i + 4] in {"(?<=", "(?<!"}:
+                    i += 4
+                    continue
+                if pattern[i : i + 4] == "(?P<":
+                    gt = pattern.find(">", i + 4)
+                    if gt != -1:
+                        i = gt + 1
+                        continue
             i += 1
             continue
+
         if ch == ")":
+            prev_unbounded_bucket = None
             if stack:
                 frame = stack.pop()
-                next_i = i + 1
-                is_quantified = _is_quantifier_start(pattern, next_i)
-                if is_quantified and (frame["has_quantifier"] or frame["has_alt"]):
+                q = _quantifier_bounds(pattern, i + 1)
+                is_unbounded = q is not None and q[1]
+                if is_unbounded and (
+                    frame["has_unbounded"]
+                    or frame["has_quantifier"]
+                    or frame["has_alt"]
+                    or frame["has_backref"]
+                ):
                     return True
                 if stack:
+                    stack[-1]["has_unbounded"] = (
+                        stack[-1]["has_unbounded"] or frame["has_unbounded"] or is_unbounded
+                    )
                     stack[-1]["has_quantifier"] = (
-                        stack[-1]["has_quantifier"] or frame["has_quantifier"] or is_quantified
+                        stack[-1]["has_quantifier"] or frame["has_quantifier"] or (q is not None)
                     )
                     stack[-1]["has_alt"] = stack[-1]["has_alt"] or frame["has_alt"]
+                    stack[-1]["has_backref"] = stack[-1]["has_backref"] or frame["has_backref"]
+                i += 1 + (q[0] if q is not None else 0)
+                continue
             i += 1
             continue
-        if stack:
-            if ch == "|":
+
+        if ch == "|":
+            prev_unbounded_bucket = None
+            if stack:
                 stack[-1]["has_alt"] = True
-            elif _is_quantifier_start(pattern, i):
+            i += 1
+            continue
+
+        if ch in {"^", "$"}:
+            prev_unbounded_bucket = None
+            i += 1
+            continue
+
+        if ch == "\\" and i + 1 < n:
+            next_ch = pattern[i + 1]
+            atom_tok = pattern[i : i + 2]
+            is_backref = next_ch.isdigit() and next_ch != "0"
+            if is_backref and stack:
+                stack[-1]["has_backref"] = True
+            q = _quantifier_bounds(pattern, i + 2)
+            if q is not None:
+                q_len, unbounded = q
+                if is_backref and unbounded:
+                    return True
+                if stack:
+                    if unbounded:
+                        stack[-1]["has_unbounded"] = True
+                    stack[-1]["has_quantifier"] = True
+                bucket = _atom_char_bucket(atom_tok)
+                if unbounded:
+                    if prev_unbounded_bucket is not None and _buckets_can_overlap(
+                        prev_unbounded_bucket, bucket
+                    ):
+                        return True
+                    prev_unbounded_bucket = bucket
+                else:
+                    prev_unbounded_bucket = None
+                i += 2 + q_len
+                continue
+            prev_unbounded_bucket = None
+            i += 2
+            continue
+
+        atom_tok = ch
+        q = _quantifier_bounds(pattern, i + 1)
+        if q is not None:
+            q_len, unbounded = q
+            if stack:
+                if unbounded:
+                    stack[-1]["has_unbounded"] = True
                 stack[-1]["has_quantifier"] = True
+            bucket = _atom_char_bucket(atom_tok)
+            if unbounded:
+                if prev_unbounded_bucket is not None and _buckets_can_overlap(
+                    prev_unbounded_bucket, bucket
+                ):
+                    return True
+                prev_unbounded_bucket = bucket
+            else:
+                prev_unbounded_bucket = None
+            i += 1 + q_len
+            continue
+
+        prev_unbounded_bucket = None
         i += 1
+
     return False
 
 
@@ -126,6 +301,18 @@ def _resolve_token(
             return False, None
     if token in merged_vars:
         return True, merged_vars[token]
+    if "." in token:
+        parts = token.split(".")
+        curr: Any = merged_vars
+        ok_nested = True
+        for part in parts:
+            if isinstance(curr, dict) and part in curr:
+                curr = curr[part]
+            else:
+                ok_nested = False
+                break
+        if ok_nested:
+            return True, curr
     return False, None
 
 
@@ -474,6 +661,19 @@ def find_unresolved_placeholders(value: Any) -> list[str]:
     return seen
 
 
+def _parse_content_disposition_filename(headers_lower: dict[str, str]) -> str | None:
+    cd = headers_lower.get("content-disposition") or ""
+    if not cd:
+        return None
+    m_star = re.search(r"filename\*\s*=\s*(?:[A-Za-z0-9_-]+''|)([^;]+)", cd, re.IGNORECASE)
+    if m_star:
+        return unquote(m_star.group(1).strip().strip('"'))
+    m_plain = re.search(r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)', cd, re.IGNORECASE)
+    if m_plain:
+        return (m_plain.group(1) or m_plain.group(2) or "").strip()
+    return None
+
+
 def extract_variables(
     response_json: Any,
     extract_rules: list[dict[str, Any]],
@@ -482,10 +682,13 @@ def extract_variables(
     response_headers: dict[str, str] | None = None,
     response_cookies: dict[str, str] | None = None,
     response_text: str | None = None,
+    response_bytes: bytes | None = None,
+    response_sha256: str | None = None,
+    response_byte_length: int | None = None,
     extraction_errors: list[str] | None = None,
     sensitive_values: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Extract variables from JSON, Header, Cookie, Regex, or Plain Text into context_vars."""
+    """Extract variables from JSON, Header, Cookie, Regex, Text, or Binary metadata."""
     extracted: dict[str, Any] = {}
     if not extract_rules:
         return extracted
@@ -495,6 +698,16 @@ def extract_variables(
     }
     cookies_map = {str(k): str(v) for k, v in (response_cookies or {}).items()}
     body_text = response_text if response_text is not None else ""
+    effective_byte_len = (
+        response_byte_length
+        if response_byte_length is not None
+        else (len(response_bytes) if response_bytes is not None else len(body_text.encode("utf-8")))
+    )
+    effective_sha256 = (
+        response_sha256
+        if response_sha256 is not None
+        else (hashlib.sha256(response_bytes).hexdigest() if response_bytes is not None else None)
+    )
 
     for rule in extract_rules:
         if not isinstance(rule, dict):
@@ -504,6 +717,9 @@ def extract_variables(
             continue
         source = str(rule.get("source") or "json").strip().lower()
         expression = str(rule.get("expression") or rule.get("jsonpath") or "").strip()
+        match_mode = str(rule.get("match_mode") or "first").strip().lower()
+        if match_mode not in {"first", "all", "count", "last"}:
+            match_mode = "first"
         required = bool(rule.get("required", False))
         has_default = "default" in rule and rule["default"] is not None
         default_val = rule.get("default")
@@ -522,9 +738,17 @@ def extract_variables(
                 try:
                     expr = parse_jsonpath(expression)
                     matches = expr.find(response_json)
-                    if matches:
+                    if match_mode == "count":
                         found = True
-                        value = matches[0].value
+                        value = len(matches)
+                    elif matches:
+                        found = True
+                        if match_mode == "all":
+                            value = [m.value for m in matches]
+                        elif match_mode == "last":
+                            value = matches[-1].value
+                        else:
+                            value = matches[0].value
                     else:
                         err_detail = (
                             f"Extract '{var_name}': JSONPath '{expression}' matched nothing"
@@ -569,6 +793,27 @@ def extract_variables(
         elif source == "text":
             found = True
             value = body_text.strip() if expression.lower() == "strip" else body_text
+        elif source == "binary":
+            key_expr = (expression or "sha256").lower()
+            if key_expr == "sha256":
+                if effective_sha256 is not None:
+                    found = True
+                    value = effective_sha256
+                else:
+                    found = True
+                    value = hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+            elif key_expr == "byte_length":
+                found = True
+                value = effective_byte_len
+            elif key_expr == "filename":
+                fname = _parse_content_disposition_filename(headers_lower)
+                if fname:
+                    found = True
+                    value = fname
+                else:
+                    err_detail = f"Extract '{var_name}': Content-Disposition filename not found"
+            else:
+                err_detail = f"Extract '{var_name}': unsupported binary expression '{expression}'"
         else:
             err_detail = f"Extract '{var_name}': unsupported extract source '{source}'"
 
@@ -723,6 +968,8 @@ def evaluate_assertions(
     duration_ms: int | float,
     response_headers: dict[str, str] | None = None,
     response_text: str | None = None,
+    response_byte_length: int | None = None,
+    response_sha256: str | None = None,
     endpoint_response_schema: dict[str, Any] | None = None,
     context_vars: dict[str, Any] | None = None,
     global_vars: dict[str, Any] | None = None,
@@ -1010,6 +1257,227 @@ def evaluate_assertions(
                         + ", ".join(repr(x) for x in matched_forbidden)
                     )
 
+        elif assertion_type == "body_contains":
+            effective_text = (
+                response_text
+                if response_text is not None
+                else (
+                    json.dumps(response_json, ensure_ascii=False)
+                    if response_json is not None
+                    else ""
+                )
+            )
+            needle = "" if expected is None else str(expected)
+            if not needle:
+                passed = False
+                error = "body_contains requires a non-empty expected substring"
+            else:
+                actual = effective_text[:500]
+                passed = needle in effective_text
+                if not passed:
+                    error = f"Response body does not contain {needle!r}"
+
+        elif assertion_type == "jsonpath_ne":
+            matched, value, lookup_err = _evaluate_jsonpath_target(response_json, target)
+            if not matched:
+                error = lookup_err
+            else:
+                actual = value
+                passed = not _json_values_equal(actual, expected)
+                if not passed:
+                    error = (
+                        f"JSONPath '{target}' expected not equal to {expected!r}, got {actual!r}"
+                    )
+
+        elif assertion_type in {"jsonpath_all_eq", "jsonpath_any_eq"}:
+            if response_json is None:
+                error = "Response body is not valid JSON"
+            elif not target:
+                error = "Assertion target JSONPath is empty"
+            else:
+                try:
+                    expr = parse_jsonpath(target)
+                    matches = expr.find(response_json)
+                except Exception as exc:
+                    error = f"Invalid JSONPath '{target}': {exc}"
+                else:
+                    values = [m.value for m in matches]
+                    actual = values
+                    if not values:
+                        passed = False
+                        error = f"JSONPath '{target}' matched no elements"
+                    elif assertion_type == "jsonpath_all_eq":
+                        passed = all(_json_values_equal(v, expected) for v in values)
+                        if not passed:
+                            error = (
+                                f"JSONPath '{target}' expected all elements == {expected!r}, "
+                                f"got {values!r}"
+                            )
+                    else:
+                        passed = any(_json_values_equal(v, expected) for v in values)
+                        if not passed:
+                            error = (
+                                f"JSONPath '{target}' expected at least one element == "
+                                f"{expected!r}, got {values!r}"
+                            )
+
+        elif assertion_type in {"jsonpath_len_eq", "jsonpath_len_gte", "jsonpath_len_lte"}:
+            matched, value, lookup_err = _evaluate_jsonpath_target(response_json, target)
+            if not matched:
+                error = lookup_err
+            elif not isinstance(value, (list, dict, str)):
+                actual = type(value).__name__
+                passed = False
+                error = (
+                    f"JSONPath '{target}' value of type {type(value).__name__} "
+                    "has no length"
+                )
+            else:
+                length_val = len(value)
+                actual = length_val
+                expected_num = _as_finite_number(expected)
+                if expected_num is None or not expected_num.is_integer():
+                    passed = False
+                    error = f"Invalid integer length threshold {expected!r} for {assertion_type}"
+                else:
+                    exp_int = int(expected_num)
+                    if assertion_type == "jsonpath_len_eq":
+                        passed = length_val == exp_int
+                        op_txt = "equal to"
+                    elif assertion_type == "jsonpath_len_gte":
+                        passed = length_val >= exp_int
+                        op_txt = "at least"
+                    else:
+                        passed = length_val <= exp_int
+                        op_txt = "at most"
+                    if not passed:
+                        error = (
+                            f"JSONPath '{target}' length {length_val} was not "
+                            f"{op_txt} {exp_int}"
+                        )
+
+        elif assertion_type == "jsonpath_regex":
+            matched, value, lookup_err = _evaluate_jsonpath_target(response_json, target)
+            if not matched:
+                error = lookup_err
+            else:
+                pattern = "" if expected is None else str(expected)
+                actual = value
+                if not pattern:
+                    passed = False
+                    error = "jsonpath_regex requires a non-empty regex pattern"
+                elif len(pattern) > _MAX_REGEX_EXPRESSION_LEN:
+                    passed = False
+                    error = (
+                        f"Regex pattern exceeds max length ({_MAX_REGEX_EXPRESSION_LEN})"
+                    )
+                elif _is_unsafe_regex_pattern(pattern):
+                    passed = False
+                    error = "Rejected regex with unsafe nested quantifiers"
+                elif not isinstance(value, str):
+                    passed = False
+                    error = (
+                        f"JSONPath '{target}' value of type {type(value).__name__} "
+                        "cannot match regex"
+                    )
+                else:
+                    try:
+                        passed = re.search(pattern, value[:_MAX_REGEX_INPUT_CHARS]) is not None
+                        if not passed:
+                            error = (
+                                f"JSONPath '{target}' value {value!r} "
+                                f"did not match regex {pattern!r}"
+                            )
+                    except re.error as exc:
+                        passed = False
+                        error = f"Invalid regex '{pattern}': {exc}"
+
+        elif assertion_type == "jsonpath_type":
+            matched, value, lookup_err = _evaluate_jsonpath_target(response_json, target)
+            if not matched:
+                error = lookup_err
+            else:
+                expected_type = str(expected or "").strip().lower()
+                if value is None:
+                    actual_type = "null"
+                elif isinstance(value, bool):
+                    actual_type = "boolean"
+                elif isinstance(value, int):
+                    actual_type = "integer"
+                elif isinstance(value, float):
+                    actual_type = "number"
+                elif isinstance(value, str):
+                    actual_type = "string"
+                elif isinstance(value, list):
+                    actual_type = "array"
+                elif isinstance(value, dict):
+                    actual_type = "object"
+                else:
+                    actual_type = type(value).__name__
+                actual = actual_type
+                allowed_types = {
+                    "string",
+                    "integer",
+                    "number",
+                    "boolean",
+                    "array",
+                    "object",
+                    "null",
+                    "not_null",
+                }
+                if expected_type not in allowed_types:
+                    passed = False
+                    error = f"Unsupported jsonpath_type expected value: {expected!r}"
+                elif expected_type == "not_null":
+                    passed = value is not None
+                elif expected_type == "number":
+                    passed = actual_type in {"integer", "number"}
+                else:
+                    passed = actual_type == expected_type
+                if not passed and error is None:
+                    error = (
+                        f"JSONPath '{target}' expected type '{expected_type}', "
+                        f"got '{actual_type}'"
+                    )
+
+        elif assertion_type == "binary_sha256_eq":
+            expected_hex = str(expected or "").strip().lower()
+            actual_hex = (
+                response_sha256.lower()
+                if response_sha256 is not None
+                else (
+                    hashlib.sha256(response_text.encode("utf-8")).hexdigest()
+                    if response_text is not None
+                    else ""
+                )
+            )
+            actual = actual_hex
+            if not expected_hex:
+                passed = False
+                error = "binary_sha256_eq requires an expected SHA-256 hex digest"
+            else:
+                passed = actual_hex == expected_hex
+                if not passed:
+                    error = f"Binary SHA-256 expected {expected_hex!r}, got {actual_hex!r}"
+
+        elif assertion_type == "binary_size_gte":
+            effective_size = (
+                response_byte_length
+                if response_byte_length is not None
+                else (len(response_text.encode("utf-8")) if response_text is not None else 0)
+            )
+            actual = effective_size
+            expected_num = _as_finite_number(expected)
+            if expected_num is None or expected_num < 0:
+                passed = False
+                error = f"Invalid binary_size_gte threshold: {expected!r}"
+            else:
+                passed = float(effective_size) >= expected_num
+                if not passed:
+                    error = (
+                        f"Response byte size {effective_size} was less than {expected!r}"
+                    )
+
         elif assertion_type == "repeat_statuses_eq":
             statuses = list(repeat_statuses or [])
             actual = statuses
@@ -1026,12 +1494,15 @@ def evaluate_assertions(
                 mismatch_idx: int | None = None
                 for idx, (got_code, exp_item) in enumerate(zip(statuses, expected, strict=True)):
                     if isinstance(exp_item, list):
-                        allowed = [
-                            int(c)
-                            for c in exp_item
-                            if not isinstance(c, bool) and isinstance(c, (int, float, str))
-                        ]
-                        ok = got_code in allowed
+                        try:
+                            allowed = [
+                                int(c)
+                                for c in exp_item
+                                if not isinstance(c, bool) and isinstance(c, (int, float, str))
+                            ]
+                            ok = got_code in allowed
+                        except (TypeError, ValueError):
+                            ok = False
                     elif not isinstance(exp_item, bool) and isinstance(
                         exp_item, (int, float, str)
                     ):

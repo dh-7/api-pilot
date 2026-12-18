@@ -9,6 +9,7 @@ import pytest
 from api_pilot.core.config import get_settings
 from api_pilot.core.llm_client import reset_llm_circuit_breakers
 from api_pilot.core.redis_coord import reset_coordinator
+from api_pilot.services.oidc_service import clear_oidc_caches
 
 
 @pytest.fixture(autouse=True)
@@ -19,7 +20,9 @@ def _default_offline_test_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
     get_settings.cache_clear()
     reset_coordinator()
     reset_llm_circuit_breakers()
+    clear_oidc_caches()
     yield
     get_settings.cache_clear()
     reset_coordinator()
     reset_llm_circuit_breakers()
+    clear_oidc_caches()

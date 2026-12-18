@@ -156,6 +156,18 @@ class PostmanImportResponse(BaseModel):
     cases: list[TestCaseRead]
 
 
+class HarImportResponse(BaseModel):
+    """HAR 1.2 浏览器录制流量导入摘要与生成的用例列表。"""
+
+    project_id: int
+    archive_title: str
+    endpoints_created: int
+    endpoints_updated: int
+    cases_created: int
+    suite: TestSuiteRead | None = None
+    cases: list[TestCaseRead]
+
+
 CoveragePointSource = Literal["contract", "heuristic", "advisory"]
 CoveragePointStatus = Literal[
     "planned",

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref, watch } from 'vue';
-import { useRoute } from 'vue-router';
+import { computed, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import {
   NButton,
   NCard,
@@ -9,8 +9,13 @@ import {
   NDescriptionsItem,
   NDrawer,
   NDrawerContent,
+  NDropdown,
+  NForm,
+  NFormItem,
   NInput,
-  NPopconfirm,
+  NModal,
+  NRadioButton,
+  NRadioGroup,
   NSelect,
   NSpace,
   NSpin,
@@ -18,24 +23,46 @@ import {
   NTabs,
   NTag,
   NUpload,
+  useDialog,
   useMessage,
   type DataTableColumns,
+  type DropdownOption,
   type SelectOption,
   type UploadCustomRequestOptions,
 } from 'naive-ui';
-import { Download, Plus, RefreshCw, Upload } from 'lucide-vue-next';
+import {
+  Download,
+  FolderTree,
+  ListPlus,
+  MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plus,
+  RefreshCw,
+  Upload,
+} from 'lucide-vue-next';
 import {
   batchReviewCases,
+  cloneCase,
   deleteCase,
   exportProjectCasesYaml,
   getCaseYaml,
   importProjectCasesYaml,
+  listCaseModules,
   listCasesPaged,
 } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
 import { listDataFiles } from '@/api/dataFiles';
 import { listEndpoints } from '@/api/endpoints';
-import type { CaseReviewStatus, DataFileSummary, EndpointRead, TestCaseRead } from '@/api/types';
+import { createSuite, getSuite, listSuites, updateSuite } from '@/api/suites';
+import type {
+  CaseModuleSummary,
+  CaseReviewStatus,
+  DataFileSummary,
+  EndpointRead,
+  TestCaseRead,
+  TestSuiteRead,
+} from '@/api/types';
 import CaseFormDrawer from '@/components/cases/CaseFormDrawer.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import { useAiJobsStore } from '@/stores/aiJobs';
@@ -53,6 +80,8 @@ import {
 } from '@/utils/format';
 
 const route = useRoute();
+const router = useRouter();
+const dialog = useDialog();
 const message = useMessage();
 const aiJobsStore = useAiJobsStore();
 
@@ -61,16 +90,37 @@ const loading = ref(false);
 const cases = ref<TestCaseRead[]>([]);
 const endpoints = ref<EndpointRead[]>([]);
 const dataFiles = ref<DataFileSummary[]>([]);
+const moduleSummaries = ref<CaseModuleSummary[]>([]);
+const moduleSearch = ref('');
+const moduleTreeCollapsed = ref(false);
+const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280);
+
+function onWindowResize(): void {
+  windowWidth.value = window.innerWidth;
+}
+
+const showSideTree = computed(() => windowWidth.value >= 1200 && !moduleTreeCollapsed.value);
+const isActionsFixed = computed(() => windowWidth.value >= 768);
 
 const filterEndpointId = ref<number | null>(null);
+const filterModule = ref<string | null>(null);
 const filterCaseType = ref<string | null>(null);
 const filterReviewStatus = ref<CaseReviewStatus | null>(null);
 const filterKeyword = ref('');
 const checkedRowKeys = ref<number[]>([]);
 const reviewing = ref(false);
+const cloningId = ref<number | null>(null);
 
 const formDrawerVisible = ref(false);
 const editingCase = ref<TestCaseRead | null>(null);
+const autoRunDebug = ref(false);
+
+const addToSuiteModalVisible = ref(false);
+const addToSuiteMode = ref<'existing' | 'new'>('existing');
+const suitesList = ref<TestSuiteRead[]>([]);
+const targetSuiteId = ref<number | null>(null);
+const newSuiteName = ref('');
+const addingToSuite = ref(false);
 
 const detailDrawerVisible = ref(false);
 const detailCase = ref<TestCaseRead | null>(null);
@@ -81,6 +131,32 @@ const endpointFilterOptions = computed<SelectOption[]>(() =>
   endpoints.value.map((ep) => ({
     label: `${ep.method} ${ep.path}`,
     value: ep.id,
+  })),
+);
+
+const totalProjectCasesCount = computed(() =>
+  moduleSummaries.value.reduce((acc, item) => acc + item.count, 0),
+);
+
+const filteredModuleSummaries = computed(() => {
+  const q = moduleSearch.value.trim().toLowerCase();
+  if (!q) return moduleSummaries.value;
+  return moduleSummaries.value.filter(
+    (m) => m.module.toLowerCase().includes(q) || formatModuleLabel(m.module).toLowerCase().includes(q),
+  );
+});
+
+const moduleFilterOptions = computed<SelectOption[]>(() =>
+  moduleSummaries.value.map((m) => ({
+    label: `${formatModuleLabel(m.module)} (${m.count})`,
+    value: m.module,
+  })),
+);
+
+const suiteOptions = computed<SelectOption[]>(() =>
+  suitesList.value.map((s) => ({
+    label: `${s.name} (${s.case_ids.length} 条用例)`,
+    value: s.id,
   })),
 );
 
@@ -113,14 +189,25 @@ async function loadSupportData(): Promise<void> {
     return;
   }
   try {
-    const [epList, fileList] = await Promise.all([
+    const [epList, fileList, modList] = await Promise.all([
       listEndpoints(pid.value),
       listDataFiles(pid.value),
+      listCaseModules(pid.value),
     ]);
     endpoints.value = epList;
     dataFiles.value = fileList;
+    moduleSummaries.value = modList;
   } catch {
     // 辅助下拉列表失败不阻断用例表渲染
+  }
+}
+
+async function loadModulesOnly(): Promise<void> {
+  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
+  try {
+    moduleSummaries.value = await listCaseModules(pid.value);
+  } catch {
+    // 非阻断
   }
 }
 
@@ -132,6 +219,7 @@ async function loadCasesPage(): Promise<void> {
   try {
     const res = await listCasesPaged(pid.value, {
       endpointId: filterEndpointId.value,
+      module: filterModule.value,
       caseType: filterCaseType.value,
       reviewStatus: filterReviewStatus.value,
       keyword: filterKeyword.value,
@@ -169,14 +257,112 @@ function handlePageSizeChange(pageSize: number): void {
   void loadCasesPage();
 }
 
+function selectModule(mod: string | null): void {
+  filterModule.value = mod;
+  pagination.page = 1;
+  void loadCasesPage();
+}
+
 function openCreateForm(): void {
   editingCase.value = null;
+  autoRunDebug.value = false;
   formDrawerVisible.value = true;
 }
 
 function openEditForm(row: TestCaseRead): void {
   editingCase.value = row;
+  autoRunDebug.value = false;
   formDrawerVisible.value = true;
+}
+
+function openQuickDebugForm(row: TestCaseRead): void {
+  editingCase.value = row;
+  autoRunDebug.value = true;
+  formDrawerVisible.value = true;
+}
+
+async function handleCloneCase(row: TestCaseRead): Promise<void> {
+  cloningId.value = row.id;
+  try {
+    const cloned = await cloneCase(row.id);
+    message.success(`已克隆副本「${cloned.name}」`);
+    await Promise.all([loadCasesPage(), loadModulesOnly()]);
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    cloningId.value = null;
+  }
+}
+
+async function openAddToSuiteModal(): Promise<void> {
+  if (checkedRowKeys.value.length === 0) return;
+  addToSuiteModalVisible.value = true;
+  try {
+    suitesList.value = await listSuites(pid.value);
+    if (suitesList.value.length > 0) {
+      addToSuiteMode.value = 'existing';
+      targetSuiteId.value = suitesList.value[0].id;
+    } else {
+      addToSuiteMode.value = 'new';
+      targetSuiteId.value = null;
+    }
+    newSuiteName.value = '';
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  }
+}
+
+async function handleConfirmAddToSuite(): Promise<void> {
+  const selectedIds = [...checkedRowKeys.value];
+  if (selectedIds.length === 0) return;
+
+  addingToSuite.value = true;
+  try {
+    if (addToSuiteMode.value === 'new') {
+      const cleanName = newSuiteName.value.trim();
+      if (!cleanName) {
+        message.warning('请输入新测试集名称');
+        addingToSuite.value = false;
+        return;
+      }
+      await createSuite(pid.value, {
+        name: cleanName,
+        case_ids: selectedIds,
+      });
+      message.success(`已创建测试集「${cleanName}」并加入 ${selectedIds.length} 条用例`);
+      addToSuiteModalVisible.value = false;
+      checkedRowKeys.value = [];
+      return;
+    }
+
+    if (!targetSuiteId.value) {
+      message.warning('请选择目标测试集');
+      addingToSuite.value = false;
+      return;
+    }
+    const latestSuite = await getSuite(targetSuiteId.value);
+    const existingSet = new Set(latestSuite.case_ids);
+    const toAppend = selectedIds.filter((id) => !existingSet.has(id));
+    if (toAppend.length === 0) {
+      message.info(`所选 ${selectedIds.length} 条用例均已在测试集「${latestSuite.name}」中，无需重复添加`);
+      addToSuiteModalVisible.value = false;
+      return;
+    }
+    await updateSuite(latestSuite.id, {
+      case_ids: [...latestSuite.case_ids, ...toAppend],
+    });
+    const skipped = selectedIds.length - toAppend.length;
+    message.success(
+      `已加入测试集「${latestSuite.name}」：新增 ${toAppend.length} 条` +
+        (skipped > 0 ? `，跳过 ${skipped} 条已存在` : ''),
+    );
+    addToSuiteModalVisible.value = false;
+    checkedRowKeys.value = [];
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    addingToSuite.value = false;
+  }
 }
 
 async function openDetailDrawer(row: TestCaseRead): Promise<void> {
@@ -204,7 +390,7 @@ async function handleBatchReview(targetStatus: CaseReviewStatus): Promise<void> 
       review_status: targetStatus,
     });
     message.success(`已完成 ${res.updated} 条用例审核：${formatReviewStatusLabel(res.review_status)}`);
-    await loadCasesPage();
+    await Promise.all([loadCasesPage(), loadModulesOnly()]);
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {
@@ -214,12 +400,16 @@ async function handleBatchReview(targetStatus: CaseReviewStatus): Promise<void> 
 
 async function handleDeleteCase(row: TestCaseRead): Promise<void> {
   try {
+    const remainingOnPage = cases.value.length - 1;
     await deleteCase(row.id);
     message.success(`已删除用例「${row.name}」`);
-    if (cases.value.length <= 1 && pagination.page > 1) {
+    if (remainingOnPage <= 0 && pagination.page > 1) {
       pagination.page -= 1;
+    } else if (remainingOnPage <= 0 && filterModule.value) {
+      // 当前模块已无更多用例，自动回退全部视图防停留在空模块
+      filterModule.value = null;
     }
-    await loadCasesPage();
+    await Promise.all([loadCasesPage(), loadModulesOnly()]);
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   }
@@ -257,43 +447,28 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
   {
     title: '编号',
     key: 'case_code',
-    width: 130,
+    width: 145,
+    ellipsis: { tooltip: true },
     render: (row) => h('span', { class: 'mono-text' }, row.case_code || `#${row.id}`),
-  },
-  {
-    title: '模块',
-    key: 'module',
-    width: 110,
-    render: (row) => formatModuleLabel(row.module),
   },
   {
     title: '用例标题',
     key: 'name',
-    minWidth: 220,
+    width: 220,
     ellipsis: { tooltip: true },
     render: (row) => h('span', { style: { fontWeight: '600' } }, row.name),
   },
   {
-    title: '类型',
-    key: 'case_type',
-    width: 90,
-    render: (row) =>
-      h(
-        NTag,
-        { type: getCaseTypeTagType(row.case_type), size: 'small', bordered: false },
-        () => formatCaseTypeLabel(row.case_type),
-      ),
-  },
-  {
-    title: '优先级',
-    key: 'priority',
-    width: 78,
-    render: (row) => h(NTag, { type: getPriorityTagType(row.priority), size: 'small' }, () => row.priority),
+    title: '模块',
+    key: 'module',
+    width: 100,
+    ellipsis: { tooltip: true },
+    render: (row) => formatModuleLabel(row.module),
   },
   {
     title: '请求',
     key: 'request',
-    width: 240,
+    width: 210,
     ellipsis: { tooltip: true },
     render: (row) =>
       h(NSpace, { size: 6, align: 'center', wrap: false }, () => [
@@ -306,18 +481,26 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
       ]),
   },
   {
-    title: '来源',
-    key: 'is_ai_generated',
-    width: 82,
+    title: '类型',
+    key: 'case_type',
+    width: 72,
     render: (row) =>
-      row.is_ai_generated
-        ? h(NTag, { type: 'info', size: 'tiny', bordered: false }, () => 'AI')
-        : h(NTag, { size: 'tiny', bordered: false }, () => '手工'),
+      h(
+        NTag,
+        { type: getCaseTypeTagType(row.case_type), size: 'small', bordered: false },
+        () => formatCaseTypeLabel(row.case_type),
+      ),
+  },
+  {
+    title: '优先级',
+    key: 'priority',
+    width: 68,
+    render: (row) => h(NTag, { type: getPriorityTagType(row.priority), size: 'small' }, () => row.priority),
   },
   {
     title: '审核状态',
     key: 'review_status',
-    width: 105,
+    width: 96,
     render: (row) =>
       h(
         NTag,
@@ -326,34 +509,83 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
       ),
   },
   {
+    title: '来源',
+    key: 'is_ai_generated',
+    width: 64,
+    render: (row) =>
+      row.is_ai_generated
+        ? h(NTag, { type: 'info', size: 'tiny', bordered: false }, () => 'AI')
+        : h(NTag, { size: 'tiny', bordered: false }, () => '手工'),
+  },
+  {
     title: '更新时间',
     key: 'updated_at',
-    width: 165,
+    width: 150,
     render: (row) => formatDateTime(row.updated_at),
   },
   {
     title: '操作',
     key: 'actions',
-    width: 185,
-    fixed: 'right',
-    render: (row) =>
-      h(NSpace, { size: 6 }, () => [
-        h(NButton, { size: 'tiny', secondary: true, onClick: () => openDetailDrawer(row) }, () => '详情'),
+    width: 196,
+    fixed: isActionsFixed.value ? 'right' : undefined,
+    render: (row) => {
+      const moreOptions: DropdownOption[] = [
+        { label: '详情', key: 'detail' },
+        { label: '删除', key: 'delete' },
+      ];
+      return h(NSpace, { size: 4, wrap: false, align: 'center' }, () => [
+        h(
+          NButton,
+          { size: 'tiny', type: 'success', secondary: true, onClick: () => openQuickDebugForm(row) },
+          () => '试跑',
+        ),
         h(NButton, { size: 'tiny', onClick: () => openEditForm(row) }, () => '编辑'),
         h(
-          NPopconfirm,
-          { onPositiveClick: () => handleDeleteCase(row) },
+          NButton,
           {
-            trigger: () => h(NButton, { size: 'tiny', type: 'error', quaternary: true }, () => '删除'),
-            default: () => `确定删除用例「${row.name}」吗？`,
+            size: 'tiny',
+            quaternary: true,
+            loading: cloningId.value === row.id,
+            onClick: () => void handleCloneCase(row),
+          },
+          () => '克隆',
+        ),
+        h(
+          NDropdown,
+          {
+            trigger: 'click',
+            options: moreOptions,
+            onSelect: (key: string | number) => {
+              if (key === 'detail') {
+                void openDetailDrawer(row);
+              } else if (key === 'delete') {
+                dialog.warning({
+                  title: '删除测试用例',
+                  content: `确定删除用例「${row.name}」吗？`,
+                  positiveText: '删除',
+                  negativeText: '取消',
+                  onPositiveClick: () => handleDeleteCase(row),
+                });
+              }
+            },
+          },
+          {
+            default: () =>
+              h(
+                NButton,
+                { size: 'tiny', quaternary: true, 'aria-label': '更多操作' },
+                { icon: () => h(MoreHorizontal, { size: 14 }) },
+              ),
           },
         ),
-      ]),
+      ]);
+    },
   },
 ]);
 
 watch(pid, () => {
   pagination.page = 1;
+  filterModule.value = null;
   void loadAll();
 });
 
@@ -377,17 +609,42 @@ watch(
 );
 
 onMounted(() => {
+  window.addEventListener('resize', onWindowResize);
   const rawEid = Number(route.query.endpoint_id);
   filterEndpointId.value = Number.isInteger(rawEid) && rawEid > 0 ? rawEid : null;
   void loadAll();
 });
+
+onBeforeUnmount(() => {
+  if (keywordTimer) {
+    clearTimeout(keywordTimer);
+    keywordTimer = null;
+  }
+  window.removeEventListener('resize', onWindowResize);
+});
 </script>
 
 <template>
-  <NSpace vertical :size="16">
-    <NCard title="测试用例库（八大要素 & YAML）" :header-style="{ flexWrap: 'wrap', gap: '8px' }">
+  <NSpace vertical :size="16" style="width: 100%; min-width: 0">
+    <NCard
+      title="测试用例库（八大要素 & YAML）"
+      style="width: 100%; min-width: 0"
+      :header-style="{ flexWrap: 'wrap', gap: '8px' }"
+    >
       <template #header-extra>
         <NSpace :size="8" wrap>
+          <NButton
+            v-if="windowWidth >= 1200"
+            size="small"
+            quaternary
+            @click="moduleTreeCollapsed = !moduleTreeCollapsed"
+          >
+            <template #icon>
+              <PanelLeftOpen v-if="moduleTreeCollapsed" :size="14" />
+              <PanelLeftClose v-else :size="14" />
+            </template>
+            {{ moduleTreeCollapsed ? '展开模块树' : '收起模块树' }}
+          </NButton>
           <NButton size="small" @click="handleExportProjectCases">
             <template #icon><Download :size="14" /></template>
             导出 YAML
@@ -409,73 +666,138 @@ onMounted(() => {
         </NSpace>
       </template>
 
-      <NSpace :size="12" style="margin-bottom: 16px" wrap>
-        <NSelect
-          v-model:value="filterEndpointId"
-          :options="endpointFilterOptions"
-          placeholder="按关联接口过滤"
-          clearable
-          filterable
-          style="width: 240px"
-          @update:value="handleFilterChange"
-        />
-        <NSelect
-          v-model:value="filterCaseType"
-          :options="caseTypeOptions"
-          placeholder="按用例类型过滤"
-          clearable
-          style="width: 150px"
-          @update:value="handleFilterChange"
-        />
-        <NSelect
-          v-model:value="filterReviewStatus"
-          :options="reviewStatusOptions"
-          placeholder="按审核状态过滤"
-          clearable
-          style="width: 150px"
-          @update:value="handleFilterChange"
-        />
-        <NInput
-          v-model:value="filterKeyword"
-          placeholder="搜索编号 / 模块 / 标题"
-          clearable
-          style="width: 240px"
-          @keyup.enter="handleFilterChange"
-        />
-        <NButton
-          v-if="checkedRowKeys.length > 0"
-          size="small"
-          type="success"
-          secondary
-          :loading="reviewing"
-          @click="handleBatchReview('approved')"
-        >
-          批量审核通过 ({{ checkedRowKeys.length }})
-        </NButton>
-        <NButton
-          v-if="checkedRowKeys.length > 0"
-          size="small"
-          type="error"
-          secondary
-          :loading="reviewing"
-          @click="handleBatchReview('rejected')"
-        >
-          批量驳回 ({{ checkedRowKeys.length }})
-        </NButton>
-      </NSpace>
+      <div class="cases-workbench" :class="{ 'has-tree': showSideTree }">
+        <aside v-if="showSideTree" class="module-tree-panel">
+          <div class="module-tree-head">
+            <NSpace :size="6" align="center">
+              <FolderTree :size="14" />
+              <span>模块目录</span>
+            </NSpace>
+          </div>
+          <NInput
+            v-model:value="moduleSearch"
+            size="tiny"
+            clearable
+            placeholder="筛选模块"
+            style="margin-bottom: 8px"
+          />
+          <div class="module-tree-list">
+            <div
+              class="module-node"
+              :class="{ active: filterModule === null }"
+              @click="selectModule(null)"
+            >
+              <span class="module-name">全部用例</span>
+              <NTag size="tiny" :bordered="false">{{ totalProjectCasesCount }}</NTag>
+            </div>
+            <div
+              v-for="mod in filteredModuleSummaries"
+              :key="mod.module"
+              class="module-node"
+              :class="{ active: filterModule === mod.module }"
+              @click="selectModule(mod.module)"
+            >
+              <span class="module-name" :title="mod.module">{{ formatModuleLabel(mod.module) }}</span>
+              <NSpace :size="4">
+                <NTag v-if="mod.draft_count > 0" size="tiny" type="warning" :bordered="false">
+                  {{ mod.draft_count }} 草稿
+                </NTag>
+                <NTag size="tiny" :bordered="false">{{ mod.count }}</NTag>
+              </NSpace>
+            </div>
+          </div>
+        </aside>
 
-      <NDataTable
-        v-model:checked-row-keys="checkedRowKeys"
-        remote
-        :columns="columns"
-        :data="cases"
-        :loading="loading"
-        :pagination="pagination"
-        :row-key="(row: TestCaseRead) => row.id"
-        :scroll-x="1260"
-        @update:page="handlePageChange"
-        @update:page-size="handlePageSizeChange"
-      />
+        <div class="cases-main-pane">
+          <NSpace :size="10" style="margin-bottom: 14px" wrap>
+            <NSelect
+              v-if="!showSideTree"
+              v-model:value="filterModule"
+              :options="moduleFilterOptions"
+              placeholder="按模块过滤"
+              clearable
+              filterable
+              style="width: 170px"
+              @update:value="handleFilterChange"
+            />
+            <NSelect
+              v-model:value="filterEndpointId"
+              :options="endpointFilterOptions"
+              placeholder="按关联接口过滤"
+              clearable
+              filterable
+              style="width: 220px"
+              @update:value="handleFilterChange"
+            />
+            <NSelect
+              v-model:value="filterCaseType"
+              :options="caseTypeOptions"
+              placeholder="按用例类型过滤"
+              clearable
+              style="width: 140px"
+              @update:value="handleFilterChange"
+            />
+            <NSelect
+              v-model:value="filterReviewStatus"
+              :options="reviewStatusOptions"
+              placeholder="按审核状态过滤"
+              clearable
+              style="width: 140px"
+              @update:value="handleFilterChange"
+            />
+            <NInput
+              v-model:value="filterKeyword"
+              placeholder="搜索编号 / 模块 / 标题"
+              clearable
+              style="width: 220px"
+              @keyup.enter="handleFilterChange"
+            />
+            <NButton
+              v-if="checkedRowKeys.length > 0"
+              size="small"
+              type="primary"
+              secondary
+              @click="openAddToSuiteModal"
+            >
+              <template #icon><ListPlus :size="14" /></template>
+              加入测试集 ({{ checkedRowKeys.length }})
+            </NButton>
+            <NButton
+              v-if="checkedRowKeys.length > 0"
+              size="small"
+              type="success"
+              secondary
+              :loading="reviewing"
+              @click="handleBatchReview('approved')"
+            >
+              批量审核通过 ({{ checkedRowKeys.length }})
+            </NButton>
+            <NButton
+              v-if="checkedRowKeys.length > 0"
+              size="small"
+              type="error"
+              secondary
+              :loading="reviewing"
+              @click="handleBatchReview('rejected')"
+            >
+              批量驳回 ({{ checkedRowKeys.length }})
+            </NButton>
+          </NSpace>
+
+          <NDataTable
+            v-model:checked-row-keys="checkedRowKeys"
+            remote
+            :columns="columns"
+            :data="cases"
+            :loading="loading"
+            :pagination="pagination"
+            :row-key="(row: TestCaseRead) => row.id"
+            :scroll-x="1370"
+            @update:page="handlePageChange"
+            @update:page-size="handlePageSizeChange"
+          />
+        </div>
+      </div>
     </NCard>
 
     <CaseFormDrawer
@@ -484,8 +806,57 @@ onMounted(() => {
       :editing-case="editingCase"
       :endpoints="endpoints"
       :data-files="dataFiles"
+      :auto-run-debug="autoRunDebug"
       @saved="loadAll"
     />
+
+    <NModal
+      v-model:show="addToSuiteModalVisible"
+      preset="card"
+      :title="`将已选 ${checkedRowKeys.length} 条用例加入测试集`"
+      style="width: 480px; max-width: 95vw"
+    >
+      <NSpace vertical :size="12">
+        <NRadioGroup v-model:value="addToSuiteMode" size="small">
+          <NRadioButton value="existing" :disabled="suitesList.length === 0">追加到已有测试集</NRadioButton>
+          <NRadioButton value="new">新建测试集并加入</NRadioButton>
+        </NRadioGroup>
+
+        <NForm label-placement="top" size="small">
+          <NFormItem v-if="addToSuiteMode === 'existing'" label="选择目标测试集">
+            <NSelect
+              v-model:value="targetSuiteId"
+              :options="suiteOptions"
+              filterable
+              placeholder="请选择测试集"
+            />
+          </NFormItem>
+          <NFormItem v-else label="新测试集名称" required>
+            <NInput
+              v-model:value="newSuiteName"
+              placeholder="例如：订单模块回归套件"
+            />
+          </NFormItem>
+        </NForm>
+      </NSpace>
+      <template #footer>
+        <NSpace justify="space-between" style="width: 100%">
+          <NButton
+            size="small"
+            quaternary
+            @click="router.push(`/projects/${pid}/suites`)"
+          >
+            前往测试集编排
+          </NButton>
+          <NSpace>
+            <NButton @click="addToSuiteModalVisible = false">取消</NButton>
+            <NButton type="primary" :loading="addingToSuite" @click="handleConfirmAddToSuite">
+              确认加入
+            </NButton>
+          </NSpace>
+        </NSpace>
+      </template>
+    </NModal>
 
     <NDrawer v-model:show="detailDrawerVisible" width="760" style="max-width: 95vw">
       <NDrawerContent :title="detailCase ? `${detailCase.case_code} · ${detailCase.name}` : '用例详情'">
@@ -554,6 +925,73 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.cases-workbench {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.cases-workbench.has-tree {
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.module-tree-panel {
+  border: 1px solid var(--ap-border-subtle);
+  border-radius: 8px;
+  padding: 10px;
+}
+
+.module-tree-head {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.module-tree-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 540px;
+  overflow-y: auto;
+}
+
+.module-node {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  transition: background-color 0.14s ease;
+}
+
+.module-node:hover {
+  background-color: rgba(59, 130, 246, 0.08);
+}
+
+.module-node.active {
+  background-color: rgba(16, 185, 129, 0.14);
+  font-weight: 600;
+}
+
+.module-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cases-main-pane {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
 .compact-list {
   margin: 0;
   padding-left: 18px;

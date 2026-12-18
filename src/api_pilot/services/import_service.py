@@ -23,8 +23,10 @@ from api_pilot.services.case_storage import (
 from api_pilot.services.openapi_service import upsert_parsed_endpoints
 from api_pilot.services.portable_yaml import sync_project_suites_yaml
 from api_pilot.specs.curl_parser import ParsedCurlRequest, parse_curl_command
+from api_pilot.specs.har_parser import ParsedHarEntry, parse_har_bytes
 from api_pilot.specs.openapi_parser import ParsedEndpoint
 from api_pilot.specs.postman_parser import ParsedPostmanItem, parse_postman_collection_bytes
+from api_pilot.specs.schema_utils import compute_contract_hash
 
 
 @dataclass(slots=True)
@@ -40,6 +42,17 @@ class PostmanImportResult:
     """Persisted endpoints, test cases, and optional suite imported from Postman."""
 
     collection_name: str
+    endpoints_created: int
+    endpoints_updated: int
+    cases: list[TestCase]
+    suite: TestSuite | None
+
+
+@dataclass(slots=True)
+class HarImportResult:
+    """HAR 1.2 导入生成的端点、用例与可选套件摘要。"""
+
+    archive_title: str
     endpoints_created: int
     endpoints_updated: int
     cases: list[TestCase]
@@ -106,15 +119,19 @@ def _to_parsed_endpoint(
     description: str | None = None,
     tags: list[str],
     req: RequestSpec,
+    response_schema: dict[str, Any] | None = None,
 ) -> ParsedEndpoint:
+    req_schema = _build_request_schema_from_spec(req)
+    resp_schema = dict(response_schema or {})
     return ParsedEndpoint(
         method=method.upper(),
         path=path,
         summary=summary,
         description=description,
         tags=tags,
-        request_schema=_build_request_schema_from_spec(req),
-        response_schema={},
+        request_schema=req_schema,
+        response_schema=resp_schema,
+        contract_hash=compute_contract_hash(req_schema, resp_schema),
     )
 
 
@@ -255,10 +272,101 @@ def import_postman_to_project(
     )
 
 
+def import_har_to_project(
+    db: Session,
+    project_id: int,
+    raw_bytes: bytes,
+    *,
+    host_filter: str | None = None,
+    path_prefix: str | None = None,
+    create_endpoints: bool = True,
+    create_suite: bool = True,
+    suite_name: str | None = None,
+    max_entries: int = 200,
+    cases_dir: Path | None = None,
+) -> HarImportResult:
+    """导入 HAR 1.2 浏览器录制流量为标准化接口资产、测试用例与可选回归套件。"""
+    archive = parse_har_bytes(
+        raw_bytes,
+        host_filter=host_filter,
+        path_prefix=path_prefix,
+        max_entries=max_entries,
+    )
+    endpoint_map: dict[tuple[str, str], ApiEndpoint] = {}
+    endpoints_created = 0
+    endpoints_updated = 0
+
+    if create_endpoints:
+        unique_endpoints: dict[tuple[str, str], ParsedEndpoint] = {}
+        for entry in archive.entries:
+            key = (entry.method.upper(), entry.path)
+            if key not in unique_endpoints:
+                req_spec = entry.to_request_spec()
+                unique_endpoints[key] = _to_parsed_endpoint(
+                    entry.method,
+                    entry.path,
+                    summary=entry.name,
+                    tags=[entry.module],
+                    req=req_spec,
+                    response_schema=entry.response_schema,
+                )
+        upsert_res = upsert_parsed_endpoints(db, project_id, list(unique_endpoints.values()))
+        endpoints_created = upsert_res.created
+        endpoints_updated = upsert_res.updated
+        endpoint_map = {(ep.method.upper(), ep.path): ep for ep in upsert_res.endpoints}
+
+    created_cases: list[TestCase] = []
+    for idx, entry in enumerate(archive.entries, start=1):
+        req_spec = entry.to_request_spec()
+        ep: ApiEndpoint | None = endpoint_map.get((entry.method.upper(), entry.path))
+        spec = TestCaseSpec(
+            case_code=f"TC_HAR_{idx:03d}",
+            module=entry.module,
+            name=entry.name,
+            case_type="positive",
+            priority="P1",
+            preconditions=[f"导入自 HAR 流量录制: {archive.archive_title}"],
+            request=req_spec,
+            assertions=list(entry.assertions),
+        )
+        tc = TestCase(
+            project_id=project_id,
+            endpoint_id=ep.id if ep is not None else None,
+        )
+        apply_spec_to_case(tc, spec, is_ai_generated=False)
+        created_cases.append(tc)
+
+    save_cases_yaml_batch(db, created_cases, cases_dir=cases_dir)
+
+    suite: TestSuite | None = None
+    if create_suite and created_cases:
+        resolved_suite_name = (suite_name or "").strip() or f"{archive.archive_title} Suite"
+        suite = TestSuite(
+            project_id=project_id,
+            name=resolved_suite_name[:200],
+            case_ids=[tc.id for tc in created_cases],
+        )
+        db.add(suite)
+        db.commit()
+        db.refresh(suite)
+        sync_project_suites_yaml(db, project_id, cases_dir=cases_dir)
+
+    return HarImportResult(
+        archive_title=archive.archive_title,
+        endpoints_created=endpoints_created,
+        endpoints_updated=endpoints_updated,
+        cases=created_cases,
+        suite=suite,
+    )
+
+
 __all__ = [
     "CurlImportResult",
+    "HarImportResult",
+    "ParsedHarEntry",
     "ParsedPostmanItem",
     "PostmanImportResult",
     "import_curl_to_project",
+    "import_har_to_project",
     "import_postman_to_project",
 ]

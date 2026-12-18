@@ -18,7 +18,7 @@ from api_pilot.core.security import parse_csv_list, validate_outbound_url
 from api_pilot.models import Environment, RegressionSchedule, TestRun, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.services.case_storage import resolve_cases_dir
-from api_pilot.services.cron_utils import next_run_time, parse_cron_expr
+from api_pilot.services.cron_utils import next_run_time, parse_cron_expr, validate_timezone
 from api_pilot.services.maintenance_service import cleanup_expired_runs, create_online_backup
 from api_pilot.services.runner_service import (
     SuiteRunValidationError,
@@ -44,11 +44,13 @@ def _validate_schedule_targets(
     suite_id: int,
     env_id: int,
     cron_expr: str,
+    timezone: str = "UTC",
     notify_webhook_url: str | None,
     allow_private_networks: bool,
 ) -> None:
     try:
         parse_cron_expr(cron_expr)
+        validate_timezone(timezone)
     except ValueError as exc:
         raise ScheduleValidationError(str(exc)) from exc
 
@@ -82,18 +84,21 @@ def create_schedule(
     suite_id: int,
     env_id: int,
     cron_expr: str,
+    timezone: str = "UTC",
     enabled: bool = True,
     notify_webhook_url: str | None = None,
     settings: Settings | None = None,
 ) -> RegressionSchedule:
     """创建轻量级定时回归任务并计算首次 next_run_at。"""
     active_settings = settings or get_settings()
+    clean_tz = (timezone or "UTC").strip() or "UTC"
     _validate_schedule_targets(
         db,
         project_id=project_id,
         suite_id=suite_id,
         env_id=env_id,
         cron_expr=cron_expr,
+        timezone=clean_tz,
         notify_webhook_url=notify_webhook_url,
         allow_private_networks=active_settings.allow_private_network_urls,
     )
@@ -109,9 +114,10 @@ def create_schedule(
         env_id=env_id,
         name=name.strip(),
         cron_expr=clean_cron,
+        timezone=clean_tz,
         enabled=enabled,
         notify_webhook_url=clean_hook,
-        next_run_at=next_run_time(clean_cron) if enabled else None,
+        next_run_at=next_run_time(clean_cron, tz_name=clean_tz) if enabled else None,
     )
     db.add(sched)
     db.commit()
@@ -127,6 +133,7 @@ def update_schedule(
     suite_id: int | None = None,
     env_id: int | None = None,
     cron_expr: str | None = None,
+    timezone: str | None = None,
     enabled: bool | None = None,
     notify_webhook_url: str | None = None,
     update_webhook: bool = False,
@@ -141,6 +148,11 @@ def update_schedule(
     target_suite_id = suite_id if suite_id is not None else sched.suite_id
     target_env_id = env_id if env_id is not None else sched.env_id
     target_cron = " ".join(cron_expr.strip().split()) if cron_expr is not None else sched.cron_expr
+    target_tz = (
+        (timezone.strip() or "UTC")
+        if timezone is not None
+        else (getattr(sched, "timezone", None) or "UTC")
+    )
     target_hook = (
         (
             notify_webhook_url.strip()
@@ -158,6 +170,7 @@ def update_schedule(
         suite_id=target_suite_id,
         env_id=target_env_id,
         cron_expr=target_cron,
+        timezone=target_tz,
         notify_webhook_url=target_hook,
         allow_private_networks=active_settings.allow_private_network_urls,
     )
@@ -167,9 +180,12 @@ def update_schedule(
     sched.suite_id = target_suite_id
     sched.env_id = target_env_id
     sched.cron_expr = target_cron
+    sched.timezone = target_tz
     sched.enabled = target_enabled
     sched.notify_webhook_url = target_hook
-    sched.next_run_at = next_run_time(target_cron) if target_enabled else None
+    sched.next_run_at = (
+        next_run_time(target_cron, tz_name=target_tz) if target_enabled else None
+    )
 
     db.add(sched)
     db.commit()
@@ -315,7 +331,11 @@ def _dispatch_due_schedules_locked(
         )
         for sched in candidates:
             try:
-                upcoming_dt = next_run_time(sched.cron_expr, after=current_time)
+                upcoming_dt = next_run_time(
+                    sched.cron_expr,
+                    after=current_time,
+                    tz_name=getattr(sched, "timezone", "UTC") or "UTC",
+                )
                 upcoming = upcoming_dt.replace(tzinfo=None) if is_sqlite else upcoming_dt
             except ValueError as exc:
                 logger.warning("Disabling schedule %s with invalid cron: %s", sched.id, exc)

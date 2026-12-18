@@ -18,6 +18,7 @@ import {
   NInput,
   NInputNumber,
   NModal,
+  NPopconfirm,
   NSelect,
   NSpace,
   NSwitch,
@@ -30,13 +31,14 @@ import {
   type SelectOption,
   type UploadCustomRequestOptions,
 } from 'naive-ui';
-import { GitBranch, Layers, Link2, RefreshCw, ShieldCheck, Sparkles, Upload } from 'lucide-vue-next';
+import { Check, Copy, GitBranch, Layers, Link2, RefreshCw, Server, ShieldCheck, Sparkles, Upload } from 'lucide-vue-next';
 import { extractApiErrorMessage } from '@/api/client';
 import {
   diffOpenApiUrl,
   getEndpointCoveragePreview,
   getProjectCoverage,
   importCurlCommand,
+  importHarArchive,
   importOpenApi,
   importOpenApiUrl,
   importPostmanCollection,
@@ -45,6 +47,13 @@ import {
 } from '@/api/endpoints';
 import { listEnvironments } from '@/api/environments';
 import { listLlmConfigs } from '@/api/llmConfigs';
+import {
+  createMockStub,
+  deleteMockStub,
+  getProjectMockToken,
+  listMockStubs,
+  updateMockStub,
+} from '@/api/mocks';
 import type {
   CaseType,
   CoverageLevel,
@@ -52,12 +61,18 @@ import type {
   EndpointRead,
   EnvironmentRead,
   LLMConfigRead,
+  MockStubRead,
+  MockTokenRead,
   OpenAPIDiffResult,
   ProjectCoverageReport,
+  TestCaseCreate,
 } from '@/api/types';
+import CaseFormDrawer from '@/components/cases/CaseFormDrawer.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import GenerateFlowWizard from '@/components/endpoints/GenerateFlowWizard.vue';
 import { useAiJobsStore } from '@/stores/aiJobs';
+import { useProjectStore } from '@/stores/project';
+import { buildDraftFromEndpoint } from '@/utils/responsePicker';
 import {
   formatCoverageCategoryLabel,
   formatEndpointSummary,
@@ -70,6 +85,7 @@ const route = useRoute();
 const router = useRouter();
 const message = useMessage();
 const aiJobsStore = useAiJobsStore();
+const projectStore = useProjectStore();
 
 const pid = computed(() => Number(route.params.pid));
 const loading = ref(false);
@@ -95,6 +111,14 @@ const filterKeyword = ref('');
 
 const detailDrawerVisible = ref(false);
 const selectedEndpoint = ref<EndpointRead | null>(null);
+
+const quickDebugVisible = ref(false);
+const quickDebugDraft = ref<Partial<TestCaseCreate> | null>(null);
+
+function openQuickDebug(ep: EndpointRead): void {
+  quickDebugDraft.value = buildDraftFromEndpoint(ep);
+  quickDebugVisible.value = true;
+}
 
 const genModalVisible = ref(false);
 const generating = ref(false);
@@ -167,7 +191,7 @@ const endpointCoveragePreview = ref<EndpointCoverageReport | null>(null);
 
 const flowWizardVisible = ref(false);
 const importCenterVisible = ref(false);
-const importCenterTab = ref<'url' | 'curl' | 'postman'>('url');
+const importCenterTab = ref<'url' | 'curl' | 'postman' | 'har'>('url');
 const urlForm = reactive({
   url: '',
   sync_deprecated: true,
@@ -191,6 +215,31 @@ const postmanOptions = reactive({
   suite_name: '',
 });
 const postmanImporting = ref(false);
+
+const harOptions = reactive({
+  host_filter: '',
+  path_prefix: '',
+  create_endpoints: true,
+  create_suite: true,
+  suite_name: '',
+});
+const harImporting = ref(false);
+
+const mockDrawerVisible = ref(false);
+const mockLoading = ref(false);
+const mockSaving = ref(false);
+const mockStubs = ref<MockStubRead[]>([]);
+const mockTokenInfo = ref<MockTokenRead | null>(null);
+const mockTokenVisible = ref(false);
+const mockTokenCopied = ref(false);
+const mockForm = reactive({
+  name: '',
+  method: 'GET',
+  path_pattern: '/mock-ping',
+  status_code: 200,
+  delay_ms: 0,
+  responseBodyRaw: '{\n  "code": 0,\n  "message": "ok"\n}',
+});
 
 const methodOptions: SelectOption[] = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'].map((m) => ({
   label: m,
@@ -321,7 +370,7 @@ function openGenerateModal(ep: EndpointRead): void {
   genForm.loadTotalRequests = ep.method.toUpperCase() === 'GET' ? 20 : 6;
   genForm.business_rules = [];
   genForm.role_matrix = [];
-  genForm.env_id = null;
+  genForm.env_id = projectStore.activeEnvId ?? environments.value[0]?.id ?? null;
   genForm.probe = true;
   genForm.probe_unsafe_methods = false;
   genForm.llm_config_id = null;
@@ -345,7 +394,7 @@ function openBatchModal(): void {
   batchForm.strategies = [...STANDARD_STRATEGIES];
   batchForm.max_cases = null;
   batchForm.use_ddt_matrix = false;
-  batchForm.env_id = null;
+  batchForm.env_id = projectStore.activeEnvId ?? environments.value[0]?.id ?? null;
   batchForm.probe = true;
   batchForm.probe_unsafe_methods = false;
   batchForm.llm_config_id = null;
@@ -543,6 +592,127 @@ async function handlePostmanUpload(options: UploadCustomRequestOptions): Promise
   }
 }
 
+async function handleHarUpload(options: UploadCustomRequestOptions): Promise<void> {
+  const file = options.file.file;
+  if (!file) {
+    options.onError();
+    return;
+  }
+  harImporting.value = true;
+  try {
+    const res = await importHarArchive(pid.value, file, {
+      host_filter: harOptions.host_filter.trim() || undefined,
+      path_prefix: harOptions.path_prefix.trim() || undefined,
+      create_endpoints: harOptions.create_endpoints,
+      create_suite: harOptions.create_suite,
+      suite_name: harOptions.suite_name.trim() || undefined,
+    });
+    message.success(
+      `HAR「${res.archive_title}」导入完成：新增端点 ${res.endpoints_created}，生成用例 ${res.cases_created}`,
+    );
+    importCenterVisible.value = false;
+    await loadEndpointsData();
+    options.onFinish();
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+    options.onError();
+  } finally {
+    harImporting.value = false;
+  }
+}
+
+async function loadMockStubsData(): Promise<void> {
+  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
+  mockLoading.value = true;
+  try {
+    mockStubs.value = await listMockStubs(pid.value);
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    mockLoading.value = false;
+  }
+  try {
+    mockTokenInfo.value = await getProjectMockToken(pid.value);
+  } catch {
+    mockTokenInfo.value = null;
+  }
+}
+
+async function copyMockToken(): Promise<void> {
+  const token = mockTokenInfo.value?.mock_token;
+  if (!token) return;
+  try {
+    await navigator.clipboard.writeText(token);
+    mockTokenCopied.value = true;
+    message.success('已复制 Mock 网关令牌');
+    setTimeout(() => {
+      mockTokenCopied.value = false;
+    }, 2000);
+  } catch {
+    message.warning('当前浏览器不支持自动剪贴板复制，请点击显示后手动复制');
+  }
+}
+
+function openMockDrawer(): void {
+  mockTokenVisible.value = false;
+  mockTokenCopied.value = false;
+  mockDrawerVisible.value = true;
+  void loadMockStubsData();
+}
+
+async function handleCreateMockStub(): Promise<void> {
+  if (!mockForm.name.trim() || !mockForm.path_pattern.trim()) {
+    message.warning('请填写规则名称与匹配路径');
+    return;
+  }
+  let parsedBody: unknown = null;
+  if (mockForm.responseBodyRaw.trim()) {
+    try {
+      parsedBody = JSON.parse(mockForm.responseBodyRaw);
+    } catch {
+      parsedBody = mockForm.responseBodyRaw;
+    }
+  }
+  mockSaving.value = true;
+  try {
+    await createMockStub(pid.value, {
+      name: mockForm.name.trim(),
+      method: mockForm.method,
+      path_pattern: mockForm.path_pattern.trim(),
+      status_code: mockForm.status_code,
+      delay_ms: mockForm.delay_ms,
+      enabled: true,
+      response_body: parsedBody,
+    });
+    message.success('Mock 桩规则已创建');
+    mockForm.name = '';
+    await loadMockStubsData();
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    mockSaving.value = false;
+  }
+}
+
+async function handleToggleMockStub(row: MockStubRead, enabled: boolean): Promise<void> {
+  try {
+    await updateMockStub(pid.value, row.id, { enabled });
+    await loadMockStubsData();
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  }
+}
+
+async function handleDeleteMockStub(stubId: number): Promise<void> {
+  try {
+    await deleteMockStub(pid.value, stubId);
+    message.success('已删除 Mock 规则');
+    await loadMockStubsData();
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  }
+}
+
 const columns = computed<DataTableColumns<EndpointRead>>(() => [
   { type: 'selection' },
   { title: '编号', key: 'id', width: 64 },
@@ -583,10 +753,11 @@ const columns = computed<DataTableColumns<EndpointRead>>(() => [
   {
     title: '操作',
     key: 'actions',
-    width: 245,
+    width: 280,
     fixed: 'right',
     render: (row) =>
       h(NSpace, { size: 6 }, () => [
+        h(NButton, { size: 'tiny', type: 'success', secondary: true, onClick: () => openQuickDebug(row) }, () => '调试'),
         h(NButton, { size: 'tiny', secondary: true, onClick: () => openDetailDrawer(row) }, () => '契约'),
         h(
           NButton,
@@ -608,6 +779,9 @@ const columns = computed<DataTableColumns<EndpointRead>>(() => [
 
 watch(pid, () => {
   checkedRowKeys.value = [];
+  mockStubs.value = [];
+  mockTokenInfo.value = null;
+  mockTokenVisible.value = false;
   pagination.page = 1;
   void loadEndpointsData();
   void loadEnvironmentsData();
@@ -626,14 +800,14 @@ onMounted(() => {
       <template #header-extra>
         <NSpace :size="8" wrap>
           <NUpload
-            accept=".json,.yaml,.yml"
+            accept=".json,.yaml,.yml,.zip"
             :show-file-list="false"
             :custom-request="handleOpenApiUpload"
             :disabled="importing"
           >
             <NButton size="small" type="primary" :loading="importing">
               <template #icon><Upload :size="14" /></template>
-              导入 OpenAPI (JSON/YAML)
+              导入 OpenAPI (JSON/YAML/ZIP)
             </NButton>
           </NUpload>
           <NButton
@@ -645,7 +819,11 @@ onMounted(() => {
             "
           >
             <template #icon><Link2 :size="14" /></template>
-            URL / cURL / Postman
+            URL / cURL / Postman / HAR
+          </NButton>
+          <NButton size="small" secondary @click="openMockDrawer">
+            <template #icon><Server :size="14" /></template>
+            契约 Mock 桩
           </NButton>
           <NButton
             size="small"
@@ -1225,8 +1403,167 @@ onMounted(() => {
             </NUpload>
           </NForm>
         </NTabPane>
+
+        <NTabPane name="har" tab="HAR 1.2 流量录制">
+          <NForm label-placement="top" size="small">
+            <div class="grid-2">
+              <NFormItem label="按 Host 过滤（可选，如 api.example.com）">
+                <NInput v-model:value="harOptions.host_filter" placeholder="留空不过滤域名" />
+              </NFormItem>
+              <NFormItem label="按路径前缀过滤（可选，如 /api）">
+                <NInput v-model:value="harOptions.path_prefix" placeholder="留空不过滤前缀" />
+              </NFormItem>
+            </div>
+            <NSpace :size="16" align="center" style="margin-bottom: 12px">
+              <NSwitch v-model:value="harOptions.create_endpoints" />
+              <span>提取并写入接口资产</span>
+              <NSwitch v-model:value="harOptions.create_suite" />
+              <span>生成回放回归套件</span>
+            </NSpace>
+            <NFormItem label="测试集名称（可选）">
+              <NInput v-model:value="harOptions.suite_name" placeholder="默认按 HAR 归档标题命名" />
+            </NFormItem>
+            <NUpload
+              accept=".har,.json"
+              :show-file-list="false"
+              :custom-request="handleHarUpload"
+              :disabled="harImporting"
+            >
+              <NButton type="primary" :loading="harImporting">
+                <template #icon><Upload :size="14" /></template>
+                上传浏览器导出 .har 录制文件（自动过滤 JS/CSS/图片静态资源）
+              </NButton>
+            </NUpload>
+          </NForm>
+        </NTabPane>
       </NTabs>
     </NModal>
+
+    <NDrawer v-model:show="mockDrawerVisible" :width="720" placement="right">
+      <NDrawerContent :title="`项目契约 Mock 网关 · /mock/${pid}/...`" closable>
+        <NSpace vertical :size="16">
+          <NAlert type="info" size="small">
+            统一访问前缀：<span class="mono-text">/mock/{{ pid }}/&lt;接口路径&gt;</span>
+            。优先匹配启用的自定义规则；未命中时自动回退至本项目已录入的 OpenAPI 契约动态生成合法示例响应。
+          </NAlert>
+
+          <NCard v-if="mockTokenInfo" size="small" title="Mock 网关访问凭证">
+            <NSpace align="center" justify="space-between" :size="8" wrap>
+              <NSpace align="center" :size="8">
+                <NTag size="small" :type="mockTokenInfo.anonymous_allowed ? 'warning' : 'success'">
+                  {{ mockTokenInfo.anonymous_allowed ? '当前允许匿名调用' : '需携带项目令牌或 Bearer 鉴权' }}
+                </NTag>
+                <span class="mono-text">
+                  {{ mockTokenInfo.header_name }}:
+                  {{
+                    mockTokenVisible
+                      ? mockTokenInfo.mock_token
+                      : `${mockTokenInfo.mock_token.slice(0, 12)}****${mockTokenInfo.mock_token.slice(-4)}`
+                  }}
+                </span>
+              </NSpace>
+              <NSpace :size="6">
+                <NButton size="tiny" secondary @click="mockTokenVisible = !mockTokenVisible">
+                  {{ mockTokenVisible ? '隐藏' : '显示' }}
+                </NButton>
+                <NButton size="tiny" type="primary" secondary @click="copyMockToken">
+                  <template #icon>
+                    <Check v-if="mockTokenCopied" :size="12" />
+                    <Copy v-else :size="12" />
+                  </template>
+                  复制令牌
+                </NButton>
+              </NSpace>
+            </NSpace>
+          </NCard>
+
+          <NCard size="small" title="新增 Mock Stub 规则">
+            <NForm label-placement="top" size="small">
+              <div class="grid-2">
+                <NFormItem label="规则名称" required>
+                  <NInput v-model:value="mockForm.name" placeholder="例如：第三方支付成功桩" />
+                </NFormItem>
+                <NFormItem label="HTTP 方法 & 匹配路径" required>
+                  <NSpace :size="8" style="width: 100%">
+                    <NSelect
+                      v-model:value="mockForm.method"
+                      :options="methodOptions"
+                      style="width: 110px"
+                    />
+                    <NInput
+                      v-model:value="mockForm.path_pattern"
+                      class="mono-text"
+                      placeholder="/payments/{order_id}"
+                    />
+                  </NSpace>
+                </NFormItem>
+              </div>
+              <div class="grid-2">
+                <NFormItem label="状态码 (status_code)">
+                  <NInputNumber v-model:value="mockForm.status_code" :min="100" :max="599" style="width: 100%" />
+                </NFormItem>
+                <NFormItem label="人工延迟 ms (0~5000)">
+                  <NInputNumber v-model:value="mockForm.delay_ms" :min="0" :max="5000" style="width: 100%" />
+                </NFormItem>
+              </div>
+              <NFormItem label="响应体 (JSON 或纯文本，支持 {{$uuid}} / {{$timestamp}} / 路径变量)">
+                <CodeEditor v-model="mockForm.responseBodyRaw" language="json" min-height="90px" max-height="180px" />
+              </NFormItem>
+              <NButton type="primary" size="small" :loading="mockSaving" @click="handleCreateMockStub">
+                保存 Mock 规则
+              </NButton>
+            </NForm>
+          </NCard>
+
+          <NDataTable
+            size="small"
+            :loading="mockLoading"
+            :data="mockStubs"
+            :row-key="(r: MockStubRead) => r.id"
+            :columns="[
+              { title: '方法', key: 'method', width: 75 },
+              { title: '路径模板', key: 'path_pattern', className: 'mono-text' },
+              { title: '状态', key: 'status_code', width: 65 },
+              { title: '命中', key: 'hit_count', width: 65 },
+              {
+                title: '启用',
+                key: 'enabled',
+                width: 70,
+                render: (r: MockStubRead) =>
+                  h(NSwitch, {
+                    value: r.enabled,
+                    size: 'small',
+                    onUpdateValue: (val: boolean) => void handleToggleMockStub(r, val),
+                  }),
+              },
+              {
+                title: '操作',
+                key: 'actions',
+                width: 75,
+                render: (r: MockStubRead) =>
+                  h(
+                    NPopconfirm,
+                    { onPositiveClick: () => void handleDeleteMockStub(r.id) },
+                    {
+                      trigger: () => h(NButton, { size: 'tiny', type: 'error', quaternary: true }, () => '删除'),
+                      default: () => `确认删除 Mock 规则「${r.name}」？`,
+                    },
+                  ),
+              },
+            ]"
+          />
+        </NSpace>
+      </NDrawerContent>
+    </NDrawer>
+
+    <CaseFormDrawer
+      v-model:show="quickDebugVisible"
+      :project-id="pid"
+      :editing-case="null"
+      :initial-draft="quickDebugDraft"
+      :auto-run-debug="false"
+      @saved="loadEndpointsData"
+    />
   </NSpace>
 </template>
 

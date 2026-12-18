@@ -21,7 +21,17 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    - ports:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+              - 100.100.100.200/32
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fd00:ec2::254/128
+      ports:
         - protocol: TCP
           port: 5432
         - protocol: TCP
@@ -30,6 +40,9 @@ spec:
           port: 443
         - protocol: TCP
           port: 80
+        # 如被测微服务监听非常规内网端口（如 8000 / 8080 / 9000），可按需取消注释并限定 namespaceSelector：
+        # - protocol: TCP
+        #   port: 8080
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -51,7 +64,17 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    - ports:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+              - 100.100.100.200/32
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fd00:ec2::254/128
+      ports:
         - protocol: TCP
           port: 5432
         - protocol: TCP
@@ -60,3 +83,6 @@ spec:
           port: 443
         - protocol: TCP
           port: 80
+        # 如被测微服务监听非常规内网端口（如 8000 / 8080 / 9000），可按需取消注释并限定 namespaceSelector：
+        # - protocol: TCP
+        #   port: 8080

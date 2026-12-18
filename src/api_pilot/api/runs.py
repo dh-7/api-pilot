@@ -20,7 +20,7 @@ from api_pilot.core.llm_client import (
     LLMConfigNotFoundError,
     LLMQuotaExceededError,
 )
-from api_pilot.models import CaseResult, Environment, Project, TestCase, TestRun, TestSuite
+from api_pilot.models import CaseResult, Environment, Project, TestRun, TestSuite
 from api_pilot.schemas import (
     CaseResultRead,
     DiagnoseFailedRequest,
@@ -225,15 +225,16 @@ async def rerun_incomplete_run(
             detail="Original suite or environment no longer exists",
         )
 
-    suite_cases = list(
-        db.scalars(select(TestCase).where(TestCase.id.in_(set(suite.case_ids or [])))).all()
-    )
-    by_id = {tc.id: tc for tc in suite_cases}
-    by_code = {tc.case_code: tc.id for tc in suite_cases if tc.case_code}
+    from api_pilot.services.runner_service import expand_suite_execution_cases
+
+    expanded_cases, phase_overrides = expand_suite_execution_cases(db, suite)
+    by_id = {tc.id: tc for tc in expanded_cases}
+    by_code = {tc.case_code: tc.id for tc in expanded_cases if tc.case_code}
 
     selected_ids: set[int] = set(incomplete_case_ids)
-    for tc in suite_cases:
-        if (tc.phase or "main") == "setup":
+    for tc in expanded_cases:
+        effective_phase = phase_overrides.get(tc.id, tc.phase or "main")
+        if effective_phase == "setup":
             selected_ids.add(tc.id)
 
     queue = list(selected_ids)
@@ -248,7 +249,7 @@ async def rerun_incomplete_run(
                 selected_ids.add(dep_id)
                 queue.append(dep_id)
 
-    ordered_filter = [cid for cid in suite.case_ids if cid in selected_ids]
+    ordered_filter = [tc.id for tc in expanded_cases if tc.id in selected_ids]
     from pathlib import Path
     from typing import cast
 

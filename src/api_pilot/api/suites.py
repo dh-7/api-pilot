@@ -42,6 +42,7 @@ from api_pilot.services import (
     sync_project_suites_yaml,
 )
 from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
+from api_pilot.services.case_storage import validate_suite_setup_chain
 
 router = APIRouter(tags=["suites"])
 
@@ -124,6 +125,18 @@ def create_suite(
     """Create a new ordered test suite and sync suites.yaml (maintainer+)."""
     require_project_access(db, principal, pid, min_role="maintainer")
     _validate_suite_case_ids(db, pid, payload.case_ids)
+    try:
+        validate_suite_setup_chain(
+            db,
+            project_id=pid,
+            suite_id=None,
+            setup_suite_id=payload.setup_suite_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
 
     suite = TestSuite(
         project_id=pid,
@@ -131,6 +144,8 @@ def create_suite(
         case_ids=payload.case_ids,
         parallelism=payload.parallelism,
         timeout_seconds=payload.timeout_seconds,
+        setup_suite_id=payload.setup_suite_id,
+        persist_cookies=bool(payload.persist_cookies),
     )
     db.add(suite)
     db.commit()
@@ -225,6 +240,22 @@ def update_suite(
         suite.parallelism = payload.parallelism
     if "timeout_seconds" in updates:
         suite.timeout_seconds = payload.timeout_seconds
+    if "setup_suite_id" in updates:
+        try:
+            validate_suite_setup_chain(
+                db,
+                project_id=suite.project_id,
+                suite_id=suite.id,
+                setup_suite_id=payload.setup_suite_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        suite.setup_suite_id = payload.setup_suite_id
+    if "persist_cookies" in updates and payload.persist_cookies is not None:
+        suite.persist_cookies = bool(payload.persist_cookies)
 
     db.commit()
     db.refresh(suite)

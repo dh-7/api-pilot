@@ -30,21 +30,25 @@ import {
   deleteSuite,
   exportSuitesYaml,
   importSuitesYaml,
+  listSuites,
   listSuitesPaged,
   runSuite,
   updateSuite,
 } from '@/api/suites';
 import type { EnvironmentRead, TestCaseRead, TestSuiteRead } from '@/api/types';
 import SuiteCaseSorter from '@/components/suites/SuiteCaseSorter.vue';
+import { useProjectStore } from '@/stores/project';
 import { downloadTextFile, formatDateTime } from '@/utils/format';
 
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
+const projectStore = useProjectStore();
 
 const pid = computed(() => Number(route.params.pid));
 const loading = ref(false);
 const suites = ref<TestSuiteRead[]>([]);
+const allSuites = ref<TestSuiteRead[]>([]);
 const cases = ref<TestCaseRead[]>([]);
 const environments = ref<EnvironmentRead[]>([]);
 
@@ -63,6 +67,8 @@ const editingSuiteId = ref<number | null>(null);
 const suiteForm = reactive({
   name: '',
   case_ids: [] as number[],
+  setup_suite_id: null as number | null,
+  persist_cookies: false,
   parallelism: 1,
 });
 
@@ -89,22 +95,52 @@ const envOptions = computed<SelectOption[]>(() =>
   })),
 );
 
+const setupSuiteOptions = computed<SelectOption[]>(() =>
+  allSuites.value
+    .filter((s) => s.id !== editingSuiteId.value)
+    .map((s) => ({
+      label: `#${s.id} ${s.name}`,
+      value: s.id,
+    })),
+);
+
+async function loadSuitesPageOnly(): Promise<void> {
+  if (!Number.isInteger(pid.value) || pid.value <= 0) {
+    return;
+  }
+  loading.value = true;
+  try {
+    const suiteRes = await listSuitesPaged(pid.value, {
+      limit: pagination.pageSize,
+      offset: (pagination.page - 1) * pagination.pageSize,
+    });
+    suites.value = suiteRes.items;
+    pagination.itemCount = suiteRes.total;
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    loading.value = false;
+  }
+}
+
 async function loadAll(): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) {
     return;
   }
   loading.value = true;
   try {
-    const [suiteRes, caseRes, envRes] = await Promise.all([
+    const [suiteRes, fullSuites, caseRes, envRes] = await Promise.all([
       listSuitesPaged(pid.value, {
         limit: pagination.pageSize,
         offset: (pagination.page - 1) * pagination.pageSize,
       }),
+      listSuites(pid.value),
       listCases(pid.value),
       listEnvironments(pid.value),
     ]);
     suites.value = suiteRes.items;
     pagination.itemCount = suiteRes.total;
+    allSuites.value = fullSuites;
     cases.value = caseRes;
     environments.value = envRes;
   } catch (error) {
@@ -116,19 +152,21 @@ async function loadAll(): Promise<void> {
 
 function handlePageChange(page: number): void {
   pagination.page = page;
-  void loadAll();
+  void loadSuitesPageOnly();
 }
 
 function handlePageSizeChange(pageSize: number): void {
   pagination.pageSize = pageSize;
   pagination.page = 1;
-  void loadAll();
+  void loadSuitesPageOnly();
 }
 
 function openCreateModal(): void {
   editingSuiteId.value = null;
   suiteForm.name = '';
   suiteForm.case_ids = [];
+  suiteForm.setup_suite_id = null;
+  suiteForm.persist_cookies = false;
   suiteForm.parallelism = 1;
   modalVisible.value = true;
 }
@@ -137,6 +175,8 @@ function openEditModal(row: TestSuiteRead): void {
   editingSuiteId.value = row.id;
   suiteForm.name = row.name;
   suiteForm.case_ids = [...row.case_ids];
+  suiteForm.setup_suite_id = row.setup_suite_id ?? null;
+  suiteForm.persist_cookies = row.persist_cookies ?? false;
   suiteForm.parallelism = row.parallelism ?? 1;
   modalVisible.value = true;
 }
@@ -152,6 +192,8 @@ async function handleSaveSuite(): Promise<void> {
       await updateSuite(editingSuiteId.value, {
         name: suiteForm.name.trim(),
         case_ids: suiteForm.case_ids,
+        setup_suite_id: suiteForm.setup_suite_id,
+        persist_cookies: suiteForm.persist_cookies,
         parallelism: suiteForm.parallelism,
       });
       message.success('测试集已更新');
@@ -159,6 +201,8 @@ async function handleSaveSuite(): Promise<void> {
       await createSuite(pid.value, {
         name: suiteForm.name.trim(),
         case_ids: suiteForm.case_ids,
+        setup_suite_id: suiteForm.setup_suite_id,
+        persist_cookies: suiteForm.persist_cookies,
         parallelism: suiteForm.parallelism,
       });
       message.success('测试集已创建');
@@ -187,7 +231,7 @@ async function handleDeleteSuite(row: TestSuiteRead): Promise<void> {
 
 function openRunModal(row: TestSuiteRead): void {
   targetRunSuite.value = row;
-  selectedEnvId.value = environments.value[0]?.id ?? null;
+  selectedEnvId.value = projectStore.activeEnvId ?? environments.value[0]?.id ?? null;
   includeDraft.value = true;
   runModalVisible.value = true;
 }
@@ -362,9 +406,22 @@ onMounted(() => {
         <NFormItem label="测试集名称" required>
           <NInput v-model:value="suiteForm.name" placeholder="例如：电商下单回归套件" />
         </NFormItem>
-        <NFormItem label="无状态独立用例并发度（1 为严格串行，>1 对无依赖 main 用例并发执行）">
-          <NInputNumber v-model:value="suiteForm.parallelism" :min="1" :max="20" style="width: 180px" />
-        </NFormItem>
+        <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px">
+          <NFormItem label="无状态独立用例并发度">
+            <NInputNumber v-model:value="suiteForm.parallelism" :min="1" :max="20" style="width: 100%" />
+          </NFormItem>
+          <NFormItem label="前置认证/初始化测试集 (setup_suite_id)">
+            <NSelect
+              v-model:value="suiteForm.setup_suite_id"
+              :options="setupSuiteOptions"
+              clearable
+              placeholder="可选：先执行前置 Suite"
+            />
+          </NFormItem>
+          <NFormItem label="跨步保留服务端 Cookie (persist_cookies)">
+            <NSwitch v-model:value="suiteForm.persist_cookies" />
+          </NFormItem>
+        </div>
         <NFormItem label="用例顺序与变量依赖校验">
           <SuiteCaseSorter
             v-model="suiteForm.case_ids"

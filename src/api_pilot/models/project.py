@@ -83,6 +83,25 @@ class Environment(Base):
         default=dict,
         nullable=False,
     )
+    default_headers: Mapped[dict[str, Any]] = mapped_column(
+        JsonVariant,
+        default=dict,
+        nullable=False,
+    )
+    verify_tls: Mapped[bool] = mapped_column(
+        Boolean,
+        default=True,
+        nullable=False,
+    )
+    service_urls: Mapped[dict[str, Any]] = mapped_column(
+        JsonVariant,
+        default=dict,
+        nullable=False,
+    )
+    auth_config: Mapped[dict[str, Any] | None] = mapped_column(
+        JsonVariant,
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,

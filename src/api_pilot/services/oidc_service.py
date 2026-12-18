@@ -8,8 +8,10 @@ import hashlib
 import hmac
 import re
 import secrets
+import threading
+import time
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 import jwt
@@ -86,14 +88,39 @@ def _build_oidc_http_client(
     )
 
 
+_OIDC_META_CACHE_TTL_SECONDS = 300.0
+_JWKS_FORCE_REFRESH_COOLDOWN_SECONDS = 30.0
+_OIDC_CACHE_LOCK = threading.Lock()
+_DISCOVERY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_JWKS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_JWKS_FORCE_REFRESH_AT: dict[str, float] = {}
+
+
+def clear_oidc_caches() -> None:
+    """清空进程内 OIDC Discovery 与 JWKS 元数据缓存及冷却状态。"""
+    with _OIDC_CACHE_LOCK:
+        _DISCOVERY_CACHE.clear()
+        _JWKS_CACHE.clear()
+        _JWKS_FORCE_REFRESH_AT.clear()
+
+
 async def _fetch_oidc_discovery(
     settings: Settings,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     url = (settings.oidc_discovery_url or "").strip()
     if not url:
         raise OIDCAuthError("OIDC_DISCOVERY_URL is not configured", status_code=400)
+
+    if not force_refresh:
+        now = time.monotonic()
+        with _OIDC_CACHE_LOCK:
+            cached = _DISCOVERY_CACHE.get(url)
+            if cached is not None and (now - cached[0]) < _OIDC_META_CACHE_TTL_SECONDS:
+                return dict(cached[1])
+
     if transport is None:
         try:
             validate_outbound_url(
@@ -104,17 +131,80 @@ async def _fetch_oidc_discovery(
         except SSRFBlockedError as exc:
             raise OIDCAuthError(f"Blocked OIDC discovery URL: {exc}", status_code=400) from exc
 
-    async with _build_oidc_http_client(settings, transport=transport) as client:
-        resp = await client.get(url)
+    try:
+        async with _build_oidc_http_client(settings, transport=transport) as client:
+            resp = await client.get(url)
+    except httpx.HTTPError as exc:
+        raise OIDCAuthError(
+            f"Failed to fetch OIDC discovery document: {exc}",
+            status_code=502,
+        ) from exc
     if resp.status_code >= 400:
         raise OIDCAuthError(
             f"OIDC discovery endpoint returned HTTP {resp.status_code}",
             status_code=502,
         )
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise OIDCAuthError(
+            f"OIDC discovery returned invalid JSON: {exc}",
+            status_code=502,
+        ) from exc
     if not isinstance(data, dict) or not data.get("authorization_endpoint"):
         raise OIDCAuthError("Invalid OIDC discovery document", status_code=502)
-    return dict(data)
+    doc = dict(data)
+    with _OIDC_CACHE_LOCK:
+        _DISCOVERY_CACHE[url] = (time.monotonic(), dict(doc))
+    return doc
+
+
+async def _fetch_oidc_jwks_keys(
+    jwks_uri: str,
+    settings: Settings,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    force_refresh: bool = False,
+) -> list[dict[str, Any]]:
+    now = time.monotonic()
+    with _OIDC_CACHE_LOCK:
+        cached = _JWKS_CACHE.get(jwks_uri)
+        if not force_refresh:
+            if cached is not None and (now - cached[0]) < _OIDC_META_CACHE_TTL_SECONDS:
+                return [dict(item) for item in cached[1]]
+        else:
+            last_forced = _JWKS_FORCE_REFRESH_AT.get(jwks_uri)
+            if (
+                cached is not None
+                and last_forced is not None
+                and (now - last_forced) < _JWKS_FORCE_REFRESH_COOLDOWN_SECONDS
+            ):
+                return [dict(item) for item in cached[1]]
+
+    try:
+        async with _build_oidc_http_client(settings, transport=transport) as client:
+            jwks_resp = await client.get(jwks_uri)
+    except httpx.HTTPError as exc:
+        raise OIDCAuthError(f"Failed to fetch OIDC JWKS: {exc}", status_code=502) from exc
+    if jwks_resp.status_code >= 400:
+        raise OIDCAuthError(
+            f"OIDC JWKS endpoint returned HTTP {jwks_resp.status_code}",
+            status_code=502,
+        )
+    try:
+        jwks_data = jwks_resp.json()
+    except ValueError as exc:
+        raise OIDCAuthError(f"OIDC JWKS returned invalid JSON: {exc}", status_code=502) from exc
+    raw_keys = jwks_data.get("keys") if isinstance(jwks_data, dict) else None
+    if not isinstance(raw_keys, list) or not raw_keys:
+        raise OIDCAuthError("OIDC JWKS contains no signing keys", status_code=502)
+    keys = [dict(item) for item in raw_keys if isinstance(item, dict)]
+    now_done = time.monotonic()
+    with _OIDC_CACHE_LOCK:
+        _JWKS_CACHE[jwks_uri] = (now_done, [dict(item) for item in keys])
+        if force_refresh:
+            _JWKS_FORCE_REFRESH_AT[jwks_uri] = now_done
+    return keys
 
 
 async def build_oidc_authorization_url(
@@ -183,7 +273,15 @@ async def build_oidc_authorization_url(
         "code_challenge": challenge,
         "code_challenge_method": "S256",
     }
-    auth_ep = str(discovery["authorization_endpoint"])
+    auth_ep = str(discovery["authorization_endpoint"]).strip()
+    split_auth_ep = urlsplit(auth_ep)
+    if (
+        split_auth_ep.scheme.lower() not in {"http", "https"}
+        or not split_auth_ep.netloc
+        or "\r" in auth_ep
+        or "\n" in auth_ep
+    ):
+        raise OIDCAuthError("Invalid OIDC authorization_endpoint scheme", status_code=502)
     sep = "&" if "?" in auth_ep else "?"
     return {"authorize_url": f"{auth_ep}{sep}{urlencode(params)}", "state": state}
 
@@ -270,29 +368,25 @@ async def complete_oidc_callback(
     if (active.oidc_client_secret or "").strip():
         token_form["client_secret"] = active.oidc_client_secret.strip()
 
-    async with _build_oidc_http_client(active, transport=transport) as client:
-        tok_resp = await client.post(token_ep, data=token_form)
-        if tok_resp.status_code >= 400:
-            raise OIDCAuthError(
-                f"OIDC token exchange failed with HTTP {tok_resp.status_code}",
-                status_code=401,
-            )
-        tok_json = tok_resp.json()
-        id_token = tok_json.get("id_token") if isinstance(tok_json, dict) else None
-        if not isinstance(id_token, str) or not id_token.strip():
-            raise OIDCAuthError("OIDC token response missing id_token", status_code=401)
-
-        jwks_resp = await client.get(jwks_uri)
-        if jwks_resp.status_code >= 400:
-            raise OIDCAuthError(
-                f"OIDC JWKS endpoint returned HTTP {jwks_resp.status_code}",
-                status_code=502,
-            )
-        jwks_data = jwks_resp.json()
-
-    keys = jwks_data.get("keys") if isinstance(jwks_data, dict) else None
-    if not isinstance(keys, list) or not keys:
-        raise OIDCAuthError("OIDC JWKS contains no signing keys", status_code=502)
+    try:
+        async with _build_oidc_http_client(active, transport=transport) as client:
+            tok_resp = await client.post(token_ep, data=token_form)
+            if tok_resp.status_code >= 400:
+                raise OIDCAuthError(
+                    f"OIDC token exchange failed with HTTP {tok_resp.status_code}",
+                    status_code=401,
+                )
+            tok_json = tok_resp.json()
+    except httpx.HTTPError as exc:
+        raise OIDCAuthError(f"OIDC token endpoint request failed: {exc}", status_code=502) from exc
+    except ValueError as exc:
+        raise OIDCAuthError(
+            f"OIDC token endpoint returned invalid JSON: {exc}",
+            status_code=502,
+        ) from exc
+    id_token = tok_json.get("id_token") if isinstance(tok_json, dict) else None
+    if not isinstance(id_token, str) or not id_token.strip():
+        raise OIDCAuthError("OIDC token response missing id_token", status_code=401)
 
     try:
         header = jwt.get_unverified_header(id_token)
@@ -304,17 +398,28 @@ async def complete_oidc_callback(
     if alg not in _ALLOWED_OIDC_ALGS:
         raise OIDCAuthError(f"Unsupported OIDC id_token algorithm: {alg!r}", status_code=401)
     expected_kty = _OIDC_ALG_TO_KTY[alg]
-    selected_jwk: dict[str, Any] | None = None
-    for candidate in keys:
-        if not isinstance(candidate, dict):
-            continue
-        if candidate.get("use") not in (None, "sig"):
-            continue
-        if candidate.get("kty") and str(candidate.get("kty")) != expected_kty:
-            continue
-        if not kid or candidate.get("kid") == kid:
-            selected_jwk = candidate
-            break
+
+    def _pick_jwk(candidate_keys: list[dict[str, Any]]) -> dict[str, Any] | None:
+        for candidate in candidate_keys:
+            if candidate.get("use") not in (None, "sig"):
+                continue
+            if candidate.get("kty") and str(candidate.get("kty")) != expected_kty:
+                continue
+            if not kid or candidate.get("kid") == kid:
+                return candidate
+        return None
+
+    keys = await _fetch_oidc_jwks_keys(jwks_uri, active, transport=transport)
+    selected_jwk = _pick_jwk(keys)
+    if selected_jwk is None:
+        # 未知 kid 时强制刷新一次 JWKS 缓存以支持密钥轮转
+        keys = await _fetch_oidc_jwks_keys(
+            jwks_uri,
+            active,
+            transport=transport,
+            force_refresh=True,
+        )
+        selected_jwk = _pick_jwk(keys)
     if selected_jwk is None:
         raise OIDCAuthError("No matching JWK found for OIDC id_token", status_code=401)
 
@@ -327,7 +432,7 @@ async def complete_oidc_callback(
             audience=active.oidc_client_id.strip(),
             issuer=issuer,
         )
-    except jwt.PyJWTError as exc:
+    except (jwt.PyJWTError, ValueError, KeyError, TypeError) as exc:
         raise OIDCAuthError(f"OIDC id_token verification failed: {exc}", status_code=401) from exc
 
     expected_nonce = str(state_data.get("nonce") or "")

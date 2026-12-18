@@ -50,6 +50,8 @@ class TestCase(Base):
     load_profile: Mapped[dict[str, Any] | None] = mapped_column(JsonVariant, nullable=True)
     coverage_points: Mapped[list[str]] = mapped_column(JsonVariant, default=list, nullable=False)
     depends_on: Mapped[list[str]] = mapped_column(JsonVariant, default=list, nullable=False)
+    skip_if: Mapped[dict[str, Any] | None] = mapped_column(JsonVariant, nullable=True)
+    for_each: Mapped[dict[str, Any] | None] = mapped_column(JsonVariant, nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     contract_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     yaml_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
@@ -109,6 +111,11 @@ class TestSuite(Base):
     case_ids: Mapped[list[int]] = mapped_column(JsonVariant, default=list, nullable=False)
     parallelism: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    setup_suite_id: Mapped[int | None] = mapped_column(
+        ForeignKey("test_suites.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    persist_cookies: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,

@@ -1219,8 +1219,12 @@ def _compute_subprocess_timeout(
         load_profile = item.get("load_profile")
         if isinstance(load_profile, dict) and load_profile:
             per_exec_s = max(per_exec_s, float(load_profile.get("timeout_seconds", 30.0)) + 15.0)
+        for_each_cfg = item.get("for_each")
+        for_each_factor = 1
+        if isinstance(for_each_cfg, dict) and for_each_cfg.get("items_var"):
+            for_each_factor = max(1, min(50, int(for_each_cfg.get("max_iterations") or 20)))
         row_count = max(1, len(item.get("dataset_rows") or []))
-        total_case_timeout_s += per_exec_s * row_count
+        total_case_timeout_s += per_exec_s * row_count * for_each_factor
     cap = max(120.0, float(max_timeout_seconds))
     return max(_SUBPROCESS_TIMEOUT_SECONDS, min(total_case_timeout_s + 30.0, cap))
 
@@ -1270,6 +1274,89 @@ def build_planned_items(execution_cases: list[dict[str, Any]]) -> list[dict[str,
     return planned
 
 
+def expand_suite_execution_cases(
+    db: Session,
+    suite: TestSuite,
+    *,
+    max_depth: int = 3,
+) -> tuple[list[TestCase], dict[int, str]]:
+    """递归展开 setup_suite_id 公共前置链，按 case_id 去重并返回有序用例及 phase 覆盖映射。"""
+    chain_suites: list[TestSuite] = []
+    visited: set[int] = set()
+    curr: TestSuite | None = suite
+    while curr is not None:
+        if curr.id in visited:
+            raise SuiteRunValidationError("Circular setup_suite_id reference detected")
+        visited.add(curr.id)
+        if len(chain_suites) > max_depth:
+            raise SuiteRunValidationError(
+                f"setup_suite_id nesting exceeds maximum depth of {max_depth}"
+            )
+        chain_suites.append(curr)
+        setup_sid = getattr(curr, "setup_suite_id", None)
+        if setup_sid is None:
+            curr = None
+        else:
+            parent = db.get(TestSuite, setup_sid)
+            if parent is None or parent.project_id != suite.project_id:
+                raise SuiteRunValidationError(
+                    f"Setup suite {setup_sid} not found in project {suite.project_id}"
+                )
+            curr = parent
+
+    # 顶层公共前置在前，当前 suite 在最后
+    ordered_suites = list(reversed(chain_suites))
+    all_candidate_ids: set[int] = set()
+    for s in ordered_suites:
+        all_candidate_ids.update(s.case_ids or [])
+
+    if not all_candidate_ids:
+        return [], {}
+
+    rows = list(
+        db.scalars(
+            select(TestCase).where(
+                TestCase.project_id == suite.project_id,
+                TestCase.id.in_(all_candidate_ids),
+            )
+        ).all()
+    )
+    cases_by_id = {tc.id: tc for tc in rows}
+    for s in ordered_suites:
+        missing = [cid for cid in (s.case_ids or []) if cid not in cases_by_id]
+        if missing:
+            raise SuiteRunValidationError(
+                f"Test suite '{s.name}' references missing or cross-project test cases: {missing}"
+            )
+
+    pre_setup_cases: list[TestCase] = []
+    pre_teardown_cases: list[TestCase] = []
+    main_suite_cases: list[TestCase] = []
+    phase_overrides: dict[int, str] = {}
+    seen_case_ids: set[int] = set()
+
+    for s in ordered_suites[:-1]:
+        for cid in s.case_ids or []:
+            if cid in seen_case_ids:
+                continue
+            seen_case_ids.add(cid)
+            tc = cases_by_id[cid]
+            if (tc.phase or "main") == "teardown":
+                phase_overrides[cid] = "teardown"
+                pre_teardown_cases.append(tc)
+            else:
+                phase_overrides[cid] = "setup"
+                pre_setup_cases.append(tc)
+
+    for cid in suite.case_ids or []:
+        if cid in seen_case_ids:
+            continue
+        seen_case_ids.add(cid)
+        main_suite_cases.append(cases_by_id[cid])
+
+    return [*pre_setup_cases, *main_suite_cases, *pre_teardown_cases], phase_overrides
+
+
 def build_run_execution_context(
     db: Session,
     suite: TestSuite,
@@ -1284,32 +1371,24 @@ def build_run_execution_context(
     settings: Settings | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], tuple[str, ...]]:
     """从数据库唯一事实源构建执行载荷（内存明文载荷 + 磁盘脱敏快照 + 计划项清单）。"""
-    if not suite.case_ids:
+    ordered_cases, phase_overrides = expand_suite_execution_cases(db, suite)
+    if not ordered_cases:
         raise SuiteRunValidationError("Test suite contains no test cases to run")
 
-    target_case_ids = list(suite.case_ids)
     if case_id_filter:
         filter_set = set(case_id_filter)
-        target_case_ids = [cid for cid in target_case_ids if cid in filter_set]
-        if not target_case_ids:
+        filtered_cases = [
+            tc
+            for tc in ordered_cases
+            if tc.id in filter_set
+            or phase_overrides.get(tc.id) == "setup"
+            or (tc.phase or "main") == "setup"
+            or phase_overrides.get(tc.id) == "teardown"
+        ]
+        if not any(tc.id in filter_set for tc in filtered_cases):
             raise SuiteRunValidationError("Selected case filter matches no cases in suite")
+        ordered_cases = filtered_cases
 
-    rows = list(
-        db.scalars(
-            select(TestCase).where(
-                TestCase.project_id == suite.project_id,
-                TestCase.id.in_(set(target_case_ids)),
-            )
-        ).all()
-    )
-    cases_by_id = {case.id: case for case in rows}
-    missing_ids = [cid for cid in target_case_ids if cid not in cases_by_id]
-    if missing_ids:
-        raise SuiteRunValidationError(
-            f"Test suite references missing or cross-project test cases: {missing_ids}"
-        )
-
-    ordered_cases = [cases_by_id[cid] for cid in target_case_ids]
     endpoint_ids = {tc.endpoint_id for tc in ordered_cases if tc.endpoint_id is not None}
     response_schemas_by_endpoint: dict[int, dict[str, Any]] = {}
     if endpoint_ids:
@@ -1333,6 +1412,8 @@ def build_run_execution_context(
                     else None
                 ),
             )
+            if tc.id in phase_overrides:
+                item["phase"] = phase_overrides[tc.id]
             r_status = getattr(tc, "review_status", "approved") or "approved"
             if r_status == "rejected":
                 item["pre_skip_reason"] = "Skipped: case review_status is 'rejected'"
@@ -1348,7 +1429,16 @@ def build_run_execution_context(
     decrypted_secrets = env.decrypted_secret_vars
     secret_keys_tuple = tuple(sorted(decrypted_secrets.keys()))
     effective_global = env.effective_global_vars
-    parallelism = max(1, min(20, int(getattr(suite, "parallelism", 1) or 1)))
+    persist_cookies = bool(getattr(suite, "persist_cookies", False))
+    parallelism = (
+        1
+        if persist_cookies
+        else max(1, min(20, int(getattr(suite, "parallelism", 1) or 1)))
+    )
+    default_headers = dict(getattr(env, "default_headers", None) or {})
+    verify_tls = bool(getattr(env, "verify_tls", True))
+    service_urls = dict(getattr(env, "service_urls", None) or {})
+    auth_config = getattr(env, "auth_config", None)
 
     input_payload: dict[str, Any] = {
         "run_id": run_id,
@@ -1365,6 +1455,11 @@ def build_run_execution_context(
         "max_load_concurrency_limit": runtime_settings.max_load_concurrency_limit,
         "max_load_requests_limit": runtime_settings.max_load_requests_limit,
         "parallelism": parallelism,
+        "persist_cookies": persist_cookies,
+        "verify_tls": verify_tls,
+        "default_headers": default_headers,
+        "service_urls": service_urls,
+        "auth_config": dict(auth_config) if isinstance(auth_config, dict) else None,
         "cases": execution_cases,
     }
 

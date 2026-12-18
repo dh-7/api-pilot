@@ -117,8 +117,11 @@ Rules:
   "positive", "boundary", "negative", "security", "performance", "idempotency".
 - Only use allowed priority values: "P0", "P1", "P2", "P3".
 - Allowed assertion types:
-  "status_code", "jsonpath_eq", "jsonpath_contains", "jsonpath_exists", "response_time_lt",
-  "json_schema", "header_eq", "header_exists", "header_contains", "body_not_contains",
+  "status_code", "jsonpath_eq", "jsonpath_ne", "jsonpath_contains", "jsonpath_exists",
+  "jsonpath_all_eq", "jsonpath_any_eq", "jsonpath_len_eq", "jsonpath_len_gte",
+  "jsonpath_len_lte", "jsonpath_regex", "jsonpath_type",
+  "response_time_lt", "json_schema", "header_eq", "header_exists", "header_contains",
+  "body_contains", "body_not_contains", "binary_sha256_eq", "binary_size_gte",
   "jsonpath_gt", "jsonpath_gte", "jsonpath_lt", "jsonpath_lte",
   "p95_latency_lt", "p99_latency_lt", "error_rate_lt", "rps_gt", "success_count_lte",
   "repeat_statuses_eq", "repeat_consistent_jsonpath".
@@ -133,9 +136,16 @@ Rules:
     "request.repeat_rerender" (bool), "request.delay_before_ms" (0..60000).
   * "request.retry": {"max_retries": 2, "backoff_ms": 200, "allow_non_idempotent": false};
     "request.poll_until": {"interval_ms": 500, "timeout_ms": 15000, "until_assertions": [...]}.
-  * "extract" supports 5 sources via {"var_name": "...",
-    "source": "json|header|cookie|regex|text", "expression": "...",
-    "required": false, "default": null, "sensitive": false}.
+  * "extract" supports 6 sources via {"var_name": "...",
+    "source": "json|header|cookie|regex|text|binary", "expression": "...",
+    "match_mode": "first|all|count|last", "required": false, "default": null,
+    "sensitive": false}.
+  * Optional flow-control fields:
+    "skip_if": {"left": "token", "operator": "empty", "right": "", "reason": "skip when empty"},
+    "for_each": {"items_var": "items", "item_alias": "item",
+      "index_alias": "loop_index", "max_iterations": 20}
+    (for_each cannot combine with load_profile, parameters, or data_file);
+    "request.path" also supports "@service_alias/path" for multi-microservice projects.
 - If Response Schema contains "error_responses" or "error_codes" (4xx/5xx), generate negative or
   security cases covering those documented error codes and response formats.
 - Anti-hallucination rule for error bodies: When the OpenAPI Response Schema does NOT explicitly
@@ -157,7 +167,9 @@ Rules:
   "{{var_name}}", "{{$random_phone}}", "{{$random_email}}",
   "{{$random_str(length?)}}" (length MUST be in [1, 256]; use literal text if longer),
   "{{$random_int(min?, max?)}}", "{{$timestamp}}", "{{$uuid}}",
-  "{{$hmac_sha256(key, msg)}}", "{{$base64_encode(...)}}".
+  "{{$hmac_sha256(key, msg)}}", "{{$hmac_sha1(key, msg)}}", "{{$hmac_sha512(key, msg)}}",
+  "{{$base64_encode(...)}}", "{{$url_encode(...)}}", "{{$url_decode(...)}}",
+  "{{$canonical_query(obj)}}", "{{$aes_gcm_encrypt(key_b64, plaintext)}}", "{{$calc(expr)}}".
 - NEVER invent undefined {{...}} placeholders for dummy or invalid test values (e.g., use literal
   "invalid_token", NOT "{{invalid_token}}"). Only use {{var_name}} when var_name comes from an
   upstream extract rule, available_vars, or known environment/auth context (e.g., {{auth_token}}).
@@ -175,8 +187,10 @@ Rules:
   ONLY reference JSONPath paths that exist in the observed skeleton or Response Schema.
 - If Request Schema contains "security" (e.g., HTTP Bearer or apiKey header), include the required
   authentication header (such as {"Authorization": "Bearer {{auth_token}}"}) in positive, boundary,
-  and non-auth negative cases. Note that OpenAPI "security" list items [{A}, {B}] are OR
-  alternatives: to test missing/invalid auth in a security case, omit or tamper ALL auth headers.
+  and non-auth negative cases — note that if target Environment already defines "auth_config" /
+  "default_headers", auth headers are automatically inherited unless explicitly overridden by a
+  static header on security negative cases. Note that OpenAPI "security" list items [{A}, {B}]
+  are OR alternatives: to test missing/invalid auth in a security case, omit or tamper ALL headers.
 - Output pure JSON with no trailing prose."""
 
 

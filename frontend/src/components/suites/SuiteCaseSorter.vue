@@ -54,7 +54,22 @@ const envOptions = computed<SelectOption[]>(() =>
 const activeEnvVarKeys = computed<string[]>(() => {
   if (!previewEnvId.value) return [];
   const env = props.environments.find((item) => item.id === previewEnvId.value);
-  return env ? Object.keys(env.global_vars || {}) : [];
+  if (!env) return [];
+  const keys = new Set<string>([
+    ...Object.keys(env.global_vars || {}),
+    ...(env.secret_keys || []),
+  ]);
+  const svcAliases = Object.keys(env.service_urls || {});
+  if (svcAliases.length > 0) {
+    keys.add('service_urls');
+    for (const alias of svcAliases) {
+      keys.add(`service_urls.${alias}`);
+    }
+  }
+  if (env.auth_config) {
+    keys.add(env.auth_config.export_var?.trim() || 'access_token');
+  }
+  return Array.from(keys);
 });
 
 const availableCases = computed(() => {
@@ -86,9 +101,9 @@ function addCase(cid: number): void {
 }
 
 function removeCase(idx: number): void {
-  const next = [...props.modelValue];
-  next.splice(idx, 1);
-  emit('update:modelValue', next);
+  const nextIds = orderedCases.value.map((c) => c.id);
+  nextIds.splice(idx, 1);
+  emit('update:modelValue', nextIds);
 }
 
 function initSortable(): void {
@@ -104,10 +119,11 @@ function initSortable(): void {
       if (oldIndex === undefined || newIndex === undefined || oldIndex === newIndex) {
         return;
       }
-      const next = [...props.modelValue];
-      const [moved] = next.splice(oldIndex, 1);
-      next.splice(newIndex, 0, moved);
-      emit('update:modelValue', next);
+      const nextIds = orderedCases.value.map((c) => c.id);
+      const [moved] = nextIds.splice(oldIndex, 1);
+      if (moved === undefined) return;
+      nextIds.splice(newIndex, 0, moved);
+      emit('update:modelValue', nextIds);
     },
   });
 }
@@ -123,7 +139,7 @@ watch(
 );
 
 watch(
-  () => props.modelValue.length,
+  () => orderedCases.value.length,
   async () => {
     await nextTick();
     initSortable();
@@ -200,6 +216,9 @@ onBeforeUnmount(() => {
                   <GripVertical :size="14" />
                 </span>
                 <NTag size="tiny" type="info" class="mono-text">#{{ idx + 1 }}</NTag>
+                <NTag v-if="item.phase && item.phase !== 'main'" size="tiny" type="warning">
+                  {{ item.phase }}
+                </NTag>
                 <NTag :type="getHttpMethodTagType(item.request.method)" size="tiny">
                   {{ item.request.method }}
                 </NTag>
@@ -208,6 +227,8 @@ onBeforeUnmount(() => {
               </div>
 
               <NSpace align="center" :size="4">
+                <NTag v-if="item.skip_if" size="tiny" type="default">条件跳过</NTag>
+                <NTag v-if="item.for_each" size="tiny" type="info">循环 {{ item.for_each.items_var }}</NTag>
                 <NTooltip v-if="(depInfos[idx]?.missingVars ?? []).length > 0" trigger="hover">
                   <template #trigger>
                     <NTag size="tiny" type="warning">

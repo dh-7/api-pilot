@@ -18,6 +18,7 @@ import { useGlobalErrorBoundary } from '@/composables/useGlobalErrorBoundary';
 import { useAiJobsStore } from '@/stores/aiJobs';
 import { useAppStore } from '@/stores/app';
 import { useAuthStore } from '@/stores/auth';
+import { useProjectStore } from '@/stores/project';
 import { darkThemeOverrides, lightThemeOverrides } from '@/styles/theme';
 
 const route = useRoute();
@@ -25,6 +26,7 @@ const router = useRouter();
 const appStore = useAppStore();
 const authStore = useAuthStore();
 const aiJobsStore = useAiJobsStore();
+const projectStore = useProjectStore();
 const { fatalError, captureGlobalError, clearGlobalError } = useGlobalErrorBoundary();
 const theme = computed(() => (appStore.isDark ? darkTheme : null));
 const themeOverrides = computed(() =>
@@ -34,6 +36,7 @@ const isStandalonePage = computed(() => Boolean(route.meta.public));
 
 function handleUnauthorized(): void {
   aiJobsStore.clear();
+  projectStore.clearProjectEnvironments();
   authStore.clearLocalSession();
   if (route.name !== 'login') {
     void router.replace({ name: 'login', query: { redirect: route.fullPath } });

@@ -1,5 +1,7 @@
 """REST API endpoints for managing standardized 8-element test cases and YAML storage."""
 
+import copy
+import re
 from typing import Annotated, Any
 
 from fastapi import (
@@ -13,16 +15,24 @@ from fastapi import (
     UploadFile,
     status,
 )
+from sqlalchemy import case as sql_case
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from api_pilot.api.deps import get_current_principal, require_project_access
+from api_pilot.api.deps import (
+    enforce_debug_rate_limit_async,
+    get_current_principal,
+    require_project_access,
+)
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.security import read_upload_bytes_limited
 from api_pilot.models import ApiEndpoint, TestCase
 from api_pilot.models.base import utc_now
 from api_pilot.schemas import (
+    CaseDebugRequest,
+    CaseDebugResponse,
+    CaseModuleSummary,
     CaseReviewStatus,
     CaseType,
     DataFileRead,
@@ -45,7 +55,10 @@ from api_pilot.schemas.test_case import (
 )
 from api_pilot.services import (
     CaseYamlError,
+    DebugResourceNotFoundError,
+    DebugValidationError,
     apply_spec_to_case,
+    debug_single_case,
     delete_case_yaml,
     delete_project_data_file,
     dump_case_yaml,
@@ -85,6 +98,45 @@ def _validate_endpoint_ownership(db: Session, project_id: int, endpoint_id: int)
         )
 
 
+@router.get("/projects/{pid}/cases/modules", response_model=list[CaseModuleSummary])
+def list_case_modules(
+    pid: int,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> list[CaseModuleSummary]:
+    """按模块聚合项目全量用例总数及审核状态计数（viewer+）。"""
+    require_project_access(db, principal, pid, min_role="viewer")
+    stmt = (
+        select(
+            TestCase.module,
+            func.count(TestCase.id).label("total_count"),
+            func.sum(
+                sql_case((TestCase.review_status == "draft", 1), else_=0)
+            ).label("draft_count"),
+            func.sum(
+                sql_case((TestCase.review_status == "approved", 1), else_=0)
+            ).label("approved_count"),
+            func.sum(
+                sql_case((TestCase.review_status == "rejected", 1), else_=0)
+            ).label("rejected_count"),
+        )
+        .where(TestCase.project_id == pid)
+        .group_by(TestCase.module)
+        .order_by(TestCase.module)
+    )
+    rows = db.execute(stmt).all()
+    return [
+        CaseModuleSummary(
+            module=str(row.module or "default"),
+            count=int(row.total_count or 0),
+            draft_count=int(row.draft_count or 0),
+            approved_count=int(row.approved_count or 0),
+            rejected_count=int(row.rejected_count or 0),
+        )
+        for row in rows
+    ]
+
+
 @router.get("/projects/{pid}/cases", response_model=list[TestCaseRead])
 def list_cases(
     pid: int,
@@ -92,6 +144,7 @@ def list_cases(
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     endpoint_id: Annotated[int | None, Query(description="Filter by endpoint ID")] = None,
+    module: Annotated[str | None, Query(description="Filter by exact module name")] = None,
     case_type: Annotated[CaseType | None, Query(description="Filter by case type")] = None,
     review_status: Annotated[
         CaseReviewStatus | None,
@@ -109,6 +162,8 @@ def list_cases(
     base_where: list[Any] = [TestCase.project_id == pid]
     if endpoint_id is not None:
         base_where.append(TestCase.endpoint_id == endpoint_id)
+    if module is not None and module.strip():
+        base_where.append(TestCase.module == module.strip())
     if case_type is not None:
         base_where.append(TestCase.case_type == case_type)
     if review_status is not None:
@@ -217,6 +272,123 @@ def create_case(
     db.add(test_case)
     save_case_yaml(db, test_case, cases_dir=resolve_cases_dir(settings))
     return test_case
+
+
+@router.post("/projects/{pid}/cases/debug", response_model=CaseDebugResponse)
+async def debug_case_endpoint(
+    pid: int,
+    payload: CaseDebugRequest,
+    request: Request,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> CaseDebugResponse:
+    """在受控隔离子进程中即时调试单条用例或未保存草稿（maintainer+）。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    await enforce_debug_rate_limit_async(request, principal, settings)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await debug_single_case(
+            db,
+            pid,
+            payload,
+            settings=settings,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except DebugResourceNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except DebugValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=str(exc),
+        ) from exc
+
+
+_CLONE_SUFFIX_RE = re.compile(r"\s*\(副本(?:\s+\d+)?\)\s*$")
+
+
+def _build_clone_name(db: Session, project_id: int, source_name: str) -> str:
+    """生成同项目唯一的克隆用例名称，首次保留 `(副本)` 后缀并处理 255 字符边界。"""
+    stripped = source_name.strip()
+    base = _CLONE_SUFFIX_RE.sub("", stripped).strip() or stripped
+    existing_names = set(
+        db.scalars(select(TestCase.name).where(TestCase.project_id == project_id)).all()
+    )
+    index = 1
+    while True:
+        suffix = " (副本)" if index == 1 else f" (副本 {index})"
+        max_base_len = max(0, 255 - len(suffix))
+        candidate = f"{base[:max_base_len].rstrip()}{suffix}"
+        if candidate not in existing_names:
+            return candidate
+        index += 1
+
+
+@router.post(
+    "/cases/{cid}/clone",
+    response_model=TestCaseRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def clone_case(
+    cid: int,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> TestCase:
+    """一键深拷贝已有测试用例为新草稿副本并写入独立 YAML（maintainer+）。"""
+    orig = _get_case_or_404(db, cid)
+    require_project_access(db, principal, orig.project_id, min_role="maintainer")
+    src = hydrate_case_from_yaml(orig)
+
+    cloned = TestCase(
+        project_id=src.project_id,
+        endpoint_id=src.endpoint_id,
+        case_code=src.case_code,
+        module=src.module,
+        name=_build_clone_name(db, src.project_id, src.name),
+        case_type=src.case_type,
+        priority=src.priority,
+        phase=src.phase,
+        preconditions=copy.deepcopy(list(src.preconditions or [])),
+        steps=copy.deepcopy(list(src.steps or [])),
+        test_data=copy.deepcopy(dict(src.test_data or {})),
+        expected_result=src.expected_result,
+        parameters=copy.deepcopy(list(src.parameters or [])),
+        data_file=src.data_file,
+        load_profile=copy.deepcopy(src.load_profile) if src.load_profile is not None else None,
+        coverage_points=copy.deepcopy(list(src.coverage_points or [])),
+        depends_on=copy.deepcopy(list(src.depends_on or [])),
+        skip_if=copy.deepcopy(src.skip_if) if src.skip_if is not None else None,
+        for_each=copy.deepcopy(src.for_each) if src.for_each is not None else None,
+        version=1,
+        contract_fingerprint=None,
+        yaml_path=None,
+        request_data=copy.deepcopy(dict(src.request_data or {})),
+        extract_rules=copy.deepcopy(list(src.extract_rules or [])),
+        assertions=copy.deepcopy(list(src.assertions or [])),
+        is_ai_generated=False,
+        review_status="draft",
+        reviewed_by=None,
+        reviewed_at=None,
+    )
+    db.add(cloned)
+    save_case_yaml(db, cloned, cases_dir=resolve_cases_dir(settings))
+    record_audit_log(
+        db,
+        action="case.clone",
+        resource_type="test_case",
+        resource_id=cloned.id,
+        project_id=cloned.project_id,
+        principal=principal,
+        detail={"source_case_id": src.id, "case_code": cloned.case_code, "name": cloned.name},
+        request=request,
+    )
+    return cloned
 
 
 @router.get("/cases/{cid}", response_model=TestCaseRead)
@@ -367,6 +539,21 @@ def update_case(
         test_case.coverage_points = list(payload.coverage_points)
     if "depends_on" in updates and payload.depends_on is not None:
         test_case.depends_on = list(payload.depends_on)
+    if "skip_if" in updates:
+        test_case.skip_if = payload.skip_if.model_dump() if payload.skip_if is not None else None
+    if "for_each" in updates:
+        test_case.for_each = payload.for_each.model_dump() if payload.for_each is not None else None
+    if getattr(test_case, "for_each", None) is not None:
+        if test_case.parameters or test_case.data_file:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="for_each cannot be combined with DDT parameters or data_file",
+            )
+        if test_case.load_profile is not None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="for_each cannot be combined with load_profile",
+            )
     if "request" in updates and payload.request is not None:
         test_case.request_data = dump_request_spec(payload.request)
         explicit_custom_td = (
@@ -374,6 +561,20 @@ def update_case(
         )
         if not explicit_custom_td and old_test_data_was_default:
             test_case.test_data = build_default_test_data(payload.request)
+    if test_case.load_profile is not None:
+        req_map = test_case.request_data or {}
+        if (
+            req_map.get("retry") is not None
+            or req_map.get("poll_until") is not None
+            or int(req_map.get("repeat") or 1) > 1
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    "load_profile cannot be combined with request retry, "
+                    "poll_until, or repeat > 1"
+                ),
+            )
     if "extract" in updates and payload.extract is not None:
         test_case.extract_rules = [dump_extract_rule(rule) for rule in payload.extract]
     if "assertions" in updates and payload.assertions is not None:

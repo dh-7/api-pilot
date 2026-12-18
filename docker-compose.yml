@@ -72,7 +72,8 @@ services:
       RUNS_DIR: /data/runs
       BACKUPS_DIR: /data/backups
       FRONTEND_DIST_DIR: /app/frontend/dist
-    command: ["uvicorn", "api_pilot.main:app", "--app-dir", "src", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+    # metrics_registry 为进程内统计口径，生产单实例 API 固定单 worker 对齐指标
+    command: ["uvicorn", "api_pilot.main:app", "--app-dir", "src", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
     mem_limit: 2g
     cpus: "2.0"
     volumes:

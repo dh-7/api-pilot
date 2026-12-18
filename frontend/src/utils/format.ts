@@ -146,6 +146,41 @@ const REVIEW_STATUS_LABEL_MAP: Record<string, string> = {
   rejected: '已驳回',
 };
 
+const ASSERTION_TYPE_LABEL_MAP: Record<string, string> = {
+  status_code: '状态码校验 (status_code)',
+  jsonpath_eq: 'JSONPath 等于 (jsonpath_eq)',
+  jsonpath_ne: 'JSONPath 不等于 (jsonpath_ne)',
+  jsonpath_contains: 'JSONPath 包含 (jsonpath_contains)',
+  jsonpath_exists: 'JSONPath 存在性 (jsonpath_exists)',
+  jsonpath_all_eq: '列表全部等于 (jsonpath_all_eq)',
+  jsonpath_any_eq: '列表任一等于 (jsonpath_any_eq)',
+  jsonpath_len_eq: '集合长度等于 (jsonpath_len_eq)',
+  jsonpath_len_gte: '集合长度大于等于 (jsonpath_len_gte)',
+  jsonpath_len_lte: '集合长度小于等于 (jsonpath_len_lte)',
+  jsonpath_regex: 'JSONPath 正则匹配 (jsonpath_regex)',
+  jsonpath_type: 'JSON 类型校验 (jsonpath_type)',
+  response_time_lt: '响应耗时上限 (response_time_lt)',
+  json_schema: 'JSON Schema 契约 (json_schema)',
+  header_eq: '响应头等于 (header_eq)',
+  header_exists: '响应头存在性 (header_exists)',
+  header_contains: '响应头包含 (header_contains)',
+  body_contains: '响应体包含关键字 (body_contains)',
+  body_not_contains: '响应体不含敏感词 (body_not_contains)',
+  binary_sha256_eq: '文件 SHA-256 校验 (binary_sha256_eq)',
+  binary_size_gte: '文件字节大小下限 (binary_size_gte)',
+  jsonpath_gt: '数值大于 (jsonpath_gt)',
+  jsonpath_gte: '数值大于等于 (jsonpath_gte)',
+  jsonpath_lt: '数值小于 (jsonpath_lt)',
+  jsonpath_lte: '数值小于等于 (jsonpath_lte)',
+  p95_latency_lt: '并发 P95 耗时上限 (p95_latency_lt)',
+  p99_latency_lt: '并发 P99 耗时上限 (p99_latency_lt)',
+  error_rate_lt: '并发错误率上限 (error_rate_lt)',
+  rps_gt: '吞吐量 RPS 下限 (rps_gt)',
+  success_count_lte: '并发成功数上限 (success_count_lte)',
+  repeat_statuses_eq: '重放状态码序列 (repeat_statuses_eq)',
+  repeat_consistent_jsonpath: '重放结果一致性 (repeat_consistent_jsonpath)',
+};
+
 export function formatCaseTypeLabel(caseType: string): string {
   return CASE_TYPE_LABEL_MAP[caseType] ?? caseType;
 }
@@ -216,6 +251,10 @@ export function formatReviewStatusLabel(status: string | null | undefined): stri
     return '已通过';
   }
   return REVIEW_STATUS_LABEL_MAP[status] ?? status;
+}
+
+export function formatAssertionTypeLabel(type: string): string {
+  return ASSERTION_TYPE_LABEL_MAP[type] ?? type;
 }
 
 export function getReviewStatusTagType(

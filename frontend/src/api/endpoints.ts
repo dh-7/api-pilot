@@ -8,6 +8,7 @@ import type {
   GenerateCasesResponse,
   GenerateFlowRequest,
   GenerateFlowResponse,
+  HarImportResponse,
   OpenAPIDiffResult,
   OpenAPIImportResult,
   OpenAPIUrlDiffRequest,
@@ -90,6 +91,28 @@ export async function importPostmanCollection(
   formData.append('file', file);
   const { data } = await apiClient.post<PostmanImportResponse>(
     `/api/v1/projects/${pid}/import/postman`,
+    formData,
+    { params: options },
+  );
+  return data;
+}
+
+export async function importHarArchive(
+  pid: number,
+  file: File,
+  options: {
+    host_filter?: string;
+    path_prefix?: string;
+    create_endpoints?: boolean;
+    create_suite?: boolean;
+    suite_name?: string;
+    max_entries?: number;
+  } = {},
+): Promise<HarImportResponse> {
+  const formData = new FormData();
+  formData.append('file', file);
+  const { data } = await apiClient.post<HarImportResponse>(
+    `/api/v1/projects/${pid}/import/har`,
     formData,
     { params: options },
   );

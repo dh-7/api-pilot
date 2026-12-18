@@ -1,4 +1,4 @@
-"""Versioned database schema migration manager (V001 ~ V010) with checksum tracking."""
+"""Versioned database schema migration manager (V001 ~ V011) with checksum tracking."""
 
 from __future__ import annotations
 
@@ -415,6 +415,91 @@ def _v010_async_ai_jobs_and_llm_tuning(target_engine: Engine) -> None:
                 )
 
 
+def _v011_rest_completeness_and_mock_stubs(target_engine: Engine) -> None:
+    """V011: 环境全局能力、测试集复用与会话保持、流控列、调度时区与项目契约 Mock 桩表。"""
+    from api_pilot.core.db import Base
+    from api_pilot.models.mock_stub import MockStub
+
+    inspector = inspect(target_engine)
+    if not inspector.has_table(MockStub.__tablename__):
+        Base.metadata.create_all(
+            bind=target_engine,
+            tables=[Base.metadata.tables[MockStub.__tablename__]],
+        )
+
+    _ensure_column_cross_dialect(
+        target_engine,
+        "environments",
+        "default_headers",
+        "JSON NOT NULL DEFAULT '{}'",
+        "JSONB NOT NULL DEFAULT '{}'::jsonb",
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "environments",
+        "verify_tls",
+        "BOOLEAN NOT NULL DEFAULT 1",
+        "BOOLEAN NOT NULL DEFAULT TRUE",
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "environments",
+        "service_urls",
+        "JSON NOT NULL DEFAULT '{}'",
+        "JSONB NOT NULL DEFAULT '{}'::jsonb",
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "environments",
+        "auth_config",
+        "JSON",
+        "JSONB",
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "test_cases",
+        "skip_if",
+        "JSON",
+        "JSONB",
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "test_cases",
+        "for_each",
+        "JSON",
+        "JSONB",
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "test_suites",
+        "setup_suite_id",
+        "INTEGER REFERENCES test_suites(id) ON DELETE SET NULL",
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "test_suites",
+        "persist_cookies",
+        "BOOLEAN NOT NULL DEFAULT 0",
+        "BOOLEAN NOT NULL DEFAULT FALSE",
+    )
+    _ensure_column_cross_dialect(
+        target_engine,
+        "regression_schedules",
+        "timezone",
+        "VARCHAR(64) NOT NULL DEFAULT 'UTC'",
+    )
+
+    inspector = inspect(target_engine)
+    if inspector.has_table(MockStub.__tablename__):
+        with target_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_mock_stubs_project_enabled "
+                    f"ON {MockStub.__tablename__} (project_id, enabled)"
+                )
+            )
+
+
 MIGRATIONS: tuple[MigrationSpec, ...] = (
     MigrationSpec(
         version="V001",
@@ -483,6 +568,15 @@ MIGRATIONS: tuple[MigrationSpec, ...] = (
             "Create ai_generation_jobs table and add nullable LLM tuning columns to llm_configs"
         ),
         upgrade_fn=_v010_async_ai_jobs_and_llm_tuning,
+    ),
+    MigrationSpec(
+        version="V011",
+        name="rest_completeness_and_mock_stubs",
+        description=(
+            "Add env global headers/TLS/service_urls/auth_config, suite setup/cookies, "
+            "case flow control, schedule timezone, and mock_stubs table"
+        ),
+        upgrade_fn=_v011_rest_completeness_and_mock_stubs,
     ),
 )
 

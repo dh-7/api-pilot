@@ -7,6 +7,7 @@ from api_pilot.models.data_file import ProjectDataFile
 from api_pilot.models.endpoint import ApiEndpoint
 from api_pilot.models.llm_config import LLMConfig, mask_api_key
 from api_pilot.models.llm_usage import LLMUsageLog
+from api_pilot.models.mock_stub import MockStub
 from api_pilot.models.project import Environment, Project
 from api_pilot.models.schedule import RegressionSchedule
 from api_pilot.models.test_case import TestCase, TestSuite
@@ -23,6 +24,7 @@ __all__ = [
     "Environment",
     "LLMConfig",
     "LLMUsageLog",
+    "MockStub",
     "Project",
     "ProjectDataFile",
     "ProjectMember",

@@ -1,6 +1,6 @@
 """REST API endpoints for managing project test environments and encrypted secret_vars."""
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import (
     APIRouter,
@@ -16,17 +16,23 @@ from fastapi import (
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from api_pilot.api.deps import get_current_principal, require_project_access
+from api_pilot.api.deps import (
+    enforce_debug_rate_limit_async,
+    get_current_principal,
+    require_project_access,
+)
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.security import (
     SSRFBlockedError,
     read_upload_bytes_limited,
-    validate_outbound_url,
+    validate_static_outbound_url,
 )
 from api_pilot.models import Environment
 from api_pilot.schemas import (
     DeleteResponse,
+    EnvironmentAuthTestRequest,
+    EnvironmentAuthTestResponse,
     EnvironmentCreate,
     EnvironmentRead,
     EnvironmentUpdate,
@@ -34,11 +40,14 @@ from api_pilot.schemas import (
 )
 from api_pilot.schemas.auth import ProjectRole
 from api_pilot.services import (
+    DebugResourceNotFoundError,
+    DebugValidationError,
     PortableYamlError,
     export_environments_yaml,
     import_environments_yaml,
     resolve_cases_dir,
     sync_project_environments_yaml,
+    test_environment_auth,
 )
 from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
 
@@ -80,6 +89,40 @@ def list_environments(
     return list(db.scalars(stmt).all())
 
 
+def _validate_env_urls_payload(
+    *,
+    base_url: str | None = None,
+    service_urls: dict[str, str] | None = None,
+    auth_config: dict[str, Any] | None = None,
+) -> tuple[str | None, dict[str, str] | None]:
+    """校验环境及多服务映射 URL（防云元数据 SSRF，允许私网配置在执行器阶段强拦截）。"""
+    clean_base: str | None = None
+    clean_services: dict[str, str] | None = None
+    try:
+        if base_url is not None:
+            clean_base = validate_static_outbound_url(base_url, allow_private_networks=True)
+        if service_urls is not None:
+            clean_services = {
+                alias: validate_static_outbound_url(str(raw_url), allow_private_networks=True)
+                for alias, raw_url in service_urls.items()
+            }
+        if isinstance(auth_config, dict):
+            if auth_config.get("type") == "oauth2_client_credentials":
+                raw_tok = str(auth_config.get("token_url") or "").strip()
+                if raw_tok.startswith(("http://", "https://")):
+                    validate_static_outbound_url(raw_tok, allow_private_networks=True)
+            elif auth_config.get("type") == "http_login":
+                raw_login = str(auth_config.get("path_or_url") or "").strip()
+                if raw_login.startswith(("http://", "https://")):
+                    validate_static_outbound_url(raw_login, allow_private_networks=True)
+    except SSRFBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return clean_base, clean_services
+
+
 @router.post("", response_model=EnvironmentRead, status_code=status.HTTP_201_CREATED)
 def create_environment(
     pid: int,
@@ -91,17 +134,12 @@ def create_environment(
 ) -> Environment:
     """Create a new test environment with optional encrypted secret_vars (maintainer+)."""
     require_project_access(db, principal, pid, min_role="maintainer")
-    try:
-        # 保存环境时校验合法 HTTP(S) 与云元数据硬红线；私网白名单策略在执行器发包时强制拦截
-        validated_base_url = validate_outbound_url(
-            payload.base_url,
-            allow_private_networks=True,
-        )
-    except SSRFBlockedError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
+    auth_dict = payload.auth_config.model_dump() if payload.auth_config is not None else None
+    clean_base, clean_services = _validate_env_urls_payload(
+        base_url=payload.base_url,
+        service_urls=payload.service_urls,
+        auth_config=auth_dict,
+    )
     cleaned_secrets = {
         str(k): str(v)
         for k, v in (payload.secret_vars or {}).items()
@@ -110,9 +148,13 @@ def create_environment(
     env = Environment(
         project_id=pid,
         name=payload.name,
-        base_url=validated_base_url,
+        base_url=clean_base or payload.base_url,
         global_vars=payload.global_vars,
         secret_vars=cleaned_secrets,
+        default_headers=dict(payload.default_headers or {}),
+        verify_tls=bool(payload.verify_tls),
+        service_urls=clean_services or {},
+        auth_config=auth_dict,
     )
     db.add(env)
     db.commit()
@@ -186,6 +228,34 @@ def import_project_environments_yaml(
     )
 
 
+@router.post("/test-auth", response_model=EnvironmentAuthTestResponse)
+async def test_project_environment_auth(
+    pid: int,
+    payload: EnvironmentAuthTestRequest,
+    request: Request,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> EnvironmentAuthTestResponse:
+    """在受控隔离子进程中测试环境自动鉴权配置连通性（maintainer+）。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    await enforce_debug_rate_limit_async(request, principal, settings)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await test_environment_auth(db, pid, payload, settings=settings)
+    except DebugResourceNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except DebugValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=str(exc),
+        ) from exc
+
+
 @router.put("/{eid}", response_model=EnvironmentRead)
 def update_environment(
     pid: int,
@@ -199,17 +269,25 @@ def update_environment(
     """Update an existing test environment and sync environments.yaml (maintainer+)."""
     env = _get_environment_or_404(db, principal, pid, eid, min_role="maintainer")
     updates = payload.model_dump(exclude_unset=True)
-    if "base_url" in updates and updates["base_url"] is not None:
-        try:
-            updates["base_url"] = validate_outbound_url(
-                str(updates["base_url"]),
-                allow_private_networks=True,
-            )
-        except SSRFBlockedError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(exc),
-            ) from exc
+    if "auth_config" in updates and payload.auth_config is not None:
+        updates["auth_config"] = payload.auth_config.model_dump()
+    clean_base, clean_services = _validate_env_urls_payload(
+        base_url=str(updates["base_url"]) if updates.get("base_url") is not None else None,
+        service_urls=(
+            dict(updates["service_urls"])
+            if isinstance(updates.get("service_urls"), dict)
+            else None
+        ),
+        auth_config=(
+            dict(updates["auth_config"])
+            if isinstance(updates.get("auth_config"), dict)
+            else None
+        ),
+    )
+    if clean_base is not None:
+        updates["base_url"] = clean_base
+    if clean_services is not None:
+        updates["service_urls"] = clean_services
     if "secret_vars" in updates:
         incoming_secrets = updates.pop("secret_vars") or {}
         existing_secrets = dict(env.secret_vars or {})

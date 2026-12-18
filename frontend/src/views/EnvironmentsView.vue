@@ -12,6 +12,7 @@ import {
   NModal,
   NPopconfirm,
   NSpace,
+  NSwitch,
   NTag,
   NUpload,
   useMessage,
@@ -28,12 +29,15 @@ import {
   listEnvironments,
   updateEnvironment,
 } from '@/api/environments';
-import type { EnvironmentRead } from '@/api/types';
+import type { EnvironmentAuthConfig, EnvironmentRead } from '@/api/types';
+import AuthConfigEditor from '@/components/environments/AuthConfigEditor.vue';
 import KeyValueEditor from '@/components/common/KeyValueEditor.vue';
+import { useProjectStore } from '@/stores/project';
 import { downloadTextFile, formatDateTime } from '@/utils/format';
 
 const route = useRoute();
 const message = useMessage();
+const projectStore = useProjectStore();
 
 const pid = computed(() => Number(route.params.pid));
 const loading = ref(false);
@@ -43,13 +47,30 @@ const modalVisible = ref(false);
 const saving = ref(false);
 const editingEnvId = ref<number | null>(null);
 const maskSecrets = ref(false);
+const authEditorRef = ref<InstanceType<typeof AuthConfigEditor> | null>(null);
 
 const form = reactive({
   name: '',
   base_url: 'http://127.0.0.1:8001',
   global_vars: {} as Record<string, unknown>,
   secret_vars: {} as Record<string, unknown>,
+  default_headers: {} as Record<string, unknown>,
+  verify_tls: true,
+  service_urls: {} as Record<string, unknown>,
+  auth_config: null as EnvironmentAuthConfig | null,
 });
+
+const stringSecretVars = computed<Record<string, string>>(() =>
+  Object.fromEntries(
+    Object.entries(form.secret_vars || {}).map(([k, v]) => [k, String(v ?? '')]),
+  ),
+);
+
+const stringServiceUrls = computed<Record<string, string>>(() =>
+  Object.fromEntries(
+    Object.entries(form.service_urls || {}).map(([k, v]) => [k, String(v ?? '')]),
+  ),
+);
 
 const isEditMode = computed(() => editingEnvId.value !== null);
 
@@ -73,6 +94,10 @@ function openCreateModal(): void {
   form.base_url = 'http://127.0.0.1:8001';
   form.global_vars = {};
   form.secret_vars = {};
+  form.default_headers = {};
+  form.verify_tls = true;
+  form.service_urls = {};
+  form.auth_config = null;
   modalVisible.value = true;
 }
 
@@ -82,6 +107,12 @@ function openEditModal(row: EnvironmentRead): void {
   form.base_url = row.base_url;
   form.global_vars = { ...(row.global_vars || {}) };
   form.secret_vars = { ...(row.secret_vars_masked || {}) };
+  form.default_headers = { ...(row.default_headers || {}) };
+  form.verify_tls = row.verify_tls ?? true;
+  form.service_urls = { ...(row.service_urls || {}) };
+  form.auth_config = row.auth_config
+    ? (JSON.parse(JSON.stringify(row.auth_config)) as EnvironmentAuthConfig)
+    : null;
   modalVisible.value = true;
 }
 
@@ -91,6 +122,21 @@ async function handleSave(): Promise<void> {
     return;
   }
 
+  const authError = authEditorRef.value?.validate();
+  if (authError) {
+    message.error(authError);
+    return;
+  }
+
+  const parsedAuthConfig: EnvironmentAuthConfig | null = form.auth_config;
+
+  const stringHeaders = Object.fromEntries(
+    Object.entries(form.default_headers).map(([k, v]) => [k, String(v ?? '')]),
+  );
+  const stringServices = Object.fromEntries(
+    Object.entries(form.service_urls).map(([k, v]) => [k, String(v ?? '')]),
+  );
+
   saving.value = true;
   try {
     if (isEditMode.value && editingEnvId.value !== null) {
@@ -99,6 +145,10 @@ async function handleSave(): Promise<void> {
         base_url: form.base_url.trim(),
         global_vars: form.global_vars,
         secret_vars: Object.fromEntries(Object.entries(form.secret_vars).map(([k, v]) => [k, String(v ?? '')])),
+        default_headers: stringHeaders,
+        verify_tls: form.verify_tls,
+        service_urls: stringServices,
+        auth_config: parsedAuthConfig,
       });
       message.success('环境已更新');
     } else {
@@ -107,11 +157,15 @@ async function handleSave(): Promise<void> {
         base_url: form.base_url.trim(),
         global_vars: form.global_vars,
         secret_vars: Object.fromEntries(Object.entries(form.secret_vars).map(([k, v]) => [k, String(v ?? '')])),
+        default_headers: stringHeaders,
+        verify_tls: form.verify_tls,
+        service_urls: stringServices,
+        auth_config: parsedAuthConfig,
       });
       message.success('环境已创建');
     }
     modalVisible.value = false;
-    await loadEnvironments();
+    await Promise.all([loadEnvironments(), projectStore.loadProjectEnvironments(pid.value)]);
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {
@@ -123,7 +177,7 @@ async function handleDelete(row: EnvironmentRead): Promise<void> {
   try {
     await deleteEnvironment(pid.value, row.id);
     message.success(`已删除环境「${row.name}」`);
-    await loadEnvironments();
+    await Promise.all([loadEnvironments(), projectStore.loadProjectEnvironments(pid.value)]);
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   }
@@ -148,7 +202,7 @@ async function handleImportYaml(options: UploadCustomRequestOptions): Promise<vo
   try {
     const res = await importEnvironmentsYaml(pid.value, file);
     message.success(`环境 YAML 导入完成：新增 ${res.created}、更新 ${res.updated}`);
-    await loadEnvironments();
+    await Promise.all([loadEnvironments(), projectStore.loadProjectEnvironments(pid.value)]);
     options.onFinish();
   } catch (error) {
     message.error(extractApiErrorMessage(error));
@@ -273,7 +327,7 @@ onMounted(() => {
       v-model:show="modalVisible"
       preset="card"
       :title="isEditMode ? '编辑环境' : '新建环境'"
-      style="width: 640px; max-width: 95vw"
+      style="width: 720px; max-width: 96vw"
     >
       <NForm label-placement="top">
         <NFormItem label="环境名称" required>
@@ -283,10 +337,46 @@ onMounted(() => {
           <NInput v-model:value="form.base_url" placeholder="http://127.0.0.1:8001" class="mono-text" />
         </NFormItem>
         <NFormItem label="全局变量 (global_vars)">
-          <KeyValueEditor v-model="form.global_vars" highlight-sensitive />
+          <KeyValueEditor
+            v-model="form.global_vars"
+            highlight-sensitive
+            sensitive-tooltip="该变量名包含敏感关键词，建议改存到下方的「静态加密密钥变量 (secret_vars)」以落库加密。"
+          />
+        </NFormItem>
+        <NFormItem label="默认公共请求头 (default_headers)">
+          <KeyValueEditor
+            v-model="form.default_headers"
+            raw-string
+            highlight-sensitive
+            sensitive-tooltip="该请求头包含敏感关键词，导出 YAML 开启脱敏时将被替换为掩码，运行快照也会自动脱敏。"
+          />
+        </NFormItem>
+        <NFormItem label="微服务别名路由映射 (service_urls，供 @alias/path 使用)">
+          <KeyValueEditor v-model="form.service_urls" raw-string />
+        </NFormItem>
+        <NFormItem label="TLS 证书校验 (verify_tls，测试自签证书时可关闭)">
+          <NSwitch v-model:value="form.verify_tls" />
         </NFormItem>
         <NFormItem label="静态加密密钥变量 (secret_vars，落库密文且不写入 YAML)">
-          <KeyValueEditor v-model="form.secret_vars" highlight-sensitive />
+          <KeyValueEditor
+            v-model="form.secret_vars"
+            raw-string
+            highlight-sensitive
+            sensitive-tooltip="该值将以加密密文落库保存且不会写入导出的 YAML 文件，供 {{key}} 引用。"
+          />
+        </NFormItem>
+        <NFormItem label="自动登录 / OAuth2 鉴权向导 (auth_config)">
+          <AuthConfigEditor
+            ref="authEditorRef"
+            v-model="form.auth_config"
+            :project-id="pid"
+            :env-id="editingEnvId"
+            :base-url="form.base_url"
+            :verify-tls="form.verify_tls"
+            :service-urls="stringServiceUrls"
+            :global-vars="form.global_vars"
+            :secret-vars="stringSecretVars"
+          />
         </NFormItem>
       </NForm>
 

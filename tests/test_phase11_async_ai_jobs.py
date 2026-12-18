@@ -292,19 +292,20 @@ def test_v009_to_v010_migration_backup_and_retention(
     rc = cli.main(["migrate", "--no-backup", "--database-url", db_url])
     assert rc == 0
     mig_out = json.loads(capsys.readouterr().out)
-    assert mig_out["current_version"] == HEAD_MIGRATION_VERSION == "V010"
-    assert mig_out["newly_applied"] == ["V010"]
+    assert mig_out["current_version"] == HEAD_MIGRATION_VERSION == "V011"
+    assert mig_out["newly_applied"] == ["V010", "V011"]
 
     engine = create_db_engine(db_url)
     try:
         init_db(engine)
         insp = inspect(engine)
         assert insp.has_table("ai_generation_jobs")
+        assert insp.has_table("mock_stubs")
         llm_cols = {c["name"] for c in insp.get_columns("llm_configs")}
         assert {"timeout_seconds", "reasoning_effort", "max_tokens", "temperature"}.issubset(
             llm_cols
         )
-        assert get_migration_status(engine)["head_version"] == "V010"
+        assert get_migration_status(engine)["head_version"] == "V011"
 
         factory = sessionmaker(
             bind=engine,

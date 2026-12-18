@@ -1,6 +1,8 @@
 import { apiClient } from './client';
 import type {
   DeleteResponse,
+  EnvironmentAuthTestRequest,
+  EnvironmentAuthTestResponse,
   EnvironmentCreate,
   EnvironmentRead,
   EnvironmentUpdate,
@@ -62,6 +64,18 @@ export async function importEnvironmentsYaml(
   const { data } = await apiClient.post<EnvironmentYamlImportResult>(
     `/api/v1/projects/${pid}/environments/import-yaml`,
     formData,
+  );
+  return data;
+}
+
+export async function testEnvironmentAuth(
+  pid: number,
+  payload: EnvironmentAuthTestRequest,
+): Promise<EnvironmentAuthTestResponse> {
+  const { data } = await apiClient.post<EnvironmentAuthTestResponse>(
+    `/api/v1/projects/${pid}/environments/test-auth`,
+    payload,
+    { timeout: 65000 },
   );
   return data;
 }

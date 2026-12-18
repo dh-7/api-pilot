@@ -3,6 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -79,9 +80,11 @@ class Settings(BaseSettings):
     enable_security_headers: bool = True
     disable_docs_in_prod: bool = True
     metrics_auth_token: str = ""
+    mock_gateway_allow_anonymous: bool = False
 
     rate_limit_login_per_minute: int = 20
     rate_limit_llm_per_minute: int = 60
+    rate_limit_debug_per_minute: int = Field(default=60, ge=1, le=600)
     max_load_concurrency_limit: int = 200
     max_load_requests_limit: int = 5000
 

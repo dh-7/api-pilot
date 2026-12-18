@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
 import os
 import time
@@ -38,7 +39,17 @@ from api_pilot.services.ai_job_service import (
     recover_interrupted_ai_jobs,
     shutdown_active_ai_jobs,
 )
-from api_pilot.services.auth_service import ensure_initial_admin, resolve_bearer_principal
+from api_pilot.services.auth_service import (
+    ensure_initial_admin,
+    get_client_ip,
+    get_effective_project_role,
+    resolve_bearer_principal,
+)
+from api_pilot.services.mock_service import (
+    MockResolution,
+    resolve_and_record_mock_hit,
+    verify_project_mock_token,
+)
 from api_pilot.services.runner_service import get_active_run_count, shutdown_active_runs
 from api_pilot.services.scheduler_service import scheduler_loop
 
@@ -219,6 +230,7 @@ if _startup_cors_origins:
             "Accept",
             "X-Request-ID",
             "X-Webhook-Token",
+            "X-ApiPilot-Mock-Token",
         ],
         expose_headers=["X-Total-Count", "X-Request-ID"],
     )
@@ -272,11 +284,21 @@ async def observability_middleware(
                     "Strict-Transport-Security",
                     "max-age=31536000; includeSubDomains",
                 )
+        clean_req_path = request.url.path.rstrip("/")
         if (
             request.url.path.startswith("/api/v1/auth/")
             or request.url.path.endswith("/tokens")
+            or request.url.path.endswith("/mocks/token")
+            or (
+                clean_req_path.startswith("/api/v1/")
+                and clean_req_path.endswith(("/cases/debug", "/environments/test-auth"))
+            )
         ):
             response.headers["Cache-Control"] = "no-store"
+        if request.url.path == "/mock" or request.url.path.startswith("/mock/"):
+            # Mock 网关强制开启 sandbox CSP 与 nosniff，彻底阻断脚本注入
+            response.headers["Content-Security-Policy"] = "sandbox"
+            response.headers["X-Content-Type-Options"] = "nosniff"
         return response
     finally:
         elapsed = time.perf_counter() - started
@@ -458,6 +480,162 @@ def prometheus_metrics(
     )
 
 
+_MOCK_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+
+
+async def _dispatch_mock_gateway(
+    project_id: int,
+    full_path: str,
+    request: Request,
+    settings: Settings,
+) -> Response:
+    """无状态契约 Mock 运行时入口：先限流与鉴权，短事务匹配写库释放连接后再异步延迟。"""
+    query_params = dict(request.query_params)
+    query_mock_token = query_params.pop("mock_token", None)
+    headers = dict(request.headers)
+    proxies = parse_csv_list(settings.trusted_proxy_ips)
+    client_ip = get_client_ip(request, trusted_proxies=proxies) or "local"
+
+    await asyncio.to_thread(
+        get_coordinator(settings).check_rate_limit,
+        "mock_ip",
+        f"ip:{client_ip}",
+        limit_per_minute=300,
+    )
+
+    def _authorize_mock_access(db: Session) -> None:
+        if not settings.auth_enabled or settings.mock_gateway_allow_anonymous:
+            return
+        candidate_mock_token = headers.get("x-apipilot-mock-token") or query_mock_token
+        if verify_project_mock_token(project_id, candidate_mock_token, settings=settings):
+            return
+        raw_auth = (headers.get("authorization") or "").strip()
+        parts = raw_auth.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Mock gateway authentication required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        principal = resolve_bearer_principal(db, parts[1].strip(), settings=settings)
+        if principal.auth_method == "jwt" and principal.must_change_password:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Password change required before accessing platform APIs",
+            )
+        if get_effective_project_role(db, principal, project_id) is None:
+            # 统一返回 403，不暴露 project_id 是否存在
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: no access to mock gateway",
+            )
+
+    def _run_short_db_match() -> MockResolution:
+        override = app.dependency_overrides.get(get_db)
+        if override is not None:
+            gen = override()
+            db = next(gen)
+            try:
+                _authorize_mock_access(db)
+                return resolve_and_record_mock_hit(
+                    db,
+                    project_id,
+                    request.method,
+                    full_path,
+                    query_params,
+                    headers,
+                    client_ip=client_ip,
+                    settings=settings,
+                    rate_limit_checked=True,
+                )
+            finally:
+                try:
+                    next(gen)
+                except StopIteration:
+                    pass
+                except Exception:
+                    gen.close()
+
+        with SessionLocal() as db:
+            _authorize_mock_access(db)
+            return resolve_and_record_mock_hit(
+                db,
+                project_id,
+                request.method,
+                full_path,
+                query_params,
+                headers,
+                client_ip=client_ip,
+                settings=settings,
+                rate_limit_checked=True,
+            )
+
+    resolution = await asyncio.to_thread(_run_short_db_match)
+    if resolution.delay_ms > 0:
+        await asyncio.sleep(resolution.delay_ms / 1000.0)
+
+    if (
+        request.method.upper() == "HEAD"
+        or resolution.status_code < 200
+        or resolution.status_code in {204, 304}
+        or (resolution.body is None and resolution.media_type is None)
+    ):
+        return Response(status_code=resolution.status_code, headers=resolution.headers)
+
+    if resolution.media_type is not None and "json" not in resolution.media_type.lower():
+        if resolution.body is None:
+            content: str | bytes = b""
+        elif isinstance(resolution.body, str):
+            content = resolution.body
+        else:
+            content = json.dumps(resolution.body, ensure_ascii=False)
+        return Response(
+            content=content,
+            status_code=resolution.status_code,
+            headers=resolution.headers,
+            media_type=resolution.media_type,
+        )
+
+    if isinstance(resolution.body, str):
+        return Response(
+            content=resolution.body,
+            status_code=resolution.status_code,
+            headers=resolution.headers,
+            media_type=resolution.media_type or "text/plain; charset=utf-8",
+        )
+
+    return JSONResponse(
+        content=resolution.body,
+        status_code=resolution.status_code,
+        headers=resolution.headers,
+    )
+
+
+@app.api_route("/mock/{project_id}", methods=_MOCK_METHODS, include_in_schema=False)
+async def serve_mock_root(
+    project_id: int,
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> Response:
+    """命中项目 Mock 根路径（/mock/{pid}）。"""
+    return await _dispatch_mock_gateway(project_id, "/", request, settings)
+
+
+@app.api_route(
+    "/mock/{project_id}/{full_path:path}",
+    methods=_MOCK_METHODS,
+    include_in_schema=False,
+)
+async def serve_mock_subpath(
+    project_id: int,
+    full_path: str,
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> Response:
+    """命中项目 Mock 子路径（/mock/{pid}/{path}）。"""
+    return await _dispatch_mock_gateway(project_id, full_path, request, settings)
+
+
 @app.get("/{full_path:path}", include_in_schema=False)
 async def serve_spa_frontend(
     full_path: str,
@@ -468,6 +646,8 @@ async def serve_spa_frontend(
     if (
         normalized == "api"
         or normalized.startswith("api/")
+        or normalized == "mock"
+        or normalized.startswith("mock/")
         or normalized == "health"
         or normalized.startswith("health/")
         or normalized == "metrics"

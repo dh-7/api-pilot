@@ -152,10 +152,15 @@ def test_p1_a1_alembic_offline_sql_and_version_ledger(tmp_path: Path) -> None:
         assert "schema_migrations" in sql_text
         assert "VALUES (NULL" not in sql_text
         assert "'V010'" in sql_text
-        v10_section = sql_text.split("-- Running upgrade V009 -> V010")[1]
+        assert "'V011'" in sql_text
+        v10_section = sql_text.split("-- Running upgrade V009 -> V010")[1].split(
+            "-- Running upgrade V010 -> V011"
+        )[0]
         assert v10_section.count("CREATE INDEX ix_ai_jobs_project_created_at") == 1
+        v11_section = sql_text.split("-- Running upgrade V010 -> V011")[1]
+        assert v11_section.count("CREATE INDEX ix_mock_stubs_project_enabled") == 1
 
-    # 验证 sync_schema_migrations_ledger 按 up_to_version 精确截止，不再虚标 V010
+    # 验证 sync_schema_migrations_ledger 按 up_to_version 精确截止，不再虚标 V011
     ledger_engine = create_db_engine(f"sqlite:///{(tmp_path / 'ledger.db').as_posix()}")
     try:
         with ledger_engine.begin() as conn:
@@ -165,10 +170,10 @@ def test_p1_a1_alembic_offline_sql_and_version_ledger(tmp_path: Path) -> None:
         assert status_v8["up_to_date"] is False
 
         with ledger_engine.begin() as conn:
-            sync_schema_migrations_ledger(conn, up_to_version="V010")
-        status_v10 = get_migration_status(ledger_engine)
-        assert status_v10["current_version"] == HEAD_MIGRATION_VERSION
-        assert status_v10["up_to_date"] is True
+            sync_schema_migrations_ledger(conn, up_to_version="V011")
+        status_v11 = get_migration_status(ledger_engine)
+        assert status_v11["current_version"] == HEAD_MIGRATION_VERSION
+        assert status_v11["up_to_date"] is True
     finally:
         ledger_engine.dispose()
 
@@ -336,7 +341,7 @@ async def test_p1_b2_b3_prometheus_histogram_and_readonly_health_ready(
     try:
         mig = get_migration_status(empty_engine)
         assert mig["up_to_date"] is False
-        assert mig["total_migrations"] == 10
+        assert mig["total_migrations"] == 11
         assert not inspect(empty_engine).has_table("schema_migrations")
     finally:
         empty_engine.dispose()

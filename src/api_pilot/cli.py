@@ -23,9 +23,9 @@ from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import create_db_engine, init_db
 from api_pilot.core.migrations import MIGRATIONS, get_migration_status
 from api_pilot.core.observability import configure_logging
-from api_pilot.core.security import safe_load_yaml_bounded
+from api_pilot.core.security import parse_csv_list, safe_load_yaml_bounded
 from api_pilot.engine.test_executor import execute_run
-from api_pilot.models import ApiEndpoint, CaseResult, Environment, TestCase, TestRun, TestSuite
+from api_pilot.models import ApiEndpoint, CaseResult, Environment, TestRun, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.schemas.test_case import dump_extract_rule, dump_request_spec
 from api_pilot.services.ai_diagnoser import diagnose_run_failed_cases
@@ -51,6 +51,7 @@ from api_pilot.services.report_exporter import (
     export_run_html_report,
     export_run_junit_xml,
 )
+from api_pilot.services.runner_service import expand_suite_execution_cases
 from api_pilot.services.worker_service import resolve_worker_health_file, run_worker_loop
 
 # 统一退出码规范：0 全通过 | 1 用例失败/异常 | 2 参数/配置/文件错误 | 3 超时/中止
@@ -223,22 +224,9 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
     try:
         with session_factory() as db:
             suite, env = _resolve_suite_and_env_db(db, args)
-            if not suite.case_ids:
+            ordered_cases, phase_overrides = expand_suite_execution_cases(db, suite)
+            if not ordered_cases:
                 print("Error: suite contains no test cases", file=sys.stderr)
-                return EXIT_CONFIG_ERROR
-
-            rows = list(
-                db.scalars(
-                    select(TestCase).where(
-                        TestCase.project_id == suite.project_id,
-                        TestCase.id.in_(set(suite.case_ids)),
-                    )
-                ).all()
-            )
-            cases_by_id = {tc.id: tc for tc in rows}
-            ordered_cases = [cases_by_id[cid] for cid in suite.case_ids if cid in cases_by_id]
-            if len(ordered_cases) != len(suite.case_ids):
-                print("Error: suite references missing test case IDs", file=sys.stderr)
                 return EXIT_CONFIG_ERROR
 
             ep_ids = {tc.endpoint_id for tc in ordered_cases if tc.endpoint_id is not None}
@@ -260,6 +248,8 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
                         schemas_by_ep.get(tc.endpoint_id) if tc.endpoint_id is not None else None
                     ),
                 )
+                if tc.id in phase_overrides:
+                    item["phase"] = phase_overrides[tc.id]
                 r_status = getattr(tc, "review_status", "approved") or "approved"
                 if r_status == "rejected":
                     item["pre_skip_reason"] = "Skipped: case review_status is 'rejected'"
@@ -285,14 +275,36 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
             db.refresh(run)
 
             effective_base_url = (args.base_url or env.base_url).strip()
+            decrypted_secrets = env.decrypted_secret_vars
+            secret_keys = sorted(decrypted_secrets.keys())
             merged_global_vars = {**dict(env.effective_global_vars or {}), **cli_vars}
+            persist_cookies = bool(getattr(suite, "persist_cookies", False))
+            parallelism = (
+                1
+                if persist_cookies
+                else max(1, min(20, int(getattr(suite, "parallelism", 1) or 1)))
+            )
+            auth_cfg = getattr(env, "auth_config", None)
             try:
                 result_payload = _execute_run_with_timeout(
                     {
                         "run_id": run.id,
                         "base_url": effective_base_url,
                         "global_vars": merged_global_vars,
+                        "secret_keys": secret_keys,
+                        "sensitive_values": [v for v in decrypted_secrets.values() if v],
                         "mask_request_headers": settings.mask_request_headers,
+                        "allow_private_network_urls": settings.allow_private_network_urls,
+                        "allowed_target_hosts": list(
+                            parse_csv_list(settings.allowed_target_hosts)
+                        ),
+                        "max_response_bytes": settings.max_executor_response_bytes,
+                        "parallelism": parallelism,
+                        "persist_cookies": persist_cookies,
+                        "verify_tls": bool(getattr(env, "verify_tls", True)),
+                        "default_headers": dict(getattr(env, "default_headers", None) or {}),
+                        "service_urls": dict(getattr(env, "service_urls", None) or {}),
+                        "auth_config": dict(auth_cfg) if isinstance(auth_cfg, dict) else None,
                         "cases": execution_cases,
                     },
                     timeout_seconds=getattr(args, "timeout", None),
@@ -476,6 +488,12 @@ def _run_project_yaml_dir(
 
     base_url = (base_url_override or "").strip()
     global_vars: dict[str, Any] = {}
+    default_headers: dict[str, Any] = {}
+    verify_tls = True
+    service_urls: dict[str, Any] = {}
+    auth_config: dict[str, Any] | None = None
+    secret_keys: list[str] = []
+    sensitive_values: list[str] = []
     env_label = env_name or "cli"
 
     env_file = project_dir / "environments.yaml"
@@ -497,6 +515,22 @@ def _run_project_yaml_dir(
             base_url = str(matched_env.get("base_url") or "").strip()
         if isinstance(matched_env.get("global_vars"), dict):
             global_vars = dict(matched_env["global_vars"])
+        if isinstance(matched_env.get("default_headers"), dict):
+            default_headers = dict(matched_env["default_headers"])
+        if "verify_tls" in matched_env:
+            verify_tls = bool(matched_env.get("verify_tls", True))
+        if isinstance(matched_env.get("service_urls"), dict):
+            service_urls = dict(matched_env["service_urls"])
+        if isinstance(matched_env.get("auth_config"), dict):
+            auth_config = dict(matched_env["auth_config"])
+        if isinstance(matched_env.get("secret_vars"), dict):
+            for sk, sv in matched_env["secret_vars"].items():
+                sk_s = str(sk).strip()
+                sv_s = "" if sv is None else str(sv)
+                if sk_s and sv_s not in {"", "***", "****"}:
+                    global_vars[sk_s] = sv_s
+                    secret_keys.append(sk_s)
+                    sensitive_values.append(sv_s)
 
     global_vars.update(cli_vars)
     if not base_url:
@@ -520,34 +554,86 @@ def _run_project_yaml_dir(
         raise LookupError(f"No test case YAML files found in {project_dir}")
 
     suite_label = suite_name or project_dir.name
-    selected_specs: list[Any]
+    selected_entries: list[tuple[Any, str | None]]
+    persist_cookies = False
+    parallelism = 1
     if suite_name:
         suites_file = project_dir / "suites.yaml"
         if not suites_file.is_file():
             raise LookupError(f"suites.yaml not found in {project_dir}")
         suites_doc = _load_yaml_mapping(suites_file)
-        matched_suite = next(
-            (
-                item
-                for item in (suites_doc.get("suites") or [])
-                if isinstance(item, dict) and item.get("name") == suite_name
-            ),
-            None,
-        )
+        suites_by_name = {
+            str(item.get("name")): item
+            for item in (suites_doc.get("suites") or [])
+            if isinstance(item, dict) and item.get("name")
+        }
+        matched_suite = suites_by_name.get(suite_name)
         if matched_suite is None:
             raise LookupError(f"Suite {suite_name!r} not found in {suites_file}")
-        raw_codes = matched_suite.get("case_codes") or []
-        selected_specs = []
-        for code in raw_codes:
+
+        persist_cookies = bool(matched_suite.get("persist_cookies", False))
+        parallelism = (
+            1
+            if persist_cookies
+            else max(1, min(20, int(matched_suite.get("parallelism") or 1)))
+        )
+
+        # 展开 setup_suite_name 前置链（最多 3 层，防环路）
+        chain: list[dict[str, Any]] = []
+        visited_names: set[str] = set()
+        curr_suite: dict[str, Any] | None = matched_suite
+        while curr_suite is not None:
+            cname = str(curr_suite.get("name"))
+            if cname in visited_names:
+                raise ValueError(f"Circular setup_suite_name reference detected at {cname!r}")
+            visited_names.add(cname)
+            if len(chain) > 3:
+                raise ValueError("setup_suite_name nesting exceeds maximum depth of 3")
+            chain.append(curr_suite)
+            parent_name = curr_suite.get("setup_suite_name")
+            if isinstance(parent_name, str) and parent_name.strip():
+                p_clean = parent_name.strip()
+                if p_clean not in suites_by_name:
+                    raise LookupError(f"Suite references unknown setup_suite_name {p_clean!r}")
+                curr_suite = suites_by_name[p_clean]
+            else:
+                curr_suite = None
+
+        ordered_chain = list(reversed(chain))
+        seen_codes: set[str] = set()
+        pre_setup: list[tuple[Any, str | None]] = []
+        pre_teardown: list[tuple[Any, str | None]] = []
+        main_entries: list[tuple[Any, str | None]] = []
+
+        for s_item in ordered_chain[:-1]:
+            for code in s_item.get("case_codes") or []:
+                code_str = str(code)
+                if code_str not in specs_by_code:
+                    raise LookupError(f"Suite references unknown case_code {code_str!r}")
+                if code_str in seen_codes:
+                    continue
+                seen_codes.add(code_str)
+                sp = specs_by_code[code_str][1]
+                if sp.phase == "teardown":
+                    pre_teardown.append((sp, "teardown"))
+                else:
+                    pre_setup.append((sp, "setup"))
+
+        for code in matched_suite.get("case_codes") or []:
             code_str = str(code)
             if code_str not in specs_by_code:
                 raise LookupError(f"Suite references unknown case_code {code_str!r}")
-            selected_specs.append(specs_by_code[code_str][1])
+            if code_str in seen_codes:
+                continue
+            seen_codes.add(code_str)
+            main_entries.append((specs_by_code[code_str][1], None))
+
+        selected_entries = [*pre_setup, *main_entries, *pre_teardown]
     else:
-        selected_specs = [pair[1] for pair in all_specs]
+        selected_entries = [(pair[1], None) for pair in all_specs]
 
     execution_cases: list[dict[str, Any]] = []
-    for idx, spec in enumerate(selected_specs, start=1):
+    for idx, (spec, phase_override) in enumerate(selected_entries, start=1):
         dataset_rows: list[dict[str, Any]] = []
         if spec.data_file:
             dataset_rows.extend(_load_dataset_from_project_dir(project_dir, spec.data_file))
@@ -560,7 +646,7 @@ def _run_project_yaml_dir(
             "name": spec.name,
             "case_type": spec.case_type,
             "priority": spec.priority or "P1",
-            "phase": spec.phase,
+            "phase": phase_override or spec.phase,
             "coverage_points": list(spec.coverage_points),
             "depends_on": list(spec.depends_on),
             "dataset_rows": dataset_rows,
@@ -568,6 +654,10 @@ def _run_project_yaml_dir(
             "extract": [dump_extract_rule(r) for r in spec.extract],
             "assertions": [r.model_dump() for r in spec.assertions],
         }
+        if spec.skip_if is not None:
+            case_item["skip_if"] = spec.skip_if.model_dump()
+        if spec.for_each is not None:
+            case_item["for_each"] = spec.for_each.model_dump()
         if spec.load_profile is not None:
             case_item["load_profile"] = spec.load_profile.model_dump()
         matched_resp_schema = _resolve_contract_response_schema(
@@ -586,7 +676,18 @@ def _run_project_yaml_dir(
             "run_id": 0,
             "base_url": base_url,
             "global_vars": global_vars,
+            "secret_keys": secret_keys,
+            "sensitive_values": sensitive_values,
             "mask_request_headers": settings.mask_request_headers,
+            "allow_private_network_urls": settings.allow_private_network_urls,
+            "allowed_target_hosts": list(parse_csv_list(settings.allowed_target_hosts)),
+            "max_response_bytes": settings.max_executor_response_bytes,
+            "parallelism": parallelism,
+            "persist_cookies": persist_cookies,
+            "verify_tls": verify_tls,
+            "default_headers": default_headers,
+            "service_urls": service_urls,
+            "auth_config": auth_config,
             "cases": execution_cases,
         },
         timeout_seconds=timeout_seconds,

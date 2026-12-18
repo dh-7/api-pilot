@@ -142,3 +142,32 @@ async def enforce_llm_rate_limit_async(
 ) -> None:
     """在异步路由中通过工作线程执行同步限流检查，避免阻塞 FastAPI 事件循环。"""
     await asyncio.to_thread(enforce_llm_rate_limit, request, principal, settings)
+
+
+def enforce_debug_rate_limit(
+    request: Request,
+    principal: AuthPrincipal,
+    settings: Settings,
+) -> None:
+    """双维度（操作主体 + 客户端 IP）限流即时调试与鉴权自检接口，防止子进程风暴。"""
+    proxies = parse_csv_list(settings.trusted_proxy_ips)
+    client_ip = get_client_ip(request, trusted_proxies=proxies) or "local"
+    limit = int(settings.rate_limit_debug_per_minute)
+    coord = get_coordinator(settings)
+    actor_id = principal.user_id if principal.user_id is not None else principal.username
+    actor_key = f"actor:{actor_id}"
+    coord.check_rate_limit("debug_exec", actor_key, limit_per_minute=limit)
+    coord.check_rate_limit(
+        "debug_exec_ip",
+        f"ip:{client_ip}",
+        limit_per_minute=max(limit * 2, limit),
+    )
+
+
+async def enforce_debug_rate_limit_async(
+    request: Request,
+    principal: AuthPrincipal,
+    settings: Settings,
+) -> None:
+    """在异步调试路由中通过工作线程执行同步限流检查，避免阻塞事件循环。"""
+    await asyncio.to_thread(enforce_debug_rate_limit, request, principal, settings)

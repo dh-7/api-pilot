@@ -15,6 +15,8 @@ class TestSuiteCreate(BaseModel):
     case_ids: list[int] = Field(default_factory=list)
     parallelism: int = Field(default=1, ge=1, le=20)
     timeout_seconds: int | None = Field(default=None, ge=10, le=86400)
+    setup_suite_id: int | None = None
+    persist_cookies: bool = False
 
 
 class TestSuiteUpdate(BaseModel):
@@ -26,6 +28,8 @@ class TestSuiteUpdate(BaseModel):
     case_ids: list[int] | None = None
     parallelism: int | None = Field(default=None, ge=1, le=20)
     timeout_seconds: int | None = Field(default=None, ge=10, le=86400)
+    setup_suite_id: int | None = None
+    persist_cookies: bool | None = None
 
 
 class TestSuiteRead(BaseModel):
@@ -40,6 +44,8 @@ class TestSuiteRead(BaseModel):
     case_ids: list[int]
     parallelism: int = 1
     timeout_seconds: int | None = None
+    setup_suite_id: int | None = None
+    persist_cookies: bool = False
     created_at: datetime
 
 

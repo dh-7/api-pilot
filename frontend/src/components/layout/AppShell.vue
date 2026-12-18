@@ -16,6 +16,7 @@ import {
   NBreadcrumb,
   NBreadcrumbItem,
   NButton,
+  NDivider,
   NDrawer,
   NDrawerContent,
   NDropdown,
@@ -29,6 +30,7 @@ import {
   NLayoutHeader,
   NLayoutSider,
   NMenu,
+  NPopover,
   NSelect,
   NSpace,
   NTag,
@@ -43,6 +45,8 @@ import {
   Bot,
   Boxes,
   Clock,
+  Copy,
+  Eye,
   FileCode2,
   FolderKanban,
   Globe,
@@ -90,6 +94,7 @@ function onResize(): void {
 
 const isMobile = computed(() => windowWidth.value < 768);
 const isCompactHeader = computed(() => windowWidth.value < 640);
+const isCompactActions = computed(() => windowWidth.value < 1380);
 const effectiveSiderCollapsed = computed(() =>
   windowWidth.value < 1024 ? true : appStore.sidebarCollapsed,
 );
@@ -114,6 +119,29 @@ const projectOptions = computed<SelectOption[]>(() =>
     value: proj.id,
   })),
 );
+
+const envOptions = computed<SelectOption[]>(() =>
+  projectStore.projectEnvironments.map((env) => ({
+    label: env.name,
+    value: env.id,
+  })),
+);
+
+function handleEnvSwitch(envId: number | null): void {
+  if (!currentPid.value) {
+    return;
+  }
+  projectStore.setActiveEnvId(currentPid.value, envId);
+}
+
+async function copyEnvSnippet(snippet: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(snippet);
+    message.success(`已复制 ${snippet}`);
+  } catch {
+    message.error('复制失败，请检查浏览器剪贴板权限');
+  }
+}
 
 const menuOptions = computed<MenuOption[]>(() => {
   const pid = currentPid.value;
@@ -227,6 +255,7 @@ function handleUserMenuSelect(key: string): void {
   }
   if (key === 'logout') {
     aiJobsStore.clear();
+    projectStore.clearProjectEnvironments();
     void authStore.logout().finally(() => {
       void router.replace('/login');
     });
@@ -259,9 +288,14 @@ async function handleChangePassword(): Promise<void> {
 }
 
 watch(
-  currentPid,
-  (pid) => {
-    aiJobsStore.bindProject(pid ?? null);
+  [currentPid, isProjectWorkspace],
+  ([pid, inWorkspace]) => {
+    if (inWorkspace && pid) {
+      aiJobsStore.bindProject(pid);
+      void projectStore.loadProjectEnvironments(pid);
+    } else {
+      aiJobsStore.bindProject(null);
+    }
   },
   { immediate: true },
 );
@@ -310,115 +344,230 @@ onBeforeUnmount(() => {
           size="small"
           @update:value="(val: number | null) => val && handleProjectSwitch(val)"
         />
+
+        <div v-if="isProjectWorkspace && currentPid && !isCompactHeader" class="env-context-bar">
+          <NSelect
+            class="env-switcher"
+            :value="projectStore.activeEnvId"
+            :options="envOptions"
+            :loading="projectStore.envLoading"
+            placeholder="选择调试环境"
+            filterable
+            size="small"
+            @update:value="handleEnvSwitch"
+          />
+          <NPopover trigger="click" placement="bottom-start" :width="340">
+            <template #trigger>
+              <NButton
+                size="small"
+                quaternary
+                style="flex-shrink: 0"
+                :disabled="!projectStore.activeEnvironment"
+                title="查看当前环境变量与服务别名"
+              >
+                <template #icon><Eye :size="15" /></template>
+              </NButton>
+            </template>
+            <div v-if="projectStore.activeEnvironment" class="env-peek-panel">
+              <div class="env-peek-header">
+                <span>{{ projectStore.activeEnvironment.name }}</span>
+                <NButton
+                  text
+                  size="tiny"
+                  type="primary"
+                  @click="router.push(`/projects/${currentPid}/environments`)"
+                >
+                  管理环境
+                </NButton>
+              </div>
+              <div class="env-peek-url mono-text">{{ projectStore.activeEnvironment.base_url }}</div>
+              <NDivider style="margin: 8px 0" />
+              <div class="env-peek-section">
+                <div class="env-peek-title">点击复制变量占位符</div>
+                <div class="env-peek-tags">
+                  <NTag
+                    v-for="(_val, key) in projectStore.activeEnvironment.global_vars || {}"
+                    :key="`g-${key}`"
+                    size="tiny"
+                    class="clickable-tag mono-text"
+                    @click="copyEnvSnippet(`{{${String(key)}}}`)"
+                  >
+                    <template #icon><Copy :size="10" /></template>
+                    {{ String(key) }}
+                  </NTag>
+                  <NTag
+                    v-for="sk in projectStore.activeEnvironment.secret_keys || []"
+                    :key="`s-${sk}`"
+                    size="tiny"
+                    type="warning"
+                    class="clickable-tag mono-text"
+                    @click="copyEnvSnippet(`{{${sk}}}`)"
+                  >
+                    <template #icon><Copy :size="10" /></template>
+                    {{ sk }} (***)
+                  </NTag>
+                  <NTag
+                    v-for="(_url, alias) in projectStore.activeEnvironment.service_urls || {}"
+                    :key="`svc-${alias}`"
+                    size="tiny"
+                    type="info"
+                    class="clickable-tag mono-text"
+                    @click="copyEnvSnippet(`@${String(alias)}/`)"
+                  >
+                    <template #icon><Copy :size="10" /></template>
+                    @{{ String(alias) }}/
+                  </NTag>
+                  <NTag
+                    v-if="projectStore.activeEnvironment.auth_config?.export_var"
+                    size="tiny"
+                    type="success"
+                    class="clickable-tag mono-text"
+                    @click="
+                      copyEnvSnippet(
+                        `{{${String(projectStore.activeEnvironment.auth_config.export_var)}}}`,
+                      )
+                    "
+                  >
+                    <template #icon><Copy :size="10" /></template>
+                    {{ String(projectStore.activeEnvironment.auth_config.export_var) }} (自动登录)
+                  </NTag>
+                </div>
+                <div
+                  v-if="
+                    Object.keys(projectStore.activeEnvironment.global_vars || {}).length === 0 &&
+                    (projectStore.activeEnvironment.secret_keys || []).length === 0 &&
+                    Object.keys(projectStore.activeEnvironment.service_urls || {}).length === 0 &&
+                    !projectStore.activeEnvironment.auth_config?.export_var
+                  "
+                  style="font-size: 12px; opacity: 0.65"
+                >
+                  暂无环境变量，可前往环境配置页添加
+                </div>
+              </div>
+            </div>
+          </NPopover>
+        </div>
       </div>
 
-      <NSpace align="center" :size="isCompactHeader ? 4 : 10" :wrap="false">
-        <NTooltip trigger="hover">
-          <template #trigger>
-            <NTag
-              :type="healthTagType"
-              size="small"
-              round
-              class="clickable-tag"
-              @click="appStore.refreshHealth()"
-            >
-              <template #icon>
-                <RefreshCw :size="12" :class="{ spin: appStore.healthLoading }" />
-              </template>
-              {{ healthLabel }}
-            </NTag>
-          </template>
-          <span v-if="appStore.health">
-            服务: {{ appStore.health.app }} ({{ appStore.health.env }}) | 模式: {{ appStore.health.llm_mode }}，点击刷新
-          </span>
-          <span v-else>{{ appStore.healthError ?? '点击重试 /health 检查' }}</span>
-        </NTooltip>
-
-        <NButton
-          size="small"
-          quaternary
-          :circle="isCompactHeader"
-          :type="route.name === 'projects' ? 'primary' : 'default'"
-          aria-label="项目广场"
-          @click="router.push('/projects')"
-        >
-          <template #icon>
-            <FolderKanban :size="16" />
-          </template>
-          <span v-if="!isCompactHeader">项目广场</span>
-        </NButton>
-
-        <NButton
-          size="small"
-          quaternary
-          :circle="isCompactHeader"
-          :type="route.name === 'llm-settings' ? 'primary' : 'default'"
-          aria-label="LLM 配置"
-          @click="router.push('/settings/llm')"
-        >
-          <template #icon>
-            <Bot :size="16" />
-          </template>
-          <span v-if="!isCompactHeader">LLM 配置</span>
-        </NButton>
-
-        <NButton
-          v-if="authStore.isSuperadmin || !authStore.authEnabled"
-          size="small"
-          quaternary
-          :circle="isCompactHeader"
-          :type="route.name === 'admin-ops' ? 'primary' : 'default'"
-          aria-label="系统运维"
-          @click="router.push('/admin')"
-        >
-          <template #icon>
-            <Wrench :size="16" />
-          </template>
-          <span v-if="!isCompactHeader">系统运维</span>
-        </NButton>
-
-        <NDropdown
-          v-if="authStore.user"
-          :options="userMenuOptions"
-          trigger="click"
-          @select="handleUserMenuSelect"
-        >
-          <NButton size="small" quaternary :circle="isCompactHeader" aria-label="当前用户">
-            <template #icon>
-              <UserCircle :size="16" />
+      <div class="header-right">
+        <NSpace align="center" :size="isCompactHeader ? 4 : 8" :wrap="false">
+          <NTooltip trigger="hover">
+            <template #trigger>
+              <NTag
+                :type="healthTagType"
+                size="small"
+                round
+                class="clickable-tag"
+                @click="appStore.refreshHealth()"
+              >
+                <template #icon>
+                  <RefreshCw :size="12" :class="{ spin: appStore.healthLoading }" />
+                </template>
+                {{ healthLabel }}
+              </NTag>
             </template>
-            <span v-if="!isCompactHeader">{{ authStore.user.username }}</span>
-          </NButton>
-        </NDropdown>
+            <span v-if="appStore.health">
+              服务: {{ appStore.health.app }} ({{ appStore.health.env }}) | 模式: {{ appStore.health.llm_mode }}，点击刷新
+            </span>
+            <span v-else>{{ appStore.healthError ?? '点击重试 /health 检查' }}</span>
+          </NTooltip>
 
-        <NBadge
-          v-if="currentPid"
-          :value="aiJobsStore.badgeCount"
-          :show="aiJobsStore.badgeCount > 0"
-          :type="aiJobsStore.activeCount > 0 ? 'info' : 'success'"
-        >
           <NButton
             size="small"
             quaternary
-            :circle="isCompactHeader"
-            :type="aiJobsStore.activeCount > 0 ? 'primary' : 'default'"
-            aria-label="AI 任务中心"
-            @click="aiJobsStore.openDrawer()"
+            :circle="isCompactHeader || isCompactActions"
+            :type="route.name === 'projects' ? 'primary' : 'default'"
+            aria-label="项目广场"
+            title="项目广场"
+            @click="router.push('/projects')"
           >
             <template #icon>
-              <Sparkles :size="16" :class="{ spin: aiJobsStore.activeCount > 0 }" />
+              <FolderKanban :size="16" />
             </template>
-            <span v-if="!isCompactHeader">AI 任务</span>
+            <span v-if="!isCompactHeader && !isCompactActions">项目广场</span>
           </NButton>
-        </NBadge>
 
-        <NButton size="small" quaternary circle aria-label="切换主题" @click="appStore.toggleTheme()">
-          <template #icon>
-            <Sun v-if="appStore.isDark" :size="16" />
-            <Moon v-else :size="16" />
-          </template>
-        </NButton>
-      </NSpace>
+          <NButton
+            size="small"
+            quaternary
+            :circle="isCompactHeader || isCompactActions"
+            :type="route.name === 'llm-settings' ? 'primary' : 'default'"
+            aria-label="LLM 配置"
+            title="LLM 配置"
+            @click="router.push('/settings/llm')"
+          >
+            <template #icon>
+              <Bot :size="16" />
+            </template>
+            <span v-if="!isCompactHeader && !isCompactActions">LLM 配置</span>
+          </NButton>
+
+          <NButton
+            v-if="authStore.isSuperadmin || !authStore.authEnabled"
+            size="small"
+            quaternary
+            :circle="isCompactHeader || isCompactActions"
+            :type="route.name === 'admin-ops' ? 'primary' : 'default'"
+            aria-label="系统运维"
+            title="系统运维"
+            @click="router.push('/admin')"
+          >
+            <template #icon>
+              <Wrench :size="16" />
+            </template>
+            <span v-if="!isCompactHeader && !isCompactActions">系统运维</span>
+          </NButton>
+
+          <NDropdown
+            v-if="authStore.user"
+            :options="userMenuOptions"
+            trigger="click"
+            @select="handleUserMenuSelect"
+          >
+            <NButton
+              size="small"
+              quaternary
+              :circle="isCompactHeader || isCompactActions"
+              aria-label="当前用户"
+              :title="authStore.user.username"
+            >
+              <template #icon>
+                <UserCircle :size="16" />
+              </template>
+              <span v-if="!isCompactHeader && !isCompactActions">{{ authStore.user.username }}</span>
+            </NButton>
+          </NDropdown>
+
+          <NBadge
+            v-if="isProjectWorkspace && currentPid"
+            :value="aiJobsStore.badgeCount"
+            :show="aiJobsStore.badgeCount > 0"
+            :type="aiJobsStore.activeCount > 0 ? 'info' : 'success'"
+          >
+            <NButton
+              size="small"
+              quaternary
+              :circle="isCompactHeader || isCompactActions"
+              :type="aiJobsStore.activeCount > 0 ? 'primary' : 'default'"
+              aria-label="AI 任务中心"
+              title="AI 任务中心"
+              @click="aiJobsStore.openDrawer()"
+            >
+              <template #icon>
+                <Sparkles :size="16" :class="{ spin: aiJobsStore.activeCount > 0 }" />
+              </template>
+              <span v-if="!isCompactHeader && !isCompactActions">AI 任务</span>
+            </NButton>
+          </NBadge>
+
+          <NButton size="small" quaternary circle aria-label="切换主题" title="切换主题" @click="appStore.toggleTheme()">
+            <template #icon>
+              <Sun v-if="appStore.isDark" :size="16" />
+              <Moon v-else :size="16" />
+            </template>
+          </NButton>
+        </NSpace>
+      </div>
     </NLayoutHeader>
 
     <NLayout :has-sider="isProjectWorkspace && !isMobile" style="min-height: calc(100vh - 56px)">
@@ -482,6 +631,17 @@ onBeforeUnmount(() => {
 
     <NDrawer v-model:show="mobileMenuOpen" placement="left" width="260">
       <NDrawerContent :title="projectStore.activeProject?.name ?? `项目 #${currentPid}`">
+        <div v-if="isProjectWorkspace && currentPid" style="margin-bottom: 12px">
+          <div style="font-size: 12px; opacity: 0.7; margin-bottom: 6px">当前调试环境</div>
+          <NSelect
+            :value="projectStore.activeEnvId"
+            :options="envOptions"
+            :loading="projectStore.envLoading"
+            placeholder="选择调试环境"
+            size="small"
+            @update:value="handleEnvSwitch"
+          />
+        </div>
         <NMenu
           :value="activeNavKey"
           :options="menuOptions"
@@ -515,13 +675,22 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  overflow: hidden;
 }
 
 .header-left {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
+}
+
+.header-right {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
 }
 
 .brand {
@@ -544,7 +713,51 @@ onBeforeUnmount(() => {
 }
 
 .project-switcher {
-  width: 240px;
+  width: clamp(120px, 16vw, 210px);
+  min-width: 120px;
+  flex-shrink: 1;
+}
+
+.env-context-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 8px;
+  border-left: 1px solid var(--ap-border-subtle);
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.env-switcher {
+  width: clamp(110px, 13vw, 175px);
+  min-width: 110px;
+  flex-shrink: 1;
+}
+
+.env-peek-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.env-peek-url {
+  font-size: 12px;
+  opacity: 0.78;
+  word-break: break-all;
+}
+
+.env-peek-title {
+  font-size: 12px;
+  opacity: 0.7;
+  margin-bottom: 6px;
+}
+
+.env-peek-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .clickable-tag {
@@ -571,8 +784,16 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
+.app-content {
+  min-width: 0;
+  flex: 1 1 0%;
+}
+
 .app-content :deep(.n-layout-scroll-container) {
   padding: 20px 24px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .breadcrumb-bar {

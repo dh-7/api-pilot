@@ -42,6 +42,7 @@ from api_pilot.schemas import (
     GenerateCasesResponse,
     GenerateFlowRequest,
     GenerateFlowResponse,
+    HarImportResponse,
     OpenAPIDiffResult,
     OpenAPIImportResult,
     OpenAPIUrlDiffRequest,
@@ -61,6 +62,7 @@ from api_pilot.services import (
     generate_flow_for_endpoints,
     generate_test_cases_for_endpoint,
     import_curl_to_project,
+    import_har_to_project,
     import_openapi_for_project,
     import_openapi_url_for_project,
     import_postman_to_project,
@@ -68,7 +70,7 @@ from api_pilot.services import (
     resolve_cases_dir,
 )
 from api_pilot.services.auth_service import AuthPrincipal
-from api_pilot.specs import CurlParseError, OpenAPIParseError, PostmanParseError
+from api_pilot.specs import CurlParseError, HarParseError, OpenAPIParseError, PostmanParseError
 
 router = APIRouter(prefix="/projects/{pid}", tags=["endpoints"])
 endpoint_actions_router = APIRouter(tags=["endpoints"])
@@ -97,6 +99,7 @@ def import_openapi(
             db,
             pid,
             raw_bytes,
+            filename=file.filename,
             sync_deprecated=sync_deprecated,
             remove_deprecated=remove_deprecated,
             cases_dir=resolve_cases_dir(settings),
@@ -174,7 +177,7 @@ def diff_openapi_file(
     require_project_access(db, principal, pid, min_role="viewer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
-        return diff_openapi_for_project(db, pid, raw_bytes)
+        return diff_openapi_for_project(db, pid, raw_bytes, filename=file.filename)
     except OpenAPIParseError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -287,6 +290,57 @@ def import_postman_collection_route(
     return PostmanImportResponse(
         project_id=pid,
         collection_name=result.collection_name,
+        endpoints_created=result.endpoints_created,
+        endpoints_updated=result.endpoints_updated,
+        cases_created=len(result.cases),
+        suite=TestSuiteRead.model_validate(result.suite) if result.suite else None,
+        cases=[TestCaseRead.model_validate(tc) for tc in result.cases],
+    )
+
+
+@router.post(
+    "/import/har",
+    response_model=HarImportResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def import_har_archive_route(
+    pid: int,
+    file: Annotated[UploadFile, File(...)],
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    host_filter: Annotated[str | None, Query()] = None,
+    path_prefix: Annotated[str | None, Query()] = None,
+    create_endpoints: Annotated[bool, Query()] = True,
+    create_suite: Annotated[bool, Query()] = True,
+    suite_name: Annotated[str | None, Query()] = None,
+    max_entries: Annotated[int, Query(ge=1, le=1000)] = 200,
+) -> HarImportResponse:
+    """导入 HAR 1.2 浏览器录制流量，清洗噪声后生成接口资产、用例与回归套件。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
+    try:
+        result = import_har_to_project(
+            db,
+            pid,
+            raw_bytes,
+            host_filter=host_filter,
+            path_prefix=path_prefix,
+            create_endpoints=create_endpoints,
+            create_suite=create_suite,
+            suite_name=suite_name,
+            max_entries=max_entries,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except HarParseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    return HarImportResponse(
+        project_id=pid,
+        archive_title=result.archive_title,
         endpoints_created=result.endpoints_created,
         endpoints_updated=result.endpoints_updated,
         cases_created=len(result.cases),

@@ -87,11 +87,47 @@ def _extract_expected_status_codes(assertions: list[dict[str, Any]]) -> set[int]
     return codes
 
 
+_ASSERTION_STRENGTH_WEIGHT: dict[str, int] = {
+    "status_code": 1,
+    "response_time_lt": 1,
+    "header_exists": 1,
+    "jsonpath_exists": 1,
+    "jsonpath_ne": 2,
+    "jsonpath_contains": 2,
+    "jsonpath_any_eq": 2,
+    "jsonpath_len_eq": 2,
+    "jsonpath_len_gte": 2,
+    "jsonpath_len_lte": 2,
+    "jsonpath_type": 2,
+    "header_eq": 2,
+    "header_contains": 2,
+    "body_contains": 2,
+    "body_not_contains": 2,
+    "binary_size_gte": 2,
+    "jsonpath_gt": 2,
+    "jsonpath_gte": 2,
+    "jsonpath_lt": 2,
+    "jsonpath_lte": 2,
+    "p95_latency_lt": 2,
+    "p99_latency_lt": 2,
+    "error_rate_lt": 2,
+    "rps_gt": 2,
+    "success_count_lte": 2,
+    "repeat_statuses_eq": 2,
+    "jsonpath_eq": 3,
+    "jsonpath_all_eq": 3,
+    "jsonpath_regex": 3,
+    "json_schema": 3,
+    "binary_sha256_eq": 3,
+    "repeat_consistent_jsonpath": 3,
+}
+
+
 def validate_no_assertion_weakening(
     original_spec: TestCaseSpec,
     patched_spec: TestCaseSpec,
 ) -> None:
-    """反放宽护栏：严禁清空断言、删除 json_schema 断言或将负向 4xx 放宽为 2xx。"""
+    """反放宽护栏：严禁清空断言、删除 json_schema 断言、放宽 4xx/2xx 或清空全部高强度结构校验。"""
     orig_assertions = [r.model_dump() for r in original_spec.assertions]
     new_assertions = [r.model_dump() for r in patched_spec.assertions]
 
@@ -105,6 +141,22 @@ def validate_no_assertion_weakening(
     if orig_has_schema and not new_has_schema:
         raise RepairNotAllowedError(
             "Anti-weakening guard rejected patch: cannot delete existing json_schema assertion"
+        )
+
+    orig_strong_count = sum(
+        1
+        for a in orig_assertions
+        if _ASSERTION_STRENGTH_WEIGHT.get(str(a.get("type") or ""), 1) >= 2
+    )
+    new_strong_count = sum(
+        1
+        for a in new_assertions
+        if _ASSERTION_STRENGTH_WEIGHT.get(str(a.get("type") or ""), 1) >= 2
+    )
+    if orig_strong_count > 0 and new_strong_count == 0:
+        raise RepairNotAllowedError(
+            "Anti-weakening guard rejected patch: "
+            "cannot strip all content/contract assertions down to status/latency only"
         )
 
     orig_codes = _extract_expected_status_codes(orig_assertions)
@@ -443,29 +495,33 @@ async def verify_repair_proposal(
     active_cases_dir = cases_dir or resolve_cases_dir(settings)
     active_settings = settings or get_settings()
 
-    # 收集需回放的前置依赖用例（不修改原用例）
+    # 收集需回放的前置依赖用例（含 setup_suite_id 公共前置，不修改原用例）
     prereq_cases: list[TestCase] = []
+    prereq_phase_overrides: dict[int, str] = {}
+    persist_cookies = False
     if replay_prerequisites:
         cr = db.get(CaseResult, proposal.case_result_id)
         run = db.get(TestRun, cr.run_id) if cr is not None else None
         suite = db.get(TestSuite, run.suite_id) if run is not None else None
-        if suite is not None and suite.case_ids:
-            ordered_ids = list(suite.case_ids)
-            if test_case.id in ordered_ids:
-                idx = ordered_ids.index(test_case.id)
-                preceding_ids = ordered_ids[:idx]
-            else:
-                preceding_ids = ordered_ids
-            if preceding_ids:
-                rows = list(
-                    db.scalars(
-                        select(TestCase).where(TestCase.id.in_(set(preceding_ids)))
-                    ).all()
+        if suite is not None:
+            persist_cookies = bool(getattr(suite, "persist_cookies", False))
+            from api_pilot.services.runner_service import expand_suite_execution_cases
+
+            try:
+                expanded_cases, prereq_phase_overrides = expand_suite_execution_cases(db, suite)
+            except Exception:
+                expanded_cases = []
+            if expanded_cases:
+                target_idx = next(
+                    (i for i, item in enumerate(expanded_cases) if item.id == test_case.id),
+                    None,
                 )
-                by_id = {r.id: r for r in rows}
-                for cid in preceding_ids:
-                    if cid in by_id and cid != test_case.id:
-                        prereq_cases.append(by_id[cid])
+                candidates = (
+                    expanded_cases[:target_idx]
+                    if target_idx is not None
+                    else expanded_cases
+                )
+                prereq_cases = [item for item in candidates if item.id != test_case.id]
 
     ep_ids = {
         tc.endpoint_id
@@ -479,8 +535,9 @@ async def verify_repair_proposal(
             ep.id: dict(ep.response_schema or {}) for ep in eps if ep.response_schema
         }
 
-    execution_cases: list[dict[str, Any]] = [
-        load_case_execution_payload(
+    execution_cases: list[dict[str, Any]] = []
+    for pre_tc in prereq_cases:
+        pre_payload = load_case_execution_payload(
             pre_tc,
             db=db,
             cases_dir=active_cases_dir,
@@ -488,8 +545,9 @@ async def verify_repair_proposal(
                 schemas_by_ep.get(pre_tc.endpoint_id) if pre_tc.endpoint_id is not None else None
             ),
         )
-        for pre_tc in prereq_cases
-    ]
+        if pre_tc.id in prereq_phase_overrides:
+            pre_payload["phase"] = prereq_phase_overrides[pre_tc.id]
+        execution_cases.append(pre_payload)
 
     # 构造内存态补丁后的目标用例载荷（不碰 DB / 文件系统）
     target_payload = load_case_execution_payload(
@@ -517,6 +575,12 @@ async def verify_repair_proposal(
         target_payload["assertions"] = [r.model_dump() for r in patched_spec.assertions]
         target_payload["coverage_points"] = list(patched_spec.coverage_points)
         target_payload["depends_on"] = list(patched_spec.depends_on)
+        target_payload["skip_if"] = (
+            patched_spec.skip_if.model_dump() if patched_spec.skip_if is not None else None
+        )
+        target_payload["for_each"] = (
+            patched_spec.for_each.model_dump() if patched_spec.for_each is not None else None
+        )
 
     execution_cases.append(target_payload)
 
@@ -526,6 +590,7 @@ async def verify_repair_proposal(
         settings=active_settings,
         run_id=0,
         override_vars=override_vars,
+        persist_cookies=persist_cookies,
     )
     target_case_id = int(test_case.id)
     prereq_count = len(prereq_cases)

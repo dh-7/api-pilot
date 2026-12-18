@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session, object_session
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.security import safe_load_yaml_bounded
-from api_pilot.models import ProjectDataFile, TestCase
+from api_pilot.models import ProjectDataFile, TestCase, TestSuite
 from api_pilot.schemas.test_case import (
     CasePriority,
     TestCaseCreate,
@@ -64,6 +64,41 @@ def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> N
         except OSError:
             pass
         raise
+
+
+def validate_suite_setup_chain(
+    db: Session,
+    *,
+    project_id: int,
+    suite_id: int | None,
+    setup_suite_id: int | None,
+    max_depth: int = 3,
+) -> None:
+    """校验测试集公共前置引用属于同一项目、无环路且链深不超过上限。"""
+    if setup_suite_id is None:
+        return
+    if suite_id is not None and setup_suite_id == suite_id:
+        raise ValueError("Test suite cannot reference itself as setup_suite_id")
+
+    visited: set[int] = set()
+    if suite_id is not None:
+        visited.add(suite_id)
+
+    curr_id: int | None = setup_suite_id
+    depth = 0
+    while curr_id is not None:
+        if curr_id in visited:
+            raise ValueError("Circular setup_suite_id reference detected")
+        visited.add(curr_id)
+        depth += 1
+        if depth > max_depth:
+            raise ValueError(f"setup_suite_id nesting exceeds maximum depth of {max_depth}")
+        curr_suite = db.get(TestSuite, curr_id)
+        if curr_suite is None or curr_suite.project_id != project_id:
+            raise ValueError(
+                f"Setup suite {curr_id} not found in project {project_id}"
+            )
+        curr_id = getattr(curr_suite, "setup_suite_id", None)
 
 
 class CaseYamlError(ValueError):
@@ -135,6 +170,10 @@ def build_yaml_payload(
         payload["coverage_points"] = list(case.coverage_points)
     if case.depends_on:
         payload["depends_on"] = list(case.depends_on)
+    if getattr(case, "skip_if", None):
+        payload["skip_if"] = dict(case.skip_if or {})
+    if getattr(case, "for_each", None):
+        payload["for_each"] = dict(case.for_each or {})
     return payload
 
 
@@ -646,6 +685,10 @@ def load_case_execution_payload(
         payload["coverage_points"] = list(case.coverage_points)
     if case.depends_on:
         payload["depends_on"] = list(case.depends_on)
+    if getattr(case, "skip_if", None):
+        payload["skip_if"] = dict(case.skip_if or {})
+    if getattr(case, "for_each", None):
+        payload["for_each"] = dict(case.for_each or {})
     if endpoint_response_schema:
         payload["endpoint_response_schema"] = dict(endpoint_response_schema)
     return payload
@@ -763,6 +806,8 @@ def apply_spec_to_case(
     case.load_profile = spec.load_profile.model_dump() if spec.load_profile else None
     case.coverage_points = list(spec.coverage_points)
     case.depends_on = list(spec.depends_on)
+    case.skip_if = spec.skip_if.model_dump() if spec.skip_if is not None else None
+    case.for_each = spec.for_each.model_dump() if spec.for_each is not None else None
     case.request_data = dump_request_spec(spec.request)
     case.extract_rules = [dump_extract_rule(rule) for rule in spec.extract]
     case.assertions = [rule.model_dump() for rule in spec.assertions]

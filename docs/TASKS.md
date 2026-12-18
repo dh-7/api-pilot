@@ -316,3 +316,51 @@
 - [x] **P13-5: 只读容器、Worker 心跳探针、K8s/CI 供应链安全、0.2.0 版本对齐与全量验收（工作包 E）**
   - **Scope**: `Dockerfile`、`docker-compose.yml`、`.env.production.example`、`deploy/*`、`.github/workflows/{ci,release}.yml`、`pyproject.toml`、`uv.lock`、`frontend/package*.json`、`src/api_pilot/{__init__,services/worker_service,services/runner_service,cli,core/config}.py`、`tests/test_phase13_{p1_hardening,fault_injection_and_perf}.py`、`docs/*`
   - **Acceptance Criteria**: `pytest` 子进程禁用 `no:cacheprovider`、新增 `worker-health` 心跳文件探测、K8s `ServiceAccount`/`PDB`/`NetworkPolicy`/`ServiceMonitor`、Trivy/CI/Release 门禁及 `0.2.0` 对齐；补齐 Phase 13 专项/故障注入/性能基准测试并通过 `scripts/verify.ps1`。
+
+## Phase 14 标准 REST/HTTP+JSON 接口测试完备性与契约 Mock 网关（ADR-026）
+
+- [x] **P14-1: `V011` 数据库双轨迁移、模型/Schema 扩展、时区 Cron 与 Portable YAML 同步**
+  - **Scope**: `src/api_pilot/models/{project,test_case,schedule,mock_stub,__init__}.py`、`src/api_pilot/core/migrations.py`、`alembic/versions/0005_v011_rest_completeness_and_mock_stubs.py`、`src/api_pilot/schemas/{environment,test_suite,schedule}.py`、`src/api_pilot/api/{environments,suites,schedules}.py`、`src/api_pilot/services/{cron_utils,scheduler_service,case_storage,portable_yaml}.py`
+  - **Acceptance Criteria**: SQLite/PostgreSQL 双轨升级至 `V011` 且 `--sql` 离线正常；`auth_config` 禁明文密钥；`setup_suite_id` 链深校验防成环；IANA 时区 + DST 校准生效；便携式 YAML v2 往返同步新增字段。
+- [x] **P14-2: 32 类响应断言、多模式/二进制提取与安全 AST `$calc` / 协议函数扩展**
+  - **Scope**: `src/api_pilot/engine/{functions,extractor}.py`、`src/api_pilot/schemas/test_case.py`
+  - **Acceptance Criteria**: 新增 11 类结构/列表/类型/正则/二进制断言；支持 `match_mode`（`first|all|count|last`）与 `source="binary"` 提取；上线 `$url_encode`/`$url_decode`/`$hmac_sha1`/`$hmac_sha512`/`$canonical_query`/`$aes_gcm_encrypt` 与纯 AST `$calc`。
+- [x] **P14-3: 流控执行引擎升级（401 单飞刷新、`@service`、Cookie、`skip_if`、`for_each`）与全入口闭环**
+  - **Scope**: `src/api_pilot/engine/test_executor.py`、`src/api_pilot/core/security.py`、`src/api_pilot/services/{runner_service,isolated_executor,ai_repairer,response_probe,case_storage}.py`、`src/api_pilot/api/{cases,runs}.py`、`src/api_pilot/cli.py`
+  - **Acceptance Criteria**: OAuth2/http_login 自动鉴权及单飞 401 刷新与安全豁免、同字段多文件上传、`persist_cookies`、`skip_if`、`for_each` 单条目流式不变量、`rerun-incomplete` 与 CLI 全入口闭环；SSRF Fail-Closed 与双栈多 IP 回退通过校验。
+- [x] **P14-4: HAR 1.2 导入、多文件 OpenAPI ZIP `$ref` 合并与项目契约 Mock 网关**
+  - **Scope**: `src/api_pilot/specs/{har_parser,openapi_parser,__init__}.py`、`src/api_pilot/schemas/{endpoint,mock_stub,__init__}.py`、`src/api_pilot/services/{import_service,openapi_service,mock_service,__init__}.py`、`src/api_pilot/api/{endpoints,mocks,router}.py`、`src/api_pilot/main.py`
+  - **Acceptance Criteria**: HAR 静态资源/伪头过滤导入生成断言；ZIP 跨文件相对 `$ref` 解析与流式 Zip Bomb/遍历阻断；`/mock/{pid}/...` 短事务原子计数、契约回退、零密钥泄露与 `sandbox` CSP 隔离生效。
+- [x] **P14-5: AI 护栏对齐、Redis Ephemeral 容错、OIDC 缓存与生产运维加固**
+  - **Scope**: `src/api_pilot/services/{ai_generator,ai_repairer,oidc_service}.py`、`src/api_pilot/core/redis_coord.py`、`docker-compose.yml`、`deploy/k8s/networkpolicy.yaml`
+  - **Acceptance Criteria**: AI 生成/修复对齐 32 类断言强度护栏；Redis `ephemeral` 读写故障平滑回退内存；OIDC Discovery/JWKS 支持 300s 缓存与未知 `kid` 强制刷新；Compose API `--workers 1`、Worker NetPol 补齐双栈 `ipBlock` 屏蔽。
+- [x] **P14-6: 前端表单/视图全量同步、Phase 14 专项前后端测试与全量验收交付**
+  - **Scope**: `frontend/src/api/{types,mocks,endpoints}.ts`、`frontend/src/utils/{format,templateVars,caseFormHelpers}.ts`、`frontend/src/components/{cases/CaseFormDrawer,suites/SuiteCaseSorter}.vue`、`frontend/src/views/{Environments,Suites,Endpoints,QualityOps}View.vue`、`frontend/src/__tests__/phase14Helpers.test.ts`、`tests/test_phase14_rest_completeness.py`、`docs/*`
+  - **Acceptance Criteria**: 修复非 JSON 提取保存丢失与字符串数字误转；前端支持 HAR/ZIP 导入、Mock 桩管理、环境/套件/时区/流控表单配置；新增前后端专项测试并通过唯一门禁 `scripts/verify.ps1`。
+
+## Phase 15 极致测试 UX 工作台与 Phase 15.1 审计收口（ADR-027）
+
+- [x] **P15-1: 交互式单用例调试与环境鉴权自检引擎 + 模块树/克隆接口**
+  - **Scope**: `src/api_pilot/services/{debug_service,isolated_executor}.py`、`src/api_pilot/api/{cases,environments}.py`、`src/api_pilot/engine/test_executor.py`
+  - **Acceptance Criteria**: 零 DB Schema 变更（保持 `V011`）；支持 `POST /projects/{pid}/cases/debug`、`POST /projects/{pid}/environments/test-auth`、`POST /cases/{cid}/clone`、`GET /projects/{pid}/cases/modules` 与 `module` 精确过滤，全程子进程隔离、`stdin` 传密文与 4 重脱敏预览。
+- [x] **P15-2: 前端一体化调试工作台、可视化编辑器与 Phase 15.1 审计收口**
+  - **Scope**: `frontend/src/{stores/project,components/layout/AppShell,components/cases/*,components/environments/AuthConfigEditor,components/common/{JsonTreePicker,TemplateInsertPopover},views/{Cases,Endpoints,Environments,QualityOps}View}.*`、`tests/test_phase15_ux_workbench.py`、`frontend/src/__tests__/phase15UxHelpers.test.ts`
+  - **Acceptance Criteria**: 顶栏环境切换与变量速览、双栏响应树点选提取/断言、YAML 双向同步脏检查、`978px` 窄屏响应式与操作列吸边修复；通过 `scripts/verify.ps1`（`pytest` 198 passed, 2 skipped；`vitest` 61 passed）。
+
+## Phase 16 生产收口、实战验证、留存补强与 AI 护城河深化（四阶段路线）
+
+- [ ] **P16-1: 阶段一 — 基线收口、全量拉取止血与 `ids`/`module_prefix` 查询契约**
+  - **Scope**: `src/api_pilot/{schemas/test_case,api/cases}.py`、`frontend/src/api/cases.ts`、`frontend/src/components/suites/SuiteCaseSorter.vue`、`frontend/src/views/{Suites,ProjectOverview,QualityOps,Runs,Cases}View.vue`、`frontend/src/components/cases/CaseFormDrawer.vue`、`tests/test_phase15_ux_workbench.py`、`frontend/src/__tests__/phase15UxHelpers.test.ts`、`docs/SPEC.md`
+  - **Acceptance Criteria**: 完成存量基线原子 Commit；后端支持 `ids`（去重上限 200、`INT4` 校验）、`module_prefix`（双库 `escape="\\"`）与 `module` 归一化（`<= 100`）；前端消除 `SuitesView`/`ProjectOverviewView` 无分页全量拉取，其余下拉补 `limit: 500` 安全上限；`scripts/verify.ps1` 与 Alembic 双库离线 SQL 校验全绿并推送 `main`。
+- [ ] **P16-2: 阶段二 — 真实外部业务项目实战验证（Dogfooding，5 工作日）**
+  - **Scope**: `docs/DOGFOODING_REPORT.md`
+  - **Acceptance Criteria**: 在 3 类靶标（标准 REST / 残缺文档 HAR / 故障注入变更）与真实 LLM 下完成端到端闭环，记录 7 项量化指标与 Top 5 摩擦点，阻断级 P0 Bug 清零。
+- [ ] **P16-3: 阶段 3A — IM 通知卡片、多级模块树、新手引导、全通道 SSRF 提示与 Playwright 安全网**
+  - **Scope**: `src/api_pilot/{core/security,core/config,services/notification_service,services/runner_service,services/worker_service,api/schedules,schemas/schedule}.py`、`frontend/src/{utils/moduleTree,utils/ssrfHint,api/client,api/schedules,views/CasesView,views/ProjectOverviewView,views/QualityOpsView,views/RunDetailView,components/cases/ResponseInspector,components/environments/AuthConfigEditor}.*`、`scripts/e2e_server_runner.py`、`frontend/e2e/smoke.spec.ts`、`.github/workflows/ci.yml`
+  - **Acceptance Criteria**: 零 DB 变更支持飞书/钉钉/企微卡片（流式 64 KiB 上限、业务错误码校验、`test-notify` 10次/分防 IDOR）；`NTree` 多级目录树；双通道幂等 SSRF 中文排障提示；4 条跨平台 Playwright 冒烟用例接入 CI。
+- [ ] **P16-4: 阶段 3B — 在 Playwright 绿灯保护下拆解 `CaseFormDrawer.vue` 并视觉降噪**
+  - **Scope**: `frontend/src/components/cases/{CaseFormDrawer,CaseElementsTab,CaseRequestExtractTab,CaseAssertionsDdtTab,CaseDebugContextBar}.vue`
+  - **Acceptance Criteria**: `CaseFormDrawer.vue` 缩减至 `< 550` 行、SSOT 归属清晰、无本地副本竞态；默认主焦点切至「请求与提取」，次级文案折叠；Playwright 与 `verify.ps1` 全绿。
+- [ ] **P16-5: 阶段四 — `eval-llm` 多场景扩容、Prompt 量化调优与后端巨型文件绞杀者拆包**
+  - **Scope**: `src/api_pilot/services/{llm_eval_service,eval_scenarios/*,coverage_planner,coverage/*}.py`、`src/api_pilot/engine/{test_executor,load_runner,http_transport,env_auth}.py`、`src/api_pilot/core/mock_llm.py`、`src/api_pilot/cli.py`
+  - **Acceptance Criteria**: `eval-llm` 支持多场景与量化门槛对比；后端拆包保障 `monkeypatch` 工厂注入、只读容器 `PYTHONDONTWRITEBYTECODE` + `-B` 与双入口测试全绿。

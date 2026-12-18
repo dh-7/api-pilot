@@ -12,6 +12,7 @@ class ScheduleCreate(BaseModel):
     suite_id: int
     env_id: int
     cron_expr: str = Field(min_length=9, max_length=100)
+    timezone: str = Field(default="UTC", min_length=1, max_length=64)
     enabled: bool = True
     notify_webhook_url: str | None = Field(default=None, max_length=2000)
 
@@ -23,6 +24,7 @@ class ScheduleUpdate(BaseModel):
     suite_id: int | None = None
     env_id: int | None = None
     cron_expr: str | None = Field(default=None, min_length=9, max_length=100)
+    timezone: str | None = Field(default=None, min_length=1, max_length=64)
     enabled: bool | None = None
     notify_webhook_url: str | None = Field(default=None, max_length=2000)
 
@@ -38,6 +40,7 @@ class ScheduleRead(BaseModel):
     env_id: int
     name: str
     cron_expr: str
+    timezone: str = "UTC"
     enabled: bool
     notify_webhook_url: str | None
     last_run_id: int | None

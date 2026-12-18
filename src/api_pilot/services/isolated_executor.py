@@ -32,21 +32,34 @@ from api_pilot.services.runner_service import (
 )
 
 
-def build_env_execution_payload(
-    env: Environment,
-    cases: list[dict[str, Any]],
+def build_raw_env_execution_payload(
     *,
+    env_id: int | None,
+    base_url: str,
+    global_vars: dict[str, Any],
+    decrypted_secrets: dict[str, str],
+    default_headers: dict[str, Any] | None = None,
+    verify_tls: bool = True,
+    service_urls: dict[str, str] | None = None,
+    auth_config: dict[str, Any] | None = None,
+    cases: list[dict[str, Any]],
     settings: Settings | None = None,
     run_id: int = 0,
     override_vars: dict[str, Any] | None = None,
     mask_request_headers: bool | None = None,
     allow_private_network_urls: bool | None = None,
+    persist_cookies: bool = False,
+    include_extracted_vars: bool = False,
+    mode: str | None = None,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
-    """按项目环境与全局安全配置组装与正式执行一致的隔离执行器载荷。"""
+    """基于纯字典属性组装隔离执行器载荷（避免 db.rollback() 后触碰已过期 ORM 对象）。"""
     active_settings = settings or get_settings()
-    decrypted_secrets = env.decrypted_secret_vars
     secret_keys_tuple = tuple(sorted(decrypted_secrets.keys()))
-    effective_global = {**env.effective_global_vars, **dict(override_vars or {})}
+    effective_global = {
+        **dict(global_vars or {}),
+        **dict(decrypted_secrets or {}),
+        **dict(override_vars or {}),
+    }
 
     resolved_mask = (
         active_settings.mask_request_headers
@@ -61,8 +74,8 @@ def build_env_execution_payload(
 
     payload: dict[str, Any] = {
         "run_id": run_id,
-        "env_id": env.id,
-        "base_url": env.base_url,
+        "env_id": env_id,
+        "base_url": base_url,
         "global_vars": effective_global,
         "secret_keys": list(secret_keys_tuple),
         "sensitive_values": [v for v in decrypted_secrets.values() if v],
@@ -73,9 +86,51 @@ def build_env_execution_payload(
         "max_load_concurrency_limit": active_settings.max_load_concurrency_limit,
         "max_load_requests_limit": active_settings.max_load_requests_limit,
         "parallelism": 1,
+        "persist_cookies": bool(persist_cookies),
+        "verify_tls": bool(verify_tls),
+        "default_headers": dict(default_headers or {}),
+        "service_urls": dict(service_urls or {}),
+        "auth_config": dict(auth_config) if isinstance(auth_config, dict) else None,
         "cases": cases,
     }
+    if include_extracted_vars:
+        payload["include_extracted_vars"] = True
+    if mode:
+        payload["mode"] = mode
     return payload, secret_keys_tuple
+
+
+def build_env_execution_payload(
+    env: Environment,
+    cases: list[dict[str, Any]],
+    *,
+    settings: Settings | None = None,
+    run_id: int = 0,
+    override_vars: dict[str, Any] | None = None,
+    mask_request_headers: bool | None = None,
+    allow_private_network_urls: bool | None = None,
+    persist_cookies: bool = False,
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """按项目环境与全局安全配置组装与正式执行一致的隔离执行器载荷。"""
+    decrypted_secrets = env.decrypted_secret_vars
+    auth_cfg = getattr(env, "auth_config", None)
+    return build_raw_env_execution_payload(
+        env_id=env.id,
+        base_url=env.base_url,
+        global_vars=dict(env.global_vars or {}),
+        decrypted_secrets=decrypted_secrets,
+        default_headers=dict(getattr(env, "default_headers", None) or {}),
+        verify_tls=bool(getattr(env, "verify_tls", True)),
+        service_urls=dict(getattr(env, "service_urls", None) or {}),
+        auth_config=dict(auth_cfg) if isinstance(auth_cfg, dict) else None,
+        cases=cases,
+        settings=settings,
+        run_id=run_id,
+        override_vars=override_vars,
+        mask_request_headers=mask_request_headers,
+        allow_private_network_urls=allow_private_network_urls,
+        persist_cookies=persist_cookies,
+    )
 
 
 async def run_isolated_executor(
@@ -188,5 +243,6 @@ async def run_isolated_executor(
 
 __all__ = [
     "build_env_execution_payload",
+    "build_raw_env_execution_payload",
     "run_isolated_executor",
 ]

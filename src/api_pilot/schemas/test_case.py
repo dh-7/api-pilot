@@ -30,7 +30,16 @@ AssertionType = Literal[
     "header_eq",
     "header_exists",
     "header_contains",
+    "body_contains",
     "body_not_contains",
+    "jsonpath_ne",
+    "jsonpath_all_eq",
+    "jsonpath_any_eq",
+    "jsonpath_len_eq",
+    "jsonpath_len_gte",
+    "jsonpath_len_lte",
+    "jsonpath_regex",
+    "jsonpath_type",
     "jsonpath_gt",
     "jsonpath_gte",
     "jsonpath_lt",
@@ -42,6 +51,8 @@ AssertionType = Literal[
     "success_count_lte",
     "repeat_statuses_eq",
     "repeat_consistent_jsonpath",
+    "binary_sha256_eq",
+    "binary_size_gte",
 ]
 ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
 _PRIORITY_BY_CASE_TYPE: dict[CaseType, CasePriority] = {
@@ -153,8 +164,30 @@ def build_default_expected_result(assertions: Sequence["AssertionRule"]) -> str:
             parts.append(f"响应头 {rule.target} {verb}")
         elif rule.type == "header_contains":
             parts.append(f"响应头 {rule.target} 包含 {rule.expected!r}")
+        elif rule.type == "body_contains":
+            parts.append(f"响应体包含 {rule.expected!r}")
         elif rule.type == "body_not_contains":
             parts.append(f"响应体不包含敏感或堆栈特征 {rule.expected!r}")
+        elif rule.type == "jsonpath_ne":
+            parts.append(f"{rule.target} 不等于 {rule.expected!r}")
+        elif rule.type == "jsonpath_all_eq":
+            parts.append(f"{rule.target} 全部元素等于 {rule.expected!r}")
+        elif rule.type == "jsonpath_any_eq":
+            parts.append(f"{rule.target} 存在元素等于 {rule.expected!r}")
+        elif rule.type == "jsonpath_len_eq":
+            parts.append(f"{rule.target} 长度等于 {rule.expected}")
+        elif rule.type == "jsonpath_len_gte":
+            parts.append(f"{rule.target} 长度大于等于 {rule.expected}")
+        elif rule.type == "jsonpath_len_lte":
+            parts.append(f"{rule.target} 长度小于等于 {rule.expected}")
+        elif rule.type == "jsonpath_regex":
+            parts.append(f"{rule.target} 匹配正则 {rule.expected!r}")
+        elif rule.type == "jsonpath_type":
+            parts.append(f"{rule.target} 类型为 {rule.expected!r}")
+        elif rule.type == "binary_sha256_eq":
+            parts.append(f"响应二进制 SHA-256 等于 {rule.expected!r}")
+        elif rule.type == "binary_size_gte":
+            parts.append(f"响应字节大小不小于 {rule.expected}")
         elif rule.type == "jsonpath_gt":
             parts.append(f"{rule.target} 大于 {rule.expected!r}")
         elif rule.type == "jsonpath_gte":
@@ -295,11 +328,30 @@ def dump_request_spec(request: RequestSpec) -> dict[str, Any]:
     return data
 
 
-ExtractSource = Literal["json", "header", "cookie", "regex", "text"]
+ExtractSource = Literal["json", "header", "cookie", "regex", "text", "binary"]
+ExtractMatchMode = Literal["first", "all", "count", "last"]
+
+
+class SkipCondition(BaseModel):
+    """Declarative conditional skip rule evaluated before sending the request."""
+
+    left: str = Field(min_length=1, max_length=500)
+    operator: Literal["eq", "ne", "empty", "not_empty", "contains", "not_contains"] = "eq"
+    right: Any = ""
+    reason: str | None = Field(default=None, max_length=300)
+
+
+class ForEachSpec(BaseModel):
+    """Declarative bounded iteration specification over a list variable."""
+
+    items_var: str = Field(min_length=1, max_length=128)
+    item_alias: str = Field(default="item", min_length=1, max_length=128)
+    index_alias: str = Field(default="loop_index", min_length=1, max_length=128)
+    max_iterations: int = Field(default=20, ge=1, le=50)
 
 
 class ExtractRule(BaseModel):
-    """Multi-source variable extraction rule (JSONPath, Header, Cookie, Regex, or Text)."""
+    """Multi-source variable extraction rule (JSONPath, Header, Cookie, Regex, Text, Binary)."""
 
     var_name: str = Field(min_length=1, max_length=100)
     source: ExtractSource = "json"
@@ -309,6 +361,7 @@ class ExtractRule(BaseModel):
         validation_alias=AliasChoices("expression", "jsonpath"),
     )
     jsonpath: str = Field(default="", max_length=500)
+    match_mode: ExtractMatchMode = "first"
     required: bool = False
     default: Any = None
     sensitive: bool = False
@@ -316,7 +369,15 @@ class ExtractRule(BaseModel):
     @model_validator(mode="after")
     def _normalize_expression_alias(self) -> "ExtractRule":
         expr = self.expression.strip() or self.jsonpath.strip()
-        if self.source != "text" and not expr:
+        if self.source == "binary":
+            if not expr:
+                expr = "sha256"
+            if expr not in {"sha256", "byte_length", "filename"}:
+                raise ValueError(
+                    f"ExtractRule '{self.var_name}' (binary) expression must be "
+                    "'sha256', 'byte_length', or 'filename'"
+                )
+        elif self.source != "text" and not expr:
             raise ValueError(f"ExtractRule '{self.var_name}' ({self.source}) requires expression")
         self.expression = expr
         self.jsonpath = expr if self.source == "json" else ""
@@ -336,6 +397,8 @@ def dump_extract_rule(rule: ExtractRule) -> dict[str, Any]:
             "source": rule.source,
             "expression": rule.expression,
         }
+    if rule.match_mode != "first":
+        out["match_mode"] = rule.match_mode
     if rule.required:
         out["required"] = True
     if rule.default is not None:
@@ -382,6 +445,8 @@ class TestCaseSpec(BaseModel):
     load_profile: LoadProfile | None = None
     coverage_points: list[str] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
+    skip_if: SkipCondition | None = None
+    for_each: ForEachSpec | None = None
     contract_key: str | None = Field(default=None, max_length=255)
     request: RequestSpec
     extract: list[ExtractRule] = Field(default_factory=list)
@@ -430,6 +495,11 @@ class TestCaseSpec(BaseModel):
                 raise ValueError("load_profile cannot be combined with request.poll_until")
             if self.request.repeat > 1:
                 raise ValueError("load_profile cannot be combined with request.repeat > 1")
+            if self.for_each is not None:
+                raise ValueError("load_profile cannot be combined with for_each")
+        if self.for_each is not None:
+            if self.parameters or self.data_file:
+                raise ValueError("for_each cannot be combined with DDT parameters or data_file")
         return self
 
 
@@ -478,6 +548,8 @@ class TestCaseUpdate(BaseModel):
     load_profile: LoadProfile | None = None
     coverage_points: list[str] | None = None
     depends_on: list[str] | None = None
+    skip_if: SkipCondition | None = None
+    for_each: ForEachSpec | None = None
     request: RequestSpec | None = None
     extract: list[ExtractRule] | None = None
     assertions: list[AssertionRule] | None = None
@@ -514,6 +586,8 @@ class TestCaseRead(BaseModel):
     load_profile: LoadProfile | None = None
     coverage_points: list[str] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
+    skip_if: SkipCondition | None = None
+    for_each: ForEachSpec | None = None
     version: int = 1
     yaml_path: str | None = None
     request: RequestSpec = Field(validation_alias=AliasChoices("request", "request_data"))
@@ -697,3 +771,102 @@ class GenerateFlowResponse(BaseModel):
     quality_warnings: list[dict[str, Any]] = Field(default_factory=list)
     probe_observations: list[dict[str, Any]] = Field(default_factory=list)
     cases: list[TestCaseRead | TestCaseSpec]
+
+
+class CaseDebugDraft(BaseModel):
+    """Lightweight unsaved draft payload for interactive single-case debugging."""
+
+    __test__ = False
+
+    name: str = Field(default="调试草稿", max_length=255)
+    endpoint_id: int | None = None
+    request: RequestSpec
+    extract: list[ExtractRule] = Field(default_factory=list)
+    assertions: list[AssertionRule] = Field(default_factory=list)
+    skip_if: SkipCondition | None = None
+    for_each: ForEachSpec | None = None
+    parameters: list[dict[str, Any]] = Field(default_factory=list)
+    data_file: str | None = Field(default=None, max_length=500)
+    load_profile: LoadProfile | None = None
+
+    @field_validator("data_file")
+    @classmethod
+    def _check_draft_data_file(cls, value: str | None) -> str | None:
+        return validate_safe_data_file(value)
+
+    @model_validator(mode="after")
+    def _check_draft_exclusivity(self) -> "CaseDebugDraft":
+        if self.for_each is not None and (self.parameters or self.data_file):
+            raise ValueError("for_each cannot be combined with DDT parameters or data_file")
+        return self
+
+
+class CaseDebugRequest(BaseModel):
+    """Request payload for running a single test case or draft in isolation."""
+
+    __test__ = False
+
+    env_id: int
+    case_id: int | None = None
+    draft_case: CaseDebugDraft | None = None
+    override_vars: dict[str, Any] = Field(default_factory=dict)
+    prerequisite_case_ids: list[int] = Field(default_factory=list, max_length=5)
+    persist_cookies: bool = False
+    dataset_row_index: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _require_target(self) -> "CaseDebugRequest":
+        if self.case_id is None and self.draft_case is None:
+            raise ValueError("Either case_id or draft_case must be provided")
+        return self
+
+
+class ExtractedVarPreview(BaseModel):
+    """Sanitized preview of a variable extracted during single-case debugging."""
+
+    value: Any = None
+    masked: bool = False
+    source: str = "json"
+    length: int = 0
+
+
+class PrerequisiteDebugSummary(BaseModel):
+    """Compact summary of an executed prerequisite setup case during debugging."""
+
+    case_id: int | None = None
+    case_name: str = ""
+    status: str
+    duration_ms: int = 0
+    error_msg: str | None = None
+    extracted_vars: dict[str, ExtractedVarPreview] = Field(default_factory=dict)
+
+
+class CaseDebugResponse(BaseModel):
+    """Structured response returned by interactive single-case debugging."""
+
+    __test__ = False
+
+    status: str
+    duration_ms: int = 0
+    attempts: int = 1
+    error_msg: str | None = None
+    actual_request: dict[str, Any] = Field(default_factory=dict)
+    actual_response: dict[str, Any] = Field(default_factory=dict)
+    assertion_results: list[dict[str, Any]] = Field(default_factory=list)
+    extracted_vars: dict[str, ExtractedVarPreview] = Field(default_factory=dict)
+    prerequisite_results: list[PrerequisiteDebugSummary] = Field(default_factory=list)
+    curl_command: str = ""
+    dataset_total_rows: int = 0
+    executed_row_index: int | None = None
+
+
+class CaseModuleSummary(BaseModel):
+    """Aggregated test case counts grouped by module within a project."""
+
+    __test__ = False
+
+    module: str
+    count: int
+    draft_count: int = 0
+    approved_count: int = 0
+    rejected_count: int = 0

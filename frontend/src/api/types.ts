@@ -14,14 +14,25 @@ export type FlowMode = 'functional' | 'security_idor' | 'resilience';
 export type AssertionType =
   | 'status_code'
   | 'jsonpath_eq'
+  | 'jsonpath_ne'
   | 'jsonpath_contains'
   | 'jsonpath_exists'
+  | 'jsonpath_all_eq'
+  | 'jsonpath_any_eq'
+  | 'jsonpath_len_eq'
+  | 'jsonpath_len_gte'
+  | 'jsonpath_len_lte'
+  | 'jsonpath_regex'
+  | 'jsonpath_type'
   | 'response_time_lt'
   | 'json_schema'
   | 'header_eq'
   | 'header_exists'
   | 'header_contains'
+  | 'body_contains'
   | 'body_not_contains'
+  | 'binary_sha256_eq'
+  | 'binary_size_gte'
   | 'jsonpath_gt'
   | 'jsonpath_gte'
   | 'jsonpath_lt'
@@ -87,11 +98,45 @@ export interface ProjectBundleImportResult {
   suites_imported: number;
 }
 
+export interface OAuth2ClientCredentialsAuthConfig {
+  type: 'oauth2_client_credentials';
+  token_url: string;
+  client_id: string;
+  client_secret_key: string;
+  scope?: string | null;
+  audience?: string | null;
+  inject_header?: string;
+  token_prefix?: string;
+  export_var?: string;
+  refresh_on_401?: boolean;
+}
+
+export interface HttpLoginAuthConfig {
+  type: 'http_login';
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH';
+  path_or_url: string;
+  headers?: Record<string, unknown>;
+  json_body?: unknown;
+  form_body?: Record<string, unknown> | null;
+  extract_source?: 'json' | 'header' | 'cookie';
+  extract_expr: string;
+  export_var?: string;
+  inject_header?: string;
+  token_prefix?: string;
+  refresh_on_401?: boolean;
+}
+
+export type EnvironmentAuthConfig = OAuth2ClientCredentialsAuthConfig | HttpLoginAuthConfig;
+
 export interface EnvironmentCreate {
   name: string;
   base_url: string;
   global_vars?: Record<string, unknown>;
   secret_vars?: Record<string, string>;
+  default_headers?: Record<string, string>;
+  verify_tls?: boolean;
+  service_urls?: Record<string, string>;
+  auth_config?: EnvironmentAuthConfig | null;
 }
 
 export interface EnvironmentUpdate {
@@ -99,6 +144,10 @@ export interface EnvironmentUpdate {
   base_url?: string | null;
   global_vars?: Record<string, unknown> | null;
   secret_vars?: Record<string, string> | null;
+  default_headers?: Record<string, string> | null;
+  verify_tls?: boolean | null;
+  service_urls?: Record<string, string> | null;
+  auth_config?: EnvironmentAuthConfig | null;
 }
 
 export interface EnvironmentRead {
@@ -109,6 +158,10 @@ export interface EnvironmentRead {
   global_vars: Record<string, unknown>;
   secret_vars_masked?: Record<string, string>;
   secret_keys?: string[];
+  default_headers?: Record<string, string>;
+  verify_tls?: boolean;
+  service_urls?: Record<string, string>;
+  auth_config?: EnvironmentAuthConfig | null;
   created_at: string;
 }
 
@@ -286,6 +339,63 @@ export interface PostmanImportResponse {
   cases: TestCaseRead[];
 }
 
+export interface HarImportResponse {
+  project_id: number;
+  archive_title: string;
+  endpoints_created: number;
+  endpoints_updated: number;
+  cases_created: number;
+  suite: TestSuiteRead | null;
+  cases: TestCaseRead[];
+}
+
+export interface MockStubCreate {
+  endpoint_id?: number | null;
+  name: string;
+  method?: string;
+  path_pattern: string;
+  status_code?: number;
+  delay_ms?: number;
+  enabled?: boolean;
+  match_query?: Record<string, string>;
+  match_headers?: Record<string, string>;
+  response_headers?: Record<string, string>;
+  response_body?: unknown;
+}
+
+export interface MockStubUpdate {
+  endpoint_id?: number | null;
+  name?: string | null;
+  method?: string | null;
+  path_pattern?: string | null;
+  status_code?: number | null;
+  delay_ms?: number | null;
+  enabled?: boolean | null;
+  match_query?: Record<string, string> | null;
+  match_headers?: Record<string, string> | null;
+  response_headers?: Record<string, string> | null;
+  response_body?: unknown;
+}
+
+export interface MockStubRead {
+  id: number;
+  project_id: number;
+  endpoint_id?: number | null;
+  name: string;
+  method: string;
+  path_pattern: string;
+  status_code: number;
+  delay_ms: number;
+  enabled: boolean;
+  match_query: Record<string, string>;
+  match_headers: Record<string, string>;
+  response_headers: Record<string, string>;
+  response_body?: unknown;
+  hit_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface LoadProfile {
   concurrency: number;
   total_requests: number;
@@ -297,7 +407,7 @@ export interface RetryPolicy {
   backoff_ms?: number;
   backoff_multiplier?: number;
   retry_on_network_error?: boolean;
-  retry_on_statuses?: number[];
+  retry_on_status_codes?: number[];
   allow_non_idempotent?: boolean;
 }
 
@@ -325,16 +435,32 @@ export interface RequestSpec {
   poll_until?: PollConfig | null;
 }
 
-export type ExtractSource = 'json' | 'header' | 'cookie' | 'regex' | 'text';
+export type ExtractSource = 'json' | 'header' | 'cookie' | 'regex' | 'text' | 'binary';
+export type ExtractMatchMode = 'first' | 'all' | 'count' | 'last';
 
 export interface ExtractRule {
   var_name: string;
   source?: ExtractSource;
   expression?: string;
-  jsonpath: string;
+  jsonpath?: string;
+  match_mode?: ExtractMatchMode;
   required?: boolean;
   default?: unknown;
   sensitive?: boolean;
+}
+
+export interface SkipCondition {
+  left: string;
+  operator?: 'eq' | 'ne' | 'empty' | 'not_empty' | 'contains' | 'not_contains';
+  right?: unknown;
+  reason?: string | null;
+}
+
+export interface ForEachSpec {
+  items_var: string;
+  item_alias?: string;
+  index_alias?: string;
+  max_iterations?: number;
 }
 
 export interface AssertionRule {
@@ -357,6 +483,10 @@ export interface TestCaseSpec {
   parameters: Array<Record<string, unknown>>;
   data_file: string | null;
   load_profile?: LoadProfile | null;
+  skip_if?: SkipCondition | null;
+  for_each?: ForEachSpec | null;
+  coverage_points?: string[];
+  depends_on?: string[];
   request: RequestSpec;
   extract: ExtractRule[];
   assertions: AssertionRule[];
@@ -394,6 +524,10 @@ export interface TestCaseUpdate {
   parameters?: Array<Record<string, unknown>> | null;
   data_file?: string | null;
   load_profile?: LoadProfile | null;
+  skip_if?: SkipCondition | null;
+  for_each?: ForEachSpec | null;
+  coverage_points?: string[] | null;
+  depends_on?: string[] | null;
   request?: RequestSpec | null;
   extract?: ExtractRule[] | null;
   assertions?: AssertionRule[] | null;
@@ -418,6 +552,10 @@ export interface TestCaseRead {
   parameters: Array<Record<string, unknown>>;
   data_file: string | null;
   load_profile?: LoadProfile | null;
+  skip_if?: SkipCondition | null;
+  for_each?: ForEachSpec | null;
+  coverage_points?: string[];
+  depends_on?: string[];
   yaml_path: string | null;
   request: RequestSpec;
   extract: ExtractRule[];
@@ -636,6 +774,8 @@ export interface GenerateFlowResponse {
 export interface TestSuiteCreate {
   name: string;
   case_ids?: number[];
+  setup_suite_id?: number | null;
+  persist_cookies?: boolean;
   parallelism?: number;
   timeout_seconds?: number | null;
 }
@@ -643,6 +783,8 @@ export interface TestSuiteCreate {
 export interface TestSuiteUpdate {
   name?: string | null;
   case_ids?: number[] | null;
+  setup_suite_id?: number | null;
+  persist_cookies?: boolean | null;
   parallelism?: number | null;
   timeout_seconds?: number | null;
 }
@@ -652,6 +794,8 @@ export interface TestSuiteRead {
   project_id: number;
   name: string;
   case_ids: number[];
+  setup_suite_id?: number | null;
+  persist_cookies?: boolean;
   parallelism?: number;
   timeout_seconds?: number | null;
   created_at: string;
@@ -759,6 +903,7 @@ export interface ScheduleCreate {
   suite_id: number;
   env_id: number;
   cron_expr: string;
+  timezone?: string;
   enabled?: boolean;
   notify_webhook_url?: string | null;
 }
@@ -768,6 +913,7 @@ export interface ScheduleUpdate {
   suite_id?: number | null;
   env_id?: number | null;
   cron_expr?: string | null;
+  timezone?: string | null;
   enabled?: boolean | null;
   notify_webhook_url?: string | null;
 }
@@ -779,6 +925,7 @@ export interface ScheduleRead {
   env_id: number;
   name: string;
   cron_expr: string;
+  timezone?: string;
   enabled: boolean;
   notify_webhook_url: string | null;
   last_run_id: number | null;
@@ -1156,4 +1303,94 @@ export interface MigrationStatusResponse {
     checksum: string;
     applied_at: string;
   }>;
+}
+
+export interface MockTokenRead {
+  project_id: number;
+  mock_token: string;
+  header_name: string;
+  anonymous_allowed: boolean;
+}
+
+export interface CaseDebugDraft {
+  name?: string;
+  endpoint_id?: number | null;
+  request: RequestSpec;
+  extract?: ExtractRule[];
+  assertions?: AssertionRule[];
+  skip_if?: SkipCondition | null;
+  for_each?: ForEachSpec | null;
+  parameters?: Array<Record<string, unknown>>;
+  data_file?: string | null;
+  load_profile?: LoadProfile | null;
+}
+
+export interface CaseDebugRequest {
+  env_id: number;
+  case_id?: number | null;
+  draft_case?: CaseDebugDraft | null;
+  override_vars?: Record<string, unknown>;
+  prerequisite_case_ids?: number[];
+  persist_cookies?: boolean;
+  dataset_row_index?: number;
+}
+
+export interface ExtractedVarPreview {
+  value: unknown;
+  masked: boolean;
+  source: string;
+  length: number;
+}
+
+export interface PrerequisiteDebugSummary {
+  case_id: number | null;
+  case_name: string;
+  status: string;
+  duration_ms: number;
+  error_msg?: string | null;
+  extracted_vars: Record<string, ExtractedVarPreview>;
+}
+
+export interface CaseDebugResponse {
+  status: string;
+  duration_ms: number;
+  attempts: number;
+  error_msg?: string | null;
+  actual_request: Record<string, unknown>;
+  actual_response: Record<string, unknown>;
+  assertion_results: AssertionResultItem[];
+  extracted_vars: Record<string, ExtractedVarPreview>;
+  prerequisite_results: PrerequisiteDebugSummary[];
+  curl_command: string;
+  dataset_total_rows: number;
+  executed_row_index?: number | null;
+}
+
+export interface CaseModuleSummary {
+  module: string;
+  count: number;
+  draft_count: number;
+  approved_count: number;
+  rejected_count: number;
+}
+
+export interface EnvironmentAuthTestRequest {
+  env_id?: number | null;
+  base_url?: string | null;
+  verify_tls?: boolean | null;
+  service_urls?: Record<string, string> | null;
+  global_vars?: Record<string, unknown> | null;
+  secret_vars?: Record<string, string> | null;
+  auth_config?: EnvironmentAuthConfig | null;
+}
+
+export interface EnvironmentAuthTestResponse {
+  ok: boolean;
+  auth_type?: string | null;
+  status_code?: number | null;
+  duration_ms: number;
+  inject_header?: string | null;
+  export_var?: string | null;
+  token_preview?: string | null;
+  error_msg?: string | null;
 }

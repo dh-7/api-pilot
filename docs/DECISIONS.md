@@ -169,3 +169,19 @@
   4. **LLM 韧性与只读可观测闭环**：新增跨请求断路器（默认阈值 `5`、冷却 `30s`，支持半开探测）、`Retry-After` 解析 + Full Jitter 退避、自修复重试预算压减至 `1`，并将 `AsyncOpenAI` 连接池改为 `WeakKeyDictionary[AbstractEventLoop, OrderedDict]` 隔离复用且随 `lifespan` 优雅关闭；`/metrics` 新增 `apipilot_http_request_duration_seconds` Histogram、`gauge`/`counter` 正确标注、`apipilot_active_runs` 合算 DB 与进程计数，Uvicorn/Worker 日志统一 JSON 化；`get_migration_status` 完全只读，`/health/ready` 在 `prod` 脱敏异常与路径并在 `worker` 模式返回 `online_workers`。
   5. **纵深防 DoS、认证收敛与安全响应头**：上线 `_BoundedSafeLoader`（节点 `50_000` + 别名权重防指数放大）、提取正则 500 字符与嵌套量词/重叠分支拒识、模板 1MiB 上限、`load_profile`×DDT 限制、512 KiB 落库截断；启用登录三层限流、不存在用户哑哈希防时序枚举、`must_change_password` 仅放行 4 个认证白名单、8 位字母+数字复杂度与 JWT/ProjectToken 接口隔离、IPv4-mapped 代理校验；补齐 `prod` 密钥与 CORS 基线、LLM 异常脱敏、全局 CSP/HSTS/`no-store`、`/docs` 与 SPA 黑名单、`sandbox allow-scripts` 隔离测试报告，以及前端 401 互斥锁、全局错误边界、只读容器 `-p no:cacheprovider`、`api-pilot worker-health` 文件心跳探针、K8s `ServiceAccount`/`PDB`/`NetworkPolicy`/`ServiceMonitor`、Trivy/CI 并发取消/Release 工作流与前后端 `0.2.0` 版本对齐。
   6. **反「假修复」审计复核与全链路闭环补强**：经对比基线（`HEAD` `209a770`）黑盒复现与全量 `diff` 只读审计，进一步根治 10 项局部绕过与隐患：`ci.yml` 改由 `uv export` 导出依赖再执行 `pip-audit -r`；登录 `login_user_fail` 在认证前增设只读 `ensure_not_rate_limited` 阻断分布式撞库；`redact_sensitive_payload` 支持内联 Bearer/`sk-`/键值对字符串与敏感列表元素脱敏并覆盖 `ai_diagnoser` 历史与 Teardown 异常；配额预占改用 `session_factory_from_db` 在子线程开独立短 Session；断路器半开态增加单探针互斥，客户端池引入 `in_flight` 引用计数延迟退休关闭；`execute_run` 修复省略 `total_requests` 绕过 DDT 放大保护与 `case_id` 缺失；`extractor` 增加线性括号-分支-量词扫描；`/webhooks/trigger` 与 `/metrics` 同步拦截 `must_change_password`；`validate_production_baseline` 校验占位超管密码与 `METRICS_AUTH_TOKEN`；消除 `docker-compose.yml` 对 `.env.production` 的环境变量覆盖，并顺带修补 `get_auth_status` 拒绝 `api_token`、XFF 多头合并、跨域重定向清理 `params`、`ALLOWED_TARGET_HOSTS` 透传、Worker 后台异常日志、`/tokens` `no-store` 与前端 OIDC `exchange` 401 豁免。
+
+## ADR-026: 标准 REST/HTTP+JSON 95%~100% 接口完备覆盖与轻量契约 Mock 网关（Phase 14）
+- **状态**: 已采纳（2026-12-17）
+- **背景与决策**:
+  1. **严格守住 HTTP/REST 边界，以内置契约 Mock 替代直接连接基础设施**: 拒绝引入直接连接 MySQL/PostgreSQL/Redis/MQ 做测试断言，通过内置项目级无状态契约 Mock 网关（`/mock/{pid}/...`）解决被测服务对第三方 HTTP Webhook/下游服务的隔离替身需求；为避免密钥外泄与存储型 XSS，Mock 网关完全不加载 `Environment.secret_vars` 并将任何 HTML/SVG `Content-Type` 降级为 `text/plain` 同时强制下发 `Content-Security-Policy: sandbox`。
+  2. **`for_each` 循环收敛于单条 `CaseResult` 维护四态流式不变量**: 为避免与既有 `TestRun.total == len(stream_lines)` 实时进度与中断续跑判定冲突，`for_each` 在单条用例执行器内完成有界循环并将每次迭代明细归入 `actual_response["for_each_iterations"]`，既支持批量明细排障又保持全系统唯一四态计数口径。
+  3. **多文件 OpenAPI ZIP 解压防爆与纯 AST 表达式沙箱**: ZIP 解析严禁信任压缩头 `file_size`，强制流式按块计数实际解压字节（上限 20MB、200 条目）并拒绝符号链接与 `..` 路径穿越；`$calc` 严格基于 `ast.parse(..., mode="eval")` 与受限运算符/深度白名单求值，绝不回退 `eval()`/`exec()`。
+  4. **单飞 401 鉴权刷新与免刷新豁免**: `_EnvAuthManager` 在并发模式下使用锁+令牌代次（`token_epoch`）实现单一刷新飞行，同时显式豁免期望 `401` 的安全用例与手动覆写静态鉴权头的用例，避免误刷新掩盖真实的权限缺陷。
+  5. **双轨迁移（`V011`）与单 Worker 指标对齐**: 全量增量 DDL 通过 Alembic `0005` 与内置 `migrations.py`（含 `server_default`）双轨交付并兼容 `--sql` 离线导出；`docker-compose.yml` 将 API 进程 `--workers` 收敛为 `1` 以使进程内 `metrics_registry` 与 `/metrics` 指标口径严格一致。
+
+## ADR-027: 零表结构与零依赖变更构建 Phase 15 极致测试 UX 工作台（交互试跑 + 响应点选 + 可视化表单）
+- **状态**: 已采纳（2026-12-18）
+- **背景与决策**:
+  1. **严守隔离子进程，坚决不另起“直连 HTTP 快捷通道”**: 即便单用例即时调试与环境登录测试追求毫秒级响应体验，仍 100% 复用 `services/isolated_executor.py` 通过 `stdin` 注入密钥、白名单 env 与 `WeakKeyDictionary` 事件循环并发信号量在隔离 `pytest/httpx` 子进程内发包；宁可前端适配 65s 超时也不牺牲 SSRF、防密钥泄露与零 `exec`/`eval` 底线。
+  2. **零 DB 表结构变更与零新第三方依赖**: 利用现有 `V011` 表模型完成 `cases/debug`、`environments/test-auth`、`cases/{cid}/clone` 与 `cases/modules` SQL 聚合；前端完全基于既有 Vue 3 + Naive UI + CodeMirror 6 手工实现轻量递归 `JsonTreePicker`、`AuthConfigEditor`、`MultipartBodyEditor`、`CaseAdvancedPanel` 与 21 动态函数助手，保持极低维护体积。
+  3. **双向无损与调试防放大护栏**: 对前置与目标用例在调试期统一剥离 `load_profile`、封顶 `repeat <= 5`、`retry <= 2`、`for_each <= 10` 并默认截断 DDT 为单行；`caseFormHelpers.ts` 通过 `TYPED_VALUE_ASSERTION_TYPES` 精准隔离“类型敏感 JSONPath 断言”与“纯字符串字面量断言”，确保点选生成的数字字符串断言不误转为 `Number` 也不篡改原有 `body_contains` 等用例。

@@ -182,13 +182,29 @@ onBeforeUnmount(() => {
   view?.destroy();
   view = null;
 });
+
+function insertText(snippet: string): void {
+  if (!view || props.readonly || !snippet) {
+    return;
+  }
+  const sel = view.state.selection.main;
+  const nextAnchor = sel.from + snippet.length;
+  view.dispatch({
+    changes: { from: sel.from, to: sel.to, insert: snippet },
+    selection: { anchor: nextAnchor },
+  });
+  view.focus();
+}
+
+defineExpose({ insertText });
 </script>
 
 <template>
   <div class="code-editor-wrapper">
     <div v-if="showToolbar" class="editor-toolbar">
       <NTag size="tiny" :bordered="false" class="mono-text">{{ language.toUpperCase() }}</NTag>
-      <NSpace :size="6">
+      <NSpace :size="6" align="center">
+        <slot name="toolbar-extra" />
         <NButton v-if="!readonly" size="tiny" quaternary @click="handleFormat">
           <template #icon><Wand2 :size="12" /></template>
           格式化

@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import io
 import json
+import posixpath
 import re
+import stat
+import zipfile
+import zlib
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import unquote
 
@@ -56,12 +62,26 @@ class ParsedEndpoint:
 class OpenAPIParser:
     """Stateless OpenAPI 3.x parser that expands internal $ref pointers and normalizes endpoints."""
 
-    def __init__(self, document: dict[str, Any], max_depth: int = 64) -> None:
+    def __init__(
+        self,
+        document: dict[str, Any],
+        max_depth: int = 64,
+        *,
+        docs_by_path: dict[str, dict[str, Any]] | None = None,
+        current_doc_path: str = "",
+        max_resolved_nodes: int = 100_000,
+    ) -> None:
         self.document = document
         self.max_depth = max_depth
+        self.docs_by_path = dict(docs_by_path or {})
+        self.current_doc_path = current_doc_path
+        self.root_doc_path = current_doc_path
+        self.max_resolved_nodes = max(100, int(max_resolved_nodes))
+        self._resolved_nodes = 0
 
     def parse(self) -> list[ParsedEndpoint]:
         """Validate the OpenAPI 3.x root structure and extract normalized endpoints."""
+        self._resolved_nodes = 0
         self._validate_root()
         raw_paths = self.document["paths"]
         endpoints: list[ParsedEndpoint] = []
@@ -72,7 +92,7 @@ class OpenAPIParser:
             if not isinstance(raw_path_item, dict):
                 raise OpenAPIParseError(f"Path item for {path!r} must be a JSON object")
 
-            path_item = self._resolve_path_item(raw_path_item)
+            path_item, path_doc_path = self._resolve_path_item(raw_path_item)
             path_level_params = path_item.get("parameters")
             path_summary = (
                 path_item["summary"] if isinstance(path_item.get("summary"), str) else None
@@ -88,16 +108,21 @@ class OpenAPIParser:
                         f"Operation {method_lower.upper()} {path} must be a JSON object"
                     )
 
-                endpoints.append(
-                    self._parse_operation(
-                        method=method_lower.upper(),
-                        path=path,
-                        operation=raw_operation,
-                        path_level_params=path_level_params,
-                        path_summary=path_summary,
-                        path_description=path_description,
+                prev_doc_path = self.current_doc_path
+                self.current_doc_path = path_doc_path
+                try:
+                    endpoints.append(
+                        self._parse_operation(
+                            method=method_lower.upper(),
+                            path=path,
+                            operation=raw_operation,
+                            path_level_params=path_level_params,
+                            path_summary=path_summary,
+                            path_description=path_description,
+                        )
                     )
-                )
+                finally:
+                    self.current_doc_path = prev_doc_path
 
         return endpoints
 
@@ -115,23 +140,36 @@ class OpenAPIParser:
         if not isinstance(paths, dict):
             raise OpenAPIParseError("OpenAPI document must contain a 'paths' object")
 
-    def _resolve_path_item(self, raw_path_item: dict[str, Any]) -> dict[str, Any]:
-        """Resolve a path-level $ref if present without eagerly expanding operations."""
-        if "$ref" not in raw_path_item:
-            return raw_path_item
-
-        ref = raw_path_item["$ref"]
-        if not isinstance(ref, str):
-            raise OpenAPIParseError("Path item $ref must be a string")
-        target = self._lookup_ref(ref)
-        if not isinstance(target, dict):
-            raise OpenAPIParseError(f"Resolved path item $ref {ref!r} is not an object")
-
-        merged = dict(target)
-        for key, value in raw_path_item.items():
-            if key != "$ref":
-                merged[key] = value
-        return merged
+    def _resolve_path_item(self, raw_path_item: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """循环展开链式 path-level $ref（含环与深度限制），保持外层 sibling 覆盖优先级。"""
+        current = raw_path_item
+        curr_doc_path = self.current_doc_path
+        seen_refs: set[str] = set()
+        depth = 0
+        while "$ref" in current:
+            if depth >= self.max_depth:
+                raise OpenAPIParseError(
+                    f"Path item $ref chain exceeded max_depth ({self.max_depth})"
+                )
+            ref = current["$ref"]
+            if not isinstance(ref, str):
+                raise OpenAPIParseError("Path item $ref must be a string")
+            target_doc_path, pointer = self._split_and_normalize_ref(ref, curr_doc_path)
+            canonical_ref = f"{target_doc_path}{pointer}"
+            if canonical_ref in seen_refs:
+                raise OpenAPIParseError(f"Circular path item $ref detected: {ref!r}")
+            seen_refs.add(canonical_ref)
+            target = self._lookup_pointer_in_doc(target_doc_path, pointer, raw_ref=ref)
+            if not isinstance(target, dict):
+                raise OpenAPIParseError(f"Resolved path item $ref {ref!r} is not an object")
+            merged = dict(target)
+            for key, value in current.items():
+                if key != "$ref":
+                    merged[key] = value
+            current = merged
+            curr_doc_path = target_doc_path
+            depth += 1
+        return current, curr_doc_path
 
     def _parse_operation(
         self,
@@ -294,7 +332,10 @@ class OpenAPIParser:
                 if not isinstance(scheme_name, str):
                     continue
                 resolved_scheme = (
-                    self.resolve_node(schemes_map[scheme_name])
+                    self.resolve_node(
+                        schemes_map[scheme_name],
+                        current_doc_path=self.root_doc_path,
+                    )
                     if scheme_name in schemes_map
                     else {}
                 )
@@ -428,8 +469,15 @@ class OpenAPIParser:
         node: Any,
         active_refs: frozenset[str] = frozenset(),
         depth: int = 0,
+        current_doc_path: str | None = None,
     ) -> Any:
-        """Recursively expand internal JSON Pointer $ref references with cycle/depth guards."""
+        """Expand internal and ZIP-local $ref references with cycle/depth/budget guards."""
+        self._resolved_nodes += 1
+        if self._resolved_nodes > self.max_resolved_nodes:
+            raise OpenAPIParseError(
+                f"OpenAPI $ref expansion exceeded max resolved nodes ({self.max_resolved_nodes})"
+            )
+        doc_path = self.current_doc_path if current_doc_path is None else current_doc_path
         if isinstance(node, str | int | float | bool) or node is None:
             return node
 
@@ -437,7 +485,10 @@ class OpenAPIParser:
             return {"x-max-depth-exceeded": True}
 
         if isinstance(node, list):
-            return [self.resolve_node(item, active_refs, depth + 1) for item in node]
+            return [
+                self.resolve_node(item, active_refs, depth + 1, doc_path)
+                for item in node
+            ]
 
         if not isinstance(node, dict):
             return node
@@ -448,18 +499,25 @@ class OpenAPIParser:
                 raise OpenAPIParseError(f"Invalid $ref value: {ref!r}")
 
             siblings = {
-                key: self.resolve_node(value, active_refs, depth + 1)
+                key: self.resolve_node(value, active_refs, depth + 1, doc_path)
                 for key, value in node.items()
                 if key != "$ref"
             }
 
-            if ref in active_refs:
+            target_doc_path, pointer = self._split_and_normalize_ref(ref, doc_path)
+            canonical_ref = f"{target_doc_path}{pointer}"
+            if canonical_ref in active_refs:
                 circular: dict[str, Any] = {"type": "object", "x-circular-ref": ref}
                 circular.update(siblings)
                 return circular
 
-            target = self._lookup_ref(ref)
-            resolved_target = self.resolve_node(target, active_refs | {ref}, depth + 1)
+            target = self._lookup_pointer_in_doc(target_doc_path, pointer, raw_ref=ref)
+            resolved_target = self.resolve_node(
+                target,
+                active_refs | {canonical_ref},
+                depth + 1,
+                target_doc_path,
+            )
             if isinstance(resolved_target, dict):
                 merged = dict(resolved_target)
                 merged.update(siblings)
@@ -467,24 +525,70 @@ class OpenAPIParser:
             return resolved_target
 
         return {
-            key: self.resolve_node(value, active_refs, depth + 1)
+            key: self.resolve_node(value, active_refs, depth + 1, doc_path)
             for key, value in node.items()
         }
 
-    def _lookup_ref(self, ref: str) -> Any:
-        """Resolve an internal JSON Pointer (#/...) against the root OpenAPI document."""
-        if ref == "#":
-            return self.document
-        if not ref.startswith("#/"):
+    def _split_and_normalize_ref(self, ref: str, doc_path: str) -> tuple[str, str]:
+        """解析局部或相对文件 $ref，阻断远程 URL 与目录穿越。"""
+        stripped = ref.strip()
+        if not stripped:
+            raise OpenAPIParseError(f"Empty $ref is not supported: {ref!r}")
+        lowered = stripped.lower()
+        if lowered.startswith(("http://", "https://", "file://", "//")):
+            raise OpenAPIParseError(f"Unsupported remote external $ref: {ref!r}")
+
+        if stripped.startswith("#"):
+            return doc_path, stripped
+
+        if not self.docs_by_path:
             raise OpenAPIParseError(f"Unsupported external or malformed $ref: {ref!r}")
 
-        pointer_parts = ref[2:].split("/")
-        current: Any = self.document
+        file_part, has_hash, frag = stripped.partition("#")
+        file_part = file_part.replace("\\", "/").strip()
+        if (
+            not file_part
+            or file_part.startswith("/")
+            or (".." in PurePosixPath(file_part).parts and not doc_path)
+        ):
+            raise OpenAPIParseError(f"Invalid relative $ref path: {ref!r}")
+
+        base_dir = posixpath.dirname(doc_path) if doc_path else ""
+        joined = posixpath.join(base_dir, file_part) if base_dir else file_part
+        normalized_path = posixpath.normpath(joined)
+        if normalized_path.startswith("..") or normalized_path.startswith("/"):
+            raise OpenAPIParseError(f"Illegal path traversal in $ref: {ref!r}")
+        if normalized_path not in self.docs_by_path:
+            raise OpenAPIParseError(
+                f"Unresolved $ref {ref!r}: referenced file {normalized_path!r} not found in archive"
+            )
+        pointer = f"#{frag}" if has_hash else "#"
+        return normalized_path, pointer
+
+    def _lookup_pointer_in_doc(
+        self,
+        target_doc_path: str,
+        pointer: str,
+        *,
+        raw_ref: str,
+    ) -> Any:
+        doc = (
+            self.docs_by_path[target_doc_path]
+            if target_doc_path and target_doc_path in self.docs_by_path
+            else self.document
+        )
+        if pointer == "#":
+            return doc
+        if not pointer.startswith("#/"):
+            raise OpenAPIParseError(f"Unsupported external or malformed $ref: {raw_ref!r}")
+
+        pointer_parts = pointer[2:].split("/")
+        current: Any = doc
         for raw_part in pointer_parts:
             token = unquote(raw_part).replace("~1", "/").replace("~0", "~")
             if isinstance(current, dict):
                 if token not in current:
-                    raise OpenAPIParseError(f"Unresolved $ref {ref!r}: key {token!r} not found")
+                    raise OpenAPIParseError(f"Unresolved $ref {raw_ref!r}: key {token!r} not found")
                 current = current[token]
             elif isinstance(current, list):
                 try:
@@ -492,13 +596,22 @@ class OpenAPIParser:
                     current = current[idx]
                 except (ValueError, IndexError) as exc:
                     raise OpenAPIParseError(
-                        f"Unresolved $ref {ref!r}: invalid array index {token!r}"
+                        f"Unresolved $ref {raw_ref!r}: invalid array index {token!r}"
                     ) from exc
             else:
                 raise OpenAPIParseError(
-                    f"Unresolved $ref {ref!r}: cannot traverse non-container at {token!r}"
+                    f"Unresolved $ref {raw_ref!r}: cannot traverse non-container at {token!r}"
                 )
         return current
+
+    def _lookup_ref_with_doc(self, ref: str, doc_path: str) -> tuple[Any, str]:
+        target_doc_path, pointer = self._split_and_normalize_ref(ref, doc_path)
+        return self._lookup_pointer_in_doc(target_doc_path, pointer, raw_ref=ref), target_doc_path
+
+    def _lookup_ref(self, ref: str) -> Any:
+        """Resolve an internal or ZIP-local JSON Pointer against loaded documents."""
+        target, _ = self._lookup_ref_with_doc(ref, self.current_doc_path)
+        return target
 
 
 def _is_2xx_status(code: str) -> bool:
@@ -804,3 +917,160 @@ def parse_swagger_or_openapi_bytes(
         loaded = _convert_swagger2_to_openapi3(loaded)
 
     return parse_openapi_dict(loaded, max_depth=max_depth)
+
+
+def _normalize_zip_member_path(raw_name: str) -> str:
+    """校验并规范化 ZIP 内成员路径，阻断绝对路径、空字符、驱动器号与路径穿越。"""
+    if "\x00" in raw_name:
+        raise OpenAPIParseError("ZIP 成员路径包含非法空字符")
+    replaced = raw_name.replace("\\", "/")
+    if replaced.startswith("/") or (len(replaced) >= 2 and replaced[1] == ":"):
+        raise OpenAPIParseError(f"ZIP 包含非法绝对路径: {raw_name!r}")
+    parts = PurePosixPath(replaced).parts
+    if ".." in parts:
+        raise OpenAPIParseError(f"ZIP 包含非法路径穿越: {raw_name!r}")
+    normalized = posixpath.normpath(replaced)
+    if normalized in {"", "."} or normalized.startswith(".."):
+        raise OpenAPIParseError(f"ZIP 成员路径非法: {raw_name!r}")
+    return normalized
+
+
+def _parse_yaml_or_json_object(raw_bytes: bytes, label: str) -> dict[str, Any]:
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise OpenAPIParseError(f"{label} 必须为 UTF-8 编码") from exc
+    stripped = text.lstrip()
+    if not stripped:
+        raise OpenAPIParseError(f"{label} 内容为空")
+    try:
+        loaded = (
+            json.loads(text)
+            if stripped.startswith(("{", "["))
+            else _normalize_yaml_value(safe_load_yaml_bounded(text))
+        )
+    except (json.JSONDecodeError, yaml.YAMLError, ValueError) as exc:
+        raise OpenAPIParseError(f"{label} JSON/YAML 解析失败: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise OpenAPIParseError(f"{label} 根节点必须为对象")
+    return loaded
+
+
+def parse_openapi_zip_bytes(
+    raw_bytes: bytes,
+    *,
+    root_file: str | None = None,
+    max_total_uncompressed_bytes: int = 20 * 1024 * 1024,
+    max_entries: int = 200,
+    max_depth: int = 64,
+) -> list[ParsedEndpoint]:
+    """解析多文件 OpenAPI/Swagger ZIP 包，按流式解压防 Zip Bomb 并展开跨文件 $ref。"""
+    if not raw_bytes:
+        raise OpenAPIParseError("OpenAPI ZIP 文件为空")
+    try:
+        zf_ctx = zipfile.ZipFile(io.BytesIO(raw_bytes), "r")
+    except zipfile.BadZipFile as exc:
+        raise OpenAPIParseError("无效的 ZIP 压缩包格式") from exc
+
+    docs_by_path: dict[str, dict[str, Any]] = {}
+    total_uncompressed = 0
+
+    try:
+        with zf_ctx as zf:
+            infos = zf.infolist()
+            if len(infos) > max_entries:
+                raise OpenAPIParseError(
+                    f"ZIP 文件条目数过多 ({len(infos)} > {max_entries})，已拒绝解压"
+                )
+
+            for info in infos:
+                # 阻止符号链接逃逸
+                file_mode = (info.external_attr >> 16) & 0o170000
+                if file_mode == stat.S_IFLNK:
+                    raise OpenAPIParseError(f"ZIP 压缩包禁止包含符号链接: {info.filename!r}")
+                if info.is_dir():
+                    continue
+
+                norm_path = _normalize_zip_member_path(info.filename)
+                is_apple_meta = (
+                    norm_path.startswith("__MACOSX/")
+                    or posixpath.basename(norm_path) == ".DS_Store"
+                )
+                if is_apple_meta:
+                    continue
+
+                # 不信任 header 声明的 file_size，始终流式分块计数实际解压字节
+                chunks: list[bytes] = []
+                with zf.open(info, "r") as member_fp:
+                    while True:
+                        chunk = member_fp.read(65536)
+                        if not chunk:
+                            break
+                        total_uncompressed += len(chunk)
+                        if total_uncompressed > max_total_uncompressed_bytes:
+                            raise OpenAPIParseError(
+                                f"ZIP 解压总大小超过上限 ({max_total_uncompressed_bytes} bytes)"
+                            )
+                        chunks.append(chunk)
+
+                lower_name = norm_path.lower()
+                if not lower_name.endswith((".yaml", ".yml", ".json")):
+                    continue
+                member_bytes = b"".join(chunks)
+                docs_by_path[norm_path] = _parse_yaml_or_json_object(member_bytes, norm_path)
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        RuntimeError,
+        NotImplementedError,
+        zlib.error,
+        EOFError,
+    ) as exc:
+        raise OpenAPIParseError(f"ZIP 压缩包读取或解压失败（可能已损坏或加密）: {exc}") from exc
+
+    if not docs_by_path:
+        raise OpenAPIParseError("ZIP 压缩包中未包含有效的 YAML/JSON OpenAPI 文件")
+
+    chosen_root: str | None = None
+    if root_file is not None and root_file.strip():
+        req_root = _normalize_zip_member_path(root_file.strip())
+        if req_root not in docs_by_path:
+            raise OpenAPIParseError(f"指定的根契约文件 {req_root!r} 不存在于 ZIP 中")
+        chosen_root = req_root
+    else:
+        preferred_names = (
+            "openapi.yaml",
+            "openapi.yml",
+            "openapi.json",
+            "swagger.yaml",
+            "swagger.yml",
+            "swagger.json",
+        )
+        for cand in preferred_names:
+            if cand in docs_by_path:
+                chosen_root = cand
+                break
+        if chosen_root is None:
+            candidates = [
+                path
+                for path, doc in docs_by_path.items()
+                if ("openapi" in doc or "swagger" in doc) and isinstance(doc.get("paths"), dict)
+            ]
+            if candidates:
+                candidates.sort(key=lambda p: (p.count("/"), p))
+                chosen_root = candidates[0]
+
+    if chosen_root is None:
+        raise OpenAPIParseError("未能从 ZIP 压缩包中识别包含 openapi/swagger 与 paths 的根契约文件")
+
+    root_doc = docs_by_path[chosen_root]
+    if str(root_doc.get("swagger", "")).strip() == "2.0":
+        root_doc = _convert_swagger2_to_openapi3(root_doc)
+        docs_by_path[chosen_root] = root_doc
+
+    return OpenAPIParser(
+        root_doc,
+        max_depth=max_depth,
+        docs_by_path=docs_by_path,
+        current_doc_path=chosen_root,
+    ).parse()
