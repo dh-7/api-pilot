@@ -18,6 +18,8 @@ import type {
 export interface ListCasesPagedParams {
   endpointId?: number | null;
   module?: string | null;
+  modulePrefix?: boolean;
+  ids?: number[];
   caseType?: CaseType | string | null;
   reviewStatus?: CaseReviewStatus | null;
   keyword?: string | null;
@@ -41,6 +43,12 @@ export async function listCasesPaged(
   if (options.module?.trim()) {
     params.module = options.module.trim();
   }
+  if (options.modulePrefix) {
+    params.module_prefix = true;
+  }
+  if (options.ids && options.ids.length > 0) {
+    params.ids = options.ids.join(',');
+  }
   if (options.caseType) {
     params.case_type = options.caseType;
   }
@@ -55,6 +63,32 @@ export async function listCasesPaged(
     items: resp.data,
     total: parseTotalCountHeader(resp.headers, resp.data.length),
   };
+}
+
+const MAX_CASE_IDS_BATCH = 200;
+
+export async function listCasesByIds(pid: number, ids: number[]): Promise<TestCaseRead[]> {
+  const uniqueIds = Array.from(
+    new Set(ids.filter((id) => Number.isInteger(id) && id >= 1 && id <= 2_147_483_647)),
+  );
+  if (uniqueIds.length === 0) {
+    return [];
+  }
+  const chunks: number[][] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_CASE_IDS_BATCH) {
+    chunks.push(uniqueIds.slice(i, i + MAX_CASE_IDS_BATCH));
+  }
+  const results = await Promise.all(
+    chunks.map((chunk) =>
+      listCasesPaged(pid, {
+        ids: chunk,
+        limit: chunk.length,
+        offset: 0,
+        hydrateYaml: false,
+      }),
+    ),
+  );
+  return results.flatMap((res) => res.items);
 }
 
 export async function listCases(

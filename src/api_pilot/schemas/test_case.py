@@ -65,6 +65,18 @@ _PRIORITY_BY_CASE_TYPE: dict[CaseType, CasePriority] = {
 }
 
 
+def normalize_module_path(raw: str | None) -> str:
+    """将模块路径归一化为不含首尾斜杠与反斜杠的标准斜杠路径（上限 100 字符）。"""
+    if raw is None:
+        return ""
+    text = str(raw).replace("\\", "/")
+    segments = [seg.strip() for seg in text.split("/") if seg.strip()]
+    cleaned = "/".join(segments)
+    if len(cleaned) > 100:
+        raise ValueError("module path must be at most 100 characters")
+    return cleaned
+
+
 def infer_module_from_path(path: str, tags: Sequence[str] | None = None) -> str:
     """Derive a module name from OpenAPI tags or the first non-empty path segment."""
     if tags:
@@ -471,10 +483,10 @@ class TestCaseSpec(BaseModel):
 
     @model_validator(mode="after")
     def _populate_eight_element_defaults(self) -> "TestCaseSpec":
-        if not self.module.strip():
-            self.module = infer_module_from_path(self.request.path)
-        else:
-            self.module = self.module.strip()
+        cleaned_module = normalize_module_path(self.module)
+        if not cleaned_module:
+            cleaned_module = normalize_module_path(infer_module_from_path(self.request.path))
+        self.module = cleaned_module or "default"
         if self.priority is None:
             self.priority = default_priority_for_case_type(self.case_type)
         if not self.preconditions:
@@ -560,6 +572,13 @@ class TestCaseUpdate(BaseModel):
     @classmethod
     def _check_data_file(cls, value: str | None) -> str | None:
         return validate_safe_data_file(value)
+
+    @field_validator("module")
+    @classmethod
+    def _normalize_module(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return normalize_module_path(value) or "default"
 
 
 class TestCaseRead(BaseModel):

@@ -19,12 +19,12 @@ import {
   type DataTableColumns,
 } from 'naive-ui';
 import { Boxes, Download, FileCode2, Globe, ListChecks, Pencil, RefreshCw } from 'lucide-vue-next';
-import { listCases } from '@/api/cases';
+import { listCasesPaged } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
-import { listEndpoints } from '@/api/endpoints';
+import { listEndpointsPaged } from '@/api/endpoints';
 import { exportProjectBundle, getProject, updateProject } from '@/api/projects';
-import { listProjectRuns } from '@/api/runs';
-import { listSuites } from '@/api/suites';
+import { listProjectRunsPaged } from '@/api/runs';
+import { listSuitesPaged } from '@/api/suites';
 import type { ProjectRead, TestRunRead } from '@/api/types';
 import { useProjectStore } from '@/stores/project';
 import {
@@ -67,16 +67,16 @@ async function loadOverview(): Promise<void> {
   try {
     const [projRes, epRes, caseRes, suiteRes, runRes] = await Promise.all([
       getProject(pid.value),
-      listEndpoints(pid.value),
-      listCases(pid.value),
-      listSuites(pid.value),
-      listProjectRuns(pid.value),
+      listEndpointsPaged(pid.value, { limit: 1, offset: 0 }),
+      listCasesPaged(pid.value, { limit: 1, offset: 0, hydrateYaml: false }),
+      listSuitesPaged(pid.value, { limit: 1, offset: 0 }),
+      listProjectRunsPaged(pid.value, { limit: 10, offset: 0 }),
     ]);
     project.value = projRes;
-    endpointCount.value = epRes.length;
-    caseCount.value = caseRes.length;
-    suiteCount.value = suiteRes.length;
-    runs.value = runRes;
+    endpointCount.value = epRes.total;
+    caseCount.value = caseRes.total;
+    suiteCount.value = suiteRes.total;
+    runs.value = runRes.items;
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {

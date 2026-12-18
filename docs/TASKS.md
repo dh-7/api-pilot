@@ -349,7 +349,7 @@
 
 ## Phase 16 生产收口、实战验证、留存补强与 AI 护城河深化（四阶段路线）
 
-- [ ] **P16-1: 阶段一 — 基线收口、全量拉取止血与 `ids`/`module_prefix` 查询契约**
+- [x] **P16-1: 阶段一 — 基线收口、全量拉取止血与 `ids`/`module_prefix` 查询契约**
   - **Scope**: `src/api_pilot/{schemas/test_case,api/cases}.py`、`frontend/src/api/cases.ts`、`frontend/src/components/suites/SuiteCaseSorter.vue`、`frontend/src/views/{Suites,ProjectOverview,QualityOps,Runs,Cases}View.vue`、`frontend/src/components/cases/CaseFormDrawer.vue`、`tests/test_phase15_ux_workbench.py`、`frontend/src/__tests__/phase15UxHelpers.test.ts`、`docs/SPEC.md`
   - **Acceptance Criteria**: 完成存量基线原子 Commit；后端支持 `ids`（去重上限 200、`INT4` 校验）、`module_prefix`（双库 `escape="\\"`）与 `module` 归一化（`<= 100`）；前端消除 `SuitesView`/`ProjectOverviewView` 无分页全量拉取，其余下拉补 `limit: 500` 安全上限；`scripts/verify.ps1` 与 Alembic 双库离线 SQL 校验全绿并推送 `main`。
 - [ ] **P16-2: 阶段二 — 真实外部业务项目实战验证（Dogfooding，5 工作日）**

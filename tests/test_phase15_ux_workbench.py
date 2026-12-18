@@ -1096,3 +1096,114 @@ def test_phase15_1_debug_contracts_oauth2_templates_and_clone_sequence(
         client.close()
         app.dependency_overrides.clear()
         engine.dispose()
+
+
+def test_phase16_cases_ids_module_prefix_and_normalization(tmp_path: Path) -> None:
+    """验证 ids 批量查询边界、module_prefix 跨库通配符转义与 module 路径归一化。"""
+    _settings, _factory, client, engine = _setup_test_app(tmp_path)
+    try:
+        p1 = client.post("/api/v1/projects", json={"name": "P16-P1"}).json()["id"]
+        p2 = client.post("/api/v1/projects", json={"name": "P16-P2"}).json()["id"]
+
+        def _create(pid: int, name: str, module: str) -> dict[str, Any]:
+            resp = client.post(
+                f"/api/v1/projects/{pid}/cases",
+                json={
+                    "name": name,
+                    "module": module,
+                    "case_type": "positive",
+                    "request": {"method": "GET", "path": "/health"},
+                    "assertions": [{"type": "status_code", "target": "", "expected": 200}],
+                },
+            )
+            assert resp.status_code == 201, resp.text
+            return resp.json()
+
+        c_root = _create(p1, "根订单", "orders")
+        c_create = _create(p1, "下单", "/orders\\create/")
+        c_create_v2 = _create(p1, "下单V2", "orders/create/v2")
+        c_other = _create(p1, "非前缀订单2", "orders2")
+        c_special = _create(p1, "特殊字符", "a_b/100%")
+        c_special_decoy = _create(p1, "通配诱饵", "axb/1009/sub")
+        c_empty_norm = _create(p1, "空斜杠归一", "///")
+        c_p2 = _create(p2, "跨项目用例", "orders")
+
+        assert c_create["module"] == "orders/create"
+        assert c_empty_norm["module"] == "health"
+
+        # 1. ids 批量查询（含空格、去重、跨项目与不存在 ID 静默过滤）
+        raw_ids = (
+            f" {c_create['id']} , {c_root['id']}, {c_create['id']}, {c_p2['id']}, 999999 "
+        )
+        ids_resp = client.get(
+            f"/api/v1/projects/{p1}/cases",
+            params={"ids": raw_ids},
+        )
+        assert ids_resp.status_code == 200
+        assert [row["id"] for row in ids_resp.json()] == [c_root["id"], c_create["id"]]
+        assert ids_resp.headers.get("x-total-count") == "2"
+
+        # 2. ids 非法边界统一返回 422
+        too_many_ids = ",".join(str(i) for i in range(1, 202))
+        for bad_ids in ["", "   ,  ", "abc", "0", "-1", "2147483648", too_many_ids]:
+            bad_resp = client.get(f"/api/v1/projects/{p1}/cases", params={"ids": bad_ids})
+            assert bad_resp.status_code == 422, (
+                f"Expected 422 for ids={bad_ids!r}, got {bad_resp.status_code}"
+            )
+
+        # 3. module_prefix 精确 + '/' 前缀匹配，防 orders2 误命中，且兼容 %/_ 转义
+        pref_resp = client.get(
+            f"/api/v1/projects/{p1}/cases",
+            params={"module": "orders", "module_prefix": "true"},
+        )
+        assert pref_resp.status_code == 200
+        assert {row["id"] for row in pref_resp.json()} == {
+            c_root["id"],
+            c_create["id"],
+            c_create_v2["id"],
+        }
+        assert c_other["id"] not in {row["id"] for row in pref_resp.json()}
+
+        exact_resp = client.get(
+            f"/api/v1/projects/{p1}/cases",
+            params={"module": "/orders/", "module_prefix": "false"},
+        )
+        assert exact_resp.status_code == 200
+        assert [row["id"] for row in exact_resp.json()] == [c_root["id"]]
+
+        spec_resp = client.get(
+            f"/api/v1/projects/{p1}/cases",
+            params={"module": "a_b/100%", "module_prefix": "true"},
+        )
+        assert spec_resp.status_code == 200
+        assert [row["id"] for row in spec_resp.json()] == [c_special["id"]]
+        assert c_special_decoy["id"] not in [row["id"] for row in spec_resp.json()]
+
+        # 4. 更新接口归一化与 >100 字符拒绝（对齐 V011 VARCHAR(100)）
+        upd_resp = client.put(
+            f"/api/v1/cases/{c_create['id']}",
+            json={"module": " /orders\\new/ "},
+        )
+        assert upd_resp.status_code == 200
+        assert upd_resp.json()["module"] == "orders/new"
+
+        too_long = client.post(
+            f"/api/v1/projects/{p1}/cases",
+            json={
+                "name": "超长模块",
+                "module": "a" * 101,
+                "case_type": "positive",
+                "request": {"method": "GET", "path": "/health"},
+            },
+        )
+        assert too_long.status_code == 422
+
+        # 5. list_case_modules 对归一化路径二次合并（不重复）
+        mods_resp = client.get(f"/api/v1/projects/{p1}/cases/modules")
+        assert mods_resp.status_code == 200
+        mod_names = [item["module"] for item in mods_resp.json()]
+        assert len(mod_names) == len(set(mod_names))
+    finally:
+        client.close()
+        app.dependency_overrides.clear()
+        engine.dispose()

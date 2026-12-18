@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { apiClient } from '@/api/client';
+import { listCasesByIds } from '@/api/cases';
 import {
   formatExpectedForInput,
   parseExpectedValue,
@@ -268,5 +270,38 @@ describe('Phase 15 UX helpers (responsePicker, templateCatalog, typed assertions
       value: '/api/{{x}}',
       nextCursor: 10,
     });
+  });
+
+  it('deduplicates and chunks listCasesByIds calls at 200 IDs per request', async () => {
+    const getSpy = vi.spyOn(apiClient, 'get').mockImplementation(async (_url, config) => {
+      const rawIds = String((config?.params as Record<string, unknown> | undefined)?.ids ?? '');
+      const ids = rawIds
+        .split(',')
+        .filter(Boolean)
+        .map((id) => Number(id));
+      return {
+        data: ids.map((id) => ({ id })),
+        headers: { 'x-total-count': String(ids.length) },
+      } as never;
+    });
+
+    try {
+      expect(await listCasesByIds(1, [])).toEqual([]);
+      expect(await listCasesByIds(1, [0, -5, 1.5, 2_147_483_648])).toEqual([]);
+      expect(getSpy).not.toHaveBeenCalled();
+
+      const ids = Array.from({ length: 205 }, (_, idx) => idx + 1);
+      ids.push(1, 2, 205, 0);
+      const result = await listCasesByIds(7, ids);
+      expect(getSpy).toHaveBeenCalledTimes(2);
+      expect(result).toHaveLength(205);
+      const firstParams = (getSpy.mock.calls[0]?.[1] as { params: Record<string, unknown> }).params;
+      const secondParams = (getSpy.mock.calls[1]?.[1] as { params: Record<string, unknown> }).params;
+      expect(String(firstParams.ids).split(',')).toHaveLength(200);
+      expect(String(secondParams.ids).split(',')).toHaveLength(5);
+      expect(firstParams.hydrate_yaml).toBe(false);
+    } finally {
+      getSpy.mockRestore();
+    }
   });
 });

@@ -53,8 +53,8 @@ import {
 } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
 import { listDataFiles } from '@/api/dataFiles';
-import { listEndpoints } from '@/api/endpoints';
-import { createSuite, getSuite, listSuites, updateSuite } from '@/api/suites';
+import { listEndpointsPaged } from '@/api/endpoints';
+import { createSuite, getSuite, listSuitesPaged, updateSuite } from '@/api/suites';
 import type {
   CaseModuleSummary,
   CaseReviewStatus,
@@ -189,12 +189,12 @@ async function loadSupportData(): Promise<void> {
     return;
   }
   try {
-    const [epList, fileList, modList] = await Promise.all([
-      listEndpoints(pid.value),
+    const [epRes, fileList, modList] = await Promise.all([
+      listEndpointsPaged(pid.value, { limit: 500, offset: 0 }),
       listDataFiles(pid.value),
       listCaseModules(pid.value),
     ]);
-    endpoints.value = epList;
+    endpoints.value = epRes.items;
     dataFiles.value = fileList;
     moduleSummaries.value = modList;
   } catch {
@@ -298,7 +298,7 @@ async function openAddToSuiteModal(): Promise<void> {
   if (checkedRowKeys.value.length === 0) return;
   addToSuiteModalVisible.value = true;
   try {
-    suitesList.value = await listSuites(pid.value);
+    suitesList.value = (await listSuitesPaged(pid.value, { limit: 500, offset: 0 })).items;
     if (suitesList.value.length > 0) {
       addToSuiteMode.value = 'existing';
       targetSuiteId.value = suitesList.value[0].id;

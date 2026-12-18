@@ -22,15 +22,15 @@ import {
   type UploadCustomRequestOptions,
 } from 'naive-ui';
 import { Download, Play, Plus, RefreshCw, Upload } from 'lucide-vue-next';
-import { listCases } from '@/api/cases';
+import { listCasesByIds } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
 import { listEnvironments } from '@/api/environments';
 import {
   createSuite,
   deleteSuite,
   exportSuitesYaml,
+  getSuite,
   importSuitesYaml,
-  listSuites,
   listSuitesPaged,
   runSuite,
   updateSuite,
@@ -48,8 +48,11 @@ const projectStore = useProjectStore();
 const pid = computed(() => Number(route.params.pid));
 const loading = ref(false);
 const suites = ref<TestSuiteRead[]>([]);
-const allSuites = ref<TestSuiteRead[]>([]);
-const cases = ref<TestCaseRead[]>([]);
+const setupSuites = ref<TestSuiteRead[]>([]);
+const setupSuitesLoading = ref(false);
+const setupSuitesLoadedPid = ref<number | null>(null);
+const referencedCasesMap = ref<Record<number, TestCaseRead>>({});
+const hydratingCaseIds = ref(false);
 const environments = ref<EnvironmentRead[]>([]);
 
 const pagination = reactive({
@@ -80,14 +83,6 @@ const includeDraft = ref(true);
 
 const isEditMode = computed(() => editingSuiteId.value !== null);
 
-const casesById = computed<Record<number, TestCaseRead>>(() => {
-  const map: Record<number, TestCaseRead> = {};
-  for (const item of cases.value) {
-    map[item.id] = item;
-  }
-  return map;
-});
-
 const envOptions = computed<SelectOption[]>(() =>
   environments.value.map((env) => ({
     label: `${env.name} (${env.base_url})`,
@@ -96,13 +91,92 @@ const envOptions = computed<SelectOption[]>(() =>
 );
 
 const setupSuiteOptions = computed<SelectOption[]>(() =>
-  allSuites.value
+  setupSuites.value
     .filter((s) => s.id !== editingSuiteId.value)
     .map((s) => ({
       label: `#${s.id} ${s.name}`,
       value: s.id,
     })),
 );
+
+function mergeCasesIntoCache(items: TestCaseRead[]): void {
+  if (items.length === 0) return;
+  const next = { ...referencedCasesMap.value };
+  for (const item of items) {
+    next[item.id] = item;
+  }
+  referencedCasesMap.value = next;
+}
+
+async function hydrateCaseIds(ids: number[]): Promise<void> {
+  if (!Number.isInteger(pid.value) || pid.value <= 0) {
+    return;
+  }
+  const missing = Array.from(
+    new Set(
+      ids.filter(
+        (id) => Number.isInteger(id) && id > 0 && referencedCasesMap.value[id] === undefined,
+      ),
+    ),
+  );
+  if (missing.length === 0) {
+    return;
+  }
+  const targetPid = pid.value;
+  hydratingCaseIds.value = true;
+  try {
+    const fetched = await listCasesByIds(targetPid, missing);
+    if (pid.value === targetPid) {
+      mergeCasesIntoCache(fetched);
+    }
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    if (pid.value === targetPid) {
+      hydratingCaseIds.value = false;
+    }
+  }
+}
+
+async function ensureSetupSuitesLoaded(requiredSuiteId?: number | null): Promise<void> {
+  if (!Number.isInteger(pid.value) || pid.value <= 0) {
+    return;
+  }
+  const targetPid = pid.value;
+  if (setupSuitesLoadedPid.value !== targetPid) {
+    setupSuitesLoading.value = true;
+    try {
+      const res = await listSuitesPaged(targetPid, { limit: 500, offset: 0 });
+      if (pid.value === targetPid) {
+        setupSuites.value = res.items;
+        setupSuitesLoadedPid.value = targetPid;
+      }
+    } catch (error) {
+      message.error(extractApiErrorMessage(error));
+    } finally {
+      if (pid.value === targetPid) {
+        setupSuitesLoading.value = false;
+      }
+    }
+  }
+  if (
+    requiredSuiteId &&
+    !setupSuites.value.some((s) => s.id === requiredSuiteId)
+  ) {
+    try {
+      const extra = await getSuite(requiredSuiteId);
+      if (pid.value === targetPid && !setupSuites.value.some((s) => s.id === extra.id)) {
+        setupSuites.value = [...setupSuites.value, extra];
+      }
+    } catch {
+      // 保留原值由保存校验处理
+    }
+  }
+}
+
+function invalidateSetupSuitesCache(): void {
+  setupSuitesLoadedPid.value = null;
+}
 
 async function loadSuitesPageOnly(): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) {
@@ -116,6 +190,8 @@ async function loadSuitesPageOnly(): Promise<void> {
     });
     suites.value = suiteRes.items;
     pagination.itemCount = suiteRes.total;
+    const pageCaseIds = suiteRes.items.flatMap((s) => s.case_ids);
+    await hydrateCaseIds(pageCaseIds);
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {
@@ -129,20 +205,18 @@ async function loadAll(): Promise<void> {
   }
   loading.value = true;
   try {
-    const [suiteRes, fullSuites, caseRes, envRes] = await Promise.all([
+    const [suiteRes, envRes] = await Promise.all([
       listSuitesPaged(pid.value, {
         limit: pagination.pageSize,
         offset: (pagination.page - 1) * pagination.pageSize,
       }),
-      listSuites(pid.value),
-      listCases(pid.value),
       listEnvironments(pid.value),
     ]);
     suites.value = suiteRes.items;
     pagination.itemCount = suiteRes.total;
-    allSuites.value = fullSuites;
-    cases.value = caseRes;
     environments.value = envRes;
+    const pageCaseIds = suiteRes.items.flatMap((s) => s.case_ids);
+    await hydrateCaseIds(pageCaseIds);
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {
@@ -169,6 +243,7 @@ function openCreateModal(): void {
   suiteForm.persist_cookies = false;
   suiteForm.parallelism = 1;
   modalVisible.value = true;
+  void ensureSetupSuitesLoaded(null);
 }
 
 function openEditModal(row: TestSuiteRead): void {
@@ -179,6 +254,8 @@ function openEditModal(row: TestSuiteRead): void {
   suiteForm.persist_cookies = row.persist_cookies ?? false;
   suiteForm.parallelism = row.parallelism ?? 1;
   modalVisible.value = true;
+  void ensureSetupSuitesLoaded(row.setup_suite_id ?? null);
+  void hydrateCaseIds(suiteForm.case_ids);
 }
 
 async function handleSaveSuite(): Promise<void> {
@@ -208,6 +285,7 @@ async function handleSaveSuite(): Promise<void> {
       message.success('测试集已创建');
     }
     modalVisible.value = false;
+    invalidateSetupSuitesCache();
     await loadAll();
   } catch (error) {
     message.error(extractApiErrorMessage(error));
@@ -223,6 +301,7 @@ async function handleDeleteSuite(row: TestSuiteRead): Promise<void> {
     if (suites.value.length <= 1 && pagination.page > 1) {
       pagination.page -= 1;
     }
+    invalidateSetupSuitesCache();
     await loadAll();
   } catch (error) {
     message.error(extractApiErrorMessage(error));
@@ -276,6 +355,7 @@ async function handleImportSuitesYaml(options: UploadCustomRequestOptions): Prom
   try {
     const res = await importSuitesYaml(pid.value, file);
     message.success(`测试集导入完成：新增 ${res.created}、更新 ${res.updated}`);
+    invalidateSetupSuitesCache();
     await loadAll();
     options.onFinish();
   } catch (error) {
@@ -305,7 +385,7 @@ const columns = computed<DataTableColumns<TestSuiteRead>>(() => [
         { size: 4, wrap: true },
         () =>
           row.case_ids.map((cid, idx) => {
-            const c = casesById.value[cid];
+            const c = referencedCasesMap.value[cid];
             const label = c ? `${idx + 1}. ${c.case_code || c.name}` : `${idx + 1}. #${cid}`;
             return h(NTag, { size: 'tiny', class: 'mono-text' }, () => label);
           }),
@@ -349,6 +429,9 @@ const columns = computed<DataTableColumns<TestSuiteRead>>(() => [
 
 watch(pid, () => {
   pagination.page = 1;
+  referencedCasesMap.value = {};
+  setupSuites.value = [];
+  setupSuitesLoadedPid.value = null;
   void loadAll();
 });
 
@@ -414,6 +497,7 @@ onMounted(() => {
             <NSelect
               v-model:value="suiteForm.setup_suite_id"
               :options="setupSuiteOptions"
+              :loading="setupSuitesLoading"
               clearable
               placeholder="可选：先执行前置 Suite"
             />
@@ -425,15 +509,25 @@ onMounted(() => {
         <NFormItem label="用例顺序与变量依赖校验">
           <SuiteCaseSorter
             v-model="suiteForm.case_ids"
-            :cases="cases"
+            :project-id="pid"
+            :selected-cases-map="referencedCasesMap"
+            :loading-selected="hydratingCaseIds"
             :environments="environments"
+            @cache-cases="mergeCasesIntoCache"
           />
         </NFormItem>
       </NForm>
       <template #footer>
         <NSpace justify="end">
           <NButton @click="modalVisible = false">取消</NButton>
-          <NButton type="primary" :loading="saving" @click="handleSaveSuite">保存测试集</NButton>
+          <NButton
+            type="primary"
+            :loading="saving"
+            :disabled="hydratingCaseIds"
+            @click="handleSaveSuite"
+          >
+            保存测试集
+          </NButton>
         </NSpace>
       </template>
     </NModal>

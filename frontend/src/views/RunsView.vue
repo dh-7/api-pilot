@@ -13,7 +13,7 @@ import { RefreshCw } from 'lucide-vue-next';
 import { extractApiErrorMessage } from '@/api/client';
 import { listEnvironments } from '@/api/environments';
 import { listProjectRunsPaged } from '@/api/runs';
-import { listSuites } from '@/api/suites';
+import { listSuitesPaged } from '@/api/suites';
 import type { EnvironmentRead, TestRunRead, TestSuiteRead } from '@/api/types';
 import { formatDateTime, formatRunStatusLabel, getRunStatusTagType } from '@/utils/format';
 
@@ -59,12 +59,12 @@ async function loadRuns(): Promise<void> {
         limit: pagination.pageSize,
         offset: (pagination.page - 1) * pagination.pageSize,
       }),
-      listSuites(pid.value),
+      listSuitesPaged(pid.value, { limit: 500, offset: 0 }),
       listEnvironments(pid.value),
     ]);
     runs.value = runRes.items;
     pagination.itemCount = runRes.total;
-    suites.value = suiteRes;
+    suites.value = suiteRes.items;
     environments.value = envRes;
   } catch (error) {
     message.error(extractApiErrorMessage(error));

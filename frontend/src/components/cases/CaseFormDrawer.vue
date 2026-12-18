@@ -30,7 +30,7 @@ import { PanelRightClose, PanelRightOpen, Play, Plus, Trash2 } from 'lucide-vue-
 import { createCase, listCasesPaged, updateCase } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
 import { listDataFiles } from '@/api/dataFiles';
-import { listEndpoints } from '@/api/endpoints';
+import { listEndpointsPaged } from '@/api/endpoints';
 import type {
   AssertionRule,
   AssertionType,
@@ -842,9 +842,9 @@ async function loadWorkbenchSupport(): Promise<void> {
   }
   if (props.endpoints.length === 0 && localEndpoints.value.length === 0) {
     tasks.push(
-      listEndpoints(props.projectId)
+      listEndpointsPaged(props.projectId, { limit: 500, offset: 0 })
         .then((res) => {
-          localEndpoints.value = res;
+          localEndpoints.value = res.items;
         })
         .catch(() => {}),
     );

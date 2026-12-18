@@ -52,6 +52,7 @@ from api_pilot.schemas.test_case import (
     dump_extract_rule,
     dump_request_spec,
     is_default_test_data,
+    normalize_module_path,
 )
 from api_pilot.services import (
     CaseYamlError,
@@ -98,13 +99,55 @@ def _validate_endpoint_ownership(db: Session, project_id: int, endpoint_id: int)
         )
 
 
+_MAX_CASE_IDS_PER_QUERY = 200
+_PG_INT4_MAX = 2_147_483_647
+
+
+def _escape_like(value: str) -> str:
+    """转义 LIKE / ILIKE 通配符，配合显式 escape='\\\\' 保证 SQLite 与 PostgreSQL 行为一致。"""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _parse_case_ids_param(raw: str) -> list[int]:
+    """解析并校验逗号分隔的用例 ID 查询参数（去重后上限 200、兼容 PG INT4 范围）。"""
+    tokens = [part.strip() for part in raw.split(",") if part.strip()]
+    if not tokens:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="ids must contain at least one positive integer",
+        )
+    parsed: list[int] = []
+    seen: set[int] = set()
+    for token in tokens:
+        if not token.isdigit():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid case id: {token!r}",
+            )
+        cid = int(token)
+        if cid < 1 or cid > _PG_INT4_MAX:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Case id out of range: {cid}",
+            )
+        if cid not in seen:
+            seen.add(cid)
+            parsed.append(cid)
+    if len(parsed) > _MAX_CASE_IDS_PER_QUERY:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"ids supports at most {_MAX_CASE_IDS_PER_QUERY} unique IDs per request",
+        )
+    return parsed
+
+
 @router.get("/projects/{pid}/cases/modules", response_model=list[CaseModuleSummary])
 def list_case_modules(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> list[CaseModuleSummary]:
-    """按模块聚合项目全量用例总数及审核状态计数（viewer+）。"""
+    """按归一化模块路径聚合项目全量用例总数及审核状态计数（viewer+）。"""
     require_project_access(db, principal, pid, min_role="viewer")
     stmt = (
         select(
@@ -125,15 +168,29 @@ def list_case_modules(
         .order_by(TestCase.module)
     )
     rows = db.execute(stmt).all()
+    merged: dict[str, dict[str, int]] = {}
+    for row in rows:
+        try:
+            key = normalize_module_path(row.module) or "default"
+        except ValueError:
+            key = str(row.module or "default").strip() or "default"
+        bucket = merged.setdefault(
+            key,
+            {"count": 0, "draft_count": 0, "approved_count": 0, "rejected_count": 0},
+        )
+        bucket["count"] += int(row.total_count or 0)
+        bucket["draft_count"] += int(row.draft_count or 0)
+        bucket["approved_count"] += int(row.approved_count or 0)
+        bucket["rejected_count"] += int(row.rejected_count or 0)
     return [
         CaseModuleSummary(
-            module=str(row.module or "default"),
-            count=int(row.total_count or 0),
-            draft_count=int(row.draft_count or 0),
-            approved_count=int(row.approved_count or 0),
-            rejected_count=int(row.rejected_count or 0),
+            module=mod_name,
+            count=counts["count"],
+            draft_count=counts["draft_count"],
+            approved_count=counts["approved_count"],
+            rejected_count=counts["rejected_count"],
         )
-        for row in rows
+        for mod_name, counts in sorted(merged.items(), key=lambda item: item[0])
     ]
 
 
@@ -144,13 +201,27 @@ def list_cases(
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     endpoint_id: Annotated[int | None, Query(description="Filter by endpoint ID")] = None,
-    module: Annotated[str | None, Query(description="Filter by exact module name")] = None,
+    module: Annotated[
+        str | None,
+        Query(max_length=100, description="Filter by normalized module name or prefix"),
+    ] = None,
+    module_prefix: Annotated[
+        bool,
+        Query(description="Match module as path prefix (exact or '<module>/%')"),
+    ] = False,
+    ids: Annotated[
+        str | None,
+        Query(max_length=4096, description="Comma-separated case IDs (max 200)"),
+    ] = None,
     case_type: Annotated[CaseType | None, Query(description="Filter by case type")] = None,
     review_status: Annotated[
         CaseReviewStatus | None,
         Query(description="Filter by AI review status (draft | approved | rejected)"),
     ] = None,
-    keyword: Annotated[str | None, Query(description="Filter by code, module or name")] = None,
+    keyword: Annotated[
+        str | None,
+        Query(max_length=200, description="Filter by code, module or name"),
+    ] = None,
     limit: Annotated[int | None, Query(ge=1, le=500, description="Page size")] = None,
     offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
     hydrate_yaml: Annotated[
@@ -160,21 +231,40 @@ def list_cases(
     """List test cases belonging to a project with optional pagination (viewer+)."""
     require_project_access(db, principal, pid, min_role="viewer")
     base_where: list[Any] = [TestCase.project_id == pid]
+    if ids is not None:
+        parsed_ids = _parse_case_ids_param(ids)
+        base_where.append(TestCase.id.in_(parsed_ids))
     if endpoint_id is not None:
         base_where.append(TestCase.endpoint_id == endpoint_id)
     if module is not None and module.strip():
-        base_where.append(TestCase.module == module.strip())
+        try:
+            clean_mod = normalize_module_path(module) or "default"
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        if module_prefix:
+            escaped_mod = _escape_like(clean_mod)
+            base_where.append(
+                or_(
+                    TestCase.module == clean_mod,
+                    TestCase.module.like(f"{escaped_mod}/%", escape="\\"),
+                )
+            )
+        else:
+            base_where.append(TestCase.module == clean_mod)
     if case_type is not None:
         base_where.append(TestCase.case_type == case_type)
     if review_status is not None:
         base_where.append(TestCase.review_status == review_status)
     if keyword is not None and keyword.strip():
-        pattern = f"%{keyword.strip()}%"
+        pattern = f"%{_escape_like(keyword.strip())}%"
         base_where.append(
             or_(
-                TestCase.case_code.ilike(pattern),
-                TestCase.module.ilike(pattern),
-                TestCase.name.ilike(pattern),
+                TestCase.case_code.ilike(pattern, escape="\\"),
+                TestCase.module.ilike(pattern, escape="\\"),
+                TestCase.name.ilike(pattern, escape="\\"),
             )
         )
 

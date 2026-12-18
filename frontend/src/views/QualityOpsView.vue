@@ -36,7 +36,7 @@ import {
   triggerScheduleNow,
   updateProjectSchedule,
 } from '@/api/schedules';
-import { listSuites } from '@/api/suites';
+import { listSuitesPaged } from '@/api/suites';
 import type {
   DailyTrendBucket,
   EnvironmentRead,
@@ -102,13 +102,13 @@ async function loadAll(): Promise<void> {
   try {
     const [schedRes, suiteRes, envRes, trendRes, flakyRes] = await Promise.all([
       listProjectSchedules(pid.value),
-      listSuites(pid.value),
+      listSuitesPaged(pid.value, { limit: 500, offset: 0 }),
       listEnvironments(pid.value),
       getProjectTrends(pid.value, { days: trendDays.value }),
       getProjectFlakyCases(pid.value),
     ]);
     schedules.value = schedRes;
-    suites.value = suiteRes;
+    suites.value = suiteRes.items;
     environments.value = envRes;
     trends.value = trendRes;
     flaky.value = flakyRes;
