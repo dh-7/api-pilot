@@ -11,6 +11,7 @@ import {
   NGrid,
   NInput,
   NModal,
+  NAlert,
   NSpace,
   NSpin,
   NStatistic,
@@ -50,6 +51,19 @@ const runs = ref<TestRunRead[]>([]);
 const editModalVisible = ref(false);
 const saving = ref(false);
 const editForm = reactive({ name: '', description: '' });
+const guideDismissed = ref(false);
+
+const showQuickStartGuide = computed(
+  () =>
+    !loading.value &&
+    !guideDismissed.value &&
+    endpointCount.value === 0 &&
+    caseCount.value === 0,
+);
+
+function dismissGuide(): void {
+  guideDismissed.value = true;
+}
 
 const latestPassRate = computed(() => {
   const finished = runs.value.find((item) => item.status === 'completed' || item.status === 'failed');
@@ -221,6 +235,29 @@ onMounted(() => {
           </NGi>
         </NGrid>
       </NCard>
+
+      <NAlert
+        v-if="showQuickStartGuide"
+        type="info"
+        closable
+        title="3 步快速上手当前项目"
+        @close="dismissGuide"
+      >
+        <NSpace vertical :size="8">
+          <span>① <strong>配置目标环境</strong>（支持自动登录 `auth_config` 与加密密钥变量）→ ② <strong>导入 OpenAPI / Postman / HAR / cURL</strong> → ③ <strong>试跑或 AI 生成用例</strong></span>
+          <NSpace :size="8" wrap>
+            <NButton size="tiny" type="primary" secondary @click="router.push(`/projects/${pid}/environments`)">
+              1. 去配置环境
+            </NButton>
+            <NButton size="tiny" type="primary" secondary @click="router.push(`/projects/${pid}/endpoints`)">
+              2. 去导入接口
+            </NButton>
+            <NButton size="tiny" secondary @click="router.push(`/projects/${pid}/cases`)">
+              3. 去新建/调试用例
+            </NButton>
+          </NSpace>
+        </NSpace>
+      </NAlert>
 
       <NGrid cols="2 m:4" :x-gap="12" :y-gap="12" responsive="screen">
         <NGi>

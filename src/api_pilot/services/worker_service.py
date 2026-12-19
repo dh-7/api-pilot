@@ -319,6 +319,7 @@ async def reap_expired_leases(
                     cb_url,
                     callback_meta=cb_meta,
                     allow_private_networks=active_settings.allow_private_network_urls,
+                    settings=active_settings,
                 )
         if reaped > 0:
             logger.warning("Reaped %d expired-lease test run(s) as interrupted", reaped)

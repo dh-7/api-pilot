@@ -1,4 +1,5 @@
 import axios, { type AxiosError } from 'axios';
+import { appendSsrfGuidance } from '@/utils/ssrfHint';
 
 export const AUTH_TOKEN_STORAGE_KEY = 'apipilot_access_token';
 
@@ -30,28 +31,30 @@ interface FastAPIErrorPayload {
 
 export function extractApiErrorMessage(error: unknown): string {
   if (error instanceof ApiClientError) {
-    return error.detail;
+    return appendSsrfGuidance(error.detail);
   }
   if (axios.isAxiosError(error)) {
     const axiosErr = error as AxiosError<FastAPIErrorPayload>;
     const detail = axiosErr.response?.data?.detail;
     if (typeof detail === 'string' && detail.trim()) {
-      return detail;
+      return appendSsrfGuidance(detail);
     }
     if (Array.isArray(detail) && detail.length > 0) {
-      return detail
-        .map((item) => {
-          const path = item.loc ? item.loc.join('.') : '';
-          return path ? `${path}: ${item.msg ?? 'Validation error'}` : (item.msg ?? 'Validation error');
-        })
-        .join('; ');
+      return appendSsrfGuidance(
+        detail
+          .map((item) => {
+            const path = item.loc ? item.loc.join('.') : '';
+            return path ? `${path}: ${item.msg ?? 'Validation error'}` : (item.msg ?? 'Validation error');
+          })
+          .join('; '),
+      );
     }
     if (axiosErr.message) {
-      return axiosErr.message;
+      return appendSsrfGuidance(axiosErr.message);
     }
   }
   if (error instanceof Error) {
-    return error.message;
+    return appendSsrfGuidance(error.message);
   }
   return '请求发生未知错误';
 }

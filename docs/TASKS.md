@@ -355,7 +355,7 @@
 - [x] **P16-2: 阶段二 — 真实外部业务项目实战验证（Dogfooding，5 工作日）**
   - **Scope**: `docs/DOGFOODING_REPORT.md`
   - **Acceptance Criteria**: 在 3 类靶标（标准 REST / 残缺文档 HAR / 故障注入变更）与真实 LLM 下完成端到端闭环，记录 7 项量化指标与 Top 5 摩擦点，阻断级 P0 Bug 清零。
-- [ ] **P16-3: 阶段 3A — IM 通知卡片、多级模块树、新手引导、全通道 SSRF 提示与 Playwright 安全网**
+- [x] **P16-3: 阶段 3A — IM 通知卡片、多级模块树、新手引导、全通道 SSRF 提示与 Playwright 安全网**
   - **Scope**: `src/api_pilot/{core/security,core/config,services/notification_service,services/runner_service,services/worker_service,api/schedules,schemas/schedule}.py`、`frontend/src/{utils/moduleTree,utils/ssrfHint,api/client,api/schedules,views/CasesView,views/ProjectOverviewView,views/QualityOpsView,views/RunDetailView,components/cases/ResponseInspector,components/environments/AuthConfigEditor}.*`、`scripts/e2e_server_runner.py`、`frontend/e2e/smoke.spec.ts`、`.github/workflows/ci.yml`
   - **Acceptance Criteria**: 零 DB 变更支持飞书/钉钉/企微卡片（流式 64 KiB 上限、业务错误码校验、`test-notify` 10次/分防 IDOR）；`NTree` 多级目录树；双通道幂等 SSRF 中文排障提示；4 条跨平台 Playwright 冒烟用例接入 CI。
 - [ ] **P16-4: 阶段 3B — 在 Playwright 绿灯保护下拆解 `CaseFormDrawer.vue` 并视觉降噪**

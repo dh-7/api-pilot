@@ -22,12 +22,14 @@ import {
   NTabPane,
   NTabs,
   NTag,
+  NTree,
   NUpload,
   useDialog,
   useMessage,
   type DataTableColumns,
   type DropdownOption,
   type SelectOption,
+  type TreeOption,
   type UploadCustomRequestOptions,
 } from 'naive-ui';
 import {
@@ -67,6 +69,11 @@ import CaseFormDrawer from '@/components/cases/CaseFormDrawer.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import { useAiJobsStore } from '@/stores/aiJobs';
 import {
+  buildModuleTree,
+  filterModuleTree,
+  type ModuleTreeOption,
+} from '@/utils/moduleTree';
+import {
   downloadTextFile,
   formatCaseTypeLabel,
   formatDateTime,
@@ -104,6 +111,7 @@ const isActionsFixed = computed(() => windowWidth.value >= 768);
 
 const filterEndpointId = ref<number | null>(null);
 const filterModule = ref<string | null>(null);
+const filterModulePrefix = ref(false);
 const filterCaseType = ref<string | null>(null);
 const filterReviewStatus = ref<CaseReviewStatus | null>(null);
 const filterKeyword = ref('');
@@ -138,13 +146,47 @@ const totalProjectCasesCount = computed(() =>
   moduleSummaries.value.reduce((acc, item) => acc + item.count, 0),
 );
 
-const filteredModuleSummaries = computed(() => {
-  const q = moduleSearch.value.trim().toLowerCase();
-  if (!q) return moduleSummaries.value;
-  return moduleSummaries.value.filter(
-    (m) => m.module.toLowerCase().includes(q) || formatModuleLabel(m.module).toLowerCase().includes(q),
-  );
-});
+const moduleTreeNodes = computed<ModuleTreeOption[]>(() =>
+  buildModuleTree(moduleSummaries.value, formatModuleLabel),
+);
+
+const filteredModuleTreeNodes = computed<ModuleTreeOption[]>(() =>
+  filterModuleTree(moduleTreeNodes.value, moduleSearch.value),
+);
+
+function renderModuleTreeLabel({ option }: { option: TreeOption }) {
+  const node = option as unknown as ModuleTreeOption;
+  return h('span', { class: 'module-tree-row', title: node.fullPath }, [
+    h('span', { class: 'module-name' }, node.displaySegment),
+    h(
+      NSpace,
+      { size: 4, wrap: false },
+      () => [
+        node.draftCount > 0
+          ? h(NTag, { size: 'tiny', type: 'warning', bordered: false }, () => `${node.draftCount} 草稿`)
+          : null,
+        h(NTag, { size: 'tiny', bordered: false }, () => node.count),
+      ],
+    ),
+  ]);
+}
+
+function handleTreeSelect(keys: Array<string | number>, options: Array<TreeOption | null>): void {
+  const firstKey = keys[0];
+  const opt = options[0] as unknown as ModuleTreeOption | null | undefined;
+  if (firstKey === undefined || firstKey === null || !opt) {
+    selectModule(null, false);
+    return;
+  }
+  selectModule(opt.fullPath, opt.hasChildren);
+}
+
+function handleSelectModuleDropdown(val: string | null): void {
+  filterModule.value = val;
+  filterModulePrefix.value = false;
+  pagination.page = 1;
+  void loadCasesPage();
+}
 
 const moduleFilterOptions = computed<SelectOption[]>(() =>
   moduleSummaries.value.map((m) => ({
@@ -220,6 +262,7 @@ async function loadCasesPage(): Promise<void> {
     const res = await listCasesPaged(pid.value, {
       endpointId: filterEndpointId.value,
       module: filterModule.value,
+      modulePrefix: filterModulePrefix.value,
       caseType: filterCaseType.value,
       reviewStatus: filterReviewStatus.value,
       keyword: filterKeyword.value,
@@ -257,8 +300,9 @@ function handlePageSizeChange(pageSize: number): void {
   void loadCasesPage();
 }
 
-function selectModule(mod: string | null): void {
+function selectModule(mod: string | null, usePrefix = false): void {
   filterModule.value = mod;
+  filterModulePrefix.value = Boolean(mod && usePrefix);
   pagination.page = 1;
   void loadCasesPage();
 }
@@ -408,6 +452,7 @@ async function handleDeleteCase(row: TestCaseRead): Promise<void> {
     } else if (remainingOnPage <= 0 && filterModule.value) {
       // 当前模块已无更多用例，自动回退全部视图防停留在空模块
       filterModule.value = null;
+      filterModulePrefix.value = false;
     }
     await Promise.all([loadCasesPage(), loadModulesOnly()]);
   } catch (error) {
@@ -586,6 +631,7 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
 watch(pid, () => {
   pagination.page = 1;
   filterModule.value = null;
+  filterModulePrefix.value = false;
   void loadAll();
 });
 
@@ -685,26 +731,22 @@ onBeforeUnmount(() => {
             <div
               class="module-node"
               :class="{ active: filterModule === null }"
-              @click="selectModule(null)"
+              @click="selectModule(null, false)"
             >
               <span class="module-name">全部用例</span>
               <NTag size="tiny" :bordered="false">{{ totalProjectCasesCount }}</NTag>
             </div>
-            <div
-              v-for="mod in filteredModuleSummaries"
-              :key="mod.module"
-              class="module-node"
-              :class="{ active: filterModule === mod.module }"
-              @click="selectModule(mod.module)"
-            >
-              <span class="module-name" :title="mod.module">{{ formatModuleLabel(mod.module) }}</span>
-              <NSpace :size="4">
-                <NTag v-if="mod.draft_count > 0" size="tiny" type="warning" :bordered="false">
-                  {{ mod.draft_count }} 草稿
-                </NTag>
-                <NTag size="tiny" :bordered="false">{{ mod.count }}</NTag>
-              </NSpace>
-            </div>
+            <NTree
+              v-if="filteredModuleTreeNodes.length > 0"
+              block-line
+              default-expand-all
+              :data="filteredModuleTreeNodes as unknown as TreeOption[]"
+              :selected-keys="filterModule ? [filterModule] : []"
+              :render-label="renderModuleTreeLabel"
+              key-field="key"
+              children-field="children"
+              @update:selected-keys="handleTreeSelect"
+            />
           </div>
         </aside>
 
@@ -718,7 +760,7 @@ onBeforeUnmount(() => {
               clearable
               filterable
               style="width: 170px"
-              @update:value="handleFilterChange"
+              @update:value="handleSelectModuleDropdown"
             />
             <NSelect
               v-model:value="filterEndpointId"
@@ -984,6 +1026,16 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.module-tree-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  font-size: 12px;
 }
 
 .cases-main-pane {

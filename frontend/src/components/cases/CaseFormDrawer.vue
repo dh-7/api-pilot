@@ -1403,7 +1403,7 @@ onBeforeUnmount(() => {
                     <NInput v-model:value="form.case_code" placeholder="留空自动生成" class="mono-text" />
                   </NFormItem>
                   <NFormItem label="所属模块 (module)">
-                    <NInput v-model:value="form.module" placeholder="留空按路径推导" />
+                    <NInput v-model:value="form.module" placeholder="支持 / 分级，如 orders/checkout" />
                   </NFormItem>
                   <NFormItem label="关联接口 (endpoint_id)">
                     <NSelect

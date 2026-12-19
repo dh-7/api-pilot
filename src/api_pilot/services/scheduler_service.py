@@ -14,12 +14,13 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.redis_coord import CoordinatorBackend, get_coordinator
-from api_pilot.core.security import parse_csv_list, validate_outbound_url
+from api_pilot.core.security import parse_csv_list
 from api_pilot.models import Environment, RegressionSchedule, TestRun, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.services.case_storage import resolve_cases_dir
 from api_pilot.services.cron_utils import next_run_time, parse_cron_expr, validate_timezone
 from api_pilot.services.maintenance_service import cleanup_expired_runs, create_online_backup
+from api_pilot.services.notification_service import parse_and_validate_webhook_url
 from api_pilot.services.runner_service import (
     SuiteRunValidationError,
     create_and_schedule_suite_run,
@@ -67,7 +68,7 @@ def _validate_schedule_targets(
 
     if notify_webhook_url and notify_webhook_url.strip():
         try:
-            validate_outbound_url(
+            parse_and_validate_webhook_url(
                 notify_webhook_url.strip(),
                 allow_private_networks=allow_private_networks,
                 allowed_hosts=parse_csv_list(get_settings().allowed_target_hosts),

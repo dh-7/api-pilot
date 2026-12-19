@@ -25,7 +25,7 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui';
-import { Play, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
+import { BellRing, Pencil, Play, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
 import { getProjectFlakyCases, getProjectTrends } from '@/api/analytics';
 import { extractApiErrorMessage } from '@/api/client';
 import { listEnvironments } from '@/api/environments';
@@ -33,6 +33,7 @@ import {
   createProjectSchedule,
   deleteProjectSchedule,
   listProjectSchedules,
+  testScheduleNotify,
   triggerScheduleNow,
   updateProjectSchedule,
 } from '@/api/schedules';
@@ -65,6 +66,9 @@ const trendDays = ref(30);
 
 const modalVisible = ref(false);
 const saving = ref(false);
+const testingNotify = ref(false);
+const editingScheduleId = ref<number | null>(null);
+const notifyOnlyOnFail = ref(false);
 const form = reactive({
   name: '',
   suite_id: null as number | null,
@@ -74,6 +78,116 @@ const form = reactive({
   timezone: 'Asia/Shanghai',
   notify_webhook_url: '',
 });
+
+const detectedNotifyChannel = computed<'feishu' | 'dingtalk' | 'wecom' | 'generic' | null>(() => {
+  const raw = form.notify_webhook_url.trim();
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    const fragParams = new URLSearchParams(u.hash.replace(/^#/, ''));
+    const fmt = (fragParams.get('format') || '').toLowerCase();
+    if (fmt === 'feishu' || fmt === 'dingtalk' || fmt === 'wecom' || fmt === 'generic') {
+      return fmt;
+    }
+    const host = u.hostname.toLowerCase();
+    if (host.includes('feishu.cn') || host.includes('larksuite.com')) return 'feishu';
+    if (host.includes('dingtalk.com')) return 'dingtalk';
+    if (host.includes('weixin.qq.com')) return 'wecom';
+    return 'generic';
+  } catch {
+    return null;
+  }
+});
+
+const notifyChannelLabel = computed(() => {
+  switch (detectedNotifyChannel.value) {
+    case 'feishu':
+      return '飞书卡片';
+    case 'dingtalk':
+      return '钉钉 Markdown';
+    case 'wecom':
+      return '企业微信 Markdown';
+    case 'generic':
+      return '通用 Webhook JSON';
+    default:
+      return '';
+  }
+});
+
+function syncNotifyFragment(rawUrl: string, onlyFail: boolean): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  const [base, hash = ''] = trimmed.split('#', 2);
+  const params = new URLSearchParams(hash);
+  if (onlyFail) {
+    params.set('on', 'fail');
+  } else {
+    params.delete('on');
+  }
+  const qs = params.toString();
+  return qs ? `${base}#${qs}` : base;
+}
+
+function handleOnlyFailToggle(val: boolean): void {
+  notifyOnlyOnFail.value = val;
+  if (form.notify_webhook_url.trim()) {
+    form.notify_webhook_url = syncNotifyFragment(form.notify_webhook_url, val);
+  }
+}
+
+function openCreateModal(): void {
+  editingScheduleId.value = null;
+  form.name = '';
+  form.suite_id = suites.value[0]?.id ?? null;
+  form.env_id = projectStore.activeEnvId ?? environments.value[0]?.id ?? null;
+  form.cron_expr = '0 2 * * *';
+  form.timezone = 'Asia/Shanghai';
+  form.enabled = true;
+  form.notify_webhook_url = '';
+  notifyOnlyOnFail.value = false;
+  modalVisible.value = true;
+}
+
+function openEditModal(row: ScheduleRead): void {
+  editingScheduleId.value = row.id;
+  form.name = row.name;
+  form.suite_id = row.suite_id;
+  form.env_id = row.env_id;
+  form.cron_expr = row.cron_expr;
+  form.timezone = row.timezone || 'UTC';
+  form.enabled = row.enabled;
+  const rawUrl = row.notify_webhook_url || '';
+  form.notify_webhook_url = rawUrl;
+  const hash = rawUrl.includes('#') ? rawUrl.split('#', 2)[1] : '';
+  notifyOnlyOnFail.value = new URLSearchParams(hash).get('on') === 'fail';
+  modalVisible.value = true;
+}
+
+async function handleTestNotify(): Promise<void> {
+  const url = form.notify_webhook_url.trim();
+  if (!url && !editingScheduleId.value) {
+    message.warning('请先填写结果通知 Webhook URL');
+    return;
+  }
+  testingNotify.value = true;
+  try {
+    const payload = url
+      ? { webhook_url: syncNotifyFragment(url, notifyOnlyOnFail.value) }
+      : { schedule_id: editingScheduleId.value };
+    const res = await testScheduleNotify(pid.value, payload);
+    if (res.ok) {
+      message.success(`测试通知已送达（渠道：${res.channel}，HTTP ${res.http_status ?? 200}）`);
+    } else {
+      message.error(
+        `测试通知失败（渠道：${res.channel}，错误码：${res.provider_code ?? '-'}）：${res.error_summary ?? '未知错误'}`,
+      );
+    }
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    testingNotify.value = false;
+  }
+}
 
 const timezoneOptions: SelectOption[] = [
   { label: 'Asia/Shanghai (北京时间)', value: 'Asia/Shanghai' },
@@ -119,35 +233,39 @@ async function loadAll(): Promise<void> {
   }
 }
 
-function openCreateModal(): void {
-  form.name = '';
-  form.suite_id = suites.value[0]?.id ?? null;
-  const activeEnv = environments.value.find((e) => e.id === projectStore.activeEnvId);
-  form.env_id = activeEnv?.id ?? environments.value[0]?.id ?? null;
-  form.cron_expr = '0 2 * * *';
-  form.timezone = 'Asia/Shanghai';
-  form.enabled = true;
-  form.notify_webhook_url = '';
-  modalVisible.value = true;
-}
-
-async function handleCreateSchedule(): Promise<void> {
-  if (!form.name.trim() || !form.suite_id || !form.env_id || !form.cron_expr.trim()) {
-    message.warning('请完整填写任务名称、测试集、目标环境与 Cron 表达式');
+async function handleSaveSchedule(): Promise<void> {
+  if (!form.name.trim() || !form.suite_id || !form.env_id) {
+    message.warning('请完整填写任务名称、测试集与运行环境');
     return;
   }
+  const finalWebhook = form.notify_webhook_url.trim()
+    ? syncNotifyFragment(form.notify_webhook_url, notifyOnlyOnFail.value)
+    : null;
   saving.value = true;
   try {
-    await createProjectSchedule(pid.value, {
-      name: form.name.trim(),
-      suite_id: form.suite_id,
-      env_id: form.env_id,
-      cron_expr: form.cron_expr.trim(),
-      timezone: form.timezone.trim() || 'UTC',
-      enabled: form.enabled,
-      notify_webhook_url: form.notify_webhook_url.trim() || null,
-    });
-    message.success('定时回归任务已创建');
+    if (editingScheduleId.value !== null) {
+      await updateProjectSchedule(editingScheduleId.value, {
+        name: form.name.trim(),
+        suite_id: form.suite_id,
+        env_id: form.env_id,
+        cron_expr: form.cron_expr.trim(),
+        timezone: form.timezone.trim() || 'UTC',
+        enabled: form.enabled,
+        notify_webhook_url: finalWebhook,
+      });
+      message.success('定时回归任务已更新');
+    } else {
+      await createProjectSchedule(pid.value, {
+        name: form.name.trim(),
+        suite_id: form.suite_id,
+        env_id: form.env_id,
+        cron_expr: form.cron_expr.trim(),
+        timezone: form.timezone.trim() || 'UTC',
+        enabled: form.enabled,
+        notify_webhook_url: finalWebhook,
+      });
+      message.success('定时回归任务已创建');
+    }
     modalVisible.value = false;
     await loadAll();
   } catch (err) {
@@ -227,7 +345,7 @@ const scheduleColumns = computed<DataTableColumns<ScheduleRead>>(() => [
   {
     title: '操作',
     key: 'actions',
-    width: 150,
+    width: 210,
     fixed: 'right',
     render: (row) =>
       h(NSpace, { size: 6 }, () => [
@@ -235,6 +353,11 @@ const scheduleColumns = computed<DataTableColumns<ScheduleRead>>(() => [
           NButton,
           { size: 'tiny', type: 'primary', secondary: true, onClick: () => void handleTriggerNow(row) },
           { icon: () => h(Play, { size: 12 }), default: () => '触发' },
+        ),
+        h(
+          NButton,
+          { size: 'tiny', secondary: true, onClick: () => openEditModal(row) },
+          { icon: () => h(Pencil, { size: 12 }), default: () => '编辑' },
         ),
         h(
           NPopconfirm,
@@ -407,8 +530,8 @@ onMounted(() => {
     <NModal
       v-model:show="modalVisible"
       preset="card"
-      title="新建定时回归任务"
-      style="width: 520px; max-width: 95vw"
+      :title="editingScheduleId !== null ? '编辑定时回归任务' : '新建定时回归任务'"
+      style="width: 540px; max-width: 95vw"
     >
       <NForm label-placement="top" size="small">
         <NFormItem label="任务名称" required>
@@ -432,8 +555,38 @@ onMounted(() => {
             placeholder="例如 Asia/Shanghai 或 UTC"
           />
         </NFormItem>
-        <NFormItem label="失败回调 Webhook URL（可选）">
-          <NInput v-model:value="form.notify_webhook_url" placeholder="https://hooks.example.com/notify" />
+        <NFormItem label="结果通知 Webhook URL（可选，自动识别飞书 / 钉钉 / 企业微信）">
+          <NSpace vertical :size="6" style="width: 100%">
+            <NSpace :size="8" style="width: 100%" :wrap="false">
+              <NInput
+                v-model:value="form.notify_webhook_url"
+                placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+              />
+              <NButton
+                size="small"
+                secondary
+                :loading="testingNotify"
+                @click="handleTestNotify"
+              >
+                <template #icon><BellRing :size="13" /></template>
+                测试推送
+              </NButton>
+            </NSpace>
+            <NSpace align="center" :size="8" wrap>
+              <NTag v-if="detectedNotifyChannel" size="tiny" type="info">
+                已识别：{{ notifyChannelLabel }}
+              </NTag>
+              <NSwitch
+                :value="notifyOnlyOnFail"
+                size="small"
+                @update:value="handleOnlyFailToggle"
+              />
+              <span style="font-size: 12px; opacity: 0.75">仅失败或异常时推送</span>
+            </NSpace>
+            <span v-if="detectedNotifyChannel === 'dingtalk'" style="font-size: 12px; opacity: 0.72">
+              钉钉自定义机器人请启用「自定义关键词：ApiPilot」或 IP 白名单（暂不支持加签密钥入库）。
+            </span>
+          </NSpace>
         </NFormItem>
         <NFormItem label="立即启用">
           <NSwitch v-model:value="form.enabled" />
@@ -442,7 +595,9 @@ onMounted(() => {
       <template #footer>
         <NSpace justify="end">
           <NButton @click="modalVisible = false">取消</NButton>
-          <NButton type="primary" :loading="saving" @click="handleCreateSchedule">创建</NButton>
+          <NButton type="primary" :loading="saving" @click="handleSaveSchedule">
+            {{ editingScheduleId !== null ? '保存修改' : '创建' }}
+          </NButton>
         </NSpace>
       </template>
     </NModal>

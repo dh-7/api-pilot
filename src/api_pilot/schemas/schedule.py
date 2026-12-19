@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ScheduleCreate(BaseModel):
@@ -47,6 +47,31 @@ class ScheduleRead(BaseModel):
     last_triggered_at: datetime | None
     next_run_at: datetime | None
     created_at: datetime
+
+
+class ScheduleNotifyTestRequest(BaseModel):
+    """发送测试通知卡片请求体（仅接受目标 URL 或已存任务 ID，禁止自定义正文防开放代理）。"""
+
+    webhook_url: str | None = Field(default=None, max_length=2000)
+    schedule_id: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _check_exclusive(self) -> "ScheduleNotifyTestRequest":
+        has_url = bool(self.webhook_url and self.webhook_url.strip())
+        has_id = self.schedule_id is not None
+        if has_url == has_id:
+            raise ValueError("Provide exactly one of webhook_url or schedule_id")
+        return self
+
+
+class ScheduleNotifyTestResponse(BaseModel):
+    """测试通知发送结果（严格脱敏，不回显上游原始响应体、头或内网 IP）。"""
+
+    ok: bool
+    channel: str
+    http_status: int | None = None
+    provider_code: str | None = None
+    error_summary: str | None = None
 
 
 class TrendPointRead(BaseModel):

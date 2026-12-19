@@ -2,6 +2,8 @@ import { apiClient } from './client';
 import type {
   DeleteResponse,
   ScheduleCreate,
+  ScheduleNotifyTestRequest,
+  ScheduleNotifyTestResponse,
   ScheduleRead,
   ScheduleUpdate,
   TestSuiteRunResponse,
@@ -39,6 +41,17 @@ export async function deleteProjectSchedule(sid: number): Promise<DeleteResponse
 export async function triggerScheduleNow(sid: number): Promise<TestSuiteRunResponse> {
   const { data } = await apiClient.post<TestSuiteRunResponse>(
     `/api/v1/schedules/${sid}/trigger-now`,
+  );
+  return data;
+}
+
+export async function testScheduleNotify(
+  pid: number,
+  payload: ScheduleNotifyTestRequest,
+): Promise<ScheduleNotifyTestResponse> {
+  const { data } = await apiClient.post<ScheduleNotifyTestResponse>(
+    `/api/v1/projects/${pid}/schedules/test-notify`,
+    payload,
   );
   return data;
 }

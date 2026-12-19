@@ -2,18 +2,44 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from api_pilot.api.deps import get_current_principal, require_project_access
+from api_pilot.api.deps import (
+    enforce_notify_test_rate_limit_async,
+    get_current_principal,
+    require_project_access,
+)
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
+from api_pilot.core.security import (
+    SSRFBlockedError,
+    mask_webhook_url,
+    parse_csv_list,
+    post_json_with_safe_redirects,
+)
 from api_pilot.models import RegressionSchedule
 from api_pilot.schemas.common import DeleteResponse
-from api_pilot.schemas.schedule import ScheduleCreate, ScheduleRead, ScheduleUpdate
+from api_pilot.schemas.schedule import (
+    ScheduleCreate,
+    ScheduleNotifyTestRequest,
+    ScheduleNotifyTestResponse,
+    ScheduleRead,
+    ScheduleUpdate,
+)
 from api_pilot.schemas.test_suite import TestSuiteRunResponse
-from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
+from api_pilot.services.auth_service import (
+    AuthPrincipal,
+    get_effective_project_role,
+    record_audit_log,
+)
+from api_pilot.services.notification_service import (
+    build_notification_payload,
+    evaluate_provider_response,
+    parse_and_validate_webhook_url,
+)
 from api_pilot.services.runner_service import SuiteRunValidationError
 from api_pilot.services.scheduler_service import (
     ScheduleNotFoundError,
@@ -31,15 +57,145 @@ def list_project_schedules(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
-) -> list[RegressionSchedule]:
-    """列出项目的全部定时回归任务（viewer+）。"""
+) -> list[ScheduleRead]:
+    """列出项目的全部定时回归任务（viewer+；对只读成员脱敏 Webhook 凭证）。"""
     require_project_access(db, principal, pid, min_role="viewer")
-    return list(
+    role = get_effective_project_role(db, principal, pid)
+    rows = list(
         db.scalars(
             select(RegressionSchedule)
             .where(RegressionSchedule.project_id == pid)
             .order_by(RegressionSchedule.id.desc())
         ).all()
+    )
+    items = [ScheduleRead.model_validate(row) for row in rows]
+    if role == "viewer":
+        for item in items:
+            if item.notify_webhook_url:
+                item.notify_webhook_url = mask_webhook_url(item.notify_webhook_url)
+    return items
+
+
+@router.post(
+    "/projects/{pid}/schedules/test-notify",
+    response_model=ScheduleNotifyTestResponse,
+)
+async def test_project_schedule_notify(
+    pid: int,
+    payload: ScheduleNotifyTestRequest,
+    request: Request,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> ScheduleNotifyTestResponse:
+    """发送硬编码脱敏测试通知卡片以验证 Webhook/机器人连通性（maintainer+，10 次/分）。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    response.headers["Cache-Control"] = "no-store"
+    await enforce_notify_test_rate_limit_async(request, principal, settings)
+
+    raw_url: str
+    if payload.schedule_id is not None:
+        sched = db.get(RegressionSchedule, payload.schedule_id)
+        if sched is None or sched.project_id != pid:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Regression schedule {payload.schedule_id} not found in project {pid}",
+            )
+        if not sched.notify_webhook_url or not sched.notify_webhook_url.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Schedule has no notify_webhook_url configured",
+            )
+        raw_url = sched.notify_webhook_url.strip()
+    else:
+        raw_url = str(payload.webhook_url or "").strip()
+
+    try:
+        target = parse_and_validate_webhook_url(
+            raw_url,
+            allow_private_networks=settings.allow_private_network_urls,
+            allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
+        )
+    except SSRFBlockedError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    # 释放隐式只读事务后再发外部网络请求
+    if db.in_transaction():
+        db.commit()
+
+    sample_summary = {
+        "event": "apipilot.notify_test",
+        "project_id": pid,
+        "run_id": 0,
+        "suite_id": 0,
+        "suite_name": "通知通道连通性测试",
+        "env_name": "ApiPilot",
+        "status": "completed",
+        "total": 1,
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0,
+        "pass_rate": 100.0,
+        "duration_ms": 0,
+        "top_failed_cases": [],
+    }
+    body_payload = build_notification_payload(
+        target.channel,
+        sample_summary,
+        public_base_url=settings.public_base_url,
+    )
+
+    ok = False
+    http_status: int | None = None
+    provider_code: str | None = None
+    err_summary: str | None = None
+    try:
+        upstream = await post_json_with_safe_redirects(
+            target.send_url,
+            payload=body_payload,
+            timeout_seconds=10.0,
+            allow_private_networks=settings.allow_private_network_urls,
+            allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
+            max_redirects=0,
+            max_response_bytes=64 * 1024,
+        )
+        http_status = upstream.status_code
+        ok, provider_code, err_summary = evaluate_provider_response(
+            target.channel,
+            upstream.status_code,
+            upstream.content,
+        )
+    except SSRFBlockedError as exc:
+        err_summary = str(exc)
+    except httpx.TimeoutException:
+        err_summary = "目标服务响应超时（10s）"
+    except httpx.HTTPError:
+        err_summary = "无法连接目标通知服务，请检查网络或 URL 是否正确"
+
+    record_audit_log(
+        db,
+        action="schedule.test_notify",
+        resource_type="regression_schedule",
+        resource_id=payload.schedule_id or "draft",
+        project_id=pid,
+        principal=principal,
+        detail={
+            "channel": target.channel,
+            "masked_url": target.masked_url,
+            "ok": ok,
+            "http_status": http_status,
+        },
+        request=request,
+    )
+    return ScheduleNotifyTestResponse(
+        ok=ok,
+        channel=target.channel,
+        http_status=http_status,
+        provider_code=provider_code,
+        error_summary=err_summary,
     )
 
 

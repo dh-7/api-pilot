@@ -185,3 +185,10 @@
   1. **严守隔离子进程，坚决不另起“直连 HTTP 快捷通道”**: 即便单用例即时调试与环境登录测试追求毫秒级响应体验，仍 100% 复用 `services/isolated_executor.py` 通过 `stdin` 注入密钥、白名单 env 与 `WeakKeyDictionary` 事件循环并发信号量在隔离 `pytest/httpx` 子进程内发包；宁可前端适配 65s 超时也不牺牲 SSRF、防密钥泄露与零 `exec`/`eval` 底线。
   2. **零 DB 表结构变更与零新第三方依赖**: 利用现有 `V011` 表模型完成 `cases/debug`、`environments/test-auth`、`cases/{cid}/clone` 与 `cases/modules` SQL 聚合；前端完全基于既有 Vue 3 + Naive UI + CodeMirror 6 手工实现轻量递归 `JsonTreePicker`、`AuthConfigEditor`、`MultipartBodyEditor`、`CaseAdvancedPanel` 与 21 动态函数助手，保持极低维护体积。
   3. **双向无损与调试防放大护栏**: 对前置与目标用例在调试期统一剥离 `load_profile`、封顶 `repeat <= 5`、`retry <= 2`、`for_each <= 10` 并默认截断 DDT 为单行；`caseFormHelpers.ts` 通过 `TYPED_VALUE_ASSERTION_TYPES` 精准隔离“类型敏感 JSONPath 断言”与“纯字符串字面量断言”，确保点选生成的数字字符串断言不误转为 `Number` 也不篡改原有 `body_contains` 等用例。
+
+## ADR-028: 阶段 3A 零迁移 IM 机器人通知、Playwright 安全网与实战缺陷快修（配额零虚耗 + H5）
+- **状态**: 已采纳（2026-12-19）
+- **背景与决策**:
+  1. **引入 `@playwright/test`（`devDependencies`）作为 CI 级跨平台黄金路径安全网**: 严格控制仅 4 条核心冒烟路径（登录引导、导入试跑、多级树/套件运行、诊断/飞书渠道识别），采用 `npm run build` 后由 `api_pilot` 直托管 SPA 与 `scripts/e2e_server_runner.py` 跨平台临时隔离双服务拉起，不阻塞本地秒级离线 `verify.ps1`。
+  2. **零数据库迁移（保持 `V011`）实现飞书/钉钉/企业微信机器人卡片通知**: 采用「官方域名自动识别 + 白名单 URL Fragment（`#format=feishu|dingtalk|wecom|generic&on=all|fail`，发包前剥离）」方案；钉钉卡片标题固定含 `ApiPilot`（兼容自定义关键词模式，暂不存储加签密钥）；`post_json_with_safe_redirects` 升级流式响应 64 KiB 硬截断与 `max_redirects=0`；`evaluate_provider_response` 识别 HTTP 200 业务错误码；`GET /schedules` 对 `viewer` 脱敏凭证尾段并保留无密钥 fragment；`POST /schedules/test-notify` 使用独立 `10 次/分` 限流与跨项目 `404` 防 IDOR。
+  3. **并入阶段二实战定位的两项高痛点修复**: ① `LLMClient.complete` 遇 SSRF 拦截或断路器熔断（未真正发出请求）时记 `prompt_tokens=0` 不虚耗每日配额；② `case_hygiene.py` 新增 **H5** 规则，对未携带凭据安全用例显式补 `headers[inject_header] = ""`，防止环境自动鉴权覆盖掩盖真实鉴权漏洞并降低健康版误报率。

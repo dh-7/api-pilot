@@ -1,10 +1,12 @@
-"""AI 生成测试用例的后置卫生校验与确定性增强（H1 ~ H4）。
+"""AI 生成测试用例的后置卫生校验与确定性增强（H1 ~ H5）。
 
 规则清单：
 - H1 唯一字段随机化：创建类接口中写死的唯一字段（email/phone/username）替换为安全动态模板；
 - H2 单变量检查：反向/边界用例违反多字段约束时，能确定目标字段则恢复背景基线值，否则告警；
 - H3 正向契约断言：仅在实测响应已确认符合 OpenAPI response_schema 时自动补充 json_schema 断言；
-- H4 反向断言强度与堆栈防线：对有错误体契约却仅测状态码的用例告警，并补全堆栈防泄露断言。
+- H4 反向断言强度与堆栈防线：对有错误体契约却仅测状态码的用例告警，并补全堆栈防泄露断言；
+- H5 未授权认证头保护：未携带凭据安全用例显式置空注入头（如 Authorization: ""），
+  防止环境自动鉴权覆盖。
 """
 
 from __future__ import annotations
@@ -43,6 +45,16 @@ _USERNAME_FIELD_RE = re.compile(
     r"^(user_?name|login_?name|account_?name|nick_?name)$", re.IGNORECASE
 )
 _STACK_TRACE_SENTINEL = "Traceback (most recent call last)"
+_UNAUTH_INTENT_RE = re.compile(
+    r"(unauth|missing_auth|no_auth|no_token|without_auth|"
+    r"未携带|未认证|未登录|无\s*token|无鉴权|缺少认证|缺少鉴权|匿名)",
+    re.IGNORECASE,
+)
+_AUTH_EXCLUDE_RE = re.compile(
+    r"(invalid|expired|wrong|malformed|tampered|idor|"
+    r"越权|无效|过期|篡改|错误\s*token|错误凭据|权限不足)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -456,6 +468,60 @@ def _apply_h4_negative_assertions(
     return spec, warnings
 
 
+def _assertion_expects_401(spec: TestCaseSpec) -> bool:
+    for rule in spec.assertions:
+        if rule.type != "status_code":
+            continue
+        exp = rule.expected
+        if isinstance(exp, int) and exp == 401:
+            return True
+        if isinstance(exp, str) and "401" in exp:
+            return True
+        if isinstance(exp, list) and any(str(x).strip() == "401" for x in exp):
+            return True
+    return False
+
+
+def _apply_h5_unauth_header_guard(
+    spec: TestCaseSpec,
+    *,
+    inject_header: str = "Authorization",
+) -> tuple[TestCaseSpec, list[HygieneWarning]]:
+    """H5：为未携带凭据安全用例显式写入空注入头，阻止 env.auth_config 静默注入合法 Token。"""
+    if spec.case_type not in {"security", "negative"}:
+        return spec, []
+    if not _assertion_expects_401(spec):
+        return spec, []
+
+    combined_text = " ".join([spec.name, *spec.coverage_points])
+    if not _UNAUTH_INTENT_RE.search(combined_text):
+        return spec, []
+    if _AUTH_EXCLUDE_RE.search(combined_text):
+        return spec, []
+
+    header_name = (inject_header or "Authorization").strip() or "Authorization"
+    header_lower = header_name.lower()
+    existing_headers = dict(spec.request.headers or {})
+    if any(str(k).strip().lower() == header_lower for k in existing_headers):
+        return spec, []
+
+    existing_headers[header_name] = ""
+    new_req = spec.request.model_copy(update={"headers": existing_headers})
+    updates: dict[str, Any] = {"request": new_req}
+    if is_default_test_data(spec.test_data, spec.request):
+        updates["test_data"] = build_default_test_data(new_req)
+    spec = spec.model_copy(update=updates)
+
+    warning = HygieneWarning(
+        rule="H5_unauth_header_guard",
+        case_code=spec.case_code,
+        case_name=spec.name,
+        message=f"未授权安全用例已自动补全空请求头 '{header_name}: \"\"'，防止环境自动鉴权覆盖",
+        auto_fixed=True,
+    )
+    return spec, [warning]
+
+
 def apply_case_hygiene(
     specs: list[TestCaseSpec],
     endpoint: ApiEndpoint | None,
@@ -463,8 +529,9 @@ def apply_case_hygiene(
     baseline: dict[str, Any] | None = None,
     observation: ProbeObservation | None = None,
     mode: HygieneMode = "single",
+    inject_header: str = "Authorization",
 ) -> tuple[list[TestCaseSpec], list[HygieneWarning]]:
-    """对生成用例顺序执行 H1~H4 卫生规则，返回处理后的用例与告警清单。"""
+    """对生成用例顺序执行 H1~H5 卫生规则，返回处理后的用例与告警清单。"""
     if not specs or endpoint is None:
         return specs, []
 
@@ -496,6 +563,9 @@ def apply_case_hygiene(
 
         current, w4 = _apply_h4_negative_assertions(current, endpoint)
         all_warnings.extend(w4)
+
+        current, w5 = _apply_h5_unauth_header_guard(current, inject_header=inject_header)
+        all_warnings.extend(w5)
 
         cleaned.append(current)
 

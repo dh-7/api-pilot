@@ -918,6 +918,19 @@ export interface ScheduleUpdate {
   notify_webhook_url?: string | null;
 }
 
+export interface ScheduleNotifyTestRequest {
+  webhook_url?: string | null;
+  schedule_id?: number | null;
+}
+
+export interface ScheduleNotifyTestResponse {
+  ok: boolean;
+  channel: string;
+  http_status?: number | null;
+  provider_code?: string | null;
+  error_summary?: string | null;
+}
+
 export interface ScheduleRead {
   id: number;
   project_id: number;

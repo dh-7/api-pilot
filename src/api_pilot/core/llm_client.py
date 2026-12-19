@@ -879,11 +879,17 @@ class LLMClient:
         except Exception as exc:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             safe_err = sanitize_llm_error_message(exc, api_key=resolved.api_key)
+            # SSRF 前置拦截或断路器熔断并未真正发出上游请求，不得虚耗每日 Token 配额
+            blocked_before_dispatch = isinstance(
+                exc,
+                (SSRFBlockedError, LLMServiceUnavailableError),
+            ) or isinstance(exc.__cause__, SSRFBlockedError)
+            failed_prompt_tokens = 0 if blocked_before_dispatch else est_prompt
             reserved_row = db.get(LLMUsageLog, reserved_id) if reserved_id is not None else None
             if reserved_row is not None:
-                reserved_row.prompt_tokens = est_prompt
+                reserved_row.prompt_tokens = failed_prompt_tokens
                 reserved_row.completion_tokens = 0
-                reserved_row.total_tokens = est_prompt
+                reserved_row.total_tokens = failed_prompt_tokens
                 reserved_row.latency_ms = max(0, elapsed_ms)
                 reserved_row.status = "error"
                 reserved_row.error_msg = safe_err
@@ -895,9 +901,9 @@ class LLMClient:
                     operation_type=operation_type,
                     project_id=project_id,
                     user_id=user_id,
-                    prompt_tokens=est_prompt,
+                    prompt_tokens=failed_prompt_tokens,
                     completion_tokens=0,
-                    total_tokens=est_prompt,
+                    total_tokens=failed_prompt_tokens,
                     latency_ms=elapsed_ms,
                     status="error",
                     error_msg=safe_err,

@@ -26,6 +26,7 @@ from api_pilot.core.db import session_factory_from_db
 from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.core.security import (
     SSRFBlockedError,
+    mask_webhook_url,
     parse_csv_list,
     post_json_with_safe_redirects,
 )
@@ -41,6 +42,12 @@ from api_pilot.models import (
 )
 from api_pilot.models.base import utc_now
 from api_pilot.services.case_storage import CaseYamlError, load_case_execution_payload
+from api_pilot.services.notification_service import (
+    build_notification_payload,
+    evaluate_provider_response,
+    parse_and_validate_webhook_url,
+    should_skip_notification,
+)
 
 EXECUTOR_PATH = Path(__file__).resolve().parent.parent / "engine" / "test_executor.py"
 SRC_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -767,16 +774,34 @@ async def _dispatch_run_callback(
     callback_meta: dict[str, Any] | None = None,
     *,
     allow_private_networks: bool = True,
+    settings: Settings | None = None,
 ) -> None:
-    """Send best-effort webhook callback POST after a test run reaches terminal status."""
+    """Send best-effort webhook/IM notification after a test run reaches terminal status."""
+    active_settings = settings or get_settings()
+    try:
+        target = parse_and_validate_webhook_url(
+            callback_url.strip(),
+            allow_private_networks=allow_private_networks,
+            allowed_hosts=parse_csv_list(active_settings.allowed_target_hosts),
+        )
+    except ValueError as exc:
+        logger.warning(
+            "Webhook callback skipped for run %s (%s): %s",
+            run_id,
+            mask_webhook_url(callback_url) or "***",
+            exc,
+        )
+        return
 
-    def _load_summary() -> dict[str, Any] | None:
+    def _load_summary() -> tuple[dict[str, Any], dict[str, Any]] | None:
         with session_factory() as session:
             run = session.get(TestRun, run_id)
             if run is None:
                 return None
+            suite = session.get(TestSuite, run.suite_id)
+            env = session.get(Environment, run.env_id) if run.env_id else None
             pass_rate = round((run.passed / run.total) * 100.0, 2) if run.total > 0 else 0.0
-            payload: dict[str, Any] = {
+            base_payload: dict[str, Any] = {
                 "run_id": run.id,
                 "suite_id": run.suite_id,
                 "env_id": run.env_id,
@@ -791,28 +816,79 @@ async def _dispatch_run_callback(
                 "html_report_url": f"/api/v1/runs/{run.id}/report/html",
             }
             if callback_meta:
-                payload.update(callback_meta)
-            return payload
+                base_payload.update(callback_meta)
 
-    payload = await asyncio.to_thread(_load_summary)
-    if payload is None:
+            top_failed = list(
+                session.scalars(
+                    select(CaseResult.case_name)
+                    .where(
+                        CaseResult.run_id == run.id,
+                        CaseResult.status.in_(("failed", "error")),
+                    )
+                    .order_by(CaseResult.id.asc())
+                    .limit(3)
+                ).all()
+            )
+            rich_summary: dict[str, Any] = {
+                **base_payload,
+                "project_id": suite.project_id if suite is not None else None,
+                "suite_name": suite.name if suite is not None else None,
+                "env_name": env.name if env is not None else None,
+                "top_failed_cases": top_failed,
+            }
+            return base_payload, rich_summary
+
+    loaded = await asyncio.to_thread(_load_summary)
+    if loaded is None:
         return
+    base_payload, rich_summary = loaded
+    if should_skip_notification(target.trigger, rich_summary):
+        logger.info(
+            "Skipping notification for run %s due to trigger=fail and all passed",
+            run_id,
+        )
+        return
+
+    body_payload = (
+        base_payload
+        if target.channel == "generic"
+        else build_notification_payload(
+            target.channel,
+            rich_summary,
+            public_base_url=active_settings.public_base_url,
+        )
+    )
     try:
         resp = await post_json_with_safe_redirects(
-            callback_url.strip(),
-            payload=payload,
+            target.send_url,
+            payload=body_payload,
             timeout_seconds=10.0,
             allow_private_networks=allow_private_networks,
-            allowed_hosts=parse_csv_list(get_settings().allowed_target_hosts),
+            allowed_hosts=parse_csv_list(active_settings.allowed_target_hosts),
+            max_redirects=0,
+            max_response_bytes=64 * 1024,
         )
-        if resp.status_code >= 400:
+        ok, provider_code, err_summary = evaluate_provider_response(
+            target.channel,
+            resp.status_code,
+            resp.content,
+        )
+        if not ok:
             logger.warning(
-                "Webhook callback for run %s returned HTTP %s",
+                "Webhook callback for run %s (%s, channel=%s) failed: code=%s msg=%s",
                 run_id,
-                resp.status_code,
+                target.masked_url,
+                target.channel,
+                provider_code,
+                err_summary,
             )
     except (SSRFBlockedError, httpx.HTTPError) as exc:
-        logger.warning("Webhook callback failed for run %s: %s", run_id, exc)
+        logger.warning(
+            "Webhook callback failed for run %s (%s): %s",
+            run_id,
+            target.masked_url,
+            type(exc).__name__,
+        )
 
 
 def _sanitize_run_input_file(input_path: Path | None, secret_keys: tuple[str, ...]) -> None:
@@ -1164,6 +1240,7 @@ async def _execute_run_in_background(
                 callback_url,
                 callback_meta=callback_meta,
                 allow_private_networks=allow_private_network_urls,
+                settings=active_settings,
             )
 
 

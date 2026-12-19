@@ -14,7 +14,7 @@ from api_pilot.api.deps import require_project_access
 from api_pilot.api.suites import _resolve_runs_dir
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db, session_factory_from_db
-from api_pilot.core.security import SSRFBlockedError, parse_csv_list, validate_outbound_url
+from api_pilot.core.security import parse_csv_list
 from api_pilot.models import Environment, TestSuite
 from api_pilot.schemas import TestRunStatus, WebhookTriggerRequest, WebhookTriggerResponse
 from api_pilot.services import (
@@ -28,6 +28,7 @@ from api_pilot.services.auth_service import (
     record_audit_log,
     resolve_bearer_principal,
 )
+from api_pilot.services.notification_service import parse_and_validate_webhook_url
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
@@ -150,12 +151,12 @@ async def trigger_suite_webhook(
     )
     if payload.callback_url and payload.callback_url.strip():
         try:
-            validate_outbound_url(
+            parse_and_validate_webhook_url(
                 payload.callback_url.strip(),
                 allow_private_networks=settings.allow_private_network_urls,
                 allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
             )
-        except SSRFBlockedError as exc:
+        except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=str(exc),

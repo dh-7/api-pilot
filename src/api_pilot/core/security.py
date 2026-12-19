@@ -15,7 +15,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from typing import Any
-from urllib.parse import quote, quote_plus, urljoin, urlsplit
+from urllib.parse import quote, quote_plus, urljoin, urlsplit, urlunsplit
 
 import anyio
 import httpcore
@@ -907,13 +907,15 @@ async def post_json_with_safe_redirects(
     allow_private_networks: bool = True,
     allowed_hosts: Sequence[str] = (),
     max_redirects: int = 3,
+    max_response_bytes: int = 64 * 1024,
 ) -> httpx.Response:
-    """POST JSON payload with manual per-hop SSRF validation on redirects."""
+    """POST JSON payload with per-hop SSRF validation and bounded streaming response body."""
     current_url = validate_outbound_url(
         url,
         allow_private_networks=allow_private_networks,
         allowed_hosts=allowed_hosts,
     )
+    cap = max(1024, int(max_response_bytes))
     async with create_ssrf_safe_async_httpx_client(
         allow_private_networks=allow_private_networks,
         allowed_hosts=allowed_hosts,
@@ -921,20 +923,111 @@ async def post_json_with_safe_redirects(
         timeout=timeout_seconds,
     ) as client:
         for _hop in range(max_redirects + 1):
-            response = await client.post(current_url, json=payload)
-            if response.status_code in {307, 308}:
-                location = response.headers.get("location")
-                if not location:
-                    return response
-                next_url = urljoin(current_url, location.strip())
-                current_url = validate_outbound_url(
-                    next_url,
-                    allow_private_networks=allow_private_networks,
-                    allowed_hosts=allowed_hosts,
+            async with client.stream("POST", current_url, json=payload) as response:
+                if response.status_code in {307, 308} and _hop < max_redirects:
+                    location = response.headers.get("location")
+                    if location:
+                        next_url = urljoin(current_url, location.strip())
+                        current_url = validate_outbound_url(
+                            next_url,
+                            allow_private_networks=allow_private_networks,
+                            allowed_hosts=allowed_hosts,
+                        )
+                        continue
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in response.aiter_bytes():
+                    remaining = cap - total
+                    if remaining <= 0:
+                        break
+                    if len(chunk) > remaining:
+                        chunks.append(chunk[:remaining])
+                        total += remaining
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                safe_headers = {
+                    k: v
+                    for k, v in response.headers.items()
+                    if k.lower() not in {"content-length", "content-encoding", "transfer-encoding"}
+                }
+                return httpx.Response(
+                    status_code=response.status_code,
+                    headers=safe_headers,
+                    content=b"".join(chunks),
+                    request=response.request,
                 )
-                continue
-            return response
     raise SSRFBlockedError(f"Too many redirects (>{max_redirects}) while posting to {url!r}")
+
+
+_WEBHOOK_SECRET_QUERY_KEYS = frozenset(
+    {"access_token", "token", "key", "sign", "signature", "secret", "api_key", "apikey"}
+)
+
+
+def mask_webhook_url(raw_url: str | None) -> str | None:
+    """脱敏 Webhook URL 中的凭证（userinfo / query token / hook 尾段），保留 #format/#on 标签。"""
+    if not raw_url or not isinstance(raw_url, str):
+        return raw_url
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return cleaned
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return "***"
+    if not parts.scheme or not parts.netloc:
+        return "***"
+
+    # 剥离潜在 userinfo
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port_suffix = f":{parts.port}" if parts.port is not None else ""
+    safe_netloc = f"{host}{port_suffix}"
+
+    # 脱敏 /hook/<token> 或最后一段长随机路径凭证
+    segments = parts.path.split("/")
+    masked_segments: list[str] = []
+    for idx, seg in enumerate(segments):
+        if not seg:
+            masked_segments.append(seg)
+            continue
+        prev = segments[idx - 1].lower() if idx > 0 else ""
+        is_last = idx == len(segments) - 1
+        is_long_secret_seg = (
+            is_last
+            and len(seg) >= 16
+            and any(ch.isdigit() for ch in seg)
+            and any(ch.isalpha() for ch in seg)
+        )
+        if prev in {"hook", "hooks", "webhook"} and len(seg) >= 8:
+            masked_segments.append("***")
+        elif is_long_secret_seg:
+            masked_segments.append("***")
+        else:
+            masked_segments.append(seg)
+    safe_path = "/".join(masked_segments)
+
+    # 脱敏 query 中的敏感键值
+    safe_query = ""
+    if parts.query:
+        query_items: list[str] = []
+        for pair in parts.query.split("&"):
+            if not pair:
+                continue
+            if "=" in pair:
+                k, _v = pair.split("=", 1)
+                lk = k.strip().lower()
+                if lk in _WEBHOOK_SECRET_QUERY_KEYS or "token" in lk or "secret" in lk:
+                    query_items.append(f"{k}=***")
+                else:
+                    query_items.append(pair)
+            else:
+                query_items.append(pair)
+        safe_query = "&".join(query_items)
+
+    return urlunsplit((parts.scheme, safe_netloc, safe_path, safe_query, parts.fragment))
 
 
 def read_upload_bytes_limited(

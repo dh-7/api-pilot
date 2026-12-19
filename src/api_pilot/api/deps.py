@@ -171,3 +171,31 @@ async def enforce_debug_rate_limit_async(
 ) -> None:
     """在异步调试路由中通过工作线程执行同步限流检查，避免阻塞事件循环。"""
     await asyncio.to_thread(enforce_debug_rate_limit, request, principal, settings)
+
+
+def enforce_notify_test_rate_limit(
+    request: Request,
+    principal: AuthPrincipal,
+    settings: Settings,
+) -> None:
+    """独立低频限流测试通知接口（默认 10 次/分），防机器人刷群与官方限流封禁。"""
+    proxies = parse_csv_list(settings.trusted_proxy_ips)
+    client_ip = get_client_ip(request, trusted_proxies=proxies) or "local"
+    limit = int(settings.rate_limit_notify_test_per_minute)
+    coord = get_coordinator(settings)
+    actor_id = principal.user_id if principal.user_id is not None else principal.username
+    coord.check_rate_limit("notify_test", f"actor:{actor_id}", limit_per_minute=limit)
+    coord.check_rate_limit(
+        "notify_test_ip",
+        f"ip:{client_ip}",
+        limit_per_minute=max(limit * 2, limit),
+    )
+
+
+async def enforce_notify_test_rate_limit_async(
+    request: Request,
+    principal: AuthPrincipal,
+    settings: Settings,
+) -> None:
+    """在异步路由中执行独立测试通知限流检查，避免阻塞事件循环。"""
+    await asyncio.to_thread(enforce_notify_test_rate_limit, request, principal, settings)

@@ -17,6 +17,7 @@ import {
 } from 'naive-ui';
 import { CheckCircle2, Play, XCircle } from 'lucide-vue-next';
 import { extractApiErrorMessage } from '@/api/client';
+import { appendSsrfGuidance } from '@/utils/ssrfHint';
 import { testEnvironmentAuth } from '@/api/environments';
 import type {
   EnvironmentAuthConfig,
@@ -757,8 +758,8 @@ async function handleTestAuth(): Promise<void> {
           <NTag size="tiny" type="warning" class="mono-text">{{ testResult.token_preview }}</NTag>
         </NSpace>
       </div>
-      <div v-else>
-        登录自检失败（HTTP {{ testResult.status_code ?? 'ERR' }}，{{ testResult.duration_ms }} ms）：{{ testResult.error_msg }}
+      <div v-else style="white-space: pre-line">
+        登录自检失败（HTTP {{ testResult.status_code ?? 'ERR' }}，{{ testResult.duration_ms }} ms）：{{ appendSsrfGuidance(testResult.error_msg || '') }}
       </div>
     </NAlert>
   </div>

@@ -27,6 +27,7 @@ import type {
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import JsonTreePicker from '@/components/common/JsonTreePicker.vue';
 import { formatJsonPretty } from '@/utils/format';
+import { appendSsrfGuidance } from '@/utils/ssrfHint';
 
 interface Props {
   result: CaseDebugResponse | null;
@@ -407,9 +408,9 @@ function formatByteSize(bytes: number | null): string {
         v-else-if="result.error_msg"
         type="error"
         size="small"
-        style="margin-bottom: 10px"
+        style="margin-bottom: 10px; white-space: pre-line"
       >
-        {{ result.error_msg }}
+        {{ appendSsrfGuidance(result.error_msg) }}
       </NAlert>
 
       <NAlert

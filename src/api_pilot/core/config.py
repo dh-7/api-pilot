@@ -77,6 +77,7 @@ class Settings(BaseSettings):
     # Phase 7: Production Hardening, Proxy Trust, Observability & Automated Maintenance
     trusted_proxy_ips: str = ""
     cors_allowed_origins: str = ""
+    public_base_url: str = ""
     enable_security_headers: bool = True
     disable_docs_in_prod: bool = True
     metrics_auth_token: str = ""
@@ -85,6 +86,7 @@ class Settings(BaseSettings):
     rate_limit_login_per_minute: int = 20
     rate_limit_llm_per_minute: int = 60
     rate_limit_debug_per_minute: int = Field(default=60, ge=1, le=600)
+    rate_limit_notify_test_per_minute: int = Field(default=10, ge=1, le=120)
     max_load_concurrency_limit: int = 200
     max_load_requests_limit: int = 5000
 

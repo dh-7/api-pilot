@@ -1311,6 +1311,11 @@ async def generate_test_cases_for_endpoint(
             )
 
     env_context_text, env_var_names = format_environment_context(target_env)
+    env_inject_header = (
+        str((target_env.auth_config or {}).get("inject_header") or "Authorization").strip()
+        if target_env is not None and isinstance(target_env.auth_config, dict)
+        else "Authorization"
+    ) or "Authorization"
     merged_available_vars = list(dict.fromkeys([*(available_vars or []), *env_var_names]))
 
     sibling_methods = [
@@ -1492,6 +1497,7 @@ async def generate_test_cases_for_endpoint(
         baseline=baseline,
         observation=probe_obs,
         mode="single",
+        inject_header=env_inject_header,
     )
     if max_cases is not None or coverage_level == "fast":
         budget = (
@@ -1653,6 +1659,11 @@ async def generate_flow_for_endpoints(
     clean_rules = [str(r).strip() for r in (business_rules or []) if str(r).strip()]
     clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
     env_context_text, env_var_names = format_environment_context(target_env)
+    flow_inject_header = (
+        str((target_env.auth_config or {}).get("inject_header") or "Authorization").strip()
+        if target_env is not None and isinstance(target_env.auth_config, dict)
+        else "Authorization"
+    ) or "Authorization"
 
     if db.in_transaction():
         db.commit()
@@ -1758,6 +1769,7 @@ async def generate_flow_for_endpoints(
             ep_obj,
             observation=obs,
             mode="flow",
+            inject_header=flow_inject_header,
         )
         sanitized_flow_specs.extend(step_specs)
         quality_warnings.extend(s_warns)

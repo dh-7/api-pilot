@@ -58,6 +58,7 @@ import type {
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import DiagnosisCard from '@/components/runs/DiagnosisCard.vue';
 import { useRunPolling } from '@/composables/useRunPolling';
+import { appendSsrfGuidance } from '@/utils/ssrfHint';
 import {
   downloadTextFile,
   formatDateTime,
@@ -691,7 +692,7 @@ onMounted(async () => {
           </NAlert>
 
           <NAlert v-if="selectedResult.error_msg" type="warning" title="失败原因">
-            {{ selectedResult.error_msg }}
+            <span style="white-space: pre-line">{{ appendSsrfGuidance(selectedResult.error_msg) }}</span>
           </NAlert>
 
           <DiagnosisCard
