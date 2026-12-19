@@ -641,6 +641,7 @@ _SUBPROCESS_ENV_ALLOWLIST = frozenset(
         "LC_CTYPE",
         "PYTHONUTF8",
         "PYTHONIOENCODING",
+        "PYTHONDONTWRITEBYTECODE",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "NO_PROXY",
@@ -670,6 +671,7 @@ def _build_subprocess_env(
     elif input_path is not None:
         proc_env["APIPILOT_RUN_INPUT"] = str(input_path.resolve())
     proc_env["APIPILOT_RUN_OUTPUT"] = str(output_path.resolve())
+    proc_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     if stream_path is not None:
         proc_env["APIPILOT_RUN_STREAM"] = str(stream_path.resolve())
 
@@ -1035,6 +1037,7 @@ async def _execute_run_in_background(
             )
             cmd = [
                 sys.executable,
+                "-B",
                 "-m",
                 "pytest",
                 str(EXECUTOR_PATH),

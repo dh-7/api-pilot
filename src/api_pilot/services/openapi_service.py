@@ -302,6 +302,7 @@ def upsert_parsed_endpoints(
     *,
     sync_deprecated: bool = False,
     remove_deprecated: bool = False,
+    preserve_existing_metadata: bool = False,
     cases_dir: Path | None = None,
 ) -> EndpointUpsertSummary:
     """Idempotently upsert endpoints keyed by (project_id, method, path)."""
@@ -320,15 +321,32 @@ def upsert_parsed_endpoints(
         key = (item.method.upper(), item.path)
         existing = existing_by_key.get(key)
         if existing is not None:
-            existing.summary = item.summary
-            existing.description = item.description
-            existing.tags = item.tags
-            existing.request_schema = item.request_schema
-            existing.response_schema = item.response_schema
+            if preserve_existing_metadata:
+                # 流量录制（HAR）补充端点时仅填空缺字段，不覆写权威 OpenAPI 描述、标签与契约
+                if not (existing.summary or "").strip() and (item.summary or "").strip():
+                    existing.summary = item.summary
+                if not (existing.description or "").strip() and (item.description or "").strip():
+                    existing.description = item.description
+                if not (existing.tags or []) and (item.tags or []):
+                    existing.tags = item.tags
+                if not (existing.request_schema or {}) and (item.request_schema or {}):
+                    existing.request_schema = item.request_schema
+                if not (existing.response_schema or {}) and (item.response_schema or {}):
+                    existing.response_schema = item.response_schema
+                if not (existing.contract_hash or "").strip() and item.contract_hash:
+                    existing.contract_hash = item.contract_hash
+                if not (existing.contract_version or "").strip() and item.contract_version:
+                    existing.contract_version = item.contract_version
+            else:
+                existing.summary = item.summary
+                existing.description = item.description
+                existing.tags = item.tags
+                existing.request_schema = item.request_schema
+                existing.response_schema = item.response_schema
+                existing.contract_hash = item.contract_hash
+                existing.contract_version = item.contract_version
             existing.is_deprecated = False
             existing.is_spec_deprecated = item.is_spec_deprecated
-            existing.contract_hash = item.contract_hash
-            existing.contract_version = item.contract_version
             if key not in processed_by_key:
                 updated += 1
             processed_by_key[key] = existing

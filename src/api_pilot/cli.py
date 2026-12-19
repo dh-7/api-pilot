@@ -1187,6 +1187,7 @@ def _cmd_eval_llm(args: argparse.Namespace) -> int:
             llm_mode=args.llm_mode,
             llm_config_id=args.llm_config_id,
             llm_timeout_seconds=args.timeout,
+            scenario=args.scenario,
             settings=settings,
         )
     )
@@ -1335,6 +1336,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     eval_p.add_argument("--llm-mode", choices=["mock", "openai_compatible"], default=None)
     eval_p.add_argument("--llm-config-id", type=int, default=None)
+    eval_p.add_argument(
+        "--scenario",
+        choices=["ecommerce", "ticketing", "all"],
+        default="ecommerce",
+        help="Golden evaluation scenario suite to run (default: ecommerce)",
+    )
     eval_p.add_argument(
         "--timeout",
         type=int,

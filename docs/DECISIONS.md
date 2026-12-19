@@ -192,3 +192,11 @@
   1. **引入 `@playwright/test`（`devDependencies`）作为 CI 级跨平台黄金路径安全网**: 严格控制仅 4 条核心冒烟路径（登录引导、导入试跑、多级树/套件运行、诊断/飞书渠道识别），采用 `npm run build` 后由 `api_pilot` 直托管 SPA 与 `scripts/e2e_server_runner.py` 跨平台临时隔离双服务拉起，不阻塞本地秒级离线 `verify.ps1`。
   2. **零数据库迁移（保持 `V011`）实现飞书/钉钉/企业微信机器人卡片通知**: 采用「官方域名自动识别 + 白名单 URL Fragment（`#format=feishu|dingtalk|wecom|generic&on=all|fail`，发包前剥离）」方案；钉钉卡片标题固定含 `ApiPilot`（兼容自定义关键词模式，暂不存储加签密钥）；`post_json_with_safe_redirects` 升级流式响应 64 KiB 硬截断与 `max_redirects=0`；`evaluate_provider_response` 识别 HTTP 200 业务错误码；`GET /schedules` 对 `viewer` 脱敏凭证尾段并保留无密钥 fragment；`POST /schedules/test-notify` 使用独立 `10 次/分` 限流与跨项目 `404` 防 IDOR。
   3. **并入阶段二实战定位的两项高痛点修复**: ① `LLMClient.complete` 遇 SSRF 拦截或断路器熔断（未真正发出请求）时记 `prompt_tokens=0` 不虚耗每日配额；② `case_hygiene.py` 新增 **H5** 规则，对未携带凭据安全用例显式补 `headers[inject_header] = ""`，防止环境自动鉴权覆盖掩盖真实鉴权漏洞并降低健康版误报率。
+
+## ADR-029: 阶段四 `eval-llm` 多场景扩容、实战驱动调优与后端巨型文件首批绞杀者拆包（L2）
+- **背景**: 阶段二真实多域实战报告（`docs/DOGFOODING_REPORT.md`）暴露了 `repair` 单次输出冗长（平均 120.2s / 9,360 tokens）、HAR 导入覆盖已有 OpenAPI 描述/标签/Schema、未约束路径 ID 猜测 `[200, 422]` 引发误报，以及既有 `eval-llm` 仅覆盖单一电商场景。同时 `test_executor.py`（3027 行）与 `coverage_planner.py`（3375 行）体量过大，需以低风险「绞杀者模式」增量拆包。
+- **决策**:
+  1. **零迁移保持 `V011`**: 全程不触碰数据库 Schema。
+  2. **实战驱动 Prompt、`repair` 控量与 HAR 元数据保护**: 在 `ai_generator._SYSTEM_PROMPT` 增补未授权用例显式置空注入头与无约束路径 ID 兼容状态码规则；`ai_repairer` 限制 `max_tokens=4096` 并要求简洁 JSON；`upsert_parsed_endpoints` 新增 `preserve_existing_metadata=False`，`import_har_to_project` 显式传 `True` 防止流量录制覆盖权威 OpenAPI 契约。
+  3. **只读容器字节码加固与首批绞杀者拆包**: `runner_service._SUBPROCESS_ENV_ALLOWLIST` 增加 `PYTHONDONTWRITEBYTECODE` 且两处子进程启动命令显式加 `-B`；从 `test_executor.py` 抽离 `engine/load_runner.py`（通过参数动态注入客户端工厂，保障 `monkeypatch` 穿透有效）；从 `coverage_planner.py` 抽离 `services/coverage/{models,evaluator}.py`（通过参数注入规划函数维持无环 DAG 与零相对导入，原入口保留全部 Facade 重导出与 `_build_baseline_request` 别名）。
+  4. **`eval-llm` 多场景黄金评测集**: 新增 `services/eval_scenarios/ticketing.py`（工单状态机与工时校验双模式靶标），`eval-llm` 新增可选 `--scenario ecommerce|ticketing|all`（默认 `ecommerce` 100% 向后兼容），同步在 `core/mock_llm.py` 补齐离线确定性响应。

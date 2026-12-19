@@ -50,15 +50,17 @@ SEEDED_DEFECT_CATALOG: dict[str, str] = {
 }
 
 
-def _start_target_app_server() -> tuple[str, uvicorn.Server, threading.Thread]:
-    from target_app.main import app as target_app
-    from target_app.main import reset_state as reset_target_state
-
-    reset_target_state(defects_enabled=True)
+def _start_uvicorn_target(
+    asgi_app: Any,
+    *,
+    reset_fn: Any,
+    label: str,
+) -> tuple[str, uvicorn.Server, threading.Thread]:
+    reset_fn(defects_enabled=True)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
-    config = uvicorn.Config(target_app, host="127.0.0.1", port=port, log_level="warning")
+    config = uvicorn.Config(asgi_app, host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
@@ -70,10 +72,16 @@ def _start_target_app_server() -> tuple[str, uvicorn.Server, threading.Thread]:
         server.should_exit = True
         thread.join(timeout=2.0)
         sock.close()
-        raise RuntimeError("target_app server failed to start for LLM evaluation")
+        raise RuntimeError(f"{label} server failed to start for LLM evaluation")
 
-    base_url = f"http://127.0.0.1:{port}"
-    return base_url, server, thread
+    return f"http://127.0.0.1:{port}", server, thread
+
+
+def _start_target_app_server() -> tuple[str, uvicorn.Server, threading.Thread]:
+    from target_app.main import app as target_app
+    from target_app.main import reset_state as reset_target_state
+
+    return _start_uvicorn_target(target_app, reset_fn=reset_target_state, label="target_app")
 
 
 def _is_unexecutable_result(item: dict[str, Any]) -> bool:
@@ -90,11 +98,17 @@ def _is_unexecutable_result(item: dict[str, Any]) -> bool:
     return False
 
 
-def _map_case_to_seeded_defect(case_obj: TestCase) -> str | None:
+def _map_case_to_seeded_defect(case_obj: TestCase, *, scenario: str = "ecommerce") -> str | None:
     """将真实检出（修复版通过、缺陷版失败）的用例映射到预埋缺陷编号。"""
     req = case_obj.request_data or {}
     method = str(req.get("method") or "").upper()
     path = str(req.get("path") or "").split("?", 1)[0].rstrip("/") or "/"
+    if scenario == "ticketing":
+        if method == "POST" and path == "/tickets":
+            return "T1_ticket_estimated_hours"
+        if method == "POST" and path.startswith("/tickets/") and path.endswith("/transition"):
+            return "T2_ticket_closed_transition"
+        return None
     if method == "POST" and path == "/orders":
         return "D1_order_quantity_stock"
     if method == "GET" and (path == "/orders" or path.startswith("/orders/")):
@@ -207,9 +221,31 @@ async def run_llm_golden_evaluation(
     llm_mode: str | None = None,
     llm_config_id: int | None = None,
     llm_timeout_seconds: int | None = None,
+    scenario: str = "ecommerce",
     settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """在隔离靶场上执行双版本差分黄金评测：区分误报与真实缺陷检出，双向评估诊断质量。"""
+    """在隔离靶场上执行双版本差分黄金评测（支持 ecommerce / ticketing / all 多场景）。"""
+    normalized_scenario = (scenario or "ecommerce").strip().lower()
+    if normalized_scenario not in {"ecommerce", "ticketing", "all"}:
+        raise ValueError(f"Unsupported eval-llm scenario: {scenario!r}")
+
+    if normalized_scenario == "all":
+        ec_report = await run_llm_golden_evaluation(
+            llm_mode=llm_mode,
+            llm_config_id=llm_config_id,
+            llm_timeout_seconds=llm_timeout_seconds,
+            scenario="ecommerce",
+            settings=settings,
+        )
+        tk_report = await run_llm_golden_evaluation(
+            llm_mode=llm_mode,
+            llm_config_id=llm_config_id,
+            llm_timeout_seconds=llm_timeout_seconds,
+            scenario="ticketing",
+            settings=settings,
+        )
+        return _aggregate_multi_scenario_reports([ec_report, tk_report])
+
     base_settings = settings or get_settings()
     update_map: dict[str, Any] = {"allow_private_network_urls": True}
     if llm_mode in {"mock", "openai_compatible"}:
@@ -219,12 +255,47 @@ async def run_llm_golden_evaluation(
     eval_settings = base_settings.model_copy(update=update_map)
     llm_client = LLMClient(settings=eval_settings)
 
-    # 真实模式或显式指定 llm_config_id 时，从主库复制模型配置到隔离评测库
     seed_llm_cfg: dict[str, Any] | None = None
     if eval_settings.llm_mode == "openai_compatible" or llm_config_id is not None:
         seed_llm_cfg = _snapshot_source_llm_config(base_settings, llm_config_id=llm_config_id)
 
-    base_url, server, thread = _start_target_app_server()
+    if normalized_scenario == "ticketing":
+        from api_pilot.services.eval_scenarios.ticketing import (
+            TICKETING_DEFECT_CATALOG,
+            create_ticketing_app,
+            reset_ticketing_state,
+        )
+
+        target_asgi = create_ticketing_app()
+        reset_fn = reset_ticketing_state
+        defect_catalog = TICKETING_DEFECT_CATALOG
+        target_keys = [
+            ("POST", "/tickets/auth/login"),
+            ("POST", "/tickets"),
+            ("GET", "/tickets"),
+            ("GET", "/tickets/{ticket_id}"),
+            ("POST", "/tickets/{ticket_id}/transition"),
+        ]
+        flow_scenario_desc = "用户登录工单系统、创建工单并查询详情"
+    else:
+        from target_app.main import app as target_asgi
+        from target_app.main import reset_state as reset_fn
+
+        defect_catalog = SEEDED_DEFECT_CATALOG
+        target_keys = [
+            ("POST", "/auth/register"),
+            ("POST", "/auth/login"),
+            ("GET", "/products"),
+            ("POST", "/orders"),
+            ("GET", "/orders"),
+        ]
+        flow_scenario_desc = "用户注册登录浏览商品并创建与查询订单"
+
+    base_url, server, thread = _start_uvicorn_target(
+        target_asgi,
+        reset_fn=reset_fn,
+        label=normalized_scenario,
+    )
     with tempfile.TemporaryDirectory(prefix="apipilot-eval-") as tmp_dir:
         tmp_root = Path(tmp_dir)
         db_file = tmp_root / "eval.db"
@@ -260,14 +331,108 @@ async def run_llm_golden_evaluation(
                 llm_client=llm_client,
                 llm_config_id=llm_config_id,
                 eval_settings=eval_settings,
+                scenario=normalized_scenario,
+                target_app=target_asgi,
+                reset_fn=reset_fn,
+                target_keys=target_keys,
+                defect_catalog=defect_catalog,
+                flow_scenario_desc=flow_scenario_desc,
             )
         finally:
             engine.dispose()
             server.should_exit = True
             thread.join(timeout=5.0)
-            from target_app.main import reset_state as reset_target_state
+            reset_fn(defects_enabled=True)
 
-            reset_target_state(defects_enabled=True)
+
+def _aggregate_multi_scenario_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
+    """按用例/缺陷权重汇总多场景 eval-llm 评测报告。"""
+    first = reports[0]
+    total_gen = sum(int(r.get("total_generation_tasks", 0)) for r in reports)
+    total_eval = sum(int(r.get("evaluated_cases_total", 0)) for r in reports)
+    exec_cases = sum(int(r.get("executable_cases", 0)) for r in reports)
+    unexec_cases = sum(int(r.get("unexecutable_cases", 0)) for r in reports)
+    fp_cases = sum(int(r.get("false_positive_cases", 0)) for r in reports)
+    pos_total = sum(int(r.get("positive_cases_total", 0)) for r in reports)
+    pos_passed = sum(int(r.get("positive_cases_passed", 0)) for r in reports)
+    probe_total = sum(int(r.get("defect_probes_total", 0)) for r in reports)
+    true_det = sum(int(r.get("true_detection_cases", 0)) for r in reports)
+    non_disc = sum(int(r.get("non_discriminating_cases", 0)) for r in reports)
+    seeded_total = sum(int(r.get("seeded_defects_total", 0)) for r in reports)
+    detected_all = sorted({d for r in reports for d in (r.get("detected_defects") or [])})
+    real_bug_ok = sum(int(r.get("real_bug_diagnosed", 0)) for r in reports)
+    fp_diag = sum(int(r.get("false_positive_diagnosed", 0)) for r in reports)
+    fp_rej = sum(int(r.get("false_positive_rejected", 0)) for r in reports)
+    dropped_total = sum(int(r.get("dropped_cases_total", 0)) for r in reports)
+    hygiene_total = sum(int(r.get("hygiene_warnings_total", 0)) for r in reports)
+    gen_errors = [e for r in reports for e in (r.get("generation_errors") or [])]
+
+    schema_first = round(
+        sum(float(r["schema_first_pass_rate"]) * int(r["total_generation_tasks"]) for r in reports)
+        / max(1, total_gen),
+        4,
+    )
+    schema_final = round(
+        sum(float(r["schema_final_pass_rate"]) * int(r["total_generation_tasks"]) for r in reports)
+        / max(1, total_gen),
+        4,
+    )
+    executable_rate = round(exec_cases / max(1, total_eval), 4) if total_eval else 0.0
+    false_positive_rate = (
+        round(fp_cases / exec_cases, 4) if exec_cases > 0 else (1.0 if total_eval > 0 else 0.0)
+    )
+    positive_pass_rate = round(pos_passed / max(1, pos_total), 4) if pos_total else 0.0
+    defect_recall = round(len(detected_all) / max(1, seeded_total), 4)
+    diag_prec = round(real_bug_ok / true_det, 4) if true_det else 0.0
+    fp_rej_rate = round(fp_rej / fp_diag, 4) if fp_diag > 0 else 1.0
+    overall_score = round(
+        0.15 * schema_final
+        + 0.15 * executable_rate
+        + 0.25 * (1.0 - false_positive_rate)
+        + 0.25 * defect_recall
+        + 0.10 * diag_prec
+        + 0.10 * fp_rej_rate,
+        4,
+    )
+    return {
+        "scenario": "all",
+        "evaluated_at": datetime.now(UTC).isoformat(),
+        "llm_mode": first.get("llm_mode"),
+        "llm_provider": first.get("llm_provider"),
+        "llm_model": first.get("llm_model"),
+        "llm_config_source": first.get("llm_config_source"),
+        "total_generation_tasks": total_gen,
+        "schema_first_pass_rate": schema_first,
+        "schema_final_pass_rate": schema_final,
+        "evaluated_cases_total": total_eval,
+        "executable_cases": exec_cases,
+        "unexecutable_cases": unexec_cases,
+        "executable_rate": executable_rate,
+        "false_positive_cases": fp_cases,
+        "false_positive_rate": false_positive_rate,
+        "positive_cases_total": pos_total,
+        "positive_cases_passed": pos_passed,
+        "positive_pass_rate": positive_pass_rate,
+        "defect_probes_total": probe_total,
+        "true_detection_cases": true_det,
+        "non_discriminating_cases": non_disc,
+        "seeded_defects_total": seeded_total,
+        "detected_defects": detected_all,
+        "defect_recall": defect_recall,
+        "defects_detected": true_det,
+        "seeded_defect_detection_rate": defect_recall,
+        "real_bug_diagnosed": real_bug_ok,
+        "real_bug_diagnosis_rate": diag_prec,
+        "diagnosis_real_bug_precision": diag_prec,
+        "false_positive_diagnosed": fp_diag,
+        "false_positive_rejected": fp_rej,
+        "diagnosis_false_positive_rejection": fp_rej_rate,
+        "dropped_cases_total": dropped_total,
+        "hygiene_warnings_total": hygiene_total,
+        "generation_errors": gen_errors,
+        "overall_score": overall_score,
+        "scenarios": {str(r.get("scenario", "unknown")): r for r in reports},
+    }
 
 
 async def _execute_golden_eval_session(
@@ -278,18 +443,31 @@ async def _execute_golden_eval_session(
     llm_client: LLMClient,
     llm_config_id: int | None,
     eval_settings: Settings,
+    scenario: str = "ecommerce",
+    target_app: Any = None,
+    reset_fn: Any = None,
+    target_keys: list[tuple[str, str]] | None = None,
+    defect_catalog: dict[str, str] | None = None,
+    flow_scenario_desc: str = "用户注册登录浏览商品并创建与查询订单",
 ) -> dict[str, Any]:
-    from target_app.main import app as target_app
-    from target_app.main import reset_state as reset_target_state
+    if target_app is None or reset_fn is None:
+        from target_app.main import app as default_app
+        from target_app.main import reset_state as default_reset
+
+        target_app = default_app
+        reset_fn = default_reset
+    reset_target_state = reset_fn
+    active_catalog = defect_catalog if defect_catalog is not None else SEEDED_DEFECT_CATALOG
 
     openapi_bytes = json.dumps(target_app.openapi(), ensure_ascii=False).encode("utf-8")
-    target_keys = [
-        ("POST", "/auth/register"),
-        ("POST", "/auth/login"),
-        ("GET", "/products"),
-        ("POST", "/orders"),
-        ("GET", "/orders"),
-    ]
+    if target_keys is None:
+        target_keys = [
+            ("POST", "/auth/register"),
+            ("POST", "/auth/login"),
+            ("GET", "/products"),
+            ("POST", "/orders"),
+            ("GET", "/orders"),
+        ]
 
     with factory() as db:
         resolved_cfg = resolve_llm_config(
@@ -347,15 +525,34 @@ async def _execute_golden_eval_session(
                 hygiene_warnings_total += len(res.quality_warnings)
                 all_cases.extend(res.saved_cases)
                 for tc in res.saved_cases:
-                    is_order_defect = (
-                        method == "POST"
-                        and path == "/orders"
-                        and tc.case_type in {"boundary", "negative"}
-                    )
-                    is_idor_defect = (
-                        method == "GET" and path == "/orders" and tc.case_type == "security"
-                    )
-                    if is_order_defect or is_idor_defect:
+                    if scenario == "ticketing":
+                        is_defect_probe = (
+                            (
+                                method == "POST"
+                                and path == "/tickets"
+                                and tc.case_type in {"boundary", "negative"}
+                            )
+                            or (
+                                method == "POST"
+                                and path.endswith("/transition")
+                                and tc.case_type in {"negative", "boundary"}
+                            )
+                            or tc.case_type == "security"
+                        )
+                    else:
+                        is_defect_probe = (
+                            (
+                                method == "POST"
+                                and path == "/orders"
+                                and tc.case_type in {"boundary", "negative"}
+                            )
+                            or (
+                                method == "GET"
+                                and path == "/orders"
+                                and tc.case_type == "security"
+                            )
+                        )
+                    if is_defect_probe:
                         defect_probe_case_ids.add(tc.id)
                 if eval_settings.llm_mode == "openai_compatible":
                     print(
@@ -385,7 +582,7 @@ async def _execute_golden_eval_session(
                 db,
                 proj.id,
                 flow_eps,
-                scenario="用户注册登录浏览商品并创建与查询订单",
+                scenario=flow_scenario_desc,
                 flow_mode="functional",
                 include_defect_probes=False,
                 env_id=env.id,
@@ -537,7 +734,7 @@ async def _execute_golden_eval_session(
                     false_positive_crs.append(f_cr)
             elif f_status == "passed" and b_status in {"failed", "error"}:
                 diff_class = "true_detection"
-                defect_id = _map_case_to_seeded_defect(tc)
+                defect_id = _map_case_to_seeded_defect(tc, scenario=scenario)
                 if defect_id is not None:
                     detected_defect_ids.add(defect_id)
                 if b_cr is not None:
@@ -616,7 +813,7 @@ async def _execute_golden_eval_session(
         if executable_cases > 0
         else (1.0 if total_eval_cases > 0 else 0.0)
     )
-    defect_recall = round(len(detected_defect_ids) / float(len(SEEDED_DEFECT_CATALOG)), 4)
+    defect_recall = round(len(detected_defect_ids) / float(len(active_catalog)), 4)
     diagnosis_real_bug_precision = (
         round(real_bug_correct / len(true_detection_crs), 4) if true_detection_crs else 0.0
     )
@@ -635,6 +832,7 @@ async def _execute_golden_eval_session(
     )
 
     return {
+        "scenario": scenario,
         "evaluated_at": datetime.now(UTC).isoformat(),
         "llm_mode": eval_settings.llm_mode,
         "llm_provider": resolved_cfg.provider,
@@ -655,7 +853,7 @@ async def _execute_golden_eval_session(
         "defect_probes_total": len(defect_probe_results),
         "true_detection_cases": len(true_detection_crs),
         "non_discriminating_cases": non_discriminating_count,
-        "seeded_defects_total": len(SEEDED_DEFECT_CATALOG),
+        "seeded_defects_total": len(active_catalog),
         "detected_defects": sorted(detected_defect_ids),
         "defect_recall": defect_recall,
         # 兼容既有报告键名，统一按差分真实检出召回率与真实检出诊断精确率口径输出
@@ -754,14 +952,44 @@ def render_eval_markdown_report(report: dict[str, Any]) -> str:
             f"| **综合加权得分 (`overall_score`)** | **{score_val:.4f}** "
             "| 融合合法性、可执行性、低误报、召回与双向诊断 |"
         ),
-        "",
-        "## 3. 预埋缺陷检出明细",
-        "| 缺陷编号 | 缺陷描述 | 检出结果 |",
-        "|---|---|---|",
     ]
-    for defect_id, desc in SEEDED_DEFECT_CATALOG.items():
-        status_txt = "已检出" if defect_id in detected else "未检出"
-        lines.append(f"| `{defect_id}` | {desc} | {status_txt} |")
+    multi_scenarios = report.get("scenarios")
+    if isinstance(multi_scenarios, dict) and multi_scenarios:
+        lines.extend(
+            [
+                "",
+                "## 3. 分场景评测对比",
+                "| 场景 | 用例总数 | 可执行率 | 误报率 | 缺陷召回率 | 诊断精确率 | 综合得分 |",
+                "|---|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for s_name, s_rep in multi_scenarios.items():
+            lines.append(
+                f"| `{s_name}` | {s_rep.get('evaluated_cases_total', 0)} "
+                f"| {_pct(s_rep.get('executable_rate'))} "
+                f"| {_pct(s_rep.get('false_positive_rate'))} "
+                f"| {_pct(s_rep.get('defect_recall'))} "
+                f"| {_pct(s_rep.get('diagnosis_real_bug_precision'))} "
+                f"| {float(s_rep.get('overall_score', 0.0)):.4f} |"
+            )
+    else:
+        lines.extend(
+            [
+                "",
+                "## 3. 预埋缺陷检出明细",
+                "| 缺陷编号 | 缺陷描述 | 检出结果 |",
+                "|---|---|---|",
+            ]
+        )
+        if report.get("scenario") == "ticketing":
+            from api_pilot.services.eval_scenarios.ticketing import TICKETING_DEFECT_CATALOG
+
+            catalog_to_show = TICKETING_DEFECT_CATALOG
+        else:
+            catalog_to_show = SEEDED_DEFECT_CATALOG
+        for defect_id, desc in catalog_to_show.items():
+            status_txt = "已检出" if defect_id in detected else "未检出"
+            lines.append(f"| `{defect_id}` | {desc} | {status_txt} |")
 
     case_diffs = report.get("case_diffs") or []
     if case_diffs:

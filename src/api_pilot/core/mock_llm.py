@@ -1002,6 +1002,39 @@ def _generate_mock_diagnosis(mock_context: dict[str, Any]) -> str:
         )
     elif (
         method == "POST"
+        and path.rstrip("/").endswith("/tickets")
+        and isinstance(req_body.get("estimated_hours"), (int, float))
+        and not isinstance(req_body.get("estimated_hours"), bool)
+        and req_body["estimated_hours"] <= 0
+        and status_code == 201
+    ):
+        category = "real_bug"
+        confidence = 0.96
+        is_repairable = False
+        est_h = req_body["estimated_hours"]
+        root_cause = (
+            f"接口 {method} {path}（「{case_name}」）缺少输入校验："
+            f"服务端返回 HTTP {status_code} 并允许 estimated_hours={est_h} 创建工单。"
+        )
+        evidence_parts.append(f"actual_request.json_body.estimated_hours={est_h}, HTTP 201")
+        suggestion = "请在创建工单入参校验中要求 estimated_hours > 0 并返回 HTTP 422。"
+    elif (
+        method == "POST"
+        and "/tickets/" in path
+        and path.rstrip("/").endswith("/transition")
+        and status_code == 200
+    ):
+        category = "real_bug"
+        confidence = 0.95
+        is_repairable = False
+        root_cause = (
+            f"接口 {method} {path}（「{case_name}」）状态机校验缺失："
+            f"允许 closed 终态工单回退为 {req_body.get('target_status')}（返回 HTTP 200）。"
+        )
+        evidence_parts.append(f"target_status={req_body.get('target_status')}, HTTP 200")
+        suggestion = "请在状态流转接口拦截终态回退并返回 HTTP 409 Conflict。"
+    elif (
+        method == "POST"
         and path.rstrip("/").endswith("/orders")
         and isinstance(quantity, (int, float))
         and not isinstance(quantity, bool)
@@ -1223,6 +1256,130 @@ def _generate_mock_repair_patch(mock_context: dict[str, Any]) -> str:
     )
 
 
+def _build_ticketing_mock_cases(
+    method: str,
+    path: str,
+    strategies: Sequence[CaseType],
+) -> list[dict[str, Any]] | None:
+    """为 ticketing 工单评测靶标提供离线确定性用例模板（含 T1/T2 缺陷探测）。"""
+    key = (method.upper(), path)
+    templates: dict[tuple[str, str], dict[CaseType, dict[str, Any]]] = {
+        ("POST", "/tickets/auth/login"): {
+            "positive": {
+                "name": "POST /tickets/auth/login - 正向 - 获取工单 Token",
+                "case_type": "positive",
+                "request": {
+                    "method": "POST",
+                    "path": "/tickets/auth/login",
+                    "headers": {},
+                    "query": {},
+                    "json_body": {"username": "alice", "password": "TicketPass123!"},
+                },
+                "extract": [{"var_name": "ticket_token", "jsonpath": "$.data.access_token"}],
+                "assertions": [{"type": "status_code", "target": "", "expected": 200}],
+            },
+            "negative": {
+                "name": "POST /tickets/auth/login - 异常 - 错误密码拒绝登录",
+                "case_type": "negative",
+                "request": {
+                    "method": "POST",
+                    "path": "/tickets/auth/login",
+                    "headers": {},
+                    "query": {},
+                    "json_body": {"username": "alice", "password": "wrong-password"},
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "target": "", "expected": 401}],
+            },
+        },
+        ("POST", "/tickets"): {
+            "boundary": {
+                "name": "POST /tickets - 边界 - 非正数预计工时应拒绝",
+                "case_type": "boundary",
+                "request": {
+                    "method": "POST",
+                    "path": "/tickets",
+                    "headers": {"Authorization": "Bearer {{ticket_token}}"},
+                    "query": {},
+                    "json_body": {
+                        "title": "非正工时校验测试",
+                        "priority": "medium",
+                        "estimated_hours": -2,
+                    },
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "target": "", "expected": [400, 422]}],
+            },
+            "security": {
+                "name": "POST /tickets - 安全 - 未携带凭据禁止创建工单",
+                "case_type": "security",
+                "request": {
+                    "method": "POST",
+                    "path": "/tickets",
+                    "headers": {"Authorization": ""},
+                    "query": {},
+                    "json_body": {
+                        "title": "未授权创建工单",
+                        "priority": "medium",
+                        "estimated_hours": 3,
+                    },
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "target": "", "expected": [401, 403]}],
+            },
+        },
+        ("GET", "/tickets"): {
+            "security": {
+                "name": "GET /tickets - 安全 - 未携带凭据禁止查询列表",
+                "case_type": "security",
+                "request": {
+                    "method": "GET",
+                    "path": "/tickets",
+                    "headers": {"Authorization": ""},
+                    "query": {},
+                    "json_body": None,
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "target": "", "expected": [401, 403]}],
+            },
+        },
+        ("GET", "/tickets/{ticket_id}"): {
+            "boundary": {
+                "name": "GET /tickets/{ticket_id} - 边界 - 不存在工单ID返回404",
+                "case_type": "boundary",
+                "request": {
+                    "method": "GET",
+                    "path": "/tickets/99999",
+                    "headers": {"Authorization": "Bearer {{ticket_token}}"},
+                    "query": {},
+                    "json_body": None,
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "target": "", "expected": [400, 404, 422]}],
+            },
+        },
+        ("POST", "/tickets/{ticket_id}/transition"): {
+            "negative": {
+                "name": "POST /tickets/{ticket_id}/transition - 异常 - closed终态禁止回退",
+                "case_type": "negative",
+                "request": {
+                    "method": "POST",
+                    "path": "/tickets/1/transition",
+                    "headers": {"Authorization": "Bearer {{ticket_token}}"},
+                    "query": {},
+                    "json_body": {"target_status": "in_progress"},
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "target": "", "expected": 409}],
+            },
+        },
+    }
+    matched = templates.get(key)
+    if matched is None:
+        return None
+    return [dict(matched[s]) for s in strategies if s in matched]
+
+
 def _build_mock_flow_cases(
     endpoints: list[dict[str, Any]],
     *,
@@ -1230,6 +1387,66 @@ def _build_mock_flow_cases(
     include_defect_probes: bool = False,
 ) -> list[dict[str, Any]]:
     """Build an ordered, variable-chained sequence of mock TestCaseSpec dicts."""
+    ep_keys_all = {
+        (str(ep.get("method", "GET")).upper(), str(ep.get("path", "/")))
+        for ep in endpoints
+    }
+    if ("POST", "/tickets/auth/login") in ep_keys_all and ("POST", "/tickets") in ep_keys_all:
+        return [
+            {
+                "name": "工单流-1: 登录获取 Bearer Token",
+                "case_type": "positive",
+                "phase": "setup",
+                "request": {
+                    "method": "POST",
+                    "path": "/tickets/auth/login",
+                    "headers": {},
+                    "query": {},
+                    "json_body": {"username": "alice", "password": "TicketPass123!"},
+                },
+                "extract": [{"var_name": "ticket_token", "jsonpath": "$.data.access_token"}],
+                "assertions": [
+                    {"type": "status_code", "target": "", "expected": 200},
+                    {"type": "jsonpath_exists", "target": "$.data.access_token", "expected": True},
+                ],
+            },
+            {
+                "name": "工单流-2: 创建合法工单并提取 ID",
+                "case_type": "positive",
+                "request": {
+                    "method": "POST",
+                    "path": "/tickets",
+                    "headers": {"Authorization": "Bearer {{ticket_token}}"},
+                    "query": {},
+                    "json_body": {
+                        "title": "工单流程测试_{{$random_str(6)}}",
+                        "priority": "high",
+                        "estimated_hours": 4,
+                    },
+                },
+                "extract": [{"var_name": "created_ticket_id", "jsonpath": "$.data.id"}],
+                "assertions": [
+                    {"type": "status_code", "target": "", "expected": 201},
+                    {"type": "jsonpath_eq", "target": "$.code", "expected": 0},
+                ],
+            },
+            {
+                "name": "工单流-3: 查询工单详情",
+                "case_type": "positive",
+                "request": {
+                    "method": "GET",
+                    "path": "/tickets/{{created_ticket_id}}",
+                    "headers": {"Authorization": "Bearer {{ticket_token}}"},
+                    "query": {},
+                    "json_body": None,
+                },
+                "extract": [],
+                "assertions": [
+                    {"type": "status_code", "target": "", "expected": 200},
+                    {"type": "jsonpath_eq", "target": "$.data.status", "expected": "open"},
+                ],
+            },
+        ]
     if flow_mode == "security_idor":
         ep_keys = {
             (str(ep.get("method", "GET")).upper(), str(ep.get("path", "/")))
@@ -1599,6 +1816,8 @@ def generate_mock_completion(
         response_schema = {}
 
     cases = _build_target_app_mock_cases(method, path, strategies)
+    if cases is None:
+        cases = _build_ticketing_mock_cases(method, path, strategies)
     if cases is None:
         cases = _build_generic_mock_cases(
             method,

@@ -222,7 +222,11 @@ def import_postman_to_project(
                     tags=[item.module],
                     req=req_spec,
                 )
-        upsert_res = upsert_parsed_endpoints(db, project_id, list(unique_endpoints.values()))
+        upsert_res = upsert_parsed_endpoints(
+            db,
+            project_id,
+            list(unique_endpoints.values()),
+        )
         endpoints_created = upsert_res.created
         endpoints_updated = upsert_res.updated
         endpoint_map = {(ep.method.upper(), ep.path): ep for ep in upsert_res.endpoints}
@@ -310,7 +314,12 @@ def import_har_to_project(
                     req=req_spec,
                     response_schema=entry.response_schema,
                 )
-        upsert_res = upsert_parsed_endpoints(db, project_id, list(unique_endpoints.values()))
+        upsert_res = upsert_parsed_endpoints(
+            db,
+            project_id,
+            list(unique_endpoints.values()),
+            preserve_existing_metadata=True,
+        )
         endpoints_created = upsert_res.created
         endpoints_updated = upsert_res.updated
         endpoint_map = {(ep.method.upper(), ep.path): ep for ep in upsert_res.endpoints}

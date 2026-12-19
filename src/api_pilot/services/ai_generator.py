@@ -191,6 +191,13 @@ Rules:
   "default_headers", auth headers are automatically inherited unless explicitly overridden by a
   static header on security negative cases. Note that OpenAPI "security" list items [{A}, {B}]
   are OR alternatives: to test missing/invalid auth in a security case, omit or tamper ALL headers.
+- Missing-credential security guard: When generating a "security" case testing missing credentials
+  (unauthenticated access expecting 401/403), ALWAYS explicitly set the auth header to an empty
+  string (e.g., {"Authorization": ""} or the endpoint's custom auth header set to "") so environment
+  auto-auth injection cannot silently attach a valid token.
+- Unconstrained path-ID boundary codes: When an OpenAPI numeric path parameter (e.g., id/tid) does
+  NOT explicitly declare "minimum"/"maximum", assert compatible status codes such as [400, 404, 422]
+  for zero/negative/non-existent ID boundary probes rather than asserting [200, 422].
 - Output pure JSON with no trailing prose."""
 
 

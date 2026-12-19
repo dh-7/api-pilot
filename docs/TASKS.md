@@ -361,6 +361,6 @@
 - [x] **P16-4: 阶段 3B — 在 Playwright 绿灯保护下拆解 `CaseFormDrawer.vue` 并视觉降噪**
   - **Scope**: `frontend/src/components/cases/{CaseFormDrawer,CaseElementsTab,CaseRequestExtractTab,CaseAssertionsDdtTab,CaseDebugContextBar}.vue`
   - **Acceptance Criteria**: `CaseFormDrawer.vue` 缩减至 `< 550` 行、SSOT 归属清晰、无本地副本竞态；默认主焦点切至「请求与提取」，次级文案折叠；Playwright 与 `verify.ps1` 全绿。
-- [ ] **P16-5: 阶段四 — `eval-llm` 多场景扩容、Prompt 量化调优与后端巨型文件绞杀者拆包**
+- [x] **P16-5: 阶段四 — `eval-llm` 多场景扩容、Prompt 量化调优与后端巨型文件绞杀者拆包**
   - **Scope**: `src/api_pilot/services/{llm_eval_service,eval_scenarios/*,coverage_planner,coverage/*}.py`、`src/api_pilot/engine/{test_executor,load_runner,http_transport,env_auth}.py`、`src/api_pilot/core/mock_llm.py`、`src/api_pilot/cli.py`
   - **Acceptance Criteria**: `eval-llm` 支持多场景与量化门槛对比；后端拆包保障 `monkeypatch` 工厂注入、只读容器 `PYTHONDONTWRITEBYTECODE` + `-B` 与双入口测试全绿。

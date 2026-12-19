@@ -51,8 +51,9 @@ STRICT GUARDRAILS:
 1. NEVER weaken assertions: never remove all assertions, never replace 4xx error expectations with
    2xx success codes on negative/boundary/security cases, and never delete json_schema assertions.
 2. NEVER output executable code or shell commands.
-3. For scope='case_spec', return raw JSON: {"summary": "...", "patched_case": {...}}.
-4. For scope='data_file', return raw JSON: {"summary": "...", "dataset_row_patch": {...}}."""
+3. Keep "summary" concise (<= 2 sentences) and output compact JSON only.
+4. For scope='case_spec', return raw JSON: {"summary": "...", "patched_case": {...}}.
+5. For scope='data_file', return raw JSON: {"summary": "...", "dataset_row_patch": {...}}."""
 
 
 class RepairNotFoundError(LookupError):
@@ -377,6 +378,7 @@ async def generate_repair_proposal(
         db,
         messages,
         llm_config_id=llm_config_id,
+        max_tokens=4096,
         mock_context=mock_context,
         operation_type="repair",
         project_id=hydrated_case.project_id,

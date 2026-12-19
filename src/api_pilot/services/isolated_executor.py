@@ -146,7 +146,7 @@ async def run_isolated_executor(
         with tempfile.TemporaryDirectory(prefix="apipilot_isolated_exec_") as tmp_dir:
             out_path = Path(tmp_dir) / "output.json"
             proc_env = _build_subprocess_env(None, out_path, use_stdin=True)
-            cmd = [sys.executable, "-m", "api_pilot.engine.test_executor", "-", str(out_path)]
+            cmd = [sys.executable, "-B", "-m", "api_pilot.engine.test_executor", "-", str(out_path)]
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(PROJECT_ROOT),

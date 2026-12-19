@@ -8,7 +8,6 @@ import binascii
 import hashlib
 import http.cookiejar
 import json
-import math
 import os
 import random
 import re
@@ -16,7 +15,6 @@ import sys
 import threading
 import time
 import urllib.request
-from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -220,19 +218,10 @@ def _build_multipart_payload(
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
-    """Compute a linear-interpolated percentile from sorted numeric values."""
-    if not sorted_values:
-        return 0.0
-    if len(sorted_values) == 1:
-        return round(sorted_values[0], 2)
-    rank = (pct / 100.0) * (len(sorted_values) - 1)
-    low = math.floor(rank)
-    high = math.ceil(rank)
-    if low == high:
-        return round(sorted_values[low], 2)
-    fraction = rank - low
-    val = sorted_values[low] + (sorted_values[high] - sorted_values[low]) * fraction
-    return round(val, 2)
+    """Compute a linear-interpolated percentile (delegated to engine.load_runner)."""
+    from api_pilot.engine.load_runner import percentile
+
+    return percentile(sorted_values, pct)
 
 
 def _finalize_case_outcome(
@@ -682,97 +671,27 @@ async def _run_concurrent_load(
     rendered_default_headers: dict[str, str] | None = None,
     auth_header: tuple[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], httpx.Response | None, int]:
-    """Execute concurrent async requests inside subprocess with deterministic sample capture."""
-    concurrency = max(1, min(200, int(load_profile.get("concurrency", 5))))
-    total_requests = max(1, min(5000, int(load_profile.get("total_requests", 10))))
-    timeout_seconds = max(1.0, min(300.0, float(load_profile.get("timeout_seconds", 30.0))))
+    """委托 engine.load_runner 执行并发压测，并动态传入当前模块工厂以保障 monkeypatch 穿透。"""
+    from api_pilot.engine.load_runner import run_concurrent_load
 
-    semaphore = asyncio.Semaphore(concurrency)
-    latencies_ms: list[float] = []
-    status_counter: Counter[int] = Counter()
-    network_errors = 0
-    first_ok_response: httpx.Response | None = None
-    first_err_response: httpx.Response | None = None
-    first_actual_request: dict[str, Any] = {}
-
-    async with create_ssrf_safe_async_httpx_client(
+    return await run_concurrent_load(
+        base_url,
+        raw_request,
+        effective_context,
+        global_vars,
+        load_profile,
+        async_client_factory=create_ssrf_safe_async_httpx_client,
+        disable_cookie_persistence_fn=_disable_cookie_persistence,
+        prepare_request_kwargs_fn=_prepare_request_kwargs,
+        async_send_bounded_request_fn=_async_send_bounded_request,
         allow_private_networks=allow_private_networks,
-        allowed_hosts=allowed_target_hosts,
-        verify=verify_tls,
-        timeout=timeout_seconds,
-    ) as async_client:
-        _disable_cookie_persistence(async_client)
-
-        async def _send_one(idx: int) -> None:
-            nonlocal network_errors, first_ok_response, first_err_response, first_actual_request
-            async with semaphore:
-                req_start = time.perf_counter()
-                try:
-                    rendered = render_request_spec(
-                        raw_request,
-                        context_vars=effective_context,
-                        global_vars=global_vars,
-                    )
-                    unresolved = find_unresolved_placeholders(rendered)
-                    req_kwargs, req_snapshot = _prepare_request_kwargs(
-                        base_url,
-                        rendered,
-                        unresolved,
-                        service_urls=service_urls,
-                        rendered_default_headers=rendered_default_headers,
-                        auth_header=auth_header,
-                    )
-                    if idx == 0 and not first_actual_request:
-                        first_actual_request = req_snapshot
-                    resp = await _async_send_bounded_request(
-                        async_client,
-                        req_kwargs,
-                        allow_private_networks=allow_private_networks,
-                        allowed_target_hosts=allowed_target_hosts,
-                        max_response_bytes=max_response_bytes,
-                    )
-                    elapsed_ms = max(0.0, (time.perf_counter() - req_start) * 1000.0)
-                    latencies_ms.append(elapsed_ms)
-                    status_counter[resp.status_code] += 1
-                    if 200 <= resp.status_code < 400 and first_ok_response is None:
-                        first_ok_response = resp
-                    elif resp.status_code >= 400 and first_err_response is None:
-                        first_err_response = resp
-                except Exception:
-                    elapsed_ms = max(0.0, (time.perf_counter() - req_start) * 1000.0)
-                    latencies_ms.append(elapsed_ms)
-                    network_errors += 1
-
-        suite_start = time.perf_counter()
-        await asyncio.gather(*(_send_one(i) for i in range(total_requests)))
-        total_wall_ms = max(1, int(round((time.perf_counter() - suite_start) * 1000)))
-
-    sorted_lat = sorted(latencies_ms)
-    success_count = sum(cnt for code, cnt in status_counter.items() if 200 <= code < 400)
-    failed_http_count = sum(cnt for code, cnt in status_counter.items() if code >= 400)
-    total_errors = network_errors + failed_http_count
-    avg_ms = round(sum(sorted_lat) / len(sorted_lat), 2) if sorted_lat else 0.0
-    rps = round(total_requests / (total_wall_ms / 1000.0), 2)
-
-    sample_resp = first_ok_response if first_ok_response is not None else first_err_response
-    load_metrics: dict[str, Any] = {
-        "concurrency": concurrency,
-        "total_requests": total_requests,
-        "success_count": success_count,
-        "http_error_count": failed_http_count,
-        "network_error_count": network_errors,
-        "error_rate": round(total_errors / total_requests, 4),
-        "rps": rps,
-        "min_ms": round(sorted_lat[0], 2) if sorted_lat else 0.0,
-        "avg_ms": avg_ms,
-        "p95_ms": _percentile(sorted_lat, 95.0),
-        "p99_ms": _percentile(sorted_lat, 99.0),
-        "max_ms": round(sorted_lat[-1], 2) if sorted_lat else 0.0,
-        "status_counts": {str(k): v for k, v in sorted(status_counter.items())},
-        "dominant_status": status_counter.most_common(1)[0][0] if status_counter else 0,
-        "total_duration_ms": total_wall_ms,
-    }
-    return load_metrics, first_actual_request, sample_resp, total_wall_ms
+        allowed_target_hosts=allowed_target_hosts,
+        max_response_bytes=max_response_bytes,
+        verify_tls=verify_tls,
+        service_urls=service_urls,
+        rendered_default_headers=rendered_default_headers,
+        auth_header=auth_header,
+    )
 
 
 def _send_with_safe_retry(

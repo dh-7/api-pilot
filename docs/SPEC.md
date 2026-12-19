@@ -258,6 +258,16 @@ assertions:
   - 全局上下文：`project.ts` 按项目维度记忆 `activeEnvId`（登出/401 自动清理），`AppShell.vue` 顶栏内置环境切换器与环境变量速览 Popover（点击一键复制 `{{var}}` / `@alias/`）。
   - 双栏即时试跑与点选：[CaseFormDrawer.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/CaseFormDrawer.vue) 与 [EndpointsView.vue](file:///d:/Projects/api-pilot/frontend/src/views/EndpointsView.vue) 集成 [ResponseInspector.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/ResponseInspector.vue) 与 [JsonTreePicker.vue](file:///d:/Projects/api-pilot/frontend/src/components/common/JsonTreePicker.vue)，支持 `Ctrl+Enter` 试跑、悬停响应 JSON/Header 一键 `+ 提取` / `+ 断言`（对 `jsonpath_*` 混合断言中的纯数字字符串通过双引号字面量保持类型无损，同时零污染纯字符串断言）、YAML 模式同步调试与回写；新增 [AuthConfigEditor.vue](file:///d:/Projects/api-pilot/frontend/src/components/environments/AuthConfigEditor.vue)、[MultipartBodyEditor.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/MultipartBodyEditor.vue)、[CaseAdvancedPanel.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/CaseAdvancedPanel.vue)、21 动态函数助手 [TemplateInsertPopover.vue](file:///d:/Projects/api-pilot/frontend/src/components/common/TemplateInsertPopover.vue) 及 [CasesView.vue](file:///d:/Projects/api-pilot/frontend/src/views/CasesView.vue) 左树右表/一键克隆/批量加入测试集。
 
+### 4.12 Phase 16 生产收口、通知与工作台升级、多场景评测与后端首批拆包（零 Schema 变更，ADR-028/029）
+- **阶段一（分页止血）**：`GET /api/v1/projects/{pid}/cases` 增补 `ids`（去重上限 200、`INT4` 校验、跨项目静默过滤）与 `module_prefix`（双库 `escape="\\"`），`module` 归一化限制 `<= 100` 字符；`SuitesView`/`SuiteCaseSorter`/`ProjectOverviewView` 消除全量无分页拉取。
+- **阶段二（真实实战验证）**：修复 Linux `strftime` 非法指令跨平台校验并产出 [DOGFOODING_REPORT.md](file:///d:/Projects/api-pilot/docs/DOGFOODING_REPORT.md)。
+- **阶段三（3A 留存安全网 + 3B 抽屉拆包）**：零迁移支持飞书/钉钉/企微卡片（流式 `64 KiB` 截断、`max_redirects=0`、识别 HTTP 200 业务码、`PUBLIC_BASE_URL` 校验）、`POST /api/v1/projects/{pid}/schedules/test-notify`（`maintainer+`、`10 次/分` 限流、`no-store`、跨项目 IDOR 404、`viewer` 脱敏）；新增 `NTree` 多级目录树、空项目 3 步引导、全通道幂等 SSRF 中文排障提示与跨平台 Playwright 4 条黄金路径 CI；并入修复 SSRF/断路器拦截零虚耗配额与 H5 未授权头保护；`CaseFormDrawer.vue` 受控拆包精简至 `539` 行。
+- **阶段四（`eval-llm` 扩容、AI/HAR 调优与后端首批绞杀者拆包）**：
+  - `upsert_parsed_endpoints` 新增 `preserve_existing_metadata: bool = False`，`import_har_to_project` 显式传 `True`，仅填空缺字段绝不覆写既有 OpenAPI 权威 `summary`/`description`/`tags`/`request_schema`/`response_schema`/`contract_hash`。
+  - `ai_generator._SYSTEM_PROMPT` 强化未授权用例显式置空认证头与无约束路径 ID 兼容状态码；`ai_repairer` 限制 `max_tokens=4096` 并要求简洁 JSON。
+  - `api-pilot eval-llm` 新增可选 `--scenario ecommerce|ticketing|all`（默认 `ecommerce` 100% 向后兼容），内置双模式工单靶标 `services/eval_scenarios/ticketing.py`（`T1_ticket_estimated_hours`、`T2_ticket_closed_transition`）并补齐离线确定性 Mock。
+  - 只读容器子进程加固（`_SUBPROCESS_ENV_ALLOWLIST` 增加 `PYTHONDONTWRITEBYTECODE` 且两处子进程命令显式加 `-B`），并完成首批低耦合拆包：`engine/load_runner.py`（动态注入客户端工厂保 `monkeypatch` 穿透）与 `services/coverage/{models,evaluator}.py`（回调注入维持无环 DAG 与 Facade 兼容）。
+
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。
 - 不包含前端 UI 自动化（Playwright / Selenium / Appium）。
