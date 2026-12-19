@@ -358,7 +358,7 @@
 - [x] **P16-3: 阶段 3A — IM 通知卡片、多级模块树、新手引导、全通道 SSRF 提示与 Playwright 安全网**
   - **Scope**: `src/api_pilot/{core/security,core/config,services/notification_service,services/runner_service,services/worker_service,api/schedules,schemas/schedule}.py`、`frontend/src/{utils/moduleTree,utils/ssrfHint,api/client,api/schedules,views/CasesView,views/ProjectOverviewView,views/QualityOpsView,views/RunDetailView,components/cases/ResponseInspector,components/environments/AuthConfigEditor}.*`、`scripts/e2e_server_runner.py`、`frontend/e2e/smoke.spec.ts`、`.github/workflows/ci.yml`
   - **Acceptance Criteria**: 零 DB 变更支持飞书/钉钉/企微卡片（流式 64 KiB 上限、业务错误码校验、`test-notify` 10次/分防 IDOR）；`NTree` 多级目录树；双通道幂等 SSRF 中文排障提示；4 条跨平台 Playwright 冒烟用例接入 CI。
-- [ ] **P16-4: 阶段 3B — 在 Playwright 绿灯保护下拆解 `CaseFormDrawer.vue` 并视觉降噪**
+- [x] **P16-4: 阶段 3B — 在 Playwright 绿灯保护下拆解 `CaseFormDrawer.vue` 并视觉降噪**
   - **Scope**: `frontend/src/components/cases/{CaseFormDrawer,CaseElementsTab,CaseRequestExtractTab,CaseAssertionsDdtTab,CaseDebugContextBar}.vue`
   - **Acceptance Criteria**: `CaseFormDrawer.vue` 缩减至 `< 550` 行、SSOT 归属清晰、无本地副本竞态；默认主焦点切至「请求与提取」，次级文案折叠；Playwright 与 `verify.ps1` 全绿。
 - [ ] **P16-5: 阶段四 — `eval-llm` 多场景扩容、Prompt 量化调优与后端巨型文件绞杀者拆包**

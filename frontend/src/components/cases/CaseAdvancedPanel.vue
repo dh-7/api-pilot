@@ -12,6 +12,7 @@ import {
   NSelect,
   NSpace,
   NSwitch,
+  type SelectGroupOption,
   type SelectOption,
 } from 'naive-ui';
 import { Plus, Trash2 } from 'lucide-vue-next';
@@ -28,7 +29,7 @@ interface Props {
   modelValue: CaseAdvancedModel;
   hasParameters?: boolean;
   hasDataFile?: boolean;
-  assertionTypeOptions: SelectOption[];
+  assertionTypeOptions: Array<SelectOption | SelectGroupOption>;
   availableVariables?: AvailableVariableItem[];
 }
 

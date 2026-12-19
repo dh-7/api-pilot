@@ -124,6 +124,16 @@ test.describe.serial('ApiPilot 阶段 3A 黄金路径冒烟', () => {
     await page.locator('.module-tree-row[title="orders"]').click();
     await expect(page.getByText('订单子模块用例').first()).toBeVisible();
 
+    // 验证拆包后 CaseFormDrawer 默认聚焦「请求与提取」、折叠补充要素及 YAML 双向切换零报错
+    await page.getByRole('button', { name: /新建用例/ }).click();
+    await expect(page.getByRole('dialog').getByPlaceholder('/api/orders')).toHaveValue('/health');
+    await page.getByRole('dialog').getByText('八大要素', { exact: true }).click();
+    await expect(page.getByRole('dialog').getByText(/补充文档要素/)).toBeVisible();
+    await page.getByRole('dialog').getByText('YAML 源码', { exact: true }).click();
+    await page.getByRole('dialog').getByText('结构化表单', { exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: /^取消$/ }).click();
+    await expect(page.getByRole('dialog')).toBeHidden();
+
     const suiteResp = await request.post(`/api/v1/projects/${projectId}/suites`, {
       headers: authHeaders,
       data: { name: 'E2E 冒烟套件', case_ids: [c1.id] },

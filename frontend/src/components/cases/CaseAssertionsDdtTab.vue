@@ -1,0 +1,150 @@
+<script setup lang="ts">
+import { onBeforeUnmount, watch } from 'vue';
+import { NButton, NForm, NFormItem, NInput, NSelect, NSpace, type SelectOption } from 'naive-ui';
+import { Plus, Trash2 } from 'lucide-vue-next';
+import DdtGridEditor from '@/components/common/DdtGridEditor.vue';
+import TemplateInsertPopover from '@/components/common/TemplateInsertPopover.vue';
+import { ASSERTION_TYPE_GROUPS, type AssertionDraft } from '@/utils/caseFormCodec';
+import {
+  insertIntoNaiveInput,
+  type AvailableVariableItem,
+  type NaiveInputLike,
+} from '@/utils/templateCatalog';
+
+interface Props {
+  assertions: readonly AssertionDraft[];
+  dataFile: string | null;
+  parameters: Array<Record<string, unknown>>;
+  dataFileOptions: SelectOption[];
+  availableVariables: AvailableVariableItem[];
+}
+
+const props = defineProps<Props>();
+
+const emit = defineEmits<{
+  'add-assertion': [];
+  'update-assertion': [idx: number, patch: Partial<AssertionDraft>];
+  'remove-assertion': [idx: number];
+  'update:dataFile': [value: string | null];
+  'update:parameters': [value: Array<Record<string, unknown>>];
+}>();
+
+const assertionExpectedRefs = new Map<number, NaiveInputLike>();
+
+function setAssertionExpectedRef(uid: number, el: unknown): void {
+  if (el && typeof el === 'object') {
+    assertionExpectedRefs.set(uid, el as NaiveInputLike);
+  } else {
+    assertionExpectedRefs.delete(uid);
+  }
+}
+
+watch(
+  () => props.assertions.map((a) => a.uid),
+  (uids) => {
+    const alive = new Set(uids);
+    for (const key of Array.from(assertionExpectedRefs.keys())) {
+      if (!alive.has(key)) {
+        assertionExpectedRefs.delete(key);
+      }
+    }
+  },
+);
+
+onBeforeUnmount(() => {
+  assertionExpectedRefs.clear();
+});
+</script>
+
+<template>
+  <NForm label-placement="top" size="small">
+    <NFormItem label="响应断言规则 (assertions)">
+      <NSpace vertical style="width: 100%" :size="8">
+        <div v-for="(rule, idx) in assertions" :key="rule.uid" class="assertion-row">
+          <NSelect
+            :value="rule.type"
+            :options="ASSERTION_TYPE_GROUPS"
+            filterable
+            @update:value="(val) => emit('update-assertion', idx, { type: val })"
+          />
+          <NInput
+            :value="rule.target"
+            placeholder="target (如 $.code)"
+            class="mono-text"
+            @update:value="(val) => emit('update-assertion', idx, { target: val })"
+          />
+          <NSpace :size="4" :wrap="false">
+            <NInput
+              :ref="(el) => setAssertionExpectedRef(rule.uid, el)"
+              :value="rule.expectedRaw"
+              placeholder="expected (如 200)"
+              class="mono-text"
+              style="flex: 1; min-width: 0"
+              @update:value="(val) => emit('update-assertion', idx, { expectedRaw: val })"
+            />
+            <TemplateInsertPopover
+              :variables="availableVariables"
+              button-label="+"
+              @insert="
+                (s) =>
+                  insertIntoNaiveInput(
+                    assertionExpectedRefs.get(rule.uid),
+                    rule.expectedRaw,
+                    s,
+                    (val) => {
+                      emit('update-assertion', idx, { expectedRaw: val });
+                    },
+                  )
+              "
+            />
+          </NSpace>
+          <NButton
+            size="small"
+            type="error"
+            quaternary
+            @click="emit('remove-assertion', idx)"
+          >
+            <template #icon><Trash2 :size="14" /></template>
+          </NButton>
+        </div>
+        <NButton size="small" dashed @click="emit('add-assertion')">
+          <template #icon><Plus :size="14" /></template>
+          添加断言规则
+        </NButton>
+      </NSpace>
+    </NFormItem>
+
+    <NFormItem label="关联项目 DDT 数据文件 (data_file)">
+      <NSelect
+        :value="dataFile"
+        :options="dataFileOptions"
+        clearable
+        placeholder="可选 data/*.yaml 文件"
+        @update:value="(val) => emit('update:dataFile', val)"
+      />
+    </NFormItem>
+
+    <NFormItem label="内联 DDT 参数表 (parameters)">
+      <DdtGridEditor
+        :model-value="parameters"
+        allow-empty
+        @update:model-value="(val) => emit('update:parameters', val)"
+      />
+    </NFormItem>
+  </NForm>
+</template>
+
+<style scoped>
+.assertion-row {
+  display: grid;
+  grid-template-columns: 220px 1fr 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+
+@media (max-width: 768px) {
+  .assertion-row {
+    grid-template-columns: 1fr;
+  }
+}
+</style>
