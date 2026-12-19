@@ -562,7 +562,11 @@ def run_data_checks(
             )
             errors.append(msg)
             continue
-        timeout_ms = int(ds_cfg.get("timeout_ms") or 5000)
+        raw_timeout_sec = ds_cfg.get("timeout_seconds")
+        if raw_timeout_sec is not None:
+            timeout_ms = max(500, min(10000, int(float(raw_timeout_sec) * 1000)))
+        else:
+            timeout_ms = max(500, min(10000, int(ds_cfg.get("timeout_ms") or 3000)))
 
         try:
             if rule.get("sql"):
@@ -589,7 +593,7 @@ def run_data_checks(
                         sqlite_root=sqlite_root,
                         platform_db_path=platform_db_path,
                     )
-                elif ds_type == "postgres":
+                elif ds_type in {"postgres", "postgresql"}:
                     result_payload = _execute_postgres_check(
                         str(rendered_dsn),
                         raw_sql,

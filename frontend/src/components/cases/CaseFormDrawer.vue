@@ -78,6 +78,7 @@ const debugResult = ref<CaseDebugResponse | null>(null);
 const debugEnvId = ref<number | null>(null);
 const prereqCaseIds = ref<number[]>([]);
 const debugPersistCookies = ref(false);
+const debugRunDataChecks = ref(false);
 const debugOverrideVars = ref<Record<string, unknown>>({});
 const debugRowIndex = ref<number>(0);
 
@@ -129,6 +130,15 @@ const authProfileOptions = computed(() => {
     opts.push({ label: `${name}（环境多角色槽位）`, value: name });
   }
   return opts;
+});
+const dataSourceOptions = computed(() => {
+  const sources = selectedDebugEnv.value?.data_sources ?? {};
+  return Object.keys(sources)
+    .sort()
+    .map((name) => ({
+      label: `${name} (${sources[name].type})`,
+      value: name,
+    }));
 });
 
 const hasDdtData = computed(() => form.parameters.length > 0 || Boolean(form.data_file));
@@ -295,6 +305,7 @@ async function handleRunDebug(): Promise<void> {
       override_vars: debugOverrideVars.value,
       prerequisite_case_ids: prereqCaseIds.value,
       persist_cookies: debugPersistCookies.value,
+      run_data_checks: debugRunDataChecks.value,
       dataset_row_index: hasDdtData.value ? debugRowIndex.value || 0 : 0,
     });
   } catch (error) {
@@ -410,6 +421,7 @@ watch(
     debugResult.value = null;
     prereqCaseIds.value = [];
     debugPersistCookies.value = false;
+    debugRunDataChecks.value = false;
     debugOverrideVars.value = {};
     debugRowIndex.value = 0;
     debugSplitOpen.value = Boolean(props.autoRunDebug || draft);
@@ -463,6 +475,7 @@ onBeforeUnmount(() => {
 
       <CaseDebugContextBar
         v-model:debug-env-id="debugEnvId" v-model:prereq-case-ids="prereqCaseIds" v-model:persist-cookies="debugPersistCookies"
+        v-model:run-data-checks="debugRunDataChecks" :has-data-checks="form.data_checks.length > 0"
         v-model:row-index="debugRowIndex" v-model:override-vars="debugOverrideVars" :env-options="envSelectOptions"
         :prereq-options="prereqOptions" :prereq-total="prereqTotal" :prereq-loading="prereqLoading"
         :has-ddt-data="hasDdtData" :total-ddt-rows="totalDdtRows" :ddt-row-preview-label="ddtRowPreviewLabel"
@@ -493,12 +506,14 @@ onBeforeUnmount(() => {
                 @remove-extract="(idx) => form.extract.splice(idx, 1)"
               />
             </NTabPane>
-            <NTabPane name="assertions" :tab="`断言与 DDT${form.assertions.length > 0 ? ` (${form.assertions.length})` : ''}`">
+            <NTabPane name="assertions" :tab="`断言与 DDT${form.assertions.length + form.data_checks.length > 0 ? ` (${form.assertions.length + form.data_checks.length})` : ''}`">
               <CaseAssertionsDdtTab
-                :assertions="form.assertions" :data-file="form.data_file" :parameters="form.parameters"
+                :assertions="form.assertions" :data-checks="form.data_checks" :data-source-options="dataSourceOptions"
+                :data-file="form.data_file" :parameters="form.parameters"
                 :data-file-options="dataFileOptions" :available-variables="availableVariables"
                 @add-assertion="addAssertionRule" @update-assertion="updateAssertionRule"
                 @remove-assertion="(idx) => form.assertions.splice(idx, 1)"
+                @update:data-checks="(val) => (form.data_checks = val)"
                 @update:data-file="(val) => (form.data_file = val)"
                 @update:parameters="(val) => (form.parameters = val)"
               />

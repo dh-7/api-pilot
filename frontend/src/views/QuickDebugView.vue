@@ -4,6 +4,8 @@ import { useRoute } from 'vue-router';
 import {
   NButton,
   NCard,
+  NCollapse,
+  NCollapseItem,
   NEmpty,
   NForm,
   NFormItem,
@@ -14,6 +16,7 @@ import {
   NRadioGroup,
   NSelect,
   NSpace,
+  NSwitch,
   NTabPane,
   NTabs,
   NTag,
@@ -24,6 +27,7 @@ import { Play, Plus, Save, Trash2 } from 'lucide-vue-next';
 import { debugCase } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
 import type { CaseDebugResponse, TestCaseCreate } from '@/api/types';
+import CaseDataChecksEditor from '@/components/cases/CaseDataChecksEditor.vue';
 import CaseFormDrawer from '@/components/cases/CaseFormDrawer.vue';
 import ResponseInspector from '@/components/cases/ResponseInspector.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
@@ -76,6 +80,8 @@ function makeDefaultTab(seq: number): QuickDebugTabDraft {
     jsonBodyRaw: '',
     rawBodyRaw: '',
     authProfile: null,
+    dataChecks: [],
+    runDataChecks: false,
   };
 }
 
@@ -98,6 +104,13 @@ const authProfileOptions = computed<SelectOption[]>(() => {
     opts.push({ label: `${name}（环境角色槽位）`, value: name });
   }
   return opts;
+});
+
+const dataSourceOptions = computed<SelectOption[]>(() => {
+  const sources = projectStore.activeEnvironment?.data_sources ?? {};
+  return Object.keys(sources)
+    .sort()
+    .map((name) => ({ label: `${name} (${sources[name].type})`, value: name }));
 });
 
 function loadState(): void {
@@ -198,6 +211,7 @@ async function handleSend(): Promise<void> {
   persistTabs();
   running.value = true;
   try {
+    const checks = tab.dataChecks ?? [];
     const res = await debugCase(pid.value, {
       env_id: envId,
       draft_case: {
@@ -206,8 +220,9 @@ async function handleSend(): Promise<void> {
         auth_profile: tab.authProfile,
         assertions: [],
         extract: [],
+        data_checks: checks,
       },
-      run_data_checks: false,
+      run_data_checks: Boolean(tab.runDataChecks && checks.length > 0),
     });
     resultsByTab.value[tab.id] = res;
     const rawCode = res.actual_response?.status_code;
@@ -251,6 +266,7 @@ function handleSaveAsCase(): void {
     request: req,
     assertions: [{ type: 'status_code', target: '', expected: 200 }],
     extract: [],
+    data_checks: JSON.parse(JSON.stringify(tab.dataChecks ?? [])),
   };
   saveDrawerOpen.value = true;
 }
@@ -385,6 +401,29 @@ onMounted(() => {
               :rows="4"
               class="mono-text"
             />
+            <NCollapse style="margin-top: 10px">
+              <NCollapseItem
+                :title="`只读数据校验 (data_checks，可选 · ${(tab.dataChecks ?? []).length} 条)`"
+                name="qd-data-checks"
+              >
+                <NSpace align="center" :size="8" style="margin-bottom: 8px">
+                  <NSwitch
+                    :value="Boolean(tab.runDataChecks)"
+                    :disabled="(tab.dataChecks ?? []).length === 0"
+                    @update:value="(v) => (tab.runDataChecks = v)"
+                  />
+                  <span style="font-size: 12px; opacity: 0.8">
+                    本次试跑同时执行只读数据校验
+                  </span>
+                </NSpace>
+                <CaseDataChecksEditor
+                  :model-value="tab.dataChecks ?? []"
+                  :data-source-options="dataSourceOptions"
+                  :available-variables="[]"
+                  @update:model-value="(v) => (tab.dataChecks = v)"
+                />
+              </NCollapseItem>
+            </NCollapse>
           </NForm>
 
           <div style="margin-top: 14px">

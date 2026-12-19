@@ -31,6 +31,7 @@ import {
 } from '@/api/environments';
 import type { DataSourceConfig, EnvironmentAuthConfig, EnvironmentRead } from '@/api/types';
 import AuthConfigEditor from '@/components/environments/AuthConfigEditor.vue';
+import DataSourcesEditor from '@/components/environments/DataSourcesEditor.vue';
 import KeyValueEditor from '@/components/common/KeyValueEditor.vue';
 import { useProjectStore } from '@/stores/project';
 import { downloadTextFile, formatDateTime } from '@/utils/format';
@@ -205,6 +206,12 @@ async function handleSave(): Promise<void> {
   if (profileError) {
     message.error(`多角色槽位 [${selectedProfileName.value}]: ${profileError}`);
     return;
+  }
+  for (const [dsName, dsCfg] of Object.entries(form.data_sources || {})) {
+    if (!dsCfg.dsn || !dsCfg.dsn.trim()) {
+      message.warning(`数据源 [${dsName}] 缺少只读连接串 (DSN)`);
+      return;
+    }
   }
 
   const parsedAuthConfig: EnvironmentAuthConfig | null = form.auth_config;
@@ -508,6 +515,9 @@ onMounted(() => {
               @update:model-value="updateActiveProfileConfig"
             />
           </NSpace>
+        </NFormItem>
+        <NFormItem label="只读数据源 (data_sources，供用例 data_checks 引用)">
+          <DataSourcesEditor v-model="form.data_sources" />
         </NFormItem>
       </NForm>
 

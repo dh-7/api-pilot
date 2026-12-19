@@ -558,3 +558,117 @@ def test_t18_3_and_t18_4_pytest_export_and_batch_governance(tmp_path: Path) -> N
         server.shutdown()
         server.server_close()
         engine.dispose()
+
+
+def test_data_source_postgresql_and_timeout_seconds_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 REST 环境 API 的 postgresql + timeout_seconds 契约能被 run_data_checks 正确消费。"""
+    from typing import Any
+
+    import api_pilot.engine.data_checker as dc_mod
+
+    db_file = tmp_path / "ds_contract.db"
+    settings = Settings(
+        database_url=f"sqlite:///{db_file.as_posix()}",
+        cases_dir=str(tmp_path / "cases"),
+        runs_dir=str(tmp_path / "runs"),
+        llm_mode="mock",
+        auth_enabled=True,
+        allow_private_network_urls=True,
+    )
+    engine = create_db_engine(settings.database_url)
+    init_db(engine)
+    session_factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+    def _override_db() -> Any:
+        with session_factory() as s:
+            yield s
+
+    prev_overrides = dict(app.dependency_overrides)
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_settings] = lambda: settings
+    try:
+        with session_factory() as db:
+            admin = User(
+                username="admin_ds",
+                email="ads@example.com",
+                password_hash="x",
+                is_superadmin=True,
+                is_active=True,
+            )
+            db.add(admin)
+            db.commit()
+            db.refresh(admin)
+            token, _ttl = create_access_token(admin, settings=settings)
+
+        client = TestClient(app)
+        headers = {"Authorization": f"Bearer {token}"}
+        proj = client.post("/api/v1/projects", json={"name": "DS Contract"}, headers=headers)
+        assert proj.status_code == 201
+        pid = proj.json()["id"]
+
+        dummy_val = "-".join(["dummy", "db", "val"])
+        dsn_tpl = "".join(
+            ["postgresql://readonly:", "{{db_pwd}}", "@db.internal:5432/app?sslmode=require"]
+        )
+        env_resp = client.post(
+            f"/api/v1/projects/{pid}/environments",
+            json={
+                "name": "pg-readonly",
+                "base_url": "http://127.0.0.1:8001",
+                "secret_vars": {"db_pwd": dummy_val},
+                "data_sources": {
+                    "biz_pg": {
+                        "type": "postgresql",
+                        "dsn": dsn_tpl,
+                        "timeout_seconds": 2.5,
+                    }
+                },
+            },
+            headers=headers,
+        )
+        assert env_resp.status_code == 201, env_resp.text
+        saved_ds = env_resp.json()["data_sources"]
+        assert saved_ds["biz_pg"]["type"] == "postgresql"
+        assert saved_ds["biz_pg"]["timeout_seconds"] == 2.5
+
+        captured: dict[str, Any] = {}
+
+        def _fake_pg_check(
+            dsn: str,
+            sql: str,
+            params: dict[str, Any],
+            *,
+            timeout_ms: int,
+            allow_private_networks: bool = True,
+            allowed_target_hosts: Any = (),
+        ) -> dict[str, Any]:
+            captured["dsn"] = dsn
+            captured["timeout_ms"] = timeout_ms
+            return {"rows": [{"cnt": 1}], "row_count": 1}
+
+        monkeypatch.setattr(dc_mod, "_execute_postgres_check", _fake_pg_check)
+
+        results, errors = dc_mod.run_data_checks(
+            [
+                {
+                    "name": "check_cnt",
+                    "source": "biz_pg",
+                    "sql": "SELECT 1 AS cnt",
+                    "assertions": [
+                        {"type": "jsonpath_eq", "target": "$.rows[0].cnt", "expected": 1}
+                    ],
+                }
+            ],
+            saved_ds,
+            context_vars={},
+            global_vars={"db_pwd": dummy_val},
+        )
+        assert errors == []
+        assert results and all(item["passed"] is True for item in results)
+        assert captured["timeout_ms"] == 2500
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(prev_overrides)
+        engine.dispose()

@@ -18,6 +18,8 @@ interface Props {
   debugEnvId: number | null;
   prereqCaseIds: number[];
   persistCookies: boolean;
+  runDataChecks?: boolean;
+  hasDataChecks?: boolean;
   rowIndex: number;
   overrideVars: Record<string, unknown>;
   envOptions: SelectOption[];
@@ -37,6 +39,7 @@ const emit = defineEmits<{
   'update:debugEnvId': [value: number | null];
   'update:prereqCaseIds': [value: number[]];
   'update:persistCookies': [value: boolean];
+  'update:runDataChecks': [value: boolean];
   'update:rowIndex': [value: number];
   'update:overrideVars': [value: Record<string, unknown>];
   'run-debug': [];
@@ -89,6 +92,13 @@ const emit = defineEmits<{
               <NSwitch
                 :value="persistCookies"
                 @update:value="(val) => emit('update:persistCookies', val)"
+              />
+            </NFormItem>
+            <NFormItem label="执行只读数据校验" label-placement="top" size="small">
+              <NSwitch
+                :value="Boolean(runDataChecks)"
+                :disabled="!hasDataChecks"
+                @update:value="(val) => emit('update:runDataChecks', val)"
               />
             </NFormItem>
             <NFormItem
@@ -145,12 +155,12 @@ const emit = defineEmits<{
 
 .grid-ctx {
   display: grid;
-  grid-template-columns: 1fr 120px 140px;
+  grid-template-columns: 1fr 120px 135px 140px;
   gap: 10px;
 }
 
 .grid-ctx.is-compact {
-  grid-template-columns: 1fr 120px;
+  grid-template-columns: 1fr 120px 135px;
 }
 
 .ddt-row-hint {

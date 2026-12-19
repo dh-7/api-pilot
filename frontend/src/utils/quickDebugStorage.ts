@@ -1,4 +1,4 @@
-import type { HttpMethod } from '@/api/types';
+import type { DataCheckRule, HttpMethod } from '@/api/types';
 
 export const MAX_QUICK_DEBUG_TABS = 10;
 export const MAX_QUICK_DEBUG_HISTORY = 30;
@@ -25,6 +25,8 @@ export interface QuickDebugTabDraft {
   jsonBodyRaw: string;
   rawBodyRaw: string;
   authProfile: string | null;
+  dataChecks?: DataCheckRule[];
+  runDataChecks?: boolean;
 }
 
 export interface QuickDebugHistoryEntry {
@@ -93,6 +95,17 @@ export function sanitizeDraftForSession(draft: QuickDebugTabDraft): QuickDebugTa
       ? ''
       : draft.rawBodyRaw || '';
 
+  const safeDataChecks: DataCheckRule[] = Array.isArray(draft.dataChecks)
+    ? draft.dataChecks.map((rule) => ({
+        ...rule,
+        params:
+          rule.params && typeof rule.params === 'object'
+            ? ((sanitizeValueForSession(rule.params) as Record<string, unknown>) ?? {})
+            : {},
+        redis_args: Array.isArray(rule.redis_args) ? [...rule.redis_args] : undefined,
+      }))
+    : [];
+
   return {
     id: draft.id,
     title: draft.title,
@@ -105,6 +118,8 @@ export function sanitizeDraftForSession(draft: QuickDebugTabDraft): QuickDebugTa
     jsonBodyRaw: safeJsonRaw,
     rawBodyRaw: safeRawBody,
     authProfile: draft.authProfile,
+    dataChecks: safeDataChecks,
+    runDataChecks: Boolean(draft.runDataChecks),
   };
 }
 

@@ -61,9 +61,9 @@ export interface HttpLoginAuthConfig {
 export type EnvironmentAuthConfig = OAuth2ClientCredentialsAuthConfig | HttpLoginAuthConfig;
 
 export interface DataSourceConfig {
-  type: 'postgres' | 'sqlite' | 'redis';
+  type: 'postgresql' | 'sqlite' | 'redis';
   dsn: string;
-  timeout_ms?: number;
+  timeout_seconds?: number;
 }
 
 export interface EnvironmentCreate {

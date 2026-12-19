@@ -322,8 +322,8 @@ def test_pg_redis_data_checker_readonly_and_batch_delete_for_update() -> None:
             suite_id = suite.id
 
         data_sources = {
-            "pg_src": {"type": "postgres", "dsn": _PG_URL},
-            "redis_src": {"type": "redis", "dsn": _REDIS_URL},
+            "pg_src": {"type": "postgresql", "dsn": _PG_URL, "timeout_seconds": 3.0},
+            "redis_src": {"type": "redis", "dsn": _REDIS_URL, "timeout_seconds": 3.0},
         }
 
         # 1. PG 只读 SELECT（含参数化提取与断言）
@@ -335,7 +335,7 @@ def test_pg_redis_data_checker_readonly_and_batch_delete_for_update() -> None:
                     "source": "pg_src",
                     "sql": "SELECT id, name FROM projects WHERE name = :proj_name",
                     "params": {"proj_name": "PG DataCheck Proj"},
-                    "extract": [{"name": "pg_proj_id", "jsonpath": "$.rows[0].id"}],
+                    "extract": [{"var_name": "pg_proj_id", "jsonpath": "$.rows[0].id"}],
                     "assertions": [
                         {
                             "type": "jsonpath_eq",

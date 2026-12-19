@@ -158,6 +158,46 @@ describe('Phase 18 QA 核心能力前端单测', () => {
     expect(loadQuickDebugHistory(99)[0].draft.headers.Authorization).toBeUndefined();
   });
 
+  it('sanitizeDraftForSession 脱敏 dataChecks[].params 中的敏感值并保留普通参数与占位符', () => {
+    const fakePwd = ['dummy', 'db', 'pwd'].join('-');
+    const fakeTok = ['dummy', 'tok', '99'].join('-');
+    const draft: QuickDebugTabDraft = {
+      id: 'dc_1',
+      title: '数据校验脱敏',
+      method: 'GET',
+      path: '/orders',
+      headers: {},
+      query: {},
+      cookies: {},
+      bodyMode: 'none',
+      jsonBodyRaw: '',
+      rawBodyRaw: '',
+      authProfile: null,
+      runDataChecks: true,
+      dataChecks: [
+        {
+          name: 'verify_order',
+          source: 'biz_pg',
+          sql: 'SELECT id FROM orders WHERE id = :order_id',
+          params: {
+            order_id: 42,
+            db_password: fakePwd,
+            api_token: fakeTok,
+            env_secret: '{{env_secret}}',
+          },
+        },
+      ],
+    };
+
+    const safe = sanitizeDraftForSession(draft);
+    expect(safe.runDataChecks).toBe(true);
+    const params = safe.dataChecks?.[0].params ?? {};
+    expect(params.order_id).toBe(42);
+    expect(params.db_password).toBe('');
+    expect(params.api_token).toBe('');
+    expect(params.env_secret).toBe('{{env_secret}}');
+  });
+
   it('useRunPolling 以 includeResults: false 轻量轮询并在终态自动停止', () => {
     expect(useRunPollingSource).toContain('includeResults: false');
     expect(useRunPollingSource).toContain("status === 'pending' || status === 'running'");

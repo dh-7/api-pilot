@@ -1,7 +1,19 @@
 <script setup lang="ts">
 import { onBeforeUnmount, watch } from 'vue';
-import { NButton, NForm, NFormItem, NInput, NSelect, NSpace, type SelectOption } from 'naive-ui';
+import {
+  NButton,
+  NCollapse,
+  NCollapseItem,
+  NForm,
+  NFormItem,
+  NInput,
+  NSelect,
+  NSpace,
+  type SelectOption,
+} from 'naive-ui';
 import { Plus, Trash2 } from 'lucide-vue-next';
+import type { DataCheckRule } from '@/api/types';
+import CaseDataChecksEditor from '@/components/cases/CaseDataChecksEditor.vue';
 import DdtGridEditor from '@/components/common/DdtGridEditor.vue';
 import TemplateInsertPopover from '@/components/common/TemplateInsertPopover.vue';
 import { ASSERTION_TYPE_GROUPS, type AssertionDraft } from '@/utils/caseFormCodec';
@@ -13,6 +25,8 @@ import {
 
 interface Props {
   assertions: readonly AssertionDraft[];
+  dataChecks: DataCheckRule[];
+  dataSourceOptions: SelectOption[];
   dataFile: string | null;
   parameters: Array<Record<string, unknown>>;
   dataFileOptions: SelectOption[];
@@ -25,6 +39,7 @@ const emit = defineEmits<{
   'add-assertion': [];
   'update-assertion': [idx: number, patch: Partial<AssertionDraft>];
   'remove-assertion': [idx: number];
+  'update:dataChecks': [value: DataCheckRule[]];
   'update:dataFile': [value: string | null];
   'update:parameters': [value: Array<Record<string, unknown>>];
 }>();
@@ -113,6 +128,20 @@ onBeforeUnmount(() => {
         </NButton>
       </NSpace>
     </NFormItem>
+
+    <NCollapse style="margin-bottom: 12px">
+      <NCollapseItem
+        :title="`只读数据校验 (data_checks，当前 ${dataChecks.length} 条)`"
+        name="data-checks"
+      >
+        <CaseDataChecksEditor
+          :model-value="dataChecks"
+          :data-source-options="dataSourceOptions"
+          :available-variables="availableVariables"
+          @update:model-value="(val) => emit('update:dataChecks', val)"
+        />
+      </NCollapseItem>
+    </NCollapse>
 
     <NFormItem label="关联项目 DDT 数据文件 (data_file)">
       <NSelect

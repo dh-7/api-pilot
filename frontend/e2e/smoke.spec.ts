@@ -129,8 +129,10 @@ test.describe.serial('ApiPilot 阶段 3A 黄金路径冒烟', () => {
     await expect(page.getByRole('dialog').getByPlaceholder('/api/orders')).toHaveValue('/health');
     await page.getByRole('dialog').getByText('八大要素', { exact: true }).click();
     await expect(page.getByRole('dialog').getByText(/补充文档要素/)).toBeVisible();
-    await page.getByRole('dialog').getByText('YAML 源码', { exact: true }).click();
-    await page.getByRole('dialog').getByText('结构化表单', { exact: true }).click();
+    await page.getByRole('dialog').getByText(/断言与 DDT/).click();
+    await expect(page.getByRole('dialog').getByText(/只读数据校验 \(data_checks/)).toBeVisible();
+    await page.getByRole('dialog').locator('.n-radio__label', { hasText: 'YAML 源码' }).click();
+    await page.getByRole('dialog').locator('.n-radio__label', { hasText: '结构化表单' }).click();
     await page.getByRole('dialog').getByRole('button', { name: /^取消$/ }).click();
     await expect(page.getByRole('dialog')).toBeHidden();
 
