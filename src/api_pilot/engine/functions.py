@@ -245,6 +245,35 @@ def _parse_int(raw: str, *, name: str, lo: int = -10**9, hi: int = 10**9) -> int
     return val
 
 
+_ALLOWED_STRFTIME_CODES = frozenset("aAwdbBmyYHIpMSfZzjUWcxXGuV")
+
+
+def _validate_strftime_format(fmt: str, *, func_name: str) -> None:
+    """跨平台校验 strftime 格式指令，阻断 glibc 下 %q 等非法/平台相关指令静默透传。"""
+    i = 0
+    length = len(fmt)
+    while i < length:
+        if fmt[i] != "%":
+            i += 1
+            continue
+        if i + 1 >= length:
+            raise TemplateFunctionError(
+                f"${func_name} invalid format {fmt!r}: trailing '%'"
+            )
+        nxt = fmt[i + 1]
+        if nxt == "%":
+            i += 2
+            continue
+        if nxt == ":" and i + 2 < length and fmt[i + 2] == "z":
+            i += 3
+            continue
+        if nxt not in _ALLOWED_STRFTIME_CODES:
+            raise TemplateFunctionError(
+                f"${func_name} invalid format {fmt!r}: unsupported directive %{nxt}"
+            )
+        i += 2
+
+
 def _check_len(raw: str, *, name: str) -> str:
     if len(raw) > _MAX_ARG_LEN:
         raise TemplateFunctionError(f"Argument '{name}' exceeds maximum length {_MAX_ARG_LEN}")
@@ -318,6 +347,7 @@ def evaluate_dynamic_function(expr: str) -> str:
     if func_name == "random_date":
         fmt = pos_args[0] if pos_args else kw_args.get("fmt", "%Y-%m-%d")
         _check_len(fmt, name="fmt")
+        _validate_strftime_format(fmt, func_name="random_date")
         dt = _faker.date_time_between(start_date="-5y", end_date="+1y", tzinfo=UTC)
         try:
             return dt.strftime(fmt)
@@ -331,6 +361,7 @@ def evaluate_dynamic_function(expr: str) -> str:
         days = _parse_int(days_raw, name="days", lo=-36500, hi=36500)
         hours = _parse_int(hours_raw, name="hours", lo=-876000, hi=876000)
         _check_len(fmt, name="fmt")
+        _validate_strftime_format(fmt, func_name="date_offset")
         target = datetime.now(UTC) + timedelta(days=days, hours=hours)
         try:
             return target.strftime(fmt)

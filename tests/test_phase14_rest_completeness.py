@@ -1582,6 +1582,13 @@ async def test_phase14_audit_executor_calc_redos_redis_oidc_and_other_guards(
     ).hexdigest()
     with pytest.raises(TemplateFunctionError):
         evaluate_dynamic_function("$random_date(%q)")
+    with pytest.raises(TemplateFunctionError):
+        evaluate_dynamic_function('$date_offset(1, 0, "%q")')
+    with pytest.raises(TemplateFunctionError):
+        evaluate_dynamic_function('$random_date("%Y-%")')
+    assert evaluate_dynamic_function('$date_offset(0, 0, "%%Y")') == "%Y"
+    iso_sample = evaluate_dynamic_function('$date_offset(0, 0, "%Y-%m-%dT%H:%M:%S%z")')
+    assert iso_sample.endswith("+0000")
 
     # 3. auth_config 握手失败记首条 error (含 DDT) 保 total == stream_lines == 2 & failed == 1
     monkeypatch.setattr(
