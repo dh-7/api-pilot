@@ -21,6 +21,22 @@ TICKETING_DEFECT_CATALOG: dict[str, str] = {
     ),
 }
 
+TICKETING_ENV_AUTH_CONFIG: dict[str, Any] = {
+    "type": "http_login",
+    "method": "POST",
+    "path_or_url": "/tickets/auth/login",
+    "json_body": {"username": "alice", "password": "TicketPass123!"},
+    "extract_source": "json",
+    "extract_expr": "$.data.access_token",
+    "inject_header": "Authorization",
+    "token_prefix": "Bearer",
+    "export_var": "ticket_token",
+}
+
+TICKETING_ENV_GLOBAL_VARS: dict[str, Any] = {
+    "ticket_username": "alice",
+}
+
 _STATE_LOCK = threading.Lock()
 _DEFECTS_ENABLED = True
 _NEXT_ID = 1
@@ -199,6 +215,8 @@ def create_ticketing_app() -> FastAPI:
 
 __all__ = [
     "TICKETING_DEFECT_CATALOG",
+    "TICKETING_ENV_AUTH_CONFIG",
+    "TICKETING_ENV_GLOBAL_VARS",
     "create_ticketing_app",
     "reset_ticketing_state",
 ]

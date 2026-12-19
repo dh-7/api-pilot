@@ -1,0 +1,331 @@
+"""环境级自动鉴权（OAuth2 Client Credentials / http_login）与并发单飞 401 续期管理器。"""
+
+from __future__ import annotations
+
+import re
+import threading
+from contextlib import nullcontext
+from typing import Any
+
+import httpx
+
+from api_pilot.core.security import redact_sensitive_payload
+from api_pilot.engine.extractor import (
+    extract_variables,
+    find_unresolved_placeholders,
+    render_request_spec,
+    render_template,
+)
+from api_pilot.engine.http_transport import (
+    _BorrowedTransport,
+    _build_target_url,
+    _disable_cookie_persistence,
+    _parse_response_cookies,
+    _prepare_request_kwargs,
+    _send_bounded_request,
+)
+
+
+class _EnvAuthManager:
+    """环境级自动鉴权与并发单飞 401 透明续期管理器（全程脱敏）。"""
+
+    def __init__(
+        self,
+        auth_config: dict[str, Any] | None,
+        *,
+        client: httpx.Client,
+        base_url: str,
+        service_urls: dict[str, Any] | None,
+        global_vars: dict[str, Any],
+        context_vars: dict[str, Any],
+        sensitive_values: list[str],
+        allow_private_networks: bool,
+        allowed_target_hosts: tuple[str, ...],
+        max_response_bytes: int,
+        sensitive_lock: threading.Lock | None = None,
+    ) -> None:
+        self.cfg = dict(auth_config) if isinstance(auth_config, dict) and auth_config else {}
+        self.enabled = bool(self.cfg.get("type"))
+        self.client = client
+        self.base_url = base_url
+        self.service_urls = service_urls or {}
+        self.global_vars = global_vars
+        self.context_vars = context_vars
+        self.sensitive_values = sensitive_values
+        self.allow_private_networks = allow_private_networks
+        self.allowed_target_hosts = allowed_target_hosts
+        self.max_response_bytes = max_response_bytes
+        self._sensitive_lock = sensitive_lock
+        self._lock = threading.Lock()
+        self.token_epoch = 0
+        self.refresh_count = 0
+        self.max_refreshes = 5
+        self.current_token: str | None = None
+        self.last_status_code: int | None = None
+
+    @property
+    def inject_header(self) -> str:
+        return str(self.cfg.get("inject_header") or "Authorization").strip()
+
+    @property
+    def token_prefix(self) -> str:
+        raw = self.cfg.get("token_prefix")
+        return str(raw if raw is not None else "Bearer")
+
+    @property
+    def export_var(self) -> str:
+        return str(self.cfg.get("export_var") or "access_token").strip()
+
+    @property
+    def refresh_on_401(self) -> bool:
+        return bool(self.cfg.get("refresh_on_401", True))
+
+    def _add_sensitive(self, raw_val: str | None) -> None:
+        if not raw_val:
+            return
+        with (self._sensitive_lock or nullcontext()):
+            if raw_val not in self.sensitive_values:
+                self.sensitive_values.append(raw_val)
+
+    def _build_auth_header_locked(self) -> tuple[str, str] | None:
+        if not self.enabled or not self.current_token:
+            return None
+        prefix = self.token_prefix.strip()
+        val = f"{prefix} {self.current_token}" if prefix else self.current_token
+        return self.inject_header, val
+
+    def get_auth_snapshot(self) -> tuple[int, str | None, tuple[str, str] | None]:
+        """原子获取当前 (token_epoch, current_token, auth_header)，消除并发 401 竞态。"""
+        with self._lock:
+            return self.token_epoch, self.current_token, self._build_auth_header_locked()
+
+    def current_auth_header(self) -> tuple[str, str] | None:
+        with self._lock:
+            return self._build_auth_header_locked()
+
+    def _perform_handshake(self) -> str:
+        auth_type = str(self.cfg.get("type") or "")
+        with httpx.Client(
+            transport=_BorrowedTransport(self.client._transport),
+            follow_redirects=False,
+            timeout=self.client.timeout,
+        ) as auth_client:
+            _disable_cookie_persistence(auth_client)
+            if auth_type == "oauth2_client_credentials":
+                def _render_oauth_field(field_name: str, raw_value: Any) -> str:
+                    normalized = "" if raw_value is None else str(raw_value)
+                    rendered = render_template(
+                        normalized,
+                        context_vars=self.context_vars,
+                        global_vars=self.global_vars,
+                    )
+                    rendered_str = "" if rendered is None else str(rendered)
+                    unresolved = find_unresolved_placeholders(rendered_str)
+                    if unresolved:
+                        raise ValueError(
+                            f"OAuth2 {field_name} contains unresolved placeholder(s): "
+                            f"{', '.join(unresolved)}"
+                        )
+                    return rendered_str.strip()
+
+                token_url = _render_oauth_field("token_url", self.cfg.get("token_url"))
+                if not token_url:
+                    raise ValueError("OAuth2 token_url cannot be empty")
+                client_id = _render_oauth_field("client_id", self.cfg.get("client_id"))
+                scope = _render_oauth_field("scope", self.cfg.get("scope"))
+                audience = _render_oauth_field("audience", self.cfg.get("audience"))
+                secret_key = str(self.cfg.get("client_secret_key") or "").strip()
+                secret_val = self.context_vars.get(secret_key)
+                if secret_val is None:
+                    secret_val = self.global_vars.get(secret_key)
+                if not secret_val:
+                    raise ValueError(
+                        f"Environment secret_vars missing key {secret_key!r} for OAuth2 auth_config"
+                    )
+                secret_str = str(secret_val)
+                self._add_sensitive(secret_str)
+                form_data: dict[str, str] = {
+                    "grant_type": "client_credentials",
+                    "client_id": client_id,
+                    "client_secret": secret_str,
+                }
+                if scope:
+                    form_data["scope"] = scope
+                if audience:
+                    form_data["audience"] = audience
+                target_url = _build_target_url(
+                    self.base_url,
+                    token_url,
+                    service_urls=self.service_urls,
+                )
+                resp = _send_bounded_request(
+                    auth_client,
+                    {"method": "POST", "url": target_url, "data": form_data},
+                    allow_private_networks=self.allow_private_networks,
+                    allowed_target_hosts=self.allowed_target_hosts,
+                    max_response_bytes=self.max_response_bytes,
+                )
+                self.last_status_code = resp.status_code
+                if not (200 <= resp.status_code < 300):
+                    raise RuntimeError(
+                        f"OAuth2 token endpoint returned HTTP {resp.status_code}"
+                    )
+                body = resp.json()
+                if not isinstance(body, dict) or not body.get("access_token"):
+                    raise RuntimeError("OAuth2 token response missing 'access_token'")
+                token_val = str(body["access_token"])
+            elif auth_type == "http_login":
+                raw_req = {
+                    "method": str(self.cfg.get("method") or "POST"),
+                    "path": str(self.cfg.get("path_or_url") or "/login"),
+                    "headers": dict(self.cfg.get("headers") or {}),
+                    "query": {},
+                    "json_body": self.cfg.get("json_body"),
+                    "form_body": self.cfg.get("form_body"),
+                }
+                render_errs: list[str] = []
+                rendered = render_request_spec(
+                    raw_req,
+                    context_vars=self.context_vars,
+                    global_vars=self.global_vars,
+                    render_errors=render_errs,
+                )
+                unresolved = find_unresolved_placeholders(rendered)
+                if unresolved:
+                    joined_unres = ", ".join(unresolved)
+                    raise ValueError(
+                        f"Unresolved placeholders in http_login auth_config: {joined_unres}"
+                    )
+                req_kwargs, _snap = _prepare_request_kwargs(
+                    self.base_url,
+                    rendered,
+                    unresolved,
+                    service_urls=self.service_urls,
+                )
+                resp = _send_bounded_request(
+                    auth_client,
+                    req_kwargs,
+                    allow_private_networks=self.allow_private_networks,
+                    allowed_target_hosts=self.allowed_target_hosts,
+                    max_response_bytes=self.max_response_bytes,
+                )
+                self.last_status_code = resp.status_code
+                if not (200 <= resp.status_code < 300):
+                    raise RuntimeError(
+                        f"http_login endpoint returned HTTP {resp.status_code}"
+                    )
+                try:
+                    resp_json = resp.json()
+                except ValueError:
+                    resp_json = None
+                tmp_ctx: dict[str, Any] = {}
+                extract_errs: list[str] = []
+                local_sens: list[str] = []
+                extract_variables(
+                    resp_json,
+                    [
+                        {
+                            "var_name": self.export_var,
+                            "source": str(self.cfg.get("extract_source") or "json"),
+                            "expression": str(self.cfg.get("extract_expr") or ""),
+                            "required": True,
+                            "sensitive": True,
+                        }
+                    ],
+                    tmp_ctx,
+                    response_headers=dict(resp.headers),
+                    response_cookies=_parse_response_cookies(resp),
+                    response_text=resp.text,
+                    extraction_errors=extract_errs,
+                    sensitive_values=local_sens,
+                )
+                for sv in local_sens:
+                    self._add_sensitive(sv)
+                if extract_errs or self.export_var not in tmp_ctx or not tmp_ctx[self.export_var]:
+                    raise RuntimeError(
+                        f"http_login failed to extract {self.export_var}: "
+                        + ("; ".join(extract_errs) if extract_errs else "empty token")
+                    )
+                token_val = str(tmp_ctx[self.export_var])
+            else:
+                raise ValueError(f"Unsupported environment auth_config type: {auth_type!r}")
+
+        self.current_token = token_val
+        self.context_vars[self.export_var] = token_val
+        self._add_sensitive(token_val)
+        prefix = self.token_prefix.strip()
+        if prefix:
+            self._add_sensitive(f"{prefix} {token_val}")
+        self.token_epoch += 1
+        return token_val
+
+    def ensure_initial(self) -> str | None:
+        """执行启动期初始鉴权握手；失败时返回脱敏错误摘要而不抛出异常。"""
+        if not self.enabled:
+            return None
+        try:
+            with self._lock:
+                self._perform_handshake()
+            return None
+        except Exception as exc:
+            with (self._sensitive_lock or nullcontext()):
+                snap_sens = tuple(self.sensitive_values)
+            safe_msg = redact_sensitive_payload(
+                str(exc),
+                snap_sens,
+                mask_sensitive_keys=True,
+            )
+            return f"Environment auth_config handshake failed: {safe_msg}"
+
+    def refresh_if_needed(self, seen_epoch: int) -> bool:
+        """并发单飞刷新 Token；若已有其他线程完成刷新则直接复用新 epoch。"""
+        if not self.enabled or not self.refresh_on_401:
+            return False
+        with self._lock:
+            if self.token_epoch != seen_epoch:
+                return True
+            if self.refresh_count >= self.max_refreshes:
+                return False
+            self.refresh_count += 1
+            try:
+                self._perform_handshake()
+                return True
+            except Exception:
+                return False
+
+    def should_refresh_for_case(
+        self,
+        raw_request: dict[str, Any],
+        assertions: list[dict[str, Any]],
+        poll_cfg: dict[str, Any] | None,
+    ) -> bool:
+        if not self.enabled or not self.refresh_on_401:
+            return False
+        # 若用例预期状态码包含 401（如鉴权失败/安全测试），严禁自动刷新掩盖 401
+        all_rules = list(assertions)
+        if isinstance(poll_cfg, dict) and isinstance(poll_cfg.get("until_assertions"), list):
+            all_rules.extend(poll_cfg["until_assertions"])
+        for rule in all_rules:
+            if not isinstance(rule, dict) or rule.get("type") != "status_code":
+                continue
+            exp = rule.get("expected")
+            if isinstance(exp, int) and exp == 401:
+                return False
+            if isinstance(exp, str) and "401" in exp:
+                return False
+            if isinstance(exp, list) and any(str(x).strip() == "401" for x in exp):
+                return False
+
+        # 用例显式覆盖注入头时，仅当引用 export_var 才允许自动 401 续期（豁免跨角色与字面量）
+        raw_headers = raw_request.get("headers") or {}
+        if isinstance(raw_headers, dict):
+            inject_lower = self.inject_header.lower()
+            export_pattern = re.compile(rf"\{{\{{\s*{re.escape(self.export_var)}\s*\}}\}}")
+            for hk, hv in raw_headers.items():
+                if str(hk).strip().lower() == inject_lower:
+                    hv_str = "" if hv is None else str(hv)
+                    if not export_pattern.search(hv_str):
+                        return False
+        return True
+
+__all__ = ["_EnvAuthManager"]

@@ -14,7 +14,7 @@ from sqlalchemy.orm import sessionmaker
 from api_pilot.core.config import Settings
 from api_pilot.core.db import create_db_engine, init_db
 from api_pilot.core.llm_client import LLMClient
-from api_pilot.engine import load_runner, test_executor
+from api_pilot.engine import env_auth, http_transport, load_runner, test_executor
 from api_pilot.models import (
     ApiEndpoint,
     CaseResult,
@@ -26,6 +26,11 @@ from api_pilot.models import (
 )
 from api_pilot.services import coverage_planner
 from api_pilot.services.ai_repairer import generate_repair_proposal
+from api_pilot.services.coverage import point_planner
+from api_pilot.services.eval_scenarios.ticketing import (
+    TICKETING_ENV_AUTH_CONFIG,
+    TICKETING_ENV_GLOBAL_VARS,
+)
 from api_pilot.services.import_service import import_har_to_project
 from api_pilot.services.llm_eval_service import (
     render_eval_markdown_report,
@@ -268,12 +273,19 @@ def test_strangler_facades_subprocess_bytecode_and_dual_entry(tmp_path: Path) ->
 
     assert load_runner.percentile([10.0, 20.0, 30.0], 50.0) == 20.0
     assert test_executor._percentile([10.0, 20.0, 30.0], 50.0) == 20.0
-    assert hasattr(coverage_planner, "_build_baseline_request")
+    assert test_executor._EnvAuthManager is env_auth._EnvAuthManager
+    assert test_executor._prepare_request_kwargs is http_transport._prepare_request_kwargs
+    assert test_executor._send_with_safe_retry is http_transport._send_with_safe_retry
+    assert coverage_planner._build_baseline_request is point_planner.build_baseline_request
+    assert coverage_planner.plan_endpoint_coverage is point_planner.plan_endpoint_coverage
     assert hasattr(coverage_planner, "evaluate_endpoint_coverage")
     assert hasattr(coverage_planner, "evaluate_project_coverage")
     assert hasattr(coverage_planner, "recommend_flow_order")
     assert hasattr(coverage_planner, "PlannedCoveragePoint")
     assert hasattr(coverage_planner, "SynthesizedDdtMatrix")
+    assert TICKETING_ENV_AUTH_CONFIG["type"] == "http_login"
+    assert TICKETING_ENV_AUTH_CONFIG["export_var"] == "ticket_token"
+    assert "ticket_username" in TICKETING_ENV_GLOBAL_VARS
 
     # 双入口子进程兼容：python -B -m api_pilot.engine.test_executor
     out_path = tmp_path / "dual_out.json"

@@ -262,6 +262,8 @@ async def run_llm_golden_evaluation(
     if normalized_scenario == "ticketing":
         from api_pilot.services.eval_scenarios.ticketing import (
             TICKETING_DEFECT_CATALOG,
+            TICKETING_ENV_AUTH_CONFIG,
+            TICKETING_ENV_GLOBAL_VARS,
             create_ticketing_app,
             reset_ticketing_state,
         )
@@ -269,6 +271,8 @@ async def run_llm_golden_evaluation(
         target_asgi = create_ticketing_app()
         reset_fn = reset_ticketing_state
         defect_catalog = TICKETING_DEFECT_CATALOG
+        env_auth_config: dict[str, Any] = dict(TICKETING_ENV_AUTH_CONFIG)
+        env_global_vars: dict[str, Any] = dict(TICKETING_ENV_GLOBAL_VARS)
         target_keys = [
             ("POST", "/tickets/auth/login"),
             ("POST", "/tickets"),
@@ -282,6 +286,8 @@ async def run_llm_golden_evaluation(
         from target_app.main import reset_state as reset_fn
 
         defect_catalog = SEEDED_DEFECT_CATALOG
+        env_auth_config = {}
+        env_global_vars = {}
         target_keys = [
             ("POST", "/auth/register"),
             ("POST", "/auth/login"),
@@ -337,6 +343,8 @@ async def run_llm_golden_evaluation(
                 target_keys=target_keys,
                 defect_catalog=defect_catalog,
                 flow_scenario_desc=flow_scenario_desc,
+                env_auth_config=env_auth_config,
+                env_global_vars=env_global_vars,
             )
         finally:
             engine.dispose()
@@ -449,6 +457,8 @@ async def _execute_golden_eval_session(
     target_keys: list[tuple[str, str]] | None = None,
     defect_catalog: dict[str, str] | None = None,
     flow_scenario_desc: str = "用户注册登录浏览商品并创建与查询订单",
+    env_auth_config: dict[str, Any] | None = None,
+    env_global_vars: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if target_app is None or reset_fn is None:
         from target_app.main import app as default_app
@@ -479,7 +489,13 @@ async def _execute_golden_eval_session(
         db.add(proj)
         db.commit()
         db.refresh(proj)
-        env = Environment(project_id=proj.id, name="target", base_url=base_url, global_vars={})
+        env = Environment(
+            project_id=proj.id,
+            name="target",
+            base_url=base_url,
+            global_vars=dict(env_global_vars or {}),
+            auth_config=dict(env_auth_config or {}),
+        )
         db.add(env)
         db.commit()
         db.refresh(env)
@@ -650,14 +666,17 @@ async def _execute_golden_eval_session(
         db.refresh(suite)
 
         # 第 1 轮：已修复版靶场（用于判定可执行性与误报）
+        run_auth_payload = {"auth_config": dict(env.auth_config)} if env.auth_config else {}
         reset_target_state(defects_enabled=False)
         fixed_exec = await asyncio.to_thread(
             execute_run,
             {
                 "run_id": 1,
                 "base_url": base_url,
-                "global_vars": {},
+                "global_vars": dict(env.global_vars or {}),
+                "allow_private_networks": True,
                 "allow_private_network_urls": True,
+                **run_auth_payload,
                 "cases": exec_payloads,
             },
         )
@@ -672,8 +691,10 @@ async def _execute_golden_eval_session(
             {
                 "run_id": 2,
                 "base_url": base_url,
-                "global_vars": {},
+                "global_vars": dict(env.global_vars or {}),
+                "allow_private_networks": True,
                 "allow_private_network_urls": True,
+                **run_auth_payload,
                 "cases": exec_payloads,
             },
         )

@@ -200,3 +200,11 @@
   2. **实战驱动 Prompt、`repair` 控量与 HAR 元数据保护**: 在 `ai_generator._SYSTEM_PROMPT` 增补未授权用例显式置空注入头与无约束路径 ID 兼容状态码规则；`ai_repairer` 限制 `max_tokens=4096` 并要求简洁 JSON；`upsert_parsed_endpoints` 新增 `preserve_existing_metadata=False`，`import_har_to_project` 显式传 `True` 防止流量录制覆盖权威 OpenAPI 契约。
   3. **只读容器字节码加固与首批绞杀者拆包**: `runner_service._SUBPROCESS_ENV_ALLOWLIST` 增加 `PYTHONDONTWRITEBYTECODE` 且两处子进程启动命令显式加 `-B`；从 `test_executor.py` 抽离 `engine/load_runner.py`（通过参数动态注入客户端工厂，保障 `monkeypatch` 穿透有效）；从 `coverage_planner.py` 抽离 `services/coverage/{models,evaluator}.py`（通过参数注入规划函数维持无环 DAG 与零相对导入，原入口保留全部 Facade 重导出与 `_build_baseline_request` 别名）。
   4. **`eval-llm` 多场景黄金评测集**: 新增 `services/eval_scenarios/ticketing.py`（工单状态机与工时校验双模式靶标），`eval-llm` 新增可选 `--scenario ecommerce|ticketing|all`（默认 `ecommerce` 100% 向后兼容），同步在 `core/mock_llm.py` 补齐离线确定性响应。
+
+## ADR-030: 第二批后端绞杀者拆包与 `ticketing` 评测自动鉴权接线（L2）
+- **背景**: 阶段四真实 LLM `ticketing` 评测暴露未注入默认 `auth_config` 导致 `login` 失败波及 33 条用例缺 token；同时 `test_executor.py`（2947 行）与 `coverage_planner.py`（2752 行）仍可继续按低耦合边界瘦身。
+- **决策**:
+  1. **`ticketing` 场景接入标准 `http_login` 自动鉴权**: 在 `eval_scenarios/ticketing.py` 导出 `TICKETING_ENV_AUTH_CONFIG` 与 `TICKETING_ENV_GLOBAL_VARS`，由 `llm_eval_service.py` 写入隔离评测 `Environment` 并透传至 `execute_run`（`ecommerce` 场景保持不变），真实检验环境自动鉴权 + H5 未授权置空头闭环。
+  2. **第二批绞杀者拆包（保持零 DB 迁移、零相对导入、Facade 全重导出）**:
+     - 从 `test_executor.py` 拆离 `engine/http_transport.py`（Cookie 策略、BorrowedTransport、URL/Multipart/Header 组装、有界请求与安全重试）与 `engine/env_auth.py`（`_EnvAuthManager`）；传输层不硬绑定 `create_ssrf_safe_*` 客户端工厂，保障 `monkeypatch` 穿透；
+     - 从 `coverage_planner.py` 拆离 `services/coverage/point_planner.py`（嵌套路径操作、基线请求构造、检查点规划、fast 筛选与 Prompt 格式化），原入口保留全部重导出与 `_build_baseline_request` 别名。
