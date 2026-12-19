@@ -672,3 +672,32 @@ def test_data_source_postgresql_and_timeout_seconds_contract(
         app.dependency_overrides.clear()
         app.dependency_overrides.update(prev_overrides)
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_eval_llm_rbac_multi_profile_offline() -> None:
+    """验证 eval-llm --scenario rbac 在离线 mock 下通过 auth_profiles 检出水平/垂直越权。"""
+    from api_pilot.services.llm_eval_service import (
+        render_eval_markdown_report,
+        run_llm_golden_evaluation,
+    )
+
+    settings = Settings(llm_mode="mock", allow_private_network_urls=True)
+    report = await run_llm_golden_evaluation(
+        llm_mode="mock",
+        scenario="rbac",
+        settings=settings,
+    )
+    assert report["scenario"] == "rbac"
+    assert report["executable_rate"] == 1.0
+    assert report["false_positive_rate"] == 0.0
+    assert report["defect_recall"] == 1.0
+    assert set(report["detected_defects"]) == {
+        "R1_doc_horizontal_idor",
+        "R2_admin_vertical_escalation",
+    }
+    assert report["diagnosis_real_bug_precision"] == 1.0
+    assert report["overall_score"] >= 0.95
+    md = render_eval_markdown_report(report)
+    assert "R1_doc_horizontal_idor" in md
+    assert "R2_admin_vertical_escalation" in md

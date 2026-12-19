@@ -1001,6 +1001,34 @@ def _generate_mock_diagnosis(mock_context: dict[str, Any]) -> str:
             "请检查目标服务可用性、环境 base_url 配置、网络连通性及请求超时时间设置。"
         )
     elif (
+        method == "GET"
+        and "/workspace/docs/" in path
+        and status_code == 200
+    ):
+        category = "real_bug"
+        confidence = 0.96
+        is_repairable = False
+        root_cause = (
+            f"接口 {method} {path}（「{case_name}」）存在水平越权（IDOR）缺陷："
+            "其他普通成员可读取非本人私有文档（返回 HTTP 200）。"
+        )
+        evidence_parts.append(f"path={path}, HTTP 200")
+        suggestion = "请在文档详情接口校验 owner == current_user 或管理员角色，否则返回 HTTP 403。"
+    elif (
+        method == "DELETE"
+        and "/workspace/audit-logs/" in path
+        and status_code == 200
+    ):
+        category = "real_bug"
+        confidence = 0.97
+        is_repairable = False
+        root_cause = (
+            f"接口 {method} {path}（「{case_name}」）存在垂直越权缺陷："
+            "非管理员角色可删除审计日志（返回 HTTP 200）。"
+        )
+        evidence_parts.append(f"path={path}, HTTP 200")
+        suggestion = "请在审计日志删除接口强制校验 admin 角色，否则返回 HTTP 403 Forbidden。"
+    elif (
         method == "POST"
         and path.rstrip("/").endswith("/tickets")
         and isinstance(req_body.get("estimated_hours"), (int, float))
@@ -1380,6 +1408,84 @@ def _build_ticketing_mock_cases(
     return [dict(matched[s]) for s in strategies if s in matched]
 
 
+def _build_rbac_mock_cases(
+    method: str,
+    path: str,
+    strategies: Sequence[CaseType],
+) -> list[dict[str, Any]] | None:
+    """为多角色 RBAC/IDOR 评测靶标提供离线确定性用例模板（演练 auth_profiles）。"""
+    key = (method.upper(), path)
+    templates: dict[tuple[str, str], dict[CaseType, dict[str, Any]]] = {
+        ("POST", "/workspace/auth/login"): {
+            "negative": {
+                "name": "POST /workspace/auth/login - 异常 - 错误凭据拒绝登录",
+                "case_type": "negative",
+                "auth_profile": "none",
+                "request": {
+                    "method": "POST",
+                    "path": "/workspace/auth/login",
+                    "headers": {},
+                    "query": {},
+                    "json_body": {"username": "member_a", "credential": "wrong-cred"},
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "target": "", "expected": 401}],
+            },
+        },
+        ("POST", "/workspace/docs"): {
+            "security": {
+                "name": "POST /workspace/docs - 安全 - 匿名用户禁止创建文档",
+                "case_type": "security",
+                "auth_profile": "none",
+                "request": {
+                    "method": "POST",
+                    "path": "/workspace/docs",
+                    "headers": {},
+                    "query": {},
+                    "json_body": {"title": "匿名越权文档", "content": "unauth"},
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "target": "", "expected": [401, 403]}],
+            },
+        },
+        ("GET", "/workspace/docs/{doc_id}"): {
+            "security": {
+                "name": "GET /workspace/docs/{doc_id} - 安全 - member_b 禁止越权读取文档 #1",
+                "case_type": "security",
+                "auth_profile": "member_b",
+                "request": {
+                    "method": "GET",
+                    "path": "/workspace/docs/1",
+                    "headers": {},
+                    "query": {},
+                    "json_body": None,
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "target": "", "expected": [403, 404]}],
+            },
+        },
+        ("DELETE", "/workspace/audit-logs/{log_id}"): {
+            "security": {
+                "name": "DELETE /workspace/audit-logs/{log_id} - 安全 - member_a 禁止删除审计日志",
+                "case_type": "security",
+                "request": {
+                    "method": "DELETE",
+                    "path": "/workspace/audit-logs/1",
+                    "headers": {},
+                    "query": {},
+                    "json_body": None,
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "target": "", "expected": 403}],
+            },
+        },
+    }
+    matched = templates.get(key)
+    if matched is None:
+        return None
+    return [dict(matched[s]) for s in strategies if s in matched]
+
+
 def _build_mock_flow_cases(
     endpoints: list[dict[str, Any]],
     *,
@@ -1391,6 +1497,64 @@ def _build_mock_flow_cases(
         (str(ep.get("method", "GET")).upper(), str(ep.get("path", "/")))
         for ep in endpoints
     }
+    if ("POST", "/workspace/docs") in ep_keys_all and (
+        "DELETE",
+        "/workspace/audit-logs/{log_id}",
+    ) in ep_keys_all:
+        return [
+            {
+                "name": "RBAC流-1: member_a 创建私有文档",
+                "case_type": "positive",
+                "request": {
+                    "method": "POST",
+                    "path": "/workspace/docs",
+                    "headers": {},
+                    "query": {},
+                    "json_body": {
+                        "title": "私有文档_{{$random_str(6)}}",
+                        "content": "owner-only",
+                    },
+                },
+                "extract": [{"var_name": "created_doc_id", "jsonpath": "$.data.id"}],
+                "assertions": [
+                    {"type": "status_code", "target": "", "expected": 201},
+                    {"type": "jsonpath_eq", "target": "$.data.owner", "expected": "member_a"},
+                ],
+            },
+            {
+                "name": "RBAC流-2: member_a 读取本人文档",
+                "case_type": "positive",
+                "request": {
+                    "method": "GET",
+                    "path": "/workspace/docs/{{created_doc_id}}",
+                    "headers": {},
+                    "query": {},
+                    "json_body": None,
+                },
+                "extract": [],
+                "assertions": [
+                    {"type": "status_code", "target": "", "expected": 200},
+                    {"type": "jsonpath_eq", "target": "$.data.owner", "expected": "member_a"},
+                ],
+            },
+            {
+                "name": "RBAC流-3: admin 角色删除预设审计日志 #2",
+                "case_type": "positive",
+                "auth_profile": "admin",
+                "request": {
+                    "method": "DELETE",
+                    "path": "/workspace/audit-logs/2",
+                    "headers": {},
+                    "query": {},
+                    "json_body": None,
+                },
+                "extract": [],
+                "assertions": [
+                    {"type": "status_code", "target": "", "expected": 200},
+                    {"type": "jsonpath_eq", "target": "$.data.deleted_id", "expected": 2},
+                ],
+            },
+        ]
     if ("POST", "/tickets/auth/login") in ep_keys_all and ("POST", "/tickets") in ep_keys_all:
         return [
             {
@@ -1818,6 +1982,8 @@ def generate_mock_completion(
     cases = _build_target_app_mock_cases(method, path, strategies)
     if cases is None:
         cases = _build_ticketing_mock_cases(method, path, strategies)
+    if cases is None:
+        cases = _build_rbac_mock_cases(method, path, strategies)
     if cases is None:
         cases = _build_generic_mock_cases(
             method,

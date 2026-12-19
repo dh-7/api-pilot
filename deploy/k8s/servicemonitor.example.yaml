@@ -33,3 +33,5 @@ spec:
 #       credentials: "<METRICS_AUTH_TOKEN>"
 #     static_configs:
 #       - targets: ["apipilot-api.apipilot.svc.cluster.local:80"]
+#
+# 配套预置 Grafana 监控大盘 JSON：deploy/monitoring/grafana-dashboard-apipilot.json

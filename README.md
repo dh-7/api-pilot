@@ -13,7 +13,7 @@ AI 驱动的企业级自动化接口测试生成、执行、根因诊断与受�
 - **企业级安全、OIDC SSO、增强报告与集群可观测性**：
   - **认证与鉴权**：默认开启 `AUTH_ENABLED=true` 与 `ALLOW_PRIVATE_NETWORK_URLS=false`；支持本地 JWT（`token_version` 即时吊销）、企业 OIDC / OAuth2 + PKCE 单点登录、项目级 RBAC、`ap_live_` CI Token 与不可变审计日志。
   - **加密与备份恢复**：支持 `enc:v2:` AES-256-GCM 静态加密与 `api-pilot rotate-key` 单事务密钥轮转；支持 SQLite 在线热备、`pg_dump`/`pg_restore` 与跨方言 `logical_snapshot.tar.gz` 备份及校验恢复。
-  - **可观测性与报告**：全链路 `X-Request-ID`、`/health/ready`（含 DB 迁移版本与 Redis 探活）、`/metrics` Prometheus 集群指标（排队数、运行数、在线 Worker、待审核草稿数）；支持 JUnit XML、简体中文增强交互 HTML 报告（七态覆盖率与历史回归对比）及 `GET /runs/{rid}/compare`。
+  - **可观测性与报告**：全链路 `X-Request-ID`、`/health/ready`（含 DB 迁移版本与 Redis 探活）、`/metrics` Prometheus 集群指标（排队数、运行数、在线 Worker、待审核草稿数）及预置 Grafana 大盘模板 [grafana-dashboard-apipilot.json](deploy/monitoring/grafana-dashboard-apipilot.json)；支持 JUnit XML、简体中文增强交互 HTML 报告（七态覆盖率与历史回归对比）及 `GET /runs/{rid}/compare`。
 - **Web 可视化工作台**：基于 Vue 3 + TypeScript + Naive UI，涵盖登录与 OIDC SSO、项目概览、资产/用例审核门禁、DDT、测试集并发与草稿试跑、流式运行报告与历史回归对比、自愈回滚、RBAC/审计/运维面板。
 
 ## 环境要求
@@ -55,6 +55,8 @@ uv run api-pilot run-yaml --project-dir ./cases/project_1 --suite "Smoke Suite" 
 uv run api-pilot trigger --server http://127.0.0.1:8000 --suite-id 1 --env-id 1 --api-token ap_live_xxx --junit-out reports/junit.xml
 uv run api-pilot migrate --status
 uv run api-pilot eval-llm --min-score 0.80 --report-out reports/eval.json --report-md reports/eval.md
+uv run api-pilot eval-llm --scenario rbac --llm-mode mock --min-score 0.95
+uv run api-pilot eval-llm --scenario all --llm-mode mock --min-score 0.95
 ```
 
 ## 质量检查与验收

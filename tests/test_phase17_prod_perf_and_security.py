@@ -424,3 +424,67 @@ def test_t17_3_async_diagnose_run_dedup_and_execution(tmp_path: Path) -> None:
     finally:
         app.dependency_overrides.clear()
         engine.dispose()
+
+
+def test_grafana_dashboard_json_metrics_match_registry(tmp_path: Path) -> None:
+    """校验预置 Grafana Dashboard JSON 中全部 PromQL 指标名与实际导出 100% 一致。"""
+    import json
+    import re
+    from pathlib import Path as _Path
+
+    dashboard_path = _Path("deploy/monitoring/grafana-dashboard-apipilot.json")
+    assert dashboard_path.is_file(), f"Missing Grafana dashboard: {dashboard_path}"
+    dashboard = json.loads(dashboard_path.read_text(encoding="utf-8"))
+    assert dashboard["uid"] == "apipilot-prod-overview"
+    assert dashboard["schemaVersion"] == 39
+    panels = dashboard.get("panels") or []
+    assert len([p for p in panels if p.get("type") != "row"]) >= 10
+
+    from api_pilot.core.observability import MetricsRegistry
+
+    _settings, factory, engine = _build_env(tmp_path)
+    try:
+        reg = MetricsRegistry(db_cache_ttl_seconds=0.0)
+        reg.record_http_request(
+            method="GET", path="/health", status_code=200, duration_seconds=0.02
+        )
+        with factory() as db:
+            proj = Project(name="GrafanaProj")
+            db.add(proj)
+            db.flush()
+            env = Environment(project_id=proj.id, name="dev", base_url="http://127.0.0.1:8001")
+            suite = TestSuite(project_id=proj.id, name="S", case_ids=[])
+            db.add_all([env, suite])
+            db.flush()
+            db.add(TestRun(suite_id=suite.id, env_id=env.id, status="completed", total=1, passed=1))
+            db.add(
+                AiGenerationJob(
+                    project_id=proj.id,
+                    job_type="endpoint",
+                    title="GrafanaJob",
+                    status="completed",
+                    current_stage="done",
+                    stage_message="done",
+                )
+            )
+            db.commit()
+            rendered = reg.render_prometheus(db, active_runs=1, online_workers=1, scope="all")
+
+        exported_metrics = set(
+            re.findall(r"^(apipilot_[a-z0-9_]+)(?:\{|\s)", rendered, flags=re.MULTILINE)
+        )
+        exprs = [
+            str(t["expr"])
+            for p in panels
+            for t in (p.get("targets") or [])
+            if isinstance(t, dict) and t.get("expr")
+        ]
+        assert exprs
+        referenced_metrics = {
+            m for expr in exprs for m in re.findall(r"\bapipilot_[a-z0-9_]+\b", expr)
+        }
+        assert referenced_metrics
+        unknown = sorted(referenced_metrics - exported_metrics)
+        assert not unknown, f"Grafana dashboard references unknown metrics: {unknown}"
+    finally:
+        engine.dispose()

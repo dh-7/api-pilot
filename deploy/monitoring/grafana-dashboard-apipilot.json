@@ -1,0 +1,296 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "采集 ApiPilot /metrics?scope=process 与 /metrics?scope=cluster 的 Prometheus 数据源",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "ApiPilot 生产环境可观测监控大盘（区分 process 与 cluster 口径，避免多副本 Gauge 重复求和）",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 1,
+      "panels": [],
+      "title": "1. HTTP 吞吐与延迟（scope=process）",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 1 },
+      "id": 2,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {
+          "expr": "sum by (status) (rate(apipilot_http_requests_total{job=~\"$job_process\"}[5m]))",
+          "legendFormat": "HTTP {{status}}",
+          "refId": "A"
+        }
+      ],
+      "title": "HTTP 请求速率（按状态码）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 1 },
+      "id": 3,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(apipilot_http_request_duration_seconds_bucket{job=~\"$job_process\"}[5m])))",
+          "legendFormat": "P95",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(apipilot_http_request_duration_seconds_bucket{job=~\"$job_process\"}[5m])))",
+          "legendFormat": "P99",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(apipilot_http_request_duration_seconds_sum{job=~\"$job_process\"}[5m])) / clamp_min(sum(rate(apipilot_http_request_duration_seconds_count{job=~\"$job_process\"}[5m])), 1e-6)",
+          "legendFormat": "AVG",
+          "refId": "C"
+        }
+      ],
+      "title": "HTTP 请求延迟（P95 / P99 / AVG）",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 9 },
+      "id": 4,
+      "panels": [],
+      "title": "2. 执行队列与 Worker 健康（scope=cluster / process）",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "decimals": 0 }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 10 },
+      "id": 5,
+      "targets": [
+        {
+          "expr": "max(apipilot_online_workers{job=~\"$job_cluster\"})",
+          "legendFormat": "在线 Worker",
+          "refId": "A"
+        }
+      ],
+      "title": "在线 Worker 节点数",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "decimals": 0 }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 10 },
+      "id": 6,
+      "targets": [
+        {
+          "expr": "max(apipilot_queued_runs{job=~\"$job_cluster\"})",
+          "legendFormat": "排队中",
+          "refId": "A"
+        }
+      ],
+      "title": "排队待抢占运行数",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "decimals": 0 }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 10 },
+      "id": 7,
+      "targets": [
+        {
+          "expr": "max(apipilot_running_runs{job=~\"$job_cluster\"})",
+          "legendFormat": "DB 运行中",
+          "refId": "A"
+        }
+      ],
+      "title": "集群运行中批次数（DB）",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "decimals": 0 }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 10 },
+      "id": 8,
+      "targets": [
+        {
+          "expr": "sum(apipilot_active_runs{job=~\"$job_process\"})",
+          "legendFormat": "进程内活跃子进程",
+          "refId": "A"
+        }
+      ],
+      "title": "进程内活跃 Pytest 子进程",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "decimals": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 14 },
+      "id": 9,
+      "targets": [
+        {
+          "expr": "max by (status) (apipilot_test_runs_total{job=~\"$job_cluster\"})",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        }
+      ],
+      "title": "测试批次状态分布（cluster）",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 },
+      "id": 10,
+      "panels": [],
+      "title": "3. AI 异步任务与用例审核积压",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "decimals": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 16, "x": 0, "y": 23 },
+      "id": 11,
+      "targets": [
+        {
+          "expr": "max by (status) (apipilot_ai_jobs_total{job=~\"$job_cluster\"})",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        }
+      ],
+      "title": "AI 异步生成/批量诊断任务状态",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "decimals": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 23 },
+      "id": 12,
+      "targets": [
+        {
+          "expr": "max(apipilot_draft_cases_total{job=~\"$job_cluster\"})",
+          "legendFormat": "待审核草稿",
+          "refId": "A"
+        }
+      ],
+      "title": "待人工审核 AI 草稿用例数",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 31 },
+      "id": 13,
+      "panels": [],
+      "title": "4. LLM 吞吐与 Token 账单",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 10, "x": 0, "y": 32 },
+      "id": 14,
+      "targets": [
+        {
+          "expr": "sum(rate(apipilot_llm_requests_processed_total{job=~\"$job_process\"}[5m]))",
+          "legendFormat": "LLM 请求/秒",
+          "refId": "A"
+        }
+      ],
+      "title": "LLM 请求处理速率（process）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "decimals": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 7, "x": 10, "y": 32 },
+      "id": 15,
+      "targets": [
+        {
+          "expr": "max(apipilot_llm_calls_total{job=~\"$job_cluster\"})",
+          "legendFormat": "累计调用数",
+          "refId": "A"
+        }
+      ],
+      "title": "保留期内 LLM 调用总数",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "decimals": 0 }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 7, "x": 17, "y": 32 },
+      "id": 16,
+      "targets": [
+        {
+          "expr": "max(apipilot_llm_tokens_total{job=~\"$job_cluster\"})",
+          "legendFormat": "累计 Token",
+          "refId": "A"
+        }
+      ],
+      "title": "保留期内 LLM Token 总消耗",
+      "type": "stat"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["apipilot", "prometheus", "production"],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "label": "Prometheus 数据源",
+        "multi": false,
+        "name": "DS_PROMETHEUS",
+        "options": [],
+        "query": "prometheus",
+        "type": "datasource"
+      },
+      {
+        "current": { "selected": true, "text": "apipilot-api-process-monitor", "value": "apipilot-api-process-monitor" },
+        "hide": 0,
+        "label": "Process Job",
+        "name": "job_process",
+        "query": "apipilot-api-process-monitor",
+        "type": "textbox"
+      },
+      {
+        "current": { "selected": true, "text": "apipilot-cluster", "value": "apipilot-cluster" },
+        "hide": 0,
+        "label": "Cluster Job",
+        "name": "job_cluster",
+        "query": "apipilot-cluster",
+        "type": "textbox"
+      }
+    ]
+  },
+  "time": { "from": "now-6h", "to": "now" },
+  "timezone": "browser",
+  "title": "ApiPilot 生产环境监控总览",
+  "uid": "apipilot-prod-overview",
+  "version": 1
+}

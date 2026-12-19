@@ -109,6 +109,12 @@ def _map_case_to_seeded_defect(case_obj: TestCase, *, scenario: str = "ecommerce
         if method == "POST" and path.startswith("/tickets/") and path.endswith("/transition"):
             return "T2_ticket_closed_transition"
         return None
+    if scenario == "rbac":
+        if method == "GET" and path.startswith("/workspace/docs/"):
+            return "R1_doc_horizontal_idor"
+        if method == "DELETE" and path.startswith("/workspace/audit-logs/"):
+            return "R2_admin_vertical_escalation"
+        return None
     if method == "POST" and path == "/orders":
         return "D1_order_quantity_stock"
     if method == "GET" and (path == "/orders" or path.startswith("/orders/")):
@@ -226,7 +232,7 @@ async def run_llm_golden_evaluation(
 ) -> dict[str, Any]:
     """在隔离靶场上执行双版本差分黄金评测（支持 ecommerce / ticketing / all 多场景）。"""
     normalized_scenario = (scenario or "ecommerce").strip().lower()
-    if normalized_scenario not in {"ecommerce", "ticketing", "all"}:
+    if normalized_scenario not in {"ecommerce", "ticketing", "rbac", "all"}:
         raise ValueError(f"Unsupported eval-llm scenario: {scenario!r}")
 
     if normalized_scenario == "all":
@@ -244,7 +250,14 @@ async def run_llm_golden_evaluation(
             scenario="ticketing",
             settings=settings,
         )
-        return _aggregate_multi_scenario_reports([ec_report, tk_report])
+        rbac_report = await run_llm_golden_evaluation(
+            llm_mode=llm_mode,
+            llm_config_id=llm_config_id,
+            llm_timeout_seconds=llm_timeout_seconds,
+            scenario="rbac",
+            settings=settings,
+        )
+        return _aggregate_multi_scenario_reports([ec_report, tk_report, rbac_report])
 
     base_settings = settings or get_settings()
     update_map: dict[str, Any] = {"allow_private_network_urls": True}
@@ -259,6 +272,7 @@ async def run_llm_golden_evaluation(
     if eval_settings.llm_mode == "openai_compatible" or llm_config_id is not None:
         seed_llm_cfg = _snapshot_source_llm_config(base_settings, llm_config_id=llm_config_id)
 
+    env_auth_profiles: dict[str, Any] = {}
     if normalized_scenario == "ticketing":
         from api_pilot.services.eval_scenarios.ticketing import (
             TICKETING_DEFECT_CATALOG,
@@ -281,6 +295,29 @@ async def run_llm_golden_evaluation(
             ("POST", "/tickets/{ticket_id}/transition"),
         ]
         flow_scenario_desc = "用户登录工单系统、创建工单并查询详情"
+    elif normalized_scenario == "rbac":
+        from api_pilot.services.eval_scenarios.rbac import (
+            RBAC_DEFECT_CATALOG,
+            RBAC_ENV_AUTH_CONFIG,
+            RBAC_ENV_AUTH_PROFILES,
+            RBAC_ENV_GLOBAL_VARS,
+            create_rbac_app,
+            reset_rbac_state,
+        )
+
+        target_asgi = create_rbac_app()
+        reset_fn = reset_rbac_state
+        defect_catalog = RBAC_DEFECT_CATALOG
+        env_auth_config = dict(RBAC_ENV_AUTH_CONFIG)
+        env_auth_profiles = dict(RBAC_ENV_AUTH_PROFILES)
+        env_global_vars = dict(RBAC_ENV_GLOBAL_VARS)
+        target_keys = [
+            ("POST", "/workspace/auth/login"),
+            ("POST", "/workspace/docs"),
+            ("GET", "/workspace/docs/{doc_id}"),
+            ("DELETE", "/workspace/audit-logs/{log_id}"),
+        ]
+        flow_scenario_desc = "多角色成员创建读取私有文档并由管理员清理审计日志"
     else:
         from target_app.main import app as target_asgi
         from target_app.main import reset_state as reset_fn
@@ -344,6 +381,7 @@ async def run_llm_golden_evaluation(
                 defect_catalog=defect_catalog,
                 flow_scenario_desc=flow_scenario_desc,
                 env_auth_config=env_auth_config,
+                env_auth_profiles=env_auth_profiles,
                 env_global_vars=env_global_vars,
             )
         finally:
@@ -458,6 +496,7 @@ async def _execute_golden_eval_session(
     defect_catalog: dict[str, str] | None = None,
     flow_scenario_desc: str = "用户注册登录浏览商品并创建与查询订单",
     env_auth_config: dict[str, Any] | None = None,
+    env_auth_profiles: dict[str, Any] | None = None,
     env_global_vars: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if target_app is None or reset_fn is None:
@@ -495,6 +534,7 @@ async def _execute_golden_eval_session(
             base_url=base_url,
             global_vars=dict(env_global_vars or {}),
             auth_config=dict(env_auth_config or {}),
+            auth_profiles=dict(env_auth_profiles or {}),
         )
         db.add(env)
         db.commit()
@@ -555,6 +595,8 @@ async def _execute_golden_eval_session(
                             )
                             or tc.case_type == "security"
                         )
+                    elif scenario == "rbac":
+                        is_defect_probe = tc.case_type in {"security", "negative"}
                     else:
                         is_defect_probe = (
                             (
@@ -666,7 +708,11 @@ async def _execute_golden_eval_session(
         db.refresh(suite)
 
         # 第 1 轮：已修复版靶场（用于判定可执行性与误报）
-        run_auth_payload = {"auth_config": dict(env.auth_config)} if env.auth_config else {}
+        run_auth_payload: dict[str, Any] = {}
+        if env.auth_config:
+            run_auth_payload["auth_config"] = dict(env.auth_config)
+        if env.auth_profiles:
+            run_auth_payload["auth_profiles"] = dict(env.auth_profiles)
         reset_target_state(defects_enabled=False)
         fixed_exec = await asyncio.to_thread(
             execute_run,
@@ -1006,6 +1052,10 @@ def render_eval_markdown_report(report: dict[str, Any]) -> str:
             from api_pilot.services.eval_scenarios.ticketing import TICKETING_DEFECT_CATALOG
 
             catalog_to_show = TICKETING_DEFECT_CATALOG
+        elif report.get("scenario") == "rbac":
+            from api_pilot.services.eval_scenarios.rbac import RBAC_DEFECT_CATALOG
+
+            catalog_to_show = RBAC_DEFECT_CATALOG
         else:
             catalog_to_show = SEEDED_DEFECT_CATALOG
         for defect_id, desc in catalog_to_show.items():

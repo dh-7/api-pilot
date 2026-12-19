@@ -70,12 +70,13 @@ async def test_eval_llm_ticketing_and_all_scenarios_offline() -> None:
         settings=settings,
     )
     assert all_report["scenario"] == "all"
-    assert set(all_report["scenarios"].keys()) == {"ecommerce", "ticketing"}
+    assert set(all_report["scenarios"].keys()) == {"ecommerce", "ticketing", "rbac"}
     assert all_report["overall_score"] >= 0.85
     all_md = render_eval_markdown_report(all_report)
     assert "分场景评测对比" in all_md
     assert "`ecommerce`" in all_md
     assert "`ticketing`" in all_md
+    assert "`rbac`" in all_md
 
 
 def test_har_import_preserves_existing_openapi_metadata(tmp_path: Path) -> None:

@@ -1354,7 +1354,7 @@ def build_parser() -> argparse.ArgumentParser:
     eval_p.add_argument("--llm-config-id", type=int, default=None)
     eval_p.add_argument(
         "--scenario",
-        choices=["ecommerce", "ticketing", "all"],
+        choices=["ecommerce", "ticketing", "rbac", "all"],
         default="ecommerce",
         help="Golden evaluation scenario suite to run (default: ecommerce)",
     )
