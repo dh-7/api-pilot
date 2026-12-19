@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -211,8 +212,20 @@ async def test_post_json_streams_bounded_and_blocks_redirects(
     assert redir_resp.status_code == 307
 
 
-def test_notification_url_parsing_cards_provider_codes_and_masking() -> None:
+def _fake_public_getaddrinfo(
+    _host: str,
+    port: int | str | None,
+    *_args: Any,
+    **_kwargs: Any,
+) -> list[Any]:
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
+
+
+def test_notification_url_parsing_cards_provider_codes_and_masking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """验证渠道自动识别、fragment 白名单、卡片安全构造、HTTP 200 业务码与 URL 脱敏。"""
+    monkeypatch.setattr("api_pilot.core.security.socket.getaddrinfo", _fake_public_getaddrinfo)
     t1 = parse_and_validate_webhook_url(
         "https://open.feishu.cn/open-apis/bot/v2/hook/abcdef1234567890#on=fail",
         allow_private_networks=True,
@@ -309,6 +322,7 @@ def test_schedule_test_notify_idor_viewer_masking_and_rate_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证 test-notify 跨项目 IDOR 404、no-store、10次/分限流及 viewer URL 脱敏。"""
+    monkeypatch.setattr("api_pilot.core.security.socket.getaddrinfo", _fake_public_getaddrinfo)
     _settings, _factory, client, engine = _setup_client(
         tmp_path,
         auth_enabled=True,
