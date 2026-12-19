@@ -208,6 +208,7 @@ jobs:
   frontend-e2e-smoke:
     name: Playwright Golden-Path E2E Smoke
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [backend, frontend]
     steps:
       - uses: actions/checkout@v4

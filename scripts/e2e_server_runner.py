@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import signal
@@ -16,10 +17,33 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from typing import BinaryIO
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 API_PORT = int(os.environ.get("E2E_API_PORT", "18000"))
 TARGET_PORT = int(os.environ.get("E2E_TARGET_PORT", "18001"))
+_PR_SET_PDEATHSIG = 1
+
+
+def _install_parent_death_signal() -> None:
+    """在 Linux 上绑定 PR_SET_PDEATHSIG，确保父进程被 SIGKILL 时子进程随同退出。"""
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+    except Exception:
+        pass
+
+
+def _dump_log_tail(log_path: Path, label: str, max_bytes: int = 8192) -> None:
+    if not log_path.is_file():
+        return
+    try:
+        raw = log_path.read_bytes()[-max_bytes:]
+        text = raw.decode("utf-8", errors="replace").strip()
+        if text:
+            print(f"[E2E] --- {label} log tail ---\n{text}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
 
 
 def _wait_health(url: str, timeout_s: float = 30.0) -> None:
@@ -40,17 +64,12 @@ def _terminate_proc(proc: subprocess.Popen[bytes] | None) -> None:
     if proc is None or proc.poll() is not None:
         return
     try:
-        if sys.platform == "win32":
-            proc.terminate()
-        else:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        proc.terminate()
         proc.wait(timeout=5.0)
     except Exception:
         try:
-            if sys.platform == "win32":
-                proc.kill()
-            else:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            proc.kill()
+            proc.wait(timeout=3.0)
         except Exception:
             pass
 
@@ -59,7 +78,10 @@ def main() -> int:
     tmp_dir = Path(tempfile.mkdtemp(prefix="apipilot_e2e_"))
     dist_dir = REPO_ROOT / "frontend" / "dist"
     if not dist_dir.is_dir():
-        print(f"ERROR: frontend/dist not found at {dist_dir}. Run npm run build first.", file=sys.stderr)
+        print(
+            f"ERROR: frontend/dist not found at {dist_dir}. Run npm run build first.",
+            file=sys.stderr,
+        )
         shutil.rmtree(tmp_dir, ignore_errors=True)
         return 2
 
@@ -89,10 +111,18 @@ def main() -> int:
         }
     )
 
-    popen_kwargs: dict[str, object] = {"cwd": str(REPO_ROOT)}
+    # 与父进程保持同一进程组，并重定向 stdio 到临时日志文件，杜绝子进程持有 CI 管道挂起
+    popen_kwargs: dict[str, object] = {
+        "cwd": str(REPO_ROOT),
+        "stdin": subprocess.DEVNULL,
+    }
     if sys.platform != "win32":
-        popen_kwargs["start_new_session"] = True
+        popen_kwargs["preexec_fn"] = _install_parent_death_signal
 
+    target_log_path = tmp_dir / "target.log"
+    api_log_path = tmp_dir / "api.log"
+    target_log_fh: BinaryIO | None = None
+    api_log_fh: BinaryIO | None = None
     target_proc: subprocess.Popen[bytes] | None = None
     api_proc: subprocess.Popen[bytes] | None = None
     stopping = False
@@ -106,6 +136,7 @@ def main() -> int:
         signal.signal(signal.SIGTERM, _handle_stop)
 
     try:
+        target_log_fh = target_log_path.open("wb")
         target_proc = subprocess.Popen(
             [
                 sys.executable,
@@ -123,10 +154,18 @@ def main() -> int:
                 "warning",
             ],
             env=common_env,
+            stdout=target_log_fh,
+            stderr=subprocess.STDOUT,
             **popen_kwargs,  # type: ignore[arg-type]
         )
-        _wait_health(f"http://127.0.0.1:{TARGET_PORT}/health")
+        try:
+            _wait_health(f"http://127.0.0.1:{TARGET_PORT}/health")
+        except Exception:
+            target_log_fh.flush()
+            _dump_log_tail(target_log_path, "target_app")
+            raise
 
+        api_log_fh = api_log_path.open("wb")
         api_proc = subprocess.Popen(
             [
                 sys.executable,
@@ -144,9 +183,17 @@ def main() -> int:
                 "warning",
             ],
             env=api_env,
+            stdout=api_log_fh,
+            stderr=subprocess.STDOUT,
             **popen_kwargs,  # type: ignore[arg-type]
         )
-        _wait_health(f"http://127.0.0.1:{API_PORT}/health")
+        try:
+            _wait_health(f"http://127.0.0.1:{API_PORT}/health")
+        except Exception:
+            api_log_fh.flush()
+            _dump_log_tail(api_log_path, "api_pilot")
+            raise
+
         print(
             f"[E2E] Ready: api=http://127.0.0.1:{API_PORT} target=http://127.0.0.1:{TARGET_PORT}",
             flush=True,
@@ -155,12 +202,22 @@ def main() -> int:
         while not stopping:
             if target_proc.poll() is not None or api_proc.poll() is not None:
                 print("[E2E] Child server exited unexpectedly.", file=sys.stderr, flush=True)
+                target_log_fh.flush()
+                api_log_fh.flush()
+                _dump_log_tail(target_log_path, "target_app")
+                _dump_log_tail(api_log_path, "api_pilot")
                 return 1
             time.sleep(0.3)
         return 0
     finally:
         _terminate_proc(api_proc)
         _terminate_proc(target_proc)
+        for fh in (api_log_fh, target_log_fh):
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
