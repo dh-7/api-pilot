@@ -29,7 +29,6 @@ from api_pilot.services.case_storage import (
     build_yaml_payload,
     delete_project_cases_dir,
     ensure_case_code,
-    hydrate_case_from_yaml,
     list_project_data_files,
     read_project_data_file,
     resolve_cases_dir,
@@ -148,11 +147,32 @@ def _mask_sensitive_mapping(
     return obj
 
 
+def _mask_dsn_userinfo(raw_dsn: str) -> str:
+    """脱敏数据源 DSN 中的 user:password@ 凭据片段，防止导出 YAML 泄露。"""
+    import re as _re
+
+    return _re.sub(r"://([^:/?#\s]+):([^@/?#\s]+)@", r"://\1:***@", raw_dsn)
+
+
+def _validate_single_auth_urls_static(auth_config: dict[str, Any] | None) -> None:
+    if not isinstance(auth_config, dict):
+        return
+    if auth_config.get("type") == "oauth2_client_credentials":
+        raw_tok = str(auth_config.get("token_url") or "").strip()
+        if raw_tok.startswith(("http://", "https://")):
+            validate_static_outbound_url(raw_tok, allow_private_networks=True)
+    elif auth_config.get("type") == "http_login":
+        raw_login = str(auth_config.get("path_or_url") or "").strip()
+        if raw_login.startswith(("http://", "https://")):
+            validate_static_outbound_url(raw_login, allow_private_networks=True)
+
+
 def _validate_env_urls_static(
     *,
     base_url: str,
     service_urls: dict[str, str],
     auth_config: dict[str, Any] | None,
+    auth_profiles: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, str]]:
     """对 YAML 导入的环境变量 URL 执行静态 SSRF 预检，拦云元数据与保留网段。"""
     try:
@@ -161,15 +181,10 @@ def _validate_env_urls_static(
             alias: validate_static_outbound_url(str(raw_url), allow_private_networks=True)
             for alias, raw_url in service_urls.items()
         }
-        if isinstance(auth_config, dict):
-            if auth_config.get("type") == "oauth2_client_credentials":
-                raw_tok = str(auth_config.get("token_url") or "").strip()
-                if raw_tok.startswith(("http://", "https://")):
-                    validate_static_outbound_url(raw_tok, allow_private_networks=True)
-            elif auth_config.get("type") == "http_login":
-                raw_login = str(auth_config.get("path_or_url") or "").strip()
-                if raw_login.startswith(("http://", "https://")):
-                    validate_static_outbound_url(raw_login, allow_private_networks=True)
+        _validate_single_auth_urls_static(auth_config)
+        if isinstance(auth_profiles, dict):
+            for prof_cfg in auth_profiles.values():
+                _validate_single_auth_urls_static(prof_cfg)
     except SSRFBlockedError as exc:
         raise PortableYamlError(str(exc)) from exc
     return clean_base, clean_services
@@ -210,6 +225,28 @@ def build_environments_yaml_payload(
                 mask_secrets=mask_secrets,
                 exempt_keys=_AUTH_META_KEYS,
             )
+        raw_profiles = getattr(env, "auth_profiles", None)
+        if isinstance(raw_profiles, dict) and raw_profiles:
+            entry["auth_profiles"] = {
+                str(pname): _mask_sensitive_mapping(
+                    dict(pcfg),
+                    mask_secrets=mask_secrets,
+                    exempt_keys=_AUTH_META_KEYS,
+                )
+                for pname, pcfg in raw_profiles.items()
+                if isinstance(pcfg, dict)
+            }
+        raw_ds = getattr(env, "data_sources", None)
+        if isinstance(raw_ds, dict) and raw_ds:
+            exported_ds: dict[str, Any] = {}
+            for ds_name, ds_cfg in raw_ds.items():
+                if not isinstance(ds_cfg, dict):
+                    continue
+                ds_copy = dict(ds_cfg)
+                if isinstance(ds_copy.get("dsn"), str):
+                    ds_copy["dsn"] = _mask_dsn_userinfo(ds_copy["dsn"])
+                exported_ds[str(ds_name)] = ds_copy
+            entry["data_sources"] = exported_ds
         secret_keys = env.secret_keys
         if secret_keys:
             # Never persist or export plaintext secret_vars to YAML files on disk
@@ -281,10 +318,17 @@ def _upsert_environments_from_items(
             if str(v).strip() not in {"", "***", "****"}
         }
         auth_dict = spec.auth_config.model_dump() if spec.auth_config is not None else None
+        auth_profiles_dict = {
+            k: v.model_dump() for k, v in (spec.auth_profiles or {}).items()
+        }
+        data_sources_dict = {
+            k: v.model_dump() for k, v in (spec.data_sources or {}).items()
+        }
         clean_base, clean_services = _validate_env_urls_static(
             base_url=spec.base_url,
             service_urls=dict(spec.service_urls),
             auth_config=auth_dict,
+            auth_profiles=auth_profiles_dict,
         )
         existing = existing_by_name.get(spec.name)
         if existing is not None:
@@ -294,6 +338,8 @@ def _upsert_environments_from_items(
             existing.verify_tls = bool(spec.verify_tls)
             existing.service_urls = clean_services
             existing.auth_config = auth_dict
+            existing.auth_profiles = auth_profiles_dict
+            existing.data_sources = data_sources_dict
             if cleaned_secrets:
                 merged_secrets = dict(existing.secret_vars or {})
                 merged_secrets.update(cleaned_secrets)
@@ -311,6 +357,8 @@ def _upsert_environments_from_items(
                 verify_tls=bool(spec.verify_tls),
                 service_urls=clean_services,
                 auth_config=auth_dict,
+                auth_profiles=auth_profiles_dict,
+                data_sources=data_sources_dict,
             )
             db.add(env)
             existing_by_name[spec.name] = env
@@ -354,7 +402,7 @@ def build_suites_yaml_payload(
     )
     code_by_id: dict[int, str] = {}
     for tc in cases:
-        hydrated = hydrate_case_from_yaml(tc)
+        hydrated = tc
         code_by_id[tc.id] = ensure_case_code(hydrated)
 
     suites_by_id = {suite.id: suite for suite in suites}
@@ -431,7 +479,7 @@ def _upsert_suites_from_items(
     id_by_code: dict[str, int] = {}
     valid_ids: set[int] = set()
     for tc in project_cases:
-        hydrated = hydrate_case_from_yaml(tc)
+        hydrated = tc
         code = ensure_case_code(hydrated)
         id_by_code[code] = tc.id
         valid_ids.add(tc.id)
@@ -685,7 +733,7 @@ def export_project_bundle_yaml(
     portable_cases: list[dict[str, Any]] = []
     for tc in cases:
         ep_id = tc.endpoint_id
-        payload = build_yaml_payload(hydrate_case_from_yaml(tc), omit_default_test_data=True)
+        payload = build_yaml_payload(tc, omit_default_test_data=True)
         payload.pop("id", None)
         payload.pop("project_id", None)
         payload.pop("endpoint_id", None)

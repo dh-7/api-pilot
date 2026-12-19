@@ -26,8 +26,10 @@ from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.models import (
     AiGenerationJob,
     ApiEndpoint,
+    CaseResult,
     Environment,
     LLMConfig,
+    TestRun,
     TestSuite,
 )
 from api_pilot.models.base import utc_now
@@ -38,6 +40,7 @@ from api_pilot.schemas.test_case import (
     GenerateCasesRequest,
     GenerateFlowRequest,
 )
+from api_pilot.services.ai_diagnoser import diagnose_case_result
 from api_pilot.services.ai_generator import (
     generate_flow_for_endpoints,
     generate_test_cases_for_endpoint,
@@ -73,6 +76,10 @@ class AiJobValidationError(ValueError):
 
 class AiJobActiveLimitError(RuntimeError):
     """单项目活跃异步任务数已达上限。"""
+
+
+class AiJobConflictError(RuntimeError):
+    """同一目标已存在活跃异步 AI 任务，拒绝重复提交。"""
 
 
 class AiJobCancelConflictError(ValueError):
@@ -652,6 +659,139 @@ def _finalize_ai_job(
         session.commit()
 
 
+def submit_diagnose_run_job(
+    db: Session,
+    *,
+    run_id: int,
+    project_id: int,
+    llm_config_id: int | None = None,
+    force: bool = False,
+    created_by: int | None = None,
+    settings: Settings | None = None,
+    llm_client: LLMClient | None = None,
+) -> AiGenerationJob:
+    """提交运行批次失败用例的异步批量 AI 根因诊断任务（同 run_id 活跃去重）。"""
+    active_settings = settings or get_settings()
+    test_run = db.get(TestRun, run_id)
+    if test_run is None:
+        raise AiJobResourceNotFoundError(f"Test run {run_id} not found")
+    if test_run.status in {"pending", "running"}:
+        raise AiJobValidationError(
+            f"Test run {run_id} is still {test_run.status}; wait until it finishes"
+        )
+
+    _validate_common_submit_preconditions(
+        db,
+        project_id=project_id,
+        env_id=None,
+        llm_config_id=llm_config_id,
+        settings=active_settings,
+    )
+
+    existing_active = db.scalars(
+        select(AiGenerationJob).where(
+            AiGenerationJob.project_id == project_id,
+            AiGenerationJob.job_type == "diagnose_run",
+            AiGenerationJob.status.in_(_ACTIVE_AI_JOB_STATUSES),
+        )
+    ).all()
+    for active_job in existing_active:
+        req_payload = active_job.request_payload or {}
+        if int(req_payload.get("run_id") or 0) == int(run_id):
+            raise AiJobConflictError(
+                f"Run {run_id} already has an active diagnose_run job #{active_job.id}"
+            )
+
+    failed_stmt = select(CaseResult.id, CaseResult.ai_diagnosis).where(
+        CaseResult.run_id == run_id,
+        CaseResult.status.in_(("failed", "error")),
+    )
+    failed_rows = db.execute(failed_stmt).all()
+    if force:
+        target_ids = [int(r[0]) for r in failed_rows]
+    else:
+        target_ids = [int(r[0]) for r in failed_rows if not (r[1] and str(r[1]).strip())]
+    if not target_ids:
+        raise AiJobValidationError(
+            f"Test run {run_id} has no failed/error case results pending diagnosis"
+        )
+
+    job = AiGenerationJob(
+        project_id=project_id,
+        created_by=created_by,
+        job_type="diagnose_run",
+        title=f"批量诊断 Run #{run_id}（{len(target_ids)} 条失败用例）",
+        status="pending",
+        current_stage="queued",
+        stage_message="排队等待执行批量根因诊断",
+        progress_completed=0,
+        progress_total=len(target_ids),
+        request_payload={
+            "run_id": int(run_id),
+            "llm_config_id": llm_config_id,
+            "force": bool(force),
+            "target_case_result_ids": target_ids,
+            "user_id": created_by,
+        },
+        result_summary={
+            "run_id": int(run_id),
+            "diagnosed_count": 0,
+            "failed_count": 0,
+            "items": [],
+        },
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    _schedule_embedded_job(db, job, settings=active_settings, llm_client=llm_client)
+    return job
+
+
+def _build_diagnose_summary_dict(
+    *,
+    run_id: int,
+    items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    diagnosed_count = sum(1 for item in items if item.get("status") == "completed")
+    failed_count = sum(1 for item in items if item.get("status") == "failed")
+    return {
+        "run_id": int(run_id),
+        "diagnosed_count": diagnosed_count,
+        "failed_count": failed_count,
+        "total_targets": len(items),
+        "items": items,
+    }
+
+
+def _flush_diagnose_progress(
+    session_factory: sessionmaker[Session],
+    job_id: int,
+    *,
+    run_id: int,
+    completed_items: list[dict[str, Any]],
+    total: int,
+    stage_message: str | None = None,
+    expected_worker_id: str | None = None,
+) -> None:
+    now = utc_now()
+    summary = _build_diagnose_summary_dict(run_id=run_id, items=completed_items)
+    with session_factory() as session:
+        job = session.get(AiGenerationJob, job_id)
+        if job is None or job.status in _TERMINAL_AI_JOB_STATUSES:
+            return
+        if expected_worker_id and job.worker_id and job.worker_id != expected_worker_id:
+            return
+        db_now = _db_time(session, now)
+        job.progress_completed = len(completed_items)
+        job.progress_total = total
+        job.current_stage = "diagnosing"
+        job.result_summary = summary
+        if stage_message:
+            job.stage_message = stage_message[:500]
+        job.updated_at = db_now
+        session.commit()
+
+
 def _flush_batch_progress(
     session_factory: sessionmaker[Session],
     job_id: int,
@@ -769,6 +909,8 @@ async def execute_ai_generation_job(
     batch_dropped: list[dict[str, Any]] = []
     batch_warnings: list[dict[str, Any]] = []
     batch_probes: list[dict[str, Any]] = []
+    diag_items_completed: list[dict[str, Any]] = []
+    diag_run_id = int(payload.get("run_id") or 0)
 
     try:
         async with sem:
@@ -1253,6 +1395,120 @@ async def execute_ai_generation_job(
                     work = asyncio.create_task(_run_batch_coordinator())
                     local_handle.work_task = work
                     await work
+                elif job_type == "diagnose_run":
+                    async def _run_diagnose_coordinator() -> None:
+                        target_ids = [
+                            int(x) for x in (payload.get("target_case_result_ids") or [])
+                        ]
+                        diag_llm_id = payload.get("llm_config_id")
+                        diag_user_id = payload.get("user_id")
+                        total_targets = len(target_ids)
+                        await asyncio.to_thread(
+                            _update_ai_job_stage,
+                            session_factory,
+                            job_id,
+                            stage="diagnosing",
+                            message=f"正在并发诊断 {total_targets} 条失败用例...",
+                        )
+                        diag_sem = asyncio.Semaphore(3)
+                        diag_lock = asyncio.Lock()
+
+                        async def _diagnose_one(crid: int) -> None:
+                            if _is_cancelled():
+                                raise asyncio.CancelledError("Cancelled before case diagnosis")
+                            async with diag_sem:
+                                if _is_cancelled():
+                                    raise asyncio.CancelledError("Cancelled during case diagnosis")
+                                try:
+                                    # 每个并发子任务独占独立 Session，严禁跨协程共享事务
+                                    with session_factory() as item_db:
+                                        updated_cr = await diagnose_case_result(
+                                            item_db,
+                                            crid,
+                                            llm_config_id=diag_llm_id,
+                                            llm_client=active_client,
+                                            user_id=diag_user_id,
+                                        )
+                                        item_summary: dict[str, Any] = {
+                                            "case_result_id": crid,
+                                            "case_name": str(updated_cr.case_name),
+                                            "status": "completed",
+                                            "diagnosis_category": updated_cr.diagnosis_category,
+                                            "error_msg": None,
+                                        }
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as exc:
+                                    item_summary = {
+                                        "case_result_id": crid,
+                                        "case_name": f"CaseResult #{crid}",
+                                        "status": "failed",
+                                        "diagnosis_category": None,
+                                        "error_msg": str(exc)[:300],
+                                    }
+                                async with diag_lock:
+                                    diag_items_completed.append(item_summary)
+                                    snapshot_items = list(diag_items_completed)
+                                await asyncio.to_thread(
+                                    _flush_diagnose_progress,
+                                    session_factory,
+                                    job_id,
+                                    run_id=diag_run_id,
+                                    completed_items=snapshot_items,
+                                    total=total_targets,
+                                    stage_message=(
+                                        f"已诊断 {len(snapshot_items)}/{total_targets} 条失败用例"
+                                    ),
+                                    expected_worker_id=worker_id,
+                                )
+
+                        child_tasks = [
+                            asyncio.create_task(_diagnose_one(crid)) for crid in target_ids
+                        ]
+                        try:
+                            await asyncio.gather(*child_tasks)
+                        except BaseException:
+                            for t in child_tasks:
+                                if not t.done():
+                                    t.cancel()
+                            await asyncio.gather(*child_tasks, return_exceptions=True)
+                            raise
+
+                        final_summary = _build_diagnose_summary_dict(
+                            run_id=diag_run_id,
+                            items=diag_items_completed,
+                        )
+                        ok_count = int(final_summary["diagnosed_count"])
+                        fail_count = int(final_summary["failed_count"])
+                        if ok_count == total_targets:
+                            term_status = "completed"
+                            msg = f"批量诊断全部完成（{ok_count}/{total_targets}）"
+                            err = None
+                        elif ok_count > 0:
+                            term_status = "partial_completed"
+                            msg = f"批量诊断部分完成（成功 {ok_count}，失败 {fail_count}）"
+                            err = f"{fail_count} case result(s) failed during diagnosis"
+                        else:
+                            term_status = "failed"
+                            msg = f"批量诊断全部失败（0/{total_targets}）"
+                            err = "All case results failed during diagnosis"
+
+                        await asyncio.to_thread(
+                            _finalize_ai_job,
+                            session_factory,
+                            job_id,
+                            status=term_status,
+                            stage="done",
+                            stage_message=msg,
+                            progress_completed=len(diag_items_completed),
+                            result_summary=final_summary,
+                            error_msg=err,
+                            expected_worker_id=worker_id,
+                        )
+
+                    work = asyncio.create_task(_run_diagnose_coordinator())
+                    local_handle.work_task = work
+                    await work
                 else:
                     raise AiJobValidationError(f"Unsupported job_type: {job_type}")
             finally:
@@ -1263,17 +1519,24 @@ async def execute_ai_generation_job(
 
     except asyncio.CancelledError:
         done_items = [x for x in batch_item_slots if x is not None]
-        cancel_summary = (
-            _build_batch_summary_dict(
+        if job_type == "batch_endpoints":
+            cancel_summary: dict[str, Any] | None = _build_batch_summary_dict(
                 done_items,
                 dropped_cases=batch_dropped,
                 quality_warnings=batch_warnings,
                 probe_observations=batch_probes,
                 preview_specs=batch_preview_specs,
             )
-            if job_type == "batch_endpoints"
-            else None
-        )
+            cancel_progress: int | None = len(done_items)
+        elif job_type == "diagnose_run":
+            cancel_summary = _build_diagnose_summary_dict(
+                run_id=diag_run_id,
+                items=diag_items_completed,
+            )
+            cancel_progress = len(diag_items_completed)
+        else:
+            cancel_summary = None
+            cancel_progress = None
         await asyncio.shield(
             asyncio.to_thread(
                 _finalize_ai_job,
@@ -1282,7 +1545,7 @@ async def execute_ai_generation_job(
                 status="cancelled",
                 stage="done",
                 stage_message="任务已取消",
-                progress_completed=len(done_items) if job_type == "batch_endpoints" else None,
+                progress_completed=cancel_progress,
                 result_summary=cancel_summary,
                 expected_worker_id=worker_id,
             )

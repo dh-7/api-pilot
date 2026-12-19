@@ -15,7 +15,6 @@ from api_pilot.core.db import create_db_engine, init_db, normalize_database_url
 from api_pilot.core.migrations import HEAD_MIGRATION_VERSION, get_migration_status
 from api_pilot.models import Project, ProjectDataFile, TestCase
 from api_pilot.services.case_storage import (
-    hydrate_case_from_yaml,
     load_case_execution_payload,
     read_project_data_file,
     save_case_yaml,
@@ -79,8 +78,8 @@ def test_init_db_upgrades_v007_database_to_v008_and_syncs_alembic(tmp_path: Path
     try:
         init_db(engine)
         status_info = get_migration_status(engine)
-        assert status_info["head_version"] == HEAD_MIGRATION_VERSION == "V011"
-        assert status_info["current_version"] == "V011"
+        assert status_info["head_version"] == HEAD_MIGRATION_VERSION
+        assert status_info["current_version"] == HEAD_MIGRATION_VERSION
         assert status_info["up_to_date"] is True
 
         insp = inspect(engine)
@@ -99,7 +98,7 @@ def test_init_db_upgrades_v007_database_to_v008_and_syncs_alembic(tmp_path: Path
             alembic_rev = sa_conn.execute(
                 text("SELECT version_num FROM alembic_version LIMIT 1")
             ).scalar()
-            assert alembic_rev == "V011"
+            assert alembic_rev == HEAD_MIGRATION_VERSION
             review_status = sa_conn.execute(
                 text("SELECT review_status FROM test_cases WHERE id = 1")
             ).scalar()
@@ -160,7 +159,7 @@ def test_db_ssot_data_files_and_import_legacy_cases_cli(
                 ),
                 encoding="utf-8",
             )
-            hydrated = hydrate_case_from_yaml(tc)
+            hydrated = tc
             assert hydrated.name == "数据库真值用例"
             exec_payload = load_case_execution_payload(tc, db=db, cases_dir=cases_dir)
             assert exec_payload["name"] == "数据库真值用例"

@@ -1,8 +1,8 @@
-# Prometheus Operator ServiceMonitor 示例（按需启用并创建对应的 metrics token Secret）
+# Prometheus Operator ServiceMonitor 示例（多副本场景拆分 process 与 cluster 口径防 sum() 翻倍）
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: apipilot-api-monitor
+  name: apipilot-api-process-monitor
   namespace: apipilot
   labels:
     app.kubernetes.io/name: apipilot
@@ -14,8 +14,22 @@ spec:
   endpoints:
     - port: http
       path: /metrics
+      params:
+        scope: ["process"]
       interval: 15s
       scrapeTimeout: 10s
       bearerTokenSecret:
         name: apipilot-secrets
         key: METRICS_AUTH_TOKEN
+---
+# 集群级聚合 Gauge 建议使用单目标 static scrape（指向 apipilot-api Service），避免多 Pod 重复上报：
+# scrape_configs:
+#   - job_name: apipilot-cluster
+#     metrics_path: /metrics
+#     params:
+#       scope: ["cluster"]
+#     scrape_interval: 30s
+#     authorization:
+#       credentials: "<METRICS_AUTH_TOKEN>"
+#     static_configs:
+#       - targets: ["apipilot-api.apipilot.svc.cluster.local:80"]

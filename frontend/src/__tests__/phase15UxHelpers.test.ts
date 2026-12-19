@@ -299,7 +299,7 @@ describe('Phase 15 UX helpers (responsePicker, templateCatalog, typed assertions
       const secondParams = (getSpy.mock.calls[1]?.[1] as { params: Record<string, unknown> }).params;
       expect(String(firstParams.ids).split(',')).toHaveLength(200);
       expect(String(secondParams.ids).split(',')).toHaveLength(5);
-      expect(firstParams.hydrate_yaml).toBe(false);
+      expect(firstParams.hydrate_yaml).toBeUndefined();
     } finally {
       getSpy.mockRestore();
     }

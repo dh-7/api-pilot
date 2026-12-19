@@ -52,6 +52,12 @@ class TestCase(Base):
     depends_on: Mapped[list[str]] = mapped_column(JsonVariant, default=list, nullable=False)
     skip_if: Mapped[dict[str, Any] | None] = mapped_column(JsonVariant, nullable=True)
     for_each: Mapped[dict[str, Any] | None] = mapped_column(JsonVariant, nullable=True)
+    auth_profile: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    data_checks: Mapped[list[dict[str, Any]]] = mapped_column(
+        JsonVariant,
+        default=list,
+        nullable=False,
+    )
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     contract_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     yaml_path: Mapped[str | None] = mapped_column(String(500), nullable=True)

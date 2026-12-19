@@ -5,10 +5,23 @@ import type {
   MockStubRead,
   MockStubUpdate,
   MockTokenRead,
+  MockTokenRotateResponse,
 } from './types';
 
 export async function getProjectMockToken(pid: number): Promise<MockTokenRead> {
   const { data } = await apiClient.get<MockTokenRead>(`/api/v1/projects/${pid}/mocks/token`);
+  return data;
+}
+
+export async function rotateProjectMockToken(pid: number): Promise<MockTokenRotateResponse> {
+  const { data } = await apiClient.post<MockTokenRotateResponse>(
+    `/api/v1/projects/${pid}/mocks/token/rotate`,
+  );
+  return data;
+}
+
+export async function revokeProjectMockToken(pid: number): Promise<DeleteResponse> {
+  const { data } = await apiClient.delete<DeleteResponse>(`/api/v1/projects/${pid}/mocks/token`);
   return data;
 }
 

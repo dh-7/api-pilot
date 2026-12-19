@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     max_executor_response_bytes: int = 10 * 1024 * 1024
     allow_private_network_urls: bool = False
     allowed_target_hosts: str = ""
+    data_source_sqlite_root: str = ""
     mask_request_headers: bool = True
     enable_scheduler: bool = False
 

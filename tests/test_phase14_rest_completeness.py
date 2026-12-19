@@ -38,7 +38,6 @@ from api_pilot.core.observability import metrics_registry
 from api_pilot.core.redis_coord import InMemoryCoordinator, RedisCoordinator, reset_coordinator
 from api_pilot.core.security import (
     create_ssrf_safe_httpx_client,
-    rate_limiter,
     resolve_and_pin_host_ips,
 )
 from api_pilot.engine import test_executor as test_executor_mod
@@ -71,7 +70,7 @@ def _make_settings(tmp_path: Path) -> Settings:
 def _setup_test_app(
     tmp_path: Path,
 ) -> tuple[Settings, sessionmaker[Session], TestClient, Any]:
-    rate_limiter.reset()
+    reset_coordinator()
     metrics_registry.reset()
     reset_coordinator()
     settings = _make_settings(tmp_path)
@@ -105,7 +104,7 @@ def test_wp1_v010_to_v011_migration_and_offline_sql(
 ) -> None:
     """验证 V010->V011 增量迁移、server_default 约束以及 Alembic 离线 --sql 双库脚本生成。"""
     repo_root = Path(__file__).resolve().parents[1]
-    assert HEAD_MIGRATION_VERSION == "V011"
+    assert HEAD_MIGRATION_VERSION >= "V011"
 
     # 1. Alembic 离线 SQLite & PostgreSQL --sql 生成检查（无 NULL 绑定且索引无重复创建）
     for url in (
@@ -178,8 +177,8 @@ def test_wp1_v010_to_v011_migration_and_offline_sql(
 
         init_db(engine)
         status_info = get_migration_status(engine)
-        assert status_info["head_version"] == "V011"
-        assert status_info["current_version"] == "V011"
+        assert status_info["head_version"] == HEAD_MIGRATION_VERSION
+        assert status_info["current_version"] == HEAD_MIGRATION_VERSION
         assert status_info["up_to_date"] is True
 
         insp = inspect(engine)
@@ -1127,7 +1126,7 @@ async def test_phase14_audit_mock_security_and_enum_protection(tmp_path: Path) -
     from api_pilot.models import Project, ProjectMember, User
     from api_pilot.services.auth_service import create_access_token
 
-    rate_limiter.reset()
+    reset_coordinator()
     metrics_registry.reset()
     reset_coordinator()
     db_path = (tmp_path / "mock_sec.db").as_posix()
@@ -1253,11 +1252,23 @@ async def test_phase14_audit_mock_security_and_enum_protection(tmp_path: Path) -
             == 200
         )
 
-        # 3. 获取 Mock Token 含 Cache-Control: no-store
-        tok_resp = client.get(f"/api/v1/projects/{pid_a}/mocks/token", headers=auth_hdr)
-        assert tok_resp.status_code == 200
-        assert tok_resp.headers.get("Cache-Control") == "no-store"
-        mock_tok_a = tok_resp.json()["mock_token"]
+        # 3. GET /mocks/token 仅返回脱敏元信息（不含明文），轮转接口一次性签发且含 no-store
+        status_resp = client.get(f"/api/v1/projects/{pid_a}/mocks/token", headers=auth_hdr)
+        assert status_resp.status_code == 200
+        assert status_resp.headers.get("Cache-Control") == "no-store"
+        assert status_resp.json()["has_active_token"] is False
+        assert "mock_token" not in status_resp.json()
+
+        rot_resp = client.post(f"/api/v1/projects/{pid_a}/mocks/token/rotate", headers=auth_hdr)
+        assert rot_resp.status_code == 200
+        assert rot_resp.headers.get("Cache-Control") == "no-store"
+        mock_tok_a = rot_resp.json()["mock_token"]
+        assert mock_tok_a.startswith(f"ap_mock_{pid_a}_")
+
+        status_after = client.get(f"/api/v1/projects/{pid_a}/mocks/token", headers=auth_hdr)
+        assert status_after.status_code == 200
+        assert status_after.json()["has_active_token"] is True
+        assert status_after.json()["token_prefix"] == rot_resp.json()["token_prefix"]
 
         # 4. 生产鉴权模式：匿名 401，跨项目 Token 401，非成员 Bearer 无论存在与否均返 403 防枚举
         assert client.get(f"/mock/{pid_a}/echo/77?tag=v1").status_code == 401
@@ -1289,12 +1300,23 @@ async def test_phase14_audit_mock_security_and_enum_protection(tmp_path: Path) -
         assert body_json["sig"] == hmac.new(b"k1", b"42", hashlib.sha256).hexdigest()
         assert body_json["bad_date"] == "{{$random_date(%q)}}"
 
-        # 6. ?mock_token= query 放行且不回显/污染上下文
-        q_ok = client.get(
+        # 6. ?mock_token= query 明文传参必须被拒绝（401）
+        q_denied = client.get(
             f"/mock/{pid_a}/echo/42?tag=v1&mock_token={mock_tok_a}&q=%7B%7Bmock_token%7D%7D"
         )
-        assert q_ok.status_code == 200
-        assert q_ok.json()["q_echo"] == "{{mock_token}}"
+        assert q_denied.status_code == 401
+
+        # 7. 吊销令牌后旧令牌立即返回 401
+        rev_resp = client.delete(f"/api/v1/projects/{pid_a}/mocks/token", headers=auth_hdr)
+        assert rev_resp.status_code == 200
+        assert rev_resp.json()["deleted"] is True
+        assert (
+            client.get(
+                f"/mock/{pid_a}/echo/42?tag=v1",
+                headers={"X-ApiPilot-Mock-Token": mock_tok_a},
+            ).status_code
+            == 401
+        )
     finally:
         app.dependency_overrides.clear()
         engine.dispose()
@@ -1456,7 +1478,7 @@ def test_phase14_audit_openapi_dag_har_env_and_redaction(tmp_path: Path) -> None
         engine.dispose()
 
     # 6. HAR 导入权限 viewer 403 与 413 上传超限
-    rate_limiter.reset()
+    reset_coordinator()
     db2_path = (tmp_path / "har_rbac.db").as_posix()
     settings2 = Settings(
         app_env="dev",

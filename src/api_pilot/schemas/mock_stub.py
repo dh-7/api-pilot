@@ -140,9 +140,23 @@ class MockStubRead(BaseModel):
 
 
 class MockTokenRead(BaseModel):
-    """项目级 Mock 网关访问令牌响应模型。"""
+    """项目级 Mock 网关访问令牌脱敏状态响应模型（不含明文）。"""
+
+    project_id: int
+    has_active_token: bool = False
+    token_prefix: str | None = None
+    created_at: datetime | None = None
+    last_used_at: datetime | None = None
+    header_name: str = "X-ApiPilot-Mock-Token"
+    anonymous_allowed: bool
+
+
+class MockTokenRotateResponse(BaseModel):
+    """签发或轮转项目级 Mock 网关令牌的一次性响应模型（仅本次返回明文）。"""
 
     project_id: int
     mock_token: str
+    token_prefix: str
+    created_at: datetime
     header_name: str = "X-ApiPilot-Mock-Token"
     anonymous_allowed: bool

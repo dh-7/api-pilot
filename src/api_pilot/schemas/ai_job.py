@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api_pilot.schemas.test_case import CaseType, CoverageLevel, LoadProfile
 
-AiJobType = Literal["endpoint", "flow", "batch_endpoints"]
+AiJobType = Literal["endpoint", "flow", "batch_endpoints", "diagnose_run"]
 AiJobStatus = Literal[
     "pending",
     "running",
@@ -25,6 +25,7 @@ AiJobStage = Literal[
     "generating",
     "validating",
     "hygiene_and_saving",
+    "diagnosing",
     "done",
 ]
 

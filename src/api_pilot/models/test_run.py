@@ -78,6 +78,9 @@ class CaseResult(Base):
     """Detailed execution snapshot and AI diagnosis for one case within a run."""
 
     __tablename__ = "case_results"
+    __table_args__ = (
+        Index("ix_case_results_run_status_id", "run_id", "status", "id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     run_id: Mapped[int] = mapped_column(

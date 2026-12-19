@@ -18,7 +18,7 @@ from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.core.observability import metrics_registry
 from api_pilot.core.redis_coord import reset_coordinator
-from api_pilot.core.security import hash_password, rate_limiter
+from api_pilot.core.security import hash_password
 from api_pilot.main import app
 from api_pilot.models import ApiEndpoint, ProjectMember, User
 from api_pilot.services.auth_service import create_access_token, ensure_initial_admin
@@ -45,7 +45,7 @@ def _setup_test_app(
     *,
     auth_enabled: bool = False,
 ) -> tuple[Settings, sessionmaker[Session], TestClient, Any]:
-    rate_limiter.reset()
+    reset_coordinator()
     metrics_registry.reset()
     reset_coordinator()
     settings = _make_settings(tmp_path, auth_enabled=auth_enabled)

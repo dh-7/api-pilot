@@ -5,37 +5,21 @@ import {
   NButton,
   NCard,
   NDataTable,
-  NDescriptions,
-  NDescriptionsItem,
-  NDrawer,
-  NDrawerContent,
   NDropdown,
-  NForm,
-  NFormItem,
   NInput,
-  NModal,
-  NRadioButton,
-  NRadioGroup,
   NSelect,
   NSpace,
-  NSpin,
-  NTabPane,
-  NTabs,
   NTag,
-  NTree,
   NUpload,
   useDialog,
   useMessage,
   type DataTableColumns,
   type DropdownOption,
   type SelectOption,
-  type TreeOption,
   type UploadCustomRequestOptions,
 } from 'naive-ui';
 import {
   Download,
-  FolderTree,
-  ListPlus,
   MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
@@ -44,15 +28,23 @@ import {
   Upload,
 } from 'lucide-vue-next';
 import {
+  batchDeleteCases,
   batchReviewCases,
+  batchUpdateCases,
   cloneCase,
   deleteCase,
+  exportCasesPytest,
   exportProjectCasesYaml,
   getCaseYaml,
   importProjectCasesYaml,
   listCaseModules,
   listCasesPaged,
 } from '@/api/cases';
+import CaseBatchActionBar from '@/components/cases/CaseBatchActionBar.vue';
+import CaseDetailAndSuiteModals from '@/components/cases/CaseDetailAndSuiteModals.vue';
+import CaseModuleTreeSidebar from '@/components/cases/CaseModuleTreeSidebar.vue';
+import CaseBatchUpdateModal from '@/components/cases/CaseBatchUpdateModal.vue';
+import { useProjectStore } from '@/stores/project';
 import { extractApiErrorMessage } from '@/api/client';
 import { listDataFiles } from '@/api/dataFiles';
 import { listEndpointsPaged } from '@/api/endpoints';
@@ -62,11 +54,11 @@ import type {
   CaseReviewStatus,
   DataFileSummary,
   EndpointRead,
+  TestCaseBatchUpdateRequest,
   TestCaseRead,
   TestSuiteRead,
 } from '@/api/types';
 import CaseFormDrawer from '@/components/cases/CaseFormDrawer.vue';
-import CodeEditor from '@/components/common/CodeEditor.vue';
 import { useAiJobsStore } from '@/stores/aiJobs';
 import {
   buildModuleTree,
@@ -77,7 +69,6 @@ import {
   downloadTextFile,
   formatCaseTypeLabel,
   formatDateTime,
-  formatJsonPretty,
   formatModuleLabel,
   formatReviewStatusLabel,
   getCaseTypeTagType,
@@ -117,6 +108,19 @@ const filterReviewStatus = ref<CaseReviewStatus | null>(null);
 const filterKeyword = ref('');
 const checkedRowKeys = ref<number[]>([]);
 const reviewing = ref(false);
+const batchDeleting = ref(false);
+const batchUpdating = ref(false);
+const batchExporting = ref(false);
+const batchUpdateModalVisible = ref(false);
+const projectStore = useProjectStore();
+const batchAuthProfileOptions = computed(() => {
+  const opts = [{ label: 'none（不注入鉴权）', value: 'none' }];
+  const profiles = projectStore.activeEnvironment?.auth_profiles ?? {};
+  for (const name of Object.keys(profiles).sort()) {
+    opts.push({ label: `${name}（环境角色槽位）`, value: name });
+  }
+  return opts;
+});
 const cloningId = ref<number | null>(null);
 
 const formDrawerVisible = ref(false);
@@ -153,33 +157,6 @@ const moduleTreeNodes = computed<ModuleTreeOption[]>(() =>
 const filteredModuleTreeNodes = computed<ModuleTreeOption[]>(() =>
   filterModuleTree(moduleTreeNodes.value, moduleSearch.value),
 );
-
-function renderModuleTreeLabel({ option }: { option: TreeOption }) {
-  const node = option as unknown as ModuleTreeOption;
-  return h('span', { class: 'module-tree-row', title: node.fullPath }, [
-    h('span', { class: 'module-name' }, node.displaySegment),
-    h(
-      NSpace,
-      { size: 4, wrap: false },
-      () => [
-        node.draftCount > 0
-          ? h(NTag, { size: 'tiny', type: 'warning', bordered: false }, () => `${node.draftCount} 草稿`)
-          : null,
-        h(NTag, { size: 'tiny', bordered: false }, () => node.count),
-      ],
-    ),
-  ]);
-}
-
-function handleTreeSelect(keys: Array<string | number>, options: Array<TreeOption | null>): void {
-  const firstKey = keys[0];
-  const opt = options[0] as unknown as ModuleTreeOption | null | undefined;
-  if (firstKey === undefined || firstKey === null || !opt) {
-    selectModule(null, false);
-    return;
-  }
-  selectModule(opt.fullPath, opt.hasChildren);
-}
 
 function handleSelectModuleDropdown(val: string | null): void {
   filterModule.value = val;
@@ -268,7 +245,6 @@ async function loadCasesPage(): Promise<void> {
       keyword: filterKeyword.value,
       limit: pagination.pageSize,
       offset: (pagination.page - 1) * pagination.pageSize,
-      hydrateYaml: false,
     });
     cases.value = res.items;
     pagination.itemCount = res.total;
@@ -439,6 +415,60 @@ async function handleBatchReview(targetStatus: CaseReviewStatus): Promise<void> 
     message.error(extractApiErrorMessage(error));
   } finally {
     reviewing.value = false;
+  }
+}
+
+async function handleBatchDelete(): Promise<void> {
+  if (checkedRowKeys.value.length === 0) return;
+  batchDeleting.value = true;
+  try {
+    const res = await batchDeleteCases(pid.value, { case_ids: checkedRowKeys.value });
+    message.success(
+      `已删除 ${res.deleted} 条用例${res.suites_updated > 0 ? `，同步更新 ${res.suites_updated} 个套件` : ''}`,
+    );
+    checkedRowKeys.value = [];
+    await Promise.all([loadCasesPage(), loadModulesOnly()]);
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    batchDeleting.value = false;
+  }
+}
+
+async function handleBatchUpdateSubmit(payload: TestCaseBatchUpdateRequest): Promise<void> {
+  batchUpdating.value = true;
+  try {
+    const res = await batchUpdateCases(pid.value, payload);
+    message.success(`已批量更新 ${res.updated} 条用例并生成版本快照`);
+    batchUpdateModalVisible.value = false;
+    checkedRowKeys.value = [];
+    await Promise.all([loadCasesPage(), loadModulesOnly()]);
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    batchUpdating.value = false;
+  }
+}
+
+async function handleExportSelectedPytest(): Promise<void> {
+  if (checkedRowKeys.value.length === 0) return;
+  batchExporting.value = true;
+  try {
+    const blob = await exportCasesPytest(pid.value, {
+      case_ids: checkedRowKeys.value,
+      env_id: projectStore.activeEnvId,
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `project_${pid.value}_cases_pytest.zip`;
+    a.click();
+    URL.revokeObjectURL(url);
+    message.success(`已导出 ${checkedRowKeys.value.length} 条用例的独立 Pytest 代码包`);
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    batchExporting.value = false;
   }
 }
 
@@ -713,42 +743,14 @@ onBeforeUnmount(() => {
       </template>
 
       <div class="cases-workbench" :class="{ 'has-tree': showSideTree }">
-        <aside v-if="showSideTree" class="module-tree-panel">
-          <div class="module-tree-head">
-            <NSpace :size="6" align="center">
-              <FolderTree :size="14" />
-              <span>模块目录</span>
-            </NSpace>
-          </div>
-          <NInput
-            v-model:value="moduleSearch"
-            size="tiny"
-            clearable
-            placeholder="筛选模块"
-            style="margin-bottom: 8px"
-          />
-          <div class="module-tree-list">
-            <div
-              class="module-node"
-              :class="{ active: filterModule === null }"
-              @click="selectModule(null, false)"
-            >
-              <span class="module-name">全部用例</span>
-              <NTag size="tiny" :bordered="false">{{ totalProjectCasesCount }}</NTag>
-            </div>
-            <NTree
-              v-if="filteredModuleTreeNodes.length > 0"
-              block-line
-              default-expand-all
-              :data="filteredModuleTreeNodes as unknown as TreeOption[]"
-              :selected-keys="filterModule ? [filterModule] : []"
-              :render-label="renderModuleTreeLabel"
-              key-field="key"
-              children-field="children"
-              @update:selected-keys="handleTreeSelect"
-            />
-          </div>
-        </aside>
+        <CaseModuleTreeSidebar
+          v-if="showSideTree"
+          v-model:module-search="moduleSearch"
+          :filter-module="filterModule"
+          :total-project-cases-count="totalProjectCasesCount"
+          :nodes="filteredModuleTreeNodes"
+          @select="selectModule"
+        />
 
         <div class="cases-main-pane">
           <NSpace :size="10" style="margin-bottom: 14px" wrap>
@@ -794,36 +796,18 @@ onBeforeUnmount(() => {
               style="width: 220px"
               @keyup.enter="handleFilterChange"
             />
-            <NButton
-              v-if="checkedRowKeys.length > 0"
-              size="small"
-              type="primary"
-              secondary
-              @click="openAddToSuiteModal"
-            >
-              <template #icon><ListPlus :size="14" /></template>
-              加入测试集 ({{ checkedRowKeys.length }})
-            </NButton>
-            <NButton
-              v-if="checkedRowKeys.length > 0"
-              size="small"
-              type="success"
-              secondary
-              :loading="reviewing"
-              @click="handleBatchReview('approved')"
-            >
-              批量审核通过 ({{ checkedRowKeys.length }})
-            </NButton>
-            <NButton
-              v-if="checkedRowKeys.length > 0"
-              size="small"
-              type="error"
-              secondary
-              :loading="reviewing"
-              @click="handleBatchReview('rejected')"
-            >
-              批量驳回 ({{ checkedRowKeys.length }})
-            </NButton>
+            <CaseBatchActionBar
+              :selected-count="checkedRowKeys.length"
+              :reviewing="reviewing"
+              :deleting="batchDeleting"
+              :exporting="batchExporting"
+              @add-to-suite="openAddToSuiteModal"
+              @batch-edit="batchUpdateModalVisible = true"
+              @batch-delete="handleBatchDelete"
+              @export-pytest="handleExportSelectedPytest"
+              @approve-selected="handleBatchReview('approved')"
+              @reject-selected="handleBatchReview('rejected')"
+            />
           </NSpace>
 
           <NDataTable
@@ -842,6 +826,14 @@ onBeforeUnmount(() => {
       </div>
     </NCard>
 
+    <CaseBatchUpdateModal
+      v-model:show="batchUpdateModalVisible"
+      :case-ids="checkedRowKeys"
+      :auth-profile-options="batchAuthProfileOptions"
+      :saving="batchUpdating"
+      @submit="handleBatchUpdateSubmit"
+    />
+
     <CaseFormDrawer
       v-model:show="formDrawerVisible"
       :project-id="pid"
@@ -852,117 +844,22 @@ onBeforeUnmount(() => {
       @saved="loadAll"
     />
 
-    <NModal
-      v-model:show="addToSuiteModalVisible"
-      preset="card"
-      :title="`将已选 ${checkedRowKeys.length} 条用例加入测试集`"
-      style="width: 480px; max-width: 95vw"
-    >
-      <NSpace vertical :size="12">
-        <NRadioGroup v-model:value="addToSuiteMode" size="small">
-          <NRadioButton value="existing" :disabled="suitesList.length === 0">追加到已有测试集</NRadioButton>
-          <NRadioButton value="new">新建测试集并加入</NRadioButton>
-        </NRadioGroup>
-
-        <NForm label-placement="top" size="small">
-          <NFormItem v-if="addToSuiteMode === 'existing'" label="选择目标测试集">
-            <NSelect
-              v-model:value="targetSuiteId"
-              :options="suiteOptions"
-              filterable
-              placeholder="请选择测试集"
-            />
-          </NFormItem>
-          <NFormItem v-else label="新测试集名称" required>
-            <NInput
-              v-model:value="newSuiteName"
-              placeholder="例如：订单模块回归套件"
-            />
-          </NFormItem>
-        </NForm>
-      </NSpace>
-      <template #footer>
-        <NSpace justify="space-between" style="width: 100%">
-          <NButton
-            size="small"
-            quaternary
-            @click="router.push(`/projects/${pid}/suites`)"
-          >
-            前往测试集编排
-          </NButton>
-          <NSpace>
-            <NButton @click="addToSuiteModalVisible = false">取消</NButton>
-            <NButton type="primary" :loading="addingToSuite" @click="handleConfirmAddToSuite">
-              确认加入
-            </NButton>
-          </NSpace>
-        </NSpace>
-      </template>
-    </NModal>
-
-    <NDrawer v-model:show="detailDrawerVisible" width="760" style="max-width: 95vw">
-      <NDrawerContent :title="detailCase ? `${detailCase.case_code} · ${detailCase.name}` : '用例详情'">
-        <NTabs v-if="detailCase" type="line">
-          <NTabPane name="structured" tab="八大要素详情">
-            <NDescriptions bordered :column="2" size="small" label-placement="left">
-              <NDescriptionsItem label="编号">{{ detailCase.case_code }}</NDescriptionsItem>
-              <NDescriptionsItem label="模块">{{ formatModuleLabel(detailCase.module) }}</NDescriptionsItem>
-              <NDescriptionsItem label="类型">{{ formatCaseTypeLabel(detailCase.case_type) }}</NDescriptionsItem>
-              <NDescriptionsItem label="优先级">{{ detailCase.priority }}</NDescriptionsItem>
-              <NDescriptionsItem label="前置条件" :span="2">
-                <ul class="compact-list">
-                  <li v-for="(item, idx) in detailCase.preconditions" :key="idx">{{ item }}</li>
-                </ul>
-              </NDescriptionsItem>
-              <NDescriptionsItem label="测试步骤" :span="2">
-                <ol class="compact-list">
-                  <li v-for="(item, idx) in detailCase.steps" :key="idx">{{ item }}</li>
-                </ol>
-              </NDescriptionsItem>
-              <NDescriptionsItem label="预期结果" :span="2">
-                {{ detailCase.expected_result }}
-              </NDescriptionsItem>
-              <NDescriptionsItem label="测试数据" :span="2">
-                <CodeEditor
-                  :model-value="formatJsonPretty(detailCase.test_data)"
-                  language="json"
-                  readonly
-                  min-height="90px"
-                  max-height="220px"
-                />
-              </NDescriptionsItem>
-              <NDescriptionsItem label="YAML 路径" :span="2">
-                <span class="mono-text">{{ detailCase.yaml_path || '-' }}</span>
-              </NDescriptionsItem>
-            </NDescriptions>
-          </NTabPane>
-
-          <NTabPane name="yaml" tab="YAML 源文件">
-            <NSpace vertical :size="10">
-              <NSpace justify="end">
-                <NButton
-                  size="small"
-                  :disabled="!detailYamlText"
-                  @click="downloadTextFile(`${detailCase.case_code || detailCase.id}.yaml`, detailYamlText)"
-                >
-                  <template #icon><Download :size="14" /></template>
-                  下载单条 YAML
-                </NButton>
-              </NSpace>
-              <NSpin :show="detailYamlLoading">
-                <CodeEditor
-                  :model-value="detailYamlText"
-                  language="yaml"
-                  readonly
-                  min-height="320px"
-                  max-height="560px"
-                />
-              </NSpin>
-            </NSpace>
-          </NTabPane>
-        </NTabs>
-      </NDrawerContent>
-    </NDrawer>
+    <CaseDetailAndSuiteModals
+      v-model:add-to-suite-modal-visible="addToSuiteModalVisible"
+      v-model:add-to-suite-mode="addToSuiteMode"
+      v-model:target-suite-id="targetSuiteId"
+      v-model:new-suite-name="newSuiteName"
+      v-model:detail-drawer-visible="detailDrawerVisible"
+      :selected-count="checkedRowKeys.length"
+      :suites-empty="suitesList.length === 0"
+      :suite-options="suiteOptions"
+      :adding-to-suite="addingToSuite"
+      :detail-case="detailCase"
+      :detail-yaml-text="detailYamlText"
+      :detail-yaml-loading="detailYamlLoading"
+      @confirm-add-to-suite="handleConfirmAddToSuite"
+      @go-suites="router.push(`/projects/${pid}/suites`)"
+    />
   </NSpace>
 </template>
 

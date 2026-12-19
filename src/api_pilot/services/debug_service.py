@@ -410,6 +410,10 @@ async def debug_single_case(
                 raw_target["skip_if"] = draft.skip_if.model_dump()
             if draft.for_each is not None:
                 raw_target["for_each"] = draft.for_each.model_dump()
+            if draft.auth_profile:
+                raw_target["auth_profile"] = draft.auth_profile.strip()
+            if draft.data_checks and payload.run_data_checks:
+                raw_target["data_checks"] = [r.model_dump() for r in draft.data_checks]
             if draft.load_profile is not None:
                 raw_target["load_profile"] = draft.load_profile.model_dump()
             if endpoint_response_schema is not None:
@@ -430,12 +434,16 @@ async def debug_single_case(
         is_prerequisite=False,
         dataset_row_index=payload.dataset_row_index,
     )
+    if not payload.run_data_checks:
+        safe_target.pop("data_checks", None)
     execution_cases.append(safe_target)
 
     # 在 db.rollback() 前把全部 ORM 字段提取为纯 Python 值，彻底释放连接池占用
     decrypted_secrets = dict(env.decrypted_secret_vars)
     sensitive_snapshot = tuple(v for v in decrypted_secrets.values() if v)
     auth_cfg = getattr(env, "auth_config", None)
+    auth_profiles_cfg = getattr(env, "auth_profiles", None)
+    data_sources_cfg = getattr(env, "data_sources", None)
     exec_payload, _secret_keys = build_raw_env_execution_payload(
         env_id=env.id,
         base_url=env.base_url,
@@ -445,6 +453,16 @@ async def debug_single_case(
         verify_tls=bool(getattr(env, "verify_tls", True)),
         service_urls=dict(getattr(env, "service_urls", None) or {}),
         auth_config=copy.deepcopy(dict(auth_cfg)) if isinstance(auth_cfg, dict) else None,
+        auth_profiles=(
+            copy.deepcopy(dict(auth_profiles_cfg))
+            if isinstance(auth_profiles_cfg, dict)
+            else {}
+        ),
+        data_sources=(
+            copy.deepcopy(dict(data_sources_cfg))
+            if payload.run_data_checks and isinstance(data_sources_cfg, dict)
+            else {}
+        ),
         cases=execution_cases,
         settings=active_settings,
         run_id=0,
@@ -620,6 +638,20 @@ async def test_environment_auth(
         existing_default_headers = copy.deepcopy(dict(getattr(env, "default_headers", None) or {}))
         raw_auth = getattr(env, "auth_config", None)
         existing_auth_config = copy.deepcopy(dict(raw_auth)) if isinstance(raw_auth, dict) else None
+        raw_profiles = getattr(env, "auth_profiles", None)
+        existing_auth_profiles = (
+            copy.deepcopy(dict(raw_profiles)) if isinstance(raw_profiles, dict) else {}
+        )
+        if payload.profile_name and payload.profile_name.strip():
+            prof_key = payload.profile_name.strip()
+            prof_cfg = existing_auth_profiles.get(prof_key)
+            if isinstance(prof_cfg, dict):
+                existing_auth_config = copy.deepcopy(prof_cfg)
+            elif payload.auth_config is None:
+                raise DebugValidationError(
+                    f"Environment does not define auth_profile '{prof_key}'",
+                    status_code=400,
+                )
         existing_decrypted = dict(env.decrypted_secret_vars)
         existing_masked = dict(env.secret_vars_masked)
 

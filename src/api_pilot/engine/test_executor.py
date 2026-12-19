@@ -12,6 +12,8 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from contextvars import ContextVar
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +33,7 @@ from api_pilot.core.security import (  # noqa: E402
     sanitize_request_snapshot,
     sanitize_response_headers_snapshot,
 )
+from api_pilot.engine.data_checker import run_data_checks  # noqa: E402
 from api_pilot.engine.extractor import (  # noqa: E402
     evaluate_assertions,
     extract_variables,
@@ -44,12 +47,16 @@ _NON_IDEMPOTENT_METHODS = frozenset({"POST", "PATCH"})
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_EXECUTOR_REDIRECTS = 5
 _DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+_DATA_CHECK_RUNTIME_VAR: ContextVar[dict[str, Any] | None] = ContextVar(
+    "apipilot_data_check_runtime",
+    default=None,
+)
 _MAX_DDT_ROWS = 1000
 _MAX_DDT_LOAD_ROWS = 5
 _MAX_REPEAT_RESPONSES_STORED = 20
 
 
-from api_pilot.engine.env_auth import _EnvAuthManager  # noqa: E402
+from api_pilot.engine.env_auth import _EnvAuthManager, _MultiProfileAuthRegistry  # noqa: E402
 from api_pilot.engine.http_transport import (  # noqa: E402
     _async_send_bounded_request,
     _bound_persisted_json,
@@ -252,6 +259,7 @@ def _build_debug_extracted_preview(
     snap_sensitive: tuple[str, ...],
     secret_keys: frozenset[str] = frozenset(),
     auth_export_var: str = "",
+    auth_export_vars: frozenset[str] = frozenset(),
 ) -> dict[str, dict[str, Any]]:
     """为单用例调试生成严格脱敏后的提取变量预览（仅包含本步提取变量，禁止混入环境变量）。"""
     if not step_extracted:
@@ -281,6 +289,7 @@ def _build_debug_extracted_preview(
             or _is_sensitive_key_name(var_name)
             or var_name in secret_keys
             or (bool(auth_export_var) and var_name == auth_export_var)
+            or var_name in auth_export_vars
         )
         if force_mask:
             previews[var_name] = {
@@ -348,10 +357,13 @@ def _execute_single_request_core(
     service_urls: dict[str, Any] | None = None,
     default_headers: dict[str, Any] | None = None,
     auth_manager: _EnvAuthManager | None = None,
+    auth_registry: _MultiProfileAuthRegistry | None = None,
     sensitive_lock: threading.Lock | None = None,
     include_extracted_vars: bool = False,
     secret_keys: frozenset[str] = frozenset(),
     auth_export_var: str = "",
+    auth_export_vars: frozenset[str] = frozenset(),
+    data_sources: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one standardized test case (single or load_profile), handling 401 auto-refresh."""
     case_id = case_payload.get("case_id")
@@ -366,6 +378,36 @@ def _execute_single_request_core(
         effective_global_vars.setdefault("service_urls", dict(service_urls))
     effective_context = {**context_vars, **(row_vars or {})}
     active_sensitive = sensitive_values if sensitive_values is not None else []
+    resolved_auth_manager = auth_manager
+    if auth_registry is not None:
+        resolved_auth_manager, profile_err, is_named_profile = auth_registry.resolve_for_case(
+            case_payload.get("auth_profile")
+        )
+        if profile_err is not None:
+            safe_prof_err = redact_sensitive_payload(
+                profile_err,
+                tuple(active_sensitive),
+                mask_sensitive_keys=True,
+            )
+            return {
+                "case_id": case_id,
+                "case_name": case_name,
+                "status": "error",
+                "duration_ms": 0,
+                "actual_request": {},
+                "actual_response": {},
+                "assertion_results": [],
+                "coverage_points": list(case_payload.get("coverage_points") or []),
+                "attempts": 1,
+                "dataset_row_index": dataset_row_index,
+                "error_msg": str(safe_prof_err),
+            }
+        if is_named_profile and resolved_auth_manager is not None:
+            _, prof_tok, _ = resolved_auth_manager.get_auth_snapshot()
+            if prof_tok:
+                # 仅合并入本用例私有上下文副本，严禁覆盖全局共享 context_vars
+                effective_context[resolved_auth_manager.export_var] = prof_tok
+    auth_manager = resolved_auth_manager
 
     def _snapshot_sensitive() -> tuple[str, ...]:
         if not active_sensitive:
@@ -494,10 +536,27 @@ def _execute_single_request_core(
             global_vars=effective_global_vars,
             load_metrics=load_metrics,
         )
+        dc_extra_errors = list(extraction_errors)
+        data_check_rules = list(case_payload.get("data_checks") or [])
+        dc_runtime = _DATA_CHECK_RUNTIME_VAR.get() or {}
+        if data_check_rules and dc_runtime.get("enabled", True):
+            dc_assertions, dc_errs = run_data_checks(
+                data_check_rules,
+                data_sources,
+                context_vars=effective_context,
+                global_vars=effective_global_vars,
+                sensitive_values=_snapshot_sensitive(),
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+                sqlite_root=str(dc_runtime.get("sqlite_root") or ""),
+                platform_db_path=dc_runtime.get("platform_db_path"),
+            )
+            assertion_results.extend(dc_assertions)
+            dc_extra_errors.extend(dc_errs)
         all_passed, error_msg = _finalize_case_outcome(
             assertion_results,
             unresolved_vars,
-            extra_errors=extraction_errors,
+            extra_errors=dc_extra_errors,
         )
         snap_sensitive = _snapshot_sensitive()
         safe_response = (
@@ -539,6 +598,7 @@ def _execute_single_request_core(
                 snap_sensitive=snap_sensitive,
                 secret_keys=secret_keys,
                 auth_export_var=auth_export_var,
+                auth_export_vars=auth_export_vars,
             )
         return lp_result
 
@@ -916,6 +976,23 @@ def _execute_single_request_core(
             f"poll_until timed out after {poll_cfg.get('timeout_ms')}ms ({total_attempts} attempts)"
         )
 
+    data_check_rules = list(case_payload.get("data_checks") or [])
+    dc_runtime = _DATA_CHECK_RUNTIME_VAR.get() or {}
+    if data_check_rules and dc_runtime.get("enabled", True):
+        dc_assertions, dc_errs = run_data_checks(
+            data_check_rules,
+            data_sources,
+            context_vars=effective_context,
+            global_vars=effective_global_vars,
+            sensitive_values=_snapshot_sensitive(),
+            allow_private_networks=allow_private_networks,
+            allowed_target_hosts=allowed_target_hosts,
+            sqlite_root=str(dc_runtime.get("sqlite_root") or ""),
+            platform_db_path=dc_runtime.get("platform_db_path"),
+        )
+        assertion_results.extend(dc_assertions)
+        extra_errors.extend(dc_errs)
+
     all_passed, error_msg = _finalize_case_outcome(
         assertion_results,
         unresolved_vars,
@@ -963,6 +1040,7 @@ def _execute_single_request_core(
             snap_sensitive=snap_sensitive,
             secret_keys=secret_keys,
             auth_export_var=auth_export_var,
+            auth_export_vars=auth_export_vars,
         )
     return core_result
 
@@ -987,10 +1065,13 @@ def execute_single_case(
     service_urls: dict[str, Any] | None = None,
     default_headers: dict[str, Any] | None = None,
     auth_manager: _EnvAuthManager | None = None,
+    auth_registry: _MultiProfileAuthRegistry | None = None,
     sensitive_lock: threading.Lock | None = None,
     include_extracted_vars: bool = False,
     secret_keys: frozenset[str] = frozenset(),
     auth_export_var: str = "",
+    auth_export_vars: frozenset[str] = frozenset(),
+    data_sources: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one standardized test case, evaluating skip_if and aggregating for_each."""
     case_name = case_name_override or str(case_payload.get("name", ""))
@@ -1025,10 +1106,13 @@ def execute_single_case(
             service_urls=service_urls,
             default_headers=default_headers,
             auth_manager=auth_manager,
+            auth_registry=auth_registry,
             sensitive_lock=sensitive_lock,
             include_extracted_vars=include_extracted_vars,
             secret_keys=secret_keys,
             auth_export_var=auth_export_var,
+            auth_export_vars=auth_export_vars,
+            data_sources=data_sources,
         )
 
     lp_cfg = case_payload.get("load_profile")
@@ -1118,10 +1202,13 @@ def execute_single_case(
             service_urls=service_urls,
             default_headers=default_headers,
             auth_manager=auth_manager,
+            auth_registry=auth_registry,
             sensitive_lock=sensitive_lock,
             include_extracted_vars=include_extracted_vars,
             secret_keys=secret_keys,
             auth_export_var=auth_export_var,
+            auth_export_vars=auth_export_vars,
+            data_sources=data_sources,
         )
         if include_extracted_vars and isinstance(res.get("extracted_vars"), dict):
             merged_extracted_vars.update(res["extracted_vars"])
@@ -1198,12 +1285,15 @@ def _execute_case_entry(
     service_urls: dict[str, Any] | None = None,
     default_headers: dict[str, Any] | None = None,
     auth_manager: _EnvAuthManager | None = None,
+    auth_registry: _MultiProfileAuthRegistry | None = None,
     on_result: Callable[[dict[str, Any]], None] | None = None,
     init_error_reason: str | None = None,
     sensitive_lock: threading.Lock | None = None,
     include_extracted_vars: bool = False,
     secret_keys: frozenset[str] = frozenset(),
     auth_export_var: str = "",
+    auth_export_vars: frozenset[str] = frozenset(),
+    data_sources: dict[str, Any] | None = None,
 ) -> str:
     """Execute or skip a single case (or expand its DDT rows) and return aggregate status."""
     pre_skip = case_payload.get("pre_skip_reason")
@@ -1356,10 +1446,13 @@ def _execute_case_entry(
             service_urls=service_urls,
             default_headers=default_headers,
             auth_manager=auth_manager,
+            auth_registry=auth_registry,
             sensitive_lock=sensitive_lock,
             include_extracted_vars=include_extracted_vars,
             secret_keys=secret_keys,
             auth_export_var=auth_export_var,
+            auth_export_vars=auth_export_vars,
+            data_sources=data_sources,
         )
         case_results.append(result)
         if on_result is not None:
@@ -1413,10 +1506,13 @@ def _execute_case_entry(
             service_urls=service_urls,
             default_headers=default_headers,
             auth_manager=auth_manager,
+            auth_registry=auth_registry,
             sensitive_lock=sensitive_lock,
             include_extracted_vars=include_extracted_vars,
             secret_keys=secret_keys,
             auth_export_var=auth_export_var,
+            auth_export_vars=auth_export_vars,
+            data_sources=data_sources,
         )
         case_results.append(result)
         if on_result is not None:
@@ -1459,6 +1555,25 @@ def execute_run(
     *,
     stream_path: Path | None = None,
 ) -> dict[str, Any]:
+    """Execute an ordered batch of cases with isolated data_check runtime context."""
+    dc_token = _DATA_CHECK_RUNTIME_VAR.set(
+        {
+            "enabled": bool(input_payload.get("run_data_checks", True)),
+            "sqlite_root": str(input_payload.get("data_source_sqlite_root") or ""),
+            "platform_db_path": input_payload.get("platform_db_path"),
+        }
+    )
+    try:
+        return _execute_run_inner(input_payload, stream_path=stream_path)
+    finally:
+        _DATA_CHECK_RUNTIME_VAR.reset(dc_token)
+
+
+def _execute_run_inner(
+    input_payload: dict[str, Any],
+    *,
+    stream_path: Path | None = None,
+) -> dict[str, Any]:
     """Execute an ordered batch of cases (setup Fail-Fast -> main depends_on -> teardown)."""
     run_id = input_payload.get("run_id")
     base_url = str(input_payload.get("base_url", ""))
@@ -1471,6 +1586,8 @@ def execute_run(
     default_headers = dict(input_payload.get("default_headers") or {})
     service_urls = dict(input_payload.get("service_urls") or {})
     auth_config = input_payload.get("auth_config")
+    auth_profiles = input_payload.get("auth_profiles")
+    data_sources = input_payload.get("data_sources")
     raw_allowed = input_payload.get("allowed_target_hosts")
     allowed_target_hosts = (
         tuple(str(h).strip() for h in raw_allowed if isinstance(h, str) and h.strip())
@@ -1571,18 +1688,18 @@ def execute_run(
         parallelism = 1
 
     stream_lock = threading.Lock()
+    stream_fh: TextIOWrapper | None = None
     if stream_path is not None:
         stream_path.parent.mkdir(parents=True, exist_ok=True)
         stream_path.write_text("", encoding="utf-8")
 
     def _emit_stream_result(item: dict[str, Any]) -> None:
-        if stream_path is None:
+        if stream_fh is None:
             return
         line = json.dumps(item, ensure_ascii=False) + "\n"
         with stream_lock:
-            with stream_path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
-                fh.flush()
+            stream_fh.write(line)
+            stream_fh.flush()
 
     setup_cases = [c for c in cases if str(c.get("phase") or "main") == "setup"]
     main_cases = [c for c in cases if str(c.get("phase") or "main") not in {"setup", "teardown"}]
@@ -1627,18 +1744,27 @@ def execute_run(
         max_connections=max(20, parallelism * 4),
         max_keepalive_connections=max(10, parallelism * 2),
     )
-    with create_ssrf_safe_httpx_client(
-        allow_private_networks=allow_private_networks,
-        allowed_hosts=allowed_target_hosts,
-        verify=verify_tls,
-        timeout=30.0,
-        limits=client_limits,
-    ) as client:
+    with (
+        (
+            stream_path.open("a", encoding="utf-8")
+            if stream_path is not None
+            else nullcontext(None)
+        ) as opened_stream_fh,
+        create_ssrf_safe_httpx_client(
+            allow_private_networks=allow_private_networks,
+            allowed_hosts=allowed_target_hosts,
+            verify=verify_tls,
+            timeout=30.0,
+            limits=client_limits,
+        ) as client,
+    ):
+        stream_fh = opened_stream_fh
         if not persist_cookies:
             _disable_cookie_persistence(client)
 
-        auth_manager = _EnvAuthManager(
+        auth_registry = _MultiProfileAuthRegistry(
             auth_config if isinstance(auth_config, dict) else None,
+            auth_profiles if isinstance(auth_profiles, dict) else None,
             client=client,
             base_url=base_url,
             service_urls=service_urls,
@@ -1650,10 +1776,13 @@ def execute_run(
             max_response_bytes=max_response_bytes,
             sensitive_lock=sensitive_lock,
         )
-        auth_init_err = auth_manager.ensure_initial()
+        auth_manager = auth_registry.default_manager
+        auth_export_vars_set = auth_registry.all_export_vars
+        auth_init_err = auth_registry.ensure_default_if_needed(cases)
         if auth_init_err is not None:
             pending_init_error = auth_init_err
             setup_failed_name = auth_init_err
+        active_data_sources = data_sources if isinstance(data_sources, dict) else None
 
         def _flush_parallel_batch(batch: list[dict[str, Any]]) -> None:
             if not batch:
@@ -1678,11 +1807,14 @@ def execute_run(
                         service_urls=service_urls,
                         default_headers=default_headers,
                         auth_manager=auth_manager,
+                        auth_registry=auth_registry,
                         on_result=_emit_stream_result,
                         sensitive_lock=sensitive_lock,
                         include_extracted_vars=include_extracted_vars,
                         secret_keys=secret_keys_set,
                         auth_export_var=auth_export_var,
+                        auth_export_vars=auth_export_vars_set,
+                        data_sources=active_data_sources,
                     )
                     if code:
                         status_by_code[code] = agg
@@ -1709,11 +1841,14 @@ def execute_run(
                     service_urls=service_urls,
                     default_headers=default_headers,
                     auth_manager=auth_manager,
+                    auth_registry=auth_registry,
                     on_result=_emit_stream_result,
                     sensitive_lock=sensitive_lock,
                     include_extracted_vars=include_extracted_vars,
                     secret_keys=secret_keys_set,
                     auth_export_var=auth_export_var,
+                    auth_export_vars=auth_export_vars_set,
+                    data_sources=active_data_sources,
                 )
                 return agg, local_results
 
@@ -1756,12 +1891,15 @@ def execute_run(
                     service_urls=service_urls,
                     default_headers=default_headers,
                     auth_manager=auth_manager,
+                    auth_registry=auth_registry,
                     on_result=_emit_stream_result,
                     init_error_reason=consumed_init_err,
                     sensitive_lock=sensitive_lock,
                     include_extracted_vars=include_extracted_vars,
                     secret_keys=secret_keys_set,
                     auth_export_var=auth_export_var,
+                    auth_export_vars=auth_export_vars_set,
+                    data_sources=active_data_sources,
                 )
                 if code:
                     status_by_code[code] = agg_status
@@ -1824,12 +1962,15 @@ def execute_run(
                     service_urls=service_urls,
                     default_headers=default_headers,
                     auth_manager=auth_manager,
+                    auth_registry=auth_registry,
                     on_result=_emit_stream_result,
                     init_error_reason=consumed_init_err,
                     sensitive_lock=sensitive_lock,
                     include_extracted_vars=include_extracted_vars,
                     secret_keys=secret_keys_set,
                     auth_export_var=auth_export_var,
+                    auth_export_vars=auth_export_vars_set,
+                    data_sources=active_data_sources,
                 )
                 if code:
                     status_by_code[code] = agg_status
@@ -1877,11 +2018,14 @@ def execute_run(
                         service_urls=service_urls,
                         default_headers=default_headers,
                         auth_manager=auth_manager,
+                        auth_registry=auth_registry,
                         on_result=_emit_stream_result,
                         sensitive_lock=sensitive_lock,
                         include_extracted_vars=include_extracted_vars,
                         secret_keys=secret_keys_set,
                         auth_export_var=auth_export_var,
+                        auth_export_vars=auth_export_vars_set,
+                        data_sources=active_data_sources,
                     )
                 except Exception as exc:
                     with sensitive_lock:

@@ -31,7 +31,6 @@ from api_pilot.services.ai_diagnoser import NON_REPAIRABLE_CATEGORIES, REPAIRABL
 from api_pilot.services.case_storage import (
     apply_spec_to_case,
     build_yaml_payload,
-    hydrate_case_from_yaml,
     load_case_execution_payload,
     read_project_data_file,
     resolve_cases_dir,
@@ -42,6 +41,7 @@ from api_pilot.services.isolated_executor import (
     build_env_execution_payload,
     run_isolated_executor,
 )
+from api_pilot.specs.schema_utils import prune_schema_for_prompt, serialize_bounded_json
 
 _REPAIR_SYSTEM_PROMPT = """You are a senior QA automation engineer maintaining OpenAPI test suites.
 Given a failed test case, its diagnosis (contract_change / outdated_case / invalid_test_data),
@@ -180,7 +180,7 @@ def validate_no_assertion_weakening(
 
 
 def _case_to_spec_dict(case: TestCase) -> dict[str, Any]:
-    hydrated = hydrate_case_from_yaml(case)
+    hydrated = case
     payload = build_yaml_payload(hydrated)
     for drop_key in ("id", "project_id", "endpoint_id", "is_ai_generated", "updated_at"):
         payload.pop(drop_key, None)
@@ -284,7 +284,7 @@ async def generate_repair_proposal(
     test_case = db.get(TestCase, case_result.case_id)
     if test_case is None:
         raise RepairNotFoundError(f"Linked test case {case_result.case_id} not found")
-    hydrated_case = hydrate_case_from_yaml(test_case)
+    hydrated_case = test_case
     endpoint = (
         db.get(ApiEndpoint, hydrated_case.endpoint_id)
         if hydrated_case.endpoint_id is not None
@@ -353,6 +353,16 @@ async def generate_repair_proposal(
         "assertion_results": safe_assertions,
         "error_msg": safe_error_msg,
     }
+    prompt_endpoint_ctx = (
+        {
+            "method": endpoint.method.upper(),
+            "path": endpoint.path,
+            "request_schema": prune_schema_for_prompt(endpoint.request_schema, max_chars=8000),
+            "response_schema": prune_schema_for_prompt(endpoint.response_schema, max_chars=8000),
+        }
+        if endpoint is not None
+        else {}
+    )
     messages = [
         {"role": "system", "content": _REPAIR_SYSTEM_PROMPT},
         {
@@ -360,15 +370,16 @@ async def generate_repair_proposal(
             "content": (
                 f"Diagnosis category: {category}\n"
                 f"Target scope: {target_scope}\n"
-                f"Endpoint contract:\n{json.dumps(endpoint_ctx, ensure_ascii=False, indent=2)}\n\n"
+                f"Endpoint contract:\n"
+                f"{json.dumps(prompt_endpoint_ctx, ensure_ascii=False, indent=2)}\n\n"
                 f"Original case spec:\n"
-                f"{json.dumps(orig_spec_dict, ensure_ascii=False, indent=2)}\n\n"
+                f"{serialize_bounded_json(orig_spec_dict, max_chars=8000)}\n\n"
                 f"Target dataset row (if data_file): "
-                f"{json.dumps(target_data_row, ensure_ascii=False)}\n\n"
+                f"{serialize_bounded_json(target_data_row, max_chars=4000, indent=None)}\n\n"
                 f"Actual response:\n"
-                f"{json.dumps(safe_actual_resp, ensure_ascii=False, indent=2)}\n\n"
+                f"{serialize_bounded_json(safe_actual_resp, max_chars=8000)}\n\n"
                 f"Assertion results:\n"
-                f"{json.dumps(safe_assertions, ensure_ascii=False, indent=2)}\n"
+                f"{serialize_bounded_json(safe_assertions, max_chars=6000)}\n"
             ),
         },
     ]
@@ -583,6 +594,13 @@ async def verify_repair_proposal(
         target_payload["for_each"] = (
             patched_spec.for_each.model_dump() if patched_spec.for_each is not None else None
         )
+        # 保留原用例 auth_profile 与 data_checks，严禁 AI 修复补丁篡改鉴权身份或新增 DB 校验
+        orig_auth_profile = getattr(test_case, "auth_profile", None)
+        if orig_auth_profile:
+            target_payload["auth_profile"] = orig_auth_profile
+        orig_data_checks = list(getattr(test_case, "data_checks", None) or [])
+        if orig_data_checks:
+            target_payload["data_checks"] = orig_data_checks
 
     execution_cases.append(target_payload)
 
@@ -670,7 +688,7 @@ def apply_repair_proposal(
         raise RepairNotFoundError(f"Linked test case {proposal.case_id} not found")
 
     active_cases_dir = cases_dir or resolve_cases_dir()
-    hydrated_case = hydrate_case_from_yaml(test_case)
+    hydrated_case = test_case
     current_version = max(1, int(hydrated_case.version or 1))
 
     # 确保旧版本快照已存档，支持随时回滚

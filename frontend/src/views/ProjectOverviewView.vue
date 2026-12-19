@@ -82,7 +82,7 @@ async function loadOverview(): Promise<void> {
     const [projRes, epRes, caseRes, suiteRes, runRes] = await Promise.all([
       getProject(pid.value),
       listEndpointsPaged(pid.value, { limit: 1, offset: 0 }),
-      listCasesPaged(pid.value, { limit: 1, offset: 0, hydrateYaml: false }),
+      listCasesPaged(pid.value, { limit: 1, offset: 0 }),
       listSuitesPaged(pid.value, { limit: 1, offset: 0 }),
       listProjectRunsPaged(pid.value, { limit: 10, offset: 0 }),
     ]);

@@ -364,3 +364,53 @@
 - [x] **P16-5: 阶段四 — `eval-llm` 多场景扩容、Prompt 量化调优与后端巨型文件绞杀者拆包**
   - **Scope**: `src/api_pilot/services/{llm_eval_service,eval_scenarios/*,coverage_planner,coverage/*}.py`、`src/api_pilot/engine/{test_executor,load_runner,http_transport,env_auth}.py`、`src/api_pilot/core/mock_llm.py`、`src/api_pilot/cli.py`
   - **Acceptance Criteria**: `eval-llm` 支持多场景与量化门槛对比；后端拆包保障 `monkeypatch` 工厂注入、只读容器 `PYTHONDONTWRITEBYTECODE` + `-B` 与双入口测试全绿。
+
+## Phase 17 生产性能、可观测与安全收敛（`V012`，ADR-031）
+
+- [x] **T17-0: 纯 Alembic 单轨收敛与迁移测试去硬编码**
+  - **Scope**: `src/api_pilot/core/migrations.py`、`tests/test_*migration*.py` 等 6 个迁移测试
+  - **Acceptance Criteria**: `V008+` 收敛为纯 Alembic 单轨（`upgrade_fn=None`），缺失 `alembic.ini` 时 Fail-Fast，双库离线 `alembic upgrade head --sql` 零 `VALUES (NULL`。
+
+- [x] **T17-1: 流式字节偏移增量读与 Run 详情服务端分页**
+  - **Scope**: `alembic/versions/0006_v012_prod_perf_and_mock_tokens.py`、`src/api_pilot/engine/test_executor.py`、`src/api_pilot/services/runner/stream_reader.py`、`src/api_pilot/api/runs.py`、`frontend/src/{api/runs,composables/useRunPolling,views/RunDetailView}.*`
+  - **Acceptance Criteria**: 执行器长驻 append 流、`stream_reader` 按 `"rb"` 字节偏移增量读并拆离 `stream_byte_offset`/`ingested_count`；`V012` 补 `ix_case_results_run_status_id`；`runs` API 支持 `?include_results=false`、`GET /runs/{rid}/case-results` 与 RBAC 保护的单条详情查询。
+
+- [x] **T17-2: 持久化可轮转/吊销项目 Mock Token**
+  - **Scope**: `alembic/versions/0006_v012_prod_perf_and_mock_tokens.py`、`src/api_pilot/models/mock_stub.py`、`src/api_pilot/services/mock_service.py`、`src/api_pilot/api/mocks.py`、`src/api_pilot/main.py`、`frontend/src/components/endpoints/EndpointMockDrawer.vue`
+  - **Acceptance Criteria**: 上线 `project_mock_tokens` 表、移除 `?mock_token=` Query 明文、60s 节流原子更新 `last_used_at`、`/mocks/token/rotate` 响应头强制 `no-store`。
+
+- [x] **T17-3: 无 DB 依赖 `/metrics` 分域、`prod+worker` 门禁与异步批量诊断 `diagnose_run`**
+  - **Scope**: `src/api_pilot/core/observability.py`、`src/api_pilot/main.py`、`deploy/k8s/servicemonitor.example.yaml`、`src/api_pilot/services/ai_job_service.py`、`src/api_pilot/api/runs.py`、`frontend/src/{stores/aiJobs,components/ai/AiGenerationJobsDrawer,views/RunDetailView}.*`、`tests/test_phase17_prod_perf_and_security.py`
+  - **Acceptance Criteria**: `/metrics?scope=process|cluster|all` 解除无条件 `Depends(get_db)`；`APP_ENV=prod` + `RUN_DISPATCH_MODE=worker` 禁 SQLite；`diagnose_run` 异步并发受 `Semaphore(3)` 控制、独立 Session、`409` 去重并支持取消保留摘要；专项测试 5/5 通过。
+
+## Phase 18 专业测试人员核心能力增强（`V013`，ADR-032）
+
+- [x] **T18-1: 多角色身份槽位 `auth_profiles` 与前端类型域拆分**
+  - **Scope**: `alembic/versions/0007_v013_qa_power_features.py`、`src/api_pilot/engine/env_auth.py`、`src/api_pilot/engine/test_executor.py`、`src/api_pilot/services/ai_gen/prompts.py`、`frontend/src/api/types/*`、`frontend/src/components/{environments/AuthConfigEditor,cases/CaseRequestExtractTab,cases/CaseFormDrawer}.vue`、`frontend/src/views/EnvironmentsView.vue`、`frontend/src/utils/caseFormCodec.ts`
+  - **Acceptance Criteria**: `V013` 新增 `environments.{auth_profiles,data_sources}` 与 `test_cases.{auth_profile,data_checks}`；`_MultiProfileAuthRegistry` 全量接入并向 AI Prompt 注入角色键名；`types.ts` 拆为 8 个无环域模块并保留 barrel 重导出。
+
+- [x] **T18-2: 企业加密/签名函数矩阵与只读 PG/SQLite/Redis 数据校验器**
+  - **Scope**: `src/api_pilot/engine/{functions,data_checker,test_executor}.py`、`src/api_pilot/engine/extraction/templates.py`、`src/api_pilot/core/{config,sec/redact}.py`、`frontend/src/api/types/case.ts`
+  - **Acceptance Criteria**: 静态 `_FUNCTION_REGISTRY` + 括号/引号平衡 `_split_args`（还原 `\n`/`\r`/`\t` 转义）+ 零私钥回显 + 10 个零新依赖企业函数（AES-CBC/SM3/SM4-CBC/RSA-OAEP/RSA-PSS/RSA-PKCS1/JWT 禁 `none`/canonical_json）；`data_checker.py` 经 `ContextVar` 接入执行器并在磁盘快照中脱敏；PEM 私钥块擦除生效。
+
+- [x] **T18-3: CSV/Excel DDT 导入导出与防注入独立 `pytest + httpx` 代码包导出**
+  - **Scope**: `pyproject.toml`、`uv.lock`、`src/api_pilot/services/{tabular_ddt,pytest_exporter}.py`、`src/api_pilot/api/{cases,suites}.py`、`src/api_pilot/cli.py`、`frontend/src/{api/dataFiles,api/suites,views/DataFilesView,views/SuitesView}.*`
+  - **Acceptance Criteria**: 引入 `openpyxl>=3.1.5`；CSV UTF-8/BOM/GBK 与 XLSX `read_only=True` 防 Zip Bomb 导入、导出防公式注入；导出 ZIP 采用纯数据驱动 `cases_data.json`、标识符消毒与 `ast.parse` 门禁，`.env.example` 零明文且实测解压运行 `pytest` 通过。
+
+- [x] **T18-4: 用例批量治理、独立多 Tab `QuickDebugView` 与 Pytest 插件裁剪**
+  - **Scope**: `src/api_pilot/api/cases.py`、`src/api_pilot/schemas/test_case.py`、`src/api_pilot/services/runner/background.py`、`frontend/src/components/cases/{CaseBatchActionBar,CaseBatchUpdateModal}.vue`、`frontend/src/utils/quickDebugStorage.ts`、`frontend/src/views/{QuickDebugView,CasesView}.vue`、`frontend/src/{router/index,components/layout/AppShell}.*`、`tests/test_phase18_qa_power_features.py`
+  - **Acceptance Criteria**: `batch-delete` 行锁清理套件引用、`batch-update` 记录前后 `CaseRevision` 快照；正式 Pytest 子进程补充 `-c os.devnull -o addopts= -p no:cacheprovider -p no:anyio -p no:faker -p no:asyncio`；`QuickDebugView` 上线 `/projects/:pid/debug`；专项测试 7/7 通过。
+
+## Phase 19 Prompt 智能裁剪、巨石绞杀者拆包与死代码清零（ADR-033）
+
+- [x] **T19-1: Prompt 专用 OpenAPI Schema 智能裁剪器**
+  - **Scope**: `src/api_pilot/specs/schema_utils.py`、`src/api_pilot/services/{ai_gen/prompts,ai_diagnoser,ai_repairer}.py`
+  - **Acceptance Criteria**: `prune_schema_for_prompt` 与 `serialize_bounded_json` 保留 `required`/约束字段、兼容 OpenAPI 布尔 `required: true` 且不篡改原始 Schema/`mock_context`，替换全部 4 处无上限序列化锚点。
+
+- [x] **T19-2: 后端 4 大与前端 2 大巨石文件绞杀者拆包**
+  - **Scope**: `src/api_pilot/core/{security.py,sec/*}`、`src/api_pilot/engine/{extractor.py,extraction/*}`、`src/api_pilot/services/{ai_generator.py,ai_gen/*}`、`src/api_pilot/services/{runner_service.py,runner/*}`、`frontend/src/views/{EndpointsView,CasesView}.vue`、`frontend/src/components/endpoints/Endpoint{Import,Diff,Generate}Modal.vue`、`frontend/src/components/cases/{CaseModuleTreeSidebar,CaseDetailAndSuiteModals}.vue`
+  - **Acceptance Criteria**: 保留完整 Facade 重导出与 `monkeypatch` 穿透（`security.py` 137 行、`extractor.py` 67 行、`ai_generator.py` 85 行、`runner_service.py` 528 行、`EndpointsView.vue` 541 行、`CasesView.vue` 948 行），前端消除 `vue/no-mutating-props`。
+
+- [x] **T19-3: 死代码清零、专项测试、文档对齐与全量终验**
+  - **Scope**: `src/api_pilot/{services/case_storage,services/__init__,api/cases,services/ai_repairer,services/portable_yaml,services/coverage/evaluator}.py`、`frontend/src/{api/cases,composables/useCaseFormSupport,views/CasesView,views/ProjectOverviewView,components/suites/SuiteCaseSorter}.*`、`tests/test_phase19_pruner_strangler_and_cleanup.py`、`frontend/src/__tests__/phase18QaPower.test.ts`、`frontend/e2e/smoke.spec.ts`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`、`README.md`
+  - **Acceptance Criteria**: 全量迁移并移除 `SlidingWindowRateLimiter`/`rate_limiter` 与 `hydrate_case_from_yaml`；双库离线 SQL（SQLite/PG 均含 `V012`/`V013`、`NULL_ROWS=0`）与 `scripts/verify.ps1` 全绿（`ruff` 0、`mypy` 139 文件 0、`pytest` `224 passed, 2 skipped`、`eslint` 0、`vitest` 11 文件 `71 passed`、`vue-tsc && vite build` `9.08s`）。

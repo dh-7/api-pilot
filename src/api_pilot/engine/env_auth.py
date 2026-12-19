@@ -43,6 +43,7 @@ class _EnvAuthManager:
         allowed_target_hosts: tuple[str, ...],
         max_response_bytes: int,
         sensitive_lock: threading.Lock | None = None,
+        write_shared_context: bool = True,
     ) -> None:
         self.cfg = dict(auth_config) if isinstance(auth_config, dict) and auth_config else {}
         self.enabled = bool(self.cfg.get("type"))
@@ -56,12 +57,14 @@ class _EnvAuthManager:
         self.allowed_target_hosts = allowed_target_hosts
         self.max_response_bytes = max_response_bytes
         self._sensitive_lock = sensitive_lock
+        self._write_shared_context = bool(write_shared_context)
         self._lock = threading.Lock()
         self.token_epoch = 0
         self.refresh_count = 0
         self.max_refreshes = 5
         self.current_token: str | None = None
         self.last_status_code: int | None = None
+        self._initialized = False
 
     @property
     def inject_header(self) -> str:
@@ -251,20 +254,24 @@ class _EnvAuthManager:
                 raise ValueError(f"Unsupported environment auth_config type: {auth_type!r}")
 
         self.current_token = token_val
-        self.context_vars[self.export_var] = token_val
+        if self._write_shared_context:
+            self.context_vars[self.export_var] = token_val
         self._add_sensitive(token_val)
         prefix = self.token_prefix.strip()
         if prefix:
             self._add_sensitive(f"{prefix} {token_val}")
         self.token_epoch += 1
+        self._initialized = True
         return token_val
 
     def ensure_initial(self) -> str | None:
-        """执行启动期初始鉴权握手；失败时返回脱敏错误摘要而不抛出异常。"""
+        """执行初始鉴权握手（幂等单飞）；失败时返回脱敏错误摘要而不抛出异常。"""
         if not self.enabled:
             return None
         try:
             with self._lock:
+                if self._initialized and self.current_token:
+                    return None
                 self._perform_handshake()
             return None
         except Exception as exc:
@@ -328,4 +335,105 @@ class _EnvAuthManager:
                         return False
         return True
 
-__all__ = ["_EnvAuthManager"]
+class _MultiProfileAuthRegistry:
+    """多角色身份槽位注册表：默认槽位兼容启动期握手，命名槽位单飞惰性初始化且并行零串权。"""
+
+    def __init__(
+        self,
+        default_auth_config: dict[str, Any] | None,
+        auth_profiles: dict[str, Any] | None,
+        *,
+        client: httpx.Client,
+        base_url: str,
+        service_urls: dict[str, Any] | None,
+        global_vars: dict[str, Any],
+        context_vars: dict[str, Any],
+        sensitive_values: list[str],
+        allow_private_networks: bool,
+        allowed_target_hosts: tuple[str, ...],
+        max_response_bytes: int,
+        sensitive_lock: threading.Lock | None = None,
+    ) -> None:
+        self.default_manager = _EnvAuthManager(
+            default_auth_config if isinstance(default_auth_config, dict) else None,
+            client=client,
+            base_url=base_url,
+            service_urls=service_urls,
+            global_vars=global_vars,
+            context_vars=context_vars,
+            sensitive_values=sensitive_values,
+            allow_private_networks=allow_private_networks,
+            allowed_target_hosts=allowed_target_hosts,
+            max_response_bytes=max_response_bytes,
+            sensitive_lock=sensitive_lock,
+            write_shared_context=True,
+        )
+        self._profile_managers: dict[str, _EnvAuthManager] = {}
+        if isinstance(auth_profiles, dict):
+            for raw_name, raw_cfg in auth_profiles.items():
+                name = str(raw_name).strip()
+                if not name or not isinstance(raw_cfg, dict) or not raw_cfg.get("type"):
+                    continue
+                # 命名槽位严禁写入共享 context_vars，避免并行批次不同角色互相覆盖 Token
+                self._profile_managers[name] = _EnvAuthManager(
+                    raw_cfg,
+                    client=client,
+                    base_url=base_url,
+                    service_urls=service_urls,
+                    global_vars=global_vars,
+                    context_vars={},
+                    sensitive_values=sensitive_values,
+                    allow_private_networks=allow_private_networks,
+                    allowed_target_hosts=allowed_target_hosts,
+                    max_response_bytes=max_response_bytes,
+                    sensitive_lock=sensitive_lock,
+                    write_shared_context=False,
+                )
+
+    @property
+    def all_export_vars(self) -> frozenset[str]:
+        names: set[str] = set()
+        if self.default_manager.enabled:
+            names.add(self.default_manager.export_var)
+        for mgr in self._profile_managers.values():
+            if mgr.enabled:
+                names.add(mgr.export_var)
+        return frozenset(names)
+
+    def ensure_default_if_needed(self, cases: list[dict[str, Any]]) -> str | None:
+        """仅当本次执行集合确实包含使用默认槽位（auth_profile 为空）的用例时启动期握手。"""
+        if not self.default_manager.enabled:
+            return None
+        uses_default = any(
+            not str(c.get("auth_profile") or "").strip()
+            for c in cases
+            if isinstance(c, dict)
+        )
+        if not uses_default:
+            return None
+        return self.default_manager.ensure_initial()
+
+    def resolve_for_case(
+        self,
+        profile_name: str | None,
+    ) -> tuple[_EnvAuthManager | None, str | None, bool]:
+        """解析用例绑定的鉴权管理器；返回 (manager, error_msg, is_named_profile)。"""
+        cleaned = str(profile_name).strip() if profile_name is not None else ""
+        if not cleaned:
+            return (
+                self.default_manager if self.default_manager.enabled else None,
+                None,
+                False,
+            )
+        if cleaned.lower() == "none":
+            return None, None, False
+        mgr = self._profile_managers.get(cleaned)
+        if mgr is None:
+            return None, f"Unknown auth_profile '{cleaned}' in environment", True
+        init_err = mgr.ensure_initial()
+        if init_err is not None:
+            return None, init_err, True
+        return mgr, None, True
+
+
+__all__ = ["_EnvAuthManager", "_MultiProfileAuthRegistry"]

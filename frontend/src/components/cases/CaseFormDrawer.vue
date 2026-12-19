@@ -120,6 +120,16 @@ const selectedDebugEnv = computed(
 const availableVariables = computed(() =>
   collectAvailableVariables(selectedDebugEnv.value, selectedPrereqCaseObjs.value, form.extract),
 );
+const authProfileOptions = computed(() => {
+  const opts = [
+    { label: 'none（不注入鉴权，测试 401/匿名访问）', value: 'none' },
+  ];
+  const profiles = selectedDebugEnv.value?.auth_profiles ?? {};
+  for (const name of Object.keys(profiles).sort()) {
+    opts.push({ label: `${name}（环境多角色槽位）`, value: name });
+  }
+  return opts;
+});
 
 const hasDdtData = computed(() => form.parameters.length > 0 || Boolean(form.data_file));
 const dataFileRowCount = computed(() =>
@@ -478,6 +488,7 @@ onBeforeUnmount(() => {
             <NTabPane name="request" :tab="`请求与提取${form.extract.length > 0 ? ` (${form.extract.length})` : ''}`">
               <CaseRequestExtractTab
                 ref="requestTabRef" :form="form" :available-variables="availableVariables"
+                :auth-profile-options="authProfileOptions"
                 @patch="patchForm" @add-extract="addExtractRule" @update-extract="updateExtractRule"
                 @remove-extract="(idx) => form.extract.splice(idx, 1)"
               />

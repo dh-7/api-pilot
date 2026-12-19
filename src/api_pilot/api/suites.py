@@ -43,6 +43,7 @@ from api_pilot.services import (
 )
 from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
 from api_pilot.services.case_storage import validate_suite_setup_chain
+from api_pilot.services.pytest_exporter import export_suite_as_pytest_zip
 
 router = APIRouter(tags=["suites"])
 
@@ -351,4 +352,36 @@ async def run_suite(
         suite_id=test_run.suite_id,
         env_id=payload.env_id,
         status="pending",
+    )
+
+
+@router.get("/suites/{sid}/export-pytest")
+def export_suite_pytest(
+    sid: int,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    env_id: Annotated[int | None, Query(description="可选环境 ID（不导明文密钥）")] = None,
+) -> Response:
+    """按 setup_suite 拓扑展开套件并导出独立可执行 pytest + httpx ZIP 包（viewer+）。"""
+    suite = _get_suite_or_404(db, sid)
+    require_project_access(db, principal, suite.project_id, min_role="viewer")
+    env_obj: Environment | None = None
+    if env_id is not None:
+        env_obj = db.get(Environment, env_id)
+        if env_obj is None or env_obj.project_id != suite.project_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Environment {env_id} not found in project {suite.project_id}",
+            )
+    zip_bytes, filename = export_suite_as_pytest_zip(
+        db,
+        suite,
+        env=env_obj,
+        cases_dir=resolve_cases_dir(settings),
+    )
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )

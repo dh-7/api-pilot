@@ -39,12 +39,13 @@ from api_pilot.core.llm_client import (
 )
 from api_pilot.core.migrations import (
     HEAD_MIGRATION_VERSION,
+    MIGRATIONS,
     get_migration_status,
     sync_schema_migrations_ledger,
 )
 from api_pilot.core.observability import configure_logging, metrics_registry
 from api_pilot.core.redis_coord import InMemoryCoordinator, reset_coordinator
-from api_pilot.core.security import rate_limiter, safe_load_yaml_bounded
+from api_pilot.core.security import safe_load_yaml_bounded
 from api_pilot.engine.extractor import extract_variables, render_template
 from api_pilot.engine.test_executor import execute_run
 from api_pilot.main import app, validate_production_baseline
@@ -88,7 +89,7 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
 
 @pytest.fixture
 def p13_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Session], Path]]:
-    rate_limiter.reset()
+    reset_coordinator()
     metrics_registry.reset()
     reset_coordinator()
     settings = _make_settings(tmp_path)
@@ -118,7 +119,7 @@ def p13_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Session], P
         yield settings, factory, tmp_path
     finally:
         app.dependency_overrides.clear()
-        rate_limiter.reset()
+        reset_coordinator()
         metrics_registry.reset()
         reset_coordinator()
         db_engine.dispose()
@@ -157,7 +158,9 @@ def test_p1_a1_alembic_offline_sql_and_version_ledger(tmp_path: Path) -> None:
             "-- Running upgrade V010 -> V011"
         )[0]
         assert v10_section.count("CREATE INDEX ix_ai_jobs_project_created_at") == 1
-        v11_section = sql_text.split("-- Running upgrade V010 -> V011")[1]
+        v11_section = sql_text.split("-- Running upgrade V010 -> V011")[1].split(
+            "-- Running upgrade V011 ->"
+        )[0]
         assert v11_section.count("CREATE INDEX ix_mock_stubs_project_enabled") == 1
 
     # 验证 sync_schema_migrations_ledger 按 up_to_version 精确截止，不再虚标 V011
@@ -172,8 +175,8 @@ def test_p1_a1_alembic_offline_sql_and_version_ledger(tmp_path: Path) -> None:
         with ledger_engine.begin() as conn:
             sync_schema_migrations_ledger(conn, up_to_version="V011")
         status_v11 = get_migration_status(ledger_engine)
-        assert status_v11["current_version"] == HEAD_MIGRATION_VERSION
-        assert status_v11["up_to_date"] is True
+        assert status_v11["current_version"] == "V011"
+        assert status_v11["up_to_date"] is ("V011" == HEAD_MIGRATION_VERSION)
     finally:
         ledger_engine.dispose()
 
@@ -341,7 +344,7 @@ async def test_p1_b2_b3_prometheus_histogram_and_readonly_health_ready(
     try:
         mig = get_migration_status(empty_engine)
         assert mig["up_to_date"] is False
-        assert mig["total_migrations"] == 11
+        assert mig["total_migrations"] == len(MIGRATIONS)
         assert not inspect(empty_engine).has_table("schema_migrations")
     finally:
         empty_engine.dispose()
@@ -847,6 +850,6 @@ def test_p1_e1_e2_worker_health_cli_and_manifests_static_checks(tmp_path: Path) 
     assert 'CMD ["uvicorn"' in dockerfile_text
 
     runner_text = (
-        repo_root / "src" / "api_pilot" / "services" / "runner_service.py"
+        repo_root / "src" / "api_pilot" / "services" / "runner" / "background.py"
     ).read_text(encoding="utf-8")
     assert '"no:cacheprovider"' in runner_text

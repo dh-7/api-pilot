@@ -70,7 +70,6 @@ export function useCaseFormSupport(options: UseCaseFormSupportOptions) {
         keyword: keyword || undefined,
         limit: 500,
         offset: 0,
-        hydrateYaml: false,
       });
       prereqCases.value = res.items;
       prereqTotal.value = res.total;

@@ -1,4 +1,4 @@
-"""Versioned database schema migration manager (V001 ~ V011) with checksum tracking."""
+"""Versioned database schema migration manager (V001~V007 shims + Alembic V008+)."""
 
 from __future__ import annotations
 
@@ -81,7 +81,7 @@ class MigrationSpec:
     version: str
     name: str
     description: str
-    upgrade_fn: Callable[[Engine], None]
+    upgrade_fn: Callable[[Engine], None] | None = None
 
     @property
     def checksum(self) -> str:
@@ -243,263 +243,6 @@ def _v007_production_security_hardening_and_indexes(target_engine: Engine) -> No
                 )
 
 
-def _ensure_column_cross_dialect(
-    target_engine: Engine,
-    table_name: str,
-    col_name: str,
-    sqlite_ddl: str,
-    pg_ddl: str | None = None,
-) -> None:
-    inspector = inspect(target_engine)
-    if not inspector.has_table(table_name):
-        return
-    existing = {col["name"] for col in inspector.get_columns(table_name)}
-    if col_name in existing:
-        return
-    ddl = pg_ddl if (target_engine.dialect.name == "postgresql" and pg_ddl) else sqlite_ddl
-    with target_engine.begin() as conn:
-        conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {ddl}"))
-
-
-def _v008_enterprise_distributed_and_governance(target_engine: Engine) -> None:
-    """V008: 创建 project_data_files 表并补齐分布式队列、审核状态机与 OIDC 字段。"""
-    from api_pilot.core.db import Base
-    from api_pilot.models.data_file import ProjectDataFile
-
-    inspector = inspect(target_engine)
-    if not inspector.has_table(ProjectDataFile.__tablename__):
-        Base.metadata.create_all(
-            bind=target_engine,
-            tables=[Base.metadata.tables[ProjectDataFile.__tablename__]],
-        )
-
-    _ensure_column_cross_dialect(
-        target_engine,
-        "projects",
-        "auto_approve_on_trial_pass",
-        "BOOLEAN NOT NULL DEFAULT 0",
-        "BOOLEAN NOT NULL DEFAULT FALSE",
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "test_cases",
-        "review_status",
-        "VARCHAR(32) NOT NULL DEFAULT 'approved'",
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "test_cases",
-        "reviewed_by",
-        "INTEGER REFERENCES users(id) ON DELETE SET NULL",
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "test_cases",
-        "reviewed_at",
-        "DATETIME",
-        "TIMESTAMPTZ",
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "test_suites",
-        "parallelism",
-        "INTEGER NOT NULL DEFAULT 1",
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "test_suites",
-        "timeout_seconds",
-        "INTEGER",
-    )
-    _ensure_column_cross_dialect(target_engine, "test_runs", "worker_id", "VARCHAR(128)")
-    _ensure_column_cross_dialect(
-        target_engine, "test_runs", "claimed_at", "DATETIME", "TIMESTAMPTZ"
-    )
-    _ensure_column_cross_dialect(
-        target_engine, "test_runs", "heartbeat_at", "DATETIME", "TIMESTAMPTZ"
-    )
-    _ensure_column_cross_dialect(
-        target_engine, "test_runs", "lease_expires_at", "DATETIME", "TIMESTAMPTZ"
-    )
-    _ensure_column_cross_dialect(
-        target_engine, "test_runs", "timeout_seconds", "INTEGER NOT NULL DEFAULT 7200"
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "test_runs",
-        "allow_draft",
-        "BOOLEAN NOT NULL DEFAULT 0",
-        "BOOLEAN NOT NULL DEFAULT FALSE",
-    )
-    _ensure_column_cross_dialect(
-        target_engine, "test_runs", "case_id_filter", "JSON", "JSONB"
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "test_runs",
-        "parent_run_id",
-        "INTEGER REFERENCES test_runs(id) ON DELETE SET NULL",
-    )
-    _ensure_column_cross_dialect(target_engine, "test_runs", "callback_url", "VARCHAR(1000)")
-    _ensure_column_cross_dialect(
-        target_engine, "test_runs", "callback_meta", "JSON", "JSONB"
-    )
-    _ensure_column_cross_dialect(
-        target_engine, "users", "auth_provider", "VARCHAR(32) NOT NULL DEFAULT 'local'"
-    )
-    _ensure_column_cross_dialect(
-        target_engine, "users", "external_subject", "VARCHAR(255)"
-    )
-
-    inspector = inspect(target_engine)
-    index_defs = (
-        ("test_cases", "ix_test_cases_review_status", "review_status", False),
-        ("test_runs", "ix_test_runs_worker_id", "worker_id", False),
-        ("test_runs", "ix_test_runs_lease_expires_at", "lease_expires_at", False),
-        ("test_runs", "ix_test_runs_parent_run_id", "parent_run_id", False),
-        ("users", "uq_users_provider_subject", "auth_provider, external_subject", True),
-    )
-    with target_engine.begin() as conn:
-        for table_name, index_name, cols, unique in index_defs:
-            if inspector.has_table(table_name):
-                uniq_kw = "UNIQUE " if unique else ""
-                conn.execute(
-                    text(
-                        f"CREATE {uniq_kw}INDEX IF NOT EXISTS {index_name} "
-                        f"ON {table_name} ({cols})"
-                    )
-                )
-
-
-def _v009_endpoint_description(target_engine: Engine) -> None:
-    """V009: 为 api_endpoints 增补可空 description 文本列（不参与 contract_hash 计算）。"""
-    _ensure_column_cross_dialect(target_engine, "api_endpoints", "description", "TEXT")
-
-
-def _v010_async_ai_jobs_and_llm_tuning(target_engine: Engine) -> None:
-    """V010: 创建 ai_generation_jobs 表并向 llm_configs 增补模型级调优列。"""
-    from api_pilot.core.db import Base
-    from api_pilot.models.ai_generation_job import AiGenerationJob
-
-    inspector = inspect(target_engine)
-    if not inspector.has_table(AiGenerationJob.__tablename__):
-        Base.metadata.create_all(
-            bind=target_engine,
-            tables=[Base.metadata.tables[AiGenerationJob.__tablename__]],
-        )
-
-    _ensure_column_cross_dialect(target_engine, "llm_configs", "timeout_seconds", "INTEGER")
-    _ensure_column_cross_dialect(target_engine, "llm_configs", "reasoning_effort", "VARCHAR(32)")
-    _ensure_column_cross_dialect(target_engine, "llm_configs", "max_tokens", "INTEGER")
-    _ensure_column_cross_dialect(
-        target_engine,
-        "llm_configs",
-        "temperature",
-        "REAL",
-        "DOUBLE PRECISION",
-    )
-
-    inspector = inspect(target_engine)
-    if inspector.has_table(AiGenerationJob.__tablename__):
-        index_defs = (
-            ("ix_ai_jobs_project_created_at", "project_id, created_at"),
-            ("ix_ai_jobs_status_lease", "status, lease_expires_at"),
-        )
-        with target_engine.begin() as conn:
-            for index_name, cols in index_defs:
-                conn.execute(
-                    text(
-                        f"CREATE INDEX IF NOT EXISTS {index_name} "
-                        f"ON {AiGenerationJob.__tablename__} ({cols})"
-                    )
-                )
-
-
-def _v011_rest_completeness_and_mock_stubs(target_engine: Engine) -> None:
-    """V011: 环境全局能力、测试集复用与会话保持、流控列、调度时区与项目契约 Mock 桩表。"""
-    from api_pilot.core.db import Base
-    from api_pilot.models.mock_stub import MockStub
-
-    inspector = inspect(target_engine)
-    if not inspector.has_table(MockStub.__tablename__):
-        Base.metadata.create_all(
-            bind=target_engine,
-            tables=[Base.metadata.tables[MockStub.__tablename__]],
-        )
-
-    _ensure_column_cross_dialect(
-        target_engine,
-        "environments",
-        "default_headers",
-        "JSON NOT NULL DEFAULT '{}'",
-        "JSONB NOT NULL DEFAULT '{}'::jsonb",
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "environments",
-        "verify_tls",
-        "BOOLEAN NOT NULL DEFAULT 1",
-        "BOOLEAN NOT NULL DEFAULT TRUE",
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "environments",
-        "service_urls",
-        "JSON NOT NULL DEFAULT '{}'",
-        "JSONB NOT NULL DEFAULT '{}'::jsonb",
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "environments",
-        "auth_config",
-        "JSON",
-        "JSONB",
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "test_cases",
-        "skip_if",
-        "JSON",
-        "JSONB",
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "test_cases",
-        "for_each",
-        "JSON",
-        "JSONB",
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "test_suites",
-        "setup_suite_id",
-        "INTEGER REFERENCES test_suites(id) ON DELETE SET NULL",
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "test_suites",
-        "persist_cookies",
-        "BOOLEAN NOT NULL DEFAULT 0",
-        "BOOLEAN NOT NULL DEFAULT FALSE",
-    )
-    _ensure_column_cross_dialect(
-        target_engine,
-        "regression_schedules",
-        "timezone",
-        "VARCHAR(64) NOT NULL DEFAULT 'UTC'",
-    )
-
-    inspector = inspect(target_engine)
-    if inspector.has_table(MockStub.__tablename__):
-        with target_engine.begin() as conn:
-            conn.execute(
-                text(
-                    "CREATE INDEX IF NOT EXISTS ix_mock_stubs_project_enabled "
-                    f"ON {MockStub.__tablename__} (project_id, enabled)"
-                )
-            )
-
-
 MIGRATIONS: tuple[MigrationSpec, ...] = (
     MigrationSpec(
         version="V001",
@@ -553,13 +296,13 @@ MIGRATIONS: tuple[MigrationSpec, ...] = (
         description=(
             "Add project_data_files table, worker lease queue columns, case review gate, and OIDC"
         ),
-        upgrade_fn=_v008_enterprise_distributed_and_governance,
+        upgrade_fn=None,
     ),
     MigrationSpec(
         version="V009",
         name="endpoint_description_column",
         description="Add nullable description TEXT column to api_endpoints for richer AI context",
-        upgrade_fn=_v009_endpoint_description,
+        upgrade_fn=None,
     ),
     MigrationSpec(
         version="V010",
@@ -567,7 +310,7 @@ MIGRATIONS: tuple[MigrationSpec, ...] = (
         description=(
             "Create ai_generation_jobs table and add nullable LLM tuning columns to llm_configs"
         ),
-        upgrade_fn=_v010_async_ai_jobs_and_llm_tuning,
+        upgrade_fn=None,
     ),
     MigrationSpec(
         version="V011",
@@ -576,7 +319,25 @@ MIGRATIONS: tuple[MigrationSpec, ...] = (
             "Add env global headers/TLS/service_urls/auth_config, suite setup/cookies, "
             "case flow control, schedule timezone, and mock_stubs table"
         ),
-        upgrade_fn=_v011_rest_completeness_and_mock_stubs,
+        upgrade_fn=None,
+    ),
+    MigrationSpec(
+        version="V012",
+        name="prod_perf_and_mock_tokens",
+        description=(
+            "Add project_mock_tokens table for revocable mock tokens and "
+            "case_results(run_id, status, id) composite index"
+        ),
+        upgrade_fn=None,
+    ),
+    MigrationSpec(
+        version="V013",
+        name="qa_power_features",
+        description=(
+            "Add environments.auth_profiles/data_sources and "
+            "test_cases.auth_profile/data_checks columns"
+        ),
+        upgrade_fn=None,
     ),
 )
 
@@ -661,12 +422,14 @@ def sync_schema_migrations_ledger(
             break
 
 
-def _sync_alembic_head(target_engine: Engine, *, had_v007_before: bool) -> None:
-    """保持 alembic_version 与 schema_migrations 账本版本一致。"""
+def _sync_alembic_head(target_engine: Engine, *, existing_versions: set[str]) -> None:
+    """保持 alembic_version 与 schema_migrations 单轨一致，缺失迁移脚本时 Fail-Fast。"""
     alembic_ini = _PROJECT_ROOT / "alembic.ini"
     alembic_dir = _PROJECT_ROOT / "alembic"
     if not alembic_ini.is_file() or not alembic_dir.is_dir():
-        return
+        raise FileNotFoundError(
+            f"Alembic migration assets missing: ini={alembic_ini}, dir={alembic_dir}"
+        )
 
     inspector = inspect(target_engine)
     current_rev: str | None = None
@@ -679,33 +442,46 @@ def _sync_alembic_head(target_engine: Engine, *, had_v007_before: bool) -> None:
     if current_rev == HEAD_MIGRATION_VERSION:
         return
 
+    # 对尚无 alembic_version 表的旧库，按 schema_migrations 最高已应用的 V007+ 版本对齐起点
+    stamp_target = "V007"
+    if current_rev is None:
+        v007_plus = [
+            spec.version
+            for spec in MIGRATIONS
+            if spec.version >= "V007" and spec.version in existing_versions
+        ]
+        if v007_plus:
+            stamp_target = v007_plus[-1]
+
     cfg = AlembicConfig(str(alembic_ini))
     cfg.set_main_option("script_location", str(alembic_dir))
     cfg.attributes["skip_logging_config"] = True
     with target_engine.connect() as conn:
         cfg.attributes["connection"] = conn
-        if current_rev is None and had_v007_before:
-            alembic_command.stamp(cfg, "V007")
-        alembic_command.upgrade(cfg, "head")
+        if current_rev is None:
+            alembic_command.stamp(cfg, stamp_target)
+        if current_rev != HEAD_MIGRATION_VERSION:
+            alembic_command.upgrade(cfg, "head")
         conn.commit()
 
 
 def run_migrations(target_engine: Engine) -> list[str]:
-    """Apply all pending versioned migrations in order and return newly applied version codes."""
+    """统一执行 V001~V007 兼容垫片与 Alembic V008+ 单轨迁移，返回本次新应用版本列表。"""
     with migration_advisory_lock(target_engine):
         _ensure_migrations_table(target_engine)
         with target_engine.begin() as conn:
-            existing = {
+            before_versions = {
                 str(row[0])
                 for row in conn.execute(text("SELECT version FROM schema_migrations")).fetchall()
             }
 
-        had_v007_before = "V007" in existing
+        existing = set(before_versions)
         is_sqlite = target_engine.dialect.name == "sqlite"
         is_pg = target_engine.dialect.name == "postgresql"
-        newly_applied: list[str] = []
         for spec in MIGRATIONS:
-            # 仅对未应用版本执行迁移；SQLite 额外允许旧库增量列兜底补全，PG 禁止重复全量跑
+            if spec.upgrade_fn is None:
+                continue
+            # V001~V007：SQLite 允许对存量库幂等补列，PG 空库经 create_all 已建最新表仅登记账本
             if spec.version not in existing or is_sqlite:
                 spec.upgrade_fn(target_engine)
             if spec.version not in existing:
@@ -740,10 +516,17 @@ def run_migrations(target_engine: Engine) -> list[str]:
                         },
                     )
                 existing.add(spec.version)
-                newly_applied.append(spec.version)
 
-        _sync_alembic_head(target_engine, had_v007_before=had_v007_before)
-        return newly_applied
+        _sync_alembic_head(target_engine, existing_versions=existing)
+
+        with target_engine.begin() as conn:
+            after_versions = {
+                str(row[0])
+                for row in conn.execute(text("SELECT version FROM schema_migrations")).fetchall()
+            }
+
+        newly_set = after_versions - before_versions
+        return [spec.version for spec in MIGRATIONS if spec.version in newly_set]
 
 
 def get_migration_status(target_engine: Engine | Connection) -> dict[str, Any]:

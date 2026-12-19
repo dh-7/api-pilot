@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import re
+import secrets
+import threading
+import time
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
 
 from fastapi import HTTPException, status
 from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.db import db_utc_datetime
 from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.engine.functions import TemplateFunctionError, evaluate_dynamic_function
-from api_pilot.models import ApiEndpoint, MockStub, Project
+from api_pilot.models import ApiEndpoint, MockStub, Project, ProjectMockToken
+from api_pilot.models.base import utc_now
 from api_pilot.schemas.mock_stub import MockStubCreate, MockStubUpdate
 from api_pilot.specs.schema_utils import extract_primary_2xx_status, sample_valid_value
 
@@ -57,27 +63,131 @@ _BLOCKED_MOCK_RESPONSE_HEADERS: frozenset[str] = frozenset(
 )
 
 
-def derive_project_mock_token(project_id: int, settings: Settings | None = None) -> str:
-    """使用平台主密钥基于 HMAC-SHA256 派生确定性项目级 Mock 网关访问令牌。"""
-    active = settings or get_settings()
-    digest = hmac.new(
-        active.apipilot_secret_key.encode(),
-        f"apipilot-mock-gateway-v1:{int(project_id)}".encode(),
-        hashlib.sha256,
-    ).hexdigest()
-    return f"ap_mock_{int(project_id)}_{digest[:32]}"
+_LAST_USED_TOUCH_INTERVAL_SECONDS = 60.0
+_last_used_touch_lock = threading.Lock()
+_last_used_touch_cache: dict[int, float] = {}
 
 
-def verify_project_mock_token(
+def _hash_mock_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def get_project_mock_token_status(db: Session, project_id: int) -> ProjectMockToken | None:
+    """获取项目当前未吊销的有效 Mock 令牌记录（仅返回元信息，无明文）。"""
+    stmt = (
+        select(ProjectMockToken)
+        .where(
+            ProjectMockToken.project_id == project_id,
+            ProjectMockToken.revoked_at.is_(None),
+        )
+        .order_by(ProjectMockToken.id.desc())
+        .limit(1)
+    )
+    return db.scalar(stmt)
+
+
+def rotate_project_mock_token(
+    db: Session,
+    project_id: int,
+    *,
+    created_by: int | None = None,
+) -> tuple[ProjectMockToken, str]:
+    """单事务吊销该项目旧活令牌并签发新的持久化 Mock 令牌（仅本次返回明文）。"""
+    now = db_utc_datetime(db, utc_now())
+    db.execute(
+        update(ProjectMockToken)
+        .where(
+            ProjectMockToken.project_id == project_id,
+            ProjectMockToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+    )
+    raw_token = f"ap_mock_{int(project_id)}_{secrets.token_urlsafe(24)}"
+    token_prefix = raw_token[:20]
+    row = ProjectMockToken(
+        project_id=project_id,
+        token_prefix=token_prefix,
+        token_hash=_hash_mock_token(raw_token),
+        created_by=created_by,
+        created_at=now,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row, raw_token
+
+
+def revoke_project_mock_token(db: Session, project_id: int) -> int:
+    """吊销该项目下所有未吊销的 Mock 网关访问令牌，返回吊销条数。"""
+    now = db_utc_datetime(db, utc_now())
+    result = db.execute(
+        update(ProjectMockToken)
+        .where(
+            ProjectMockToken.project_id == project_id,
+            ProjectMockToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+    )
+    db.commit()
+    with _last_used_touch_lock:
+        _last_used_touch_cache.clear()
+    return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+
+def verify_persisted_project_mock_token(
+    db: Session,
     project_id: int,
     raw_token: str | None,
-    settings: Settings | None = None,
 ) -> bool:
-    """常量时间校验项目级 Mock 网关访问令牌，防止项目跨租户冒用。"""
+    """校验持久化项目 Mock 令牌（防跨项目/防吊销），命中后低频原子更新 last_used_at。"""
     if not raw_token or not isinstance(raw_token, str):
         return False
-    expected = derive_project_mock_token(project_id, settings=settings)
-    return hmac.compare_digest(raw_token.strip(), expected)
+    cleaned = raw_token.strip()
+    if not cleaned:
+        return False
+    token_hash = _hash_mock_token(cleaned)
+    row = db.scalar(
+        select(ProjectMockToken).where(
+            ProjectMockToken.project_id == int(project_id),
+            ProjectMockToken.token_hash == token_hash,
+            ProjectMockToken.revoked_at.is_(None),
+        )
+    )
+    if row is None:
+        return False
+
+    now_mono = time.monotonic()
+    should_touch = False
+    with _last_used_touch_lock:
+        prev_mono = _last_used_touch_cache.get(row.id)
+        if prev_mono is None or (now_mono - prev_mono) >= _LAST_USED_TOUCH_INTERVAL_SECONDS:
+            _last_used_touch_cache[row.id] = now_mono
+            if len(_last_used_touch_cache) > 1000:
+                _last_used_touch_cache.clear()
+                _last_used_touch_cache[row.id] = now_mono
+            should_touch = True
+    if should_touch:
+        now_dt = utc_now()
+        db_now = db_utc_datetime(db, now_dt)
+        db_cutoff = db_utc_datetime(
+            db,
+            now_dt - timedelta(seconds=_LAST_USED_TOUCH_INTERVAL_SECONDS),
+        )
+        try:
+            db.execute(
+                update(ProjectMockToken)
+                .where(
+                    ProjectMockToken.id == row.id,
+                    (ProjectMockToken.last_used_at.is_(None))
+                    | (ProjectMockToken.last_used_at < db_cutoff),
+                )
+                .values(last_used_at=db_now)
+            )
+            db.commit()
+        except OperationalError:
+            # 高并发压测下的热路径时间戳更新失败不阻断 Mock 网关正常响应
+            db.rollback()
+    return True
 
 
 @dataclass(slots=True)

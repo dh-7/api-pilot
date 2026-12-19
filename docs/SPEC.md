@@ -268,6 +268,24 @@ assertions:
   - `api-pilot eval-llm` 新增可选 `--scenario ecommerce|ticketing|all`（默认 `ecommerce` 100% 向后兼容），内置双模式工单靶标 `services/eval_scenarios/ticketing.py`（`T1_ticket_estimated_hours`、`T2_ticket_closed_transition`）并补齐离线确定性 Mock。
   - 只读容器子进程加固（`_SUBPROCESS_ENV_ALLOWLIST` 增加 `PYTHONDONTWRITEBYTECODE` 且两处子进程命令显式加 `-B`），并完成首批低耦合拆包：`engine/load_runner.py`（动态注入客户端工厂保 `monkeypatch` 穿透）与 `services/coverage/{models,evaluator}.py`（回调注入维持无环 DAG 与 Facade 兼容）。
 
+### 4.13 Phase 17 ~ 19 生产稳定性、专业 QA 核心能力与工程收敛（`V012` ~ `V013`，ADR-031/032/033）
+- **Phase 17（`V012`）**：
+  - 纯 Alembic 单轨托管（`V008+`），移除手写 DDL 双轨漂移；新增 `project_mock_tokens` 表与 `ix_case_results_run_status_id` 复合索引。
+  - 执行器 NDJSON 流式回传采用 `"rb"` + `seek()` + `readline()` 字节偏移增量读（拆分 `stream_byte_offset` 与 `ingested_count`）；`GET /runs/{rid}` 支持 `include_results=false`，新增服务端分页 `GET /runs/{rid}/case-results`（默认列投影跳过大 JSON 列）与 `GET /case-results/{crid}`（RBAC 防越权 `403`）。
+  - 持久化可轮转/吊销项目 Mock Token（`POST /mocks/token/rotate`、`DELETE /mocks/token`），`/mock/{pid}/...` 移除 `?mock_token=` Query 明文接收并采用 60s 节流 + 条件原子更新 `last_used_at`。
+  - `/metrics?scope=process|cluster|all` 分离无 DB/Redis 依赖进程指标；复用 `ai_generation_jobs` 新增异步批量诊断 `POST /runs/{rid}/diagnose-failed/async`（`202`，防重 `409`）；`APP_ENV=prod` + `RUN_DISPATCH_MODE=worker` 禁止 SQLite。
+- **Phase 18（`V013`）**：
+  - `environments` 新增 `auth_profiles` 与 `data_sources`；`test_cases` 新增 `auth_profile` 与 `data_checks`。
+  - 多角色身份槽位 `_MultiProfileAuthRegistry`（默认槽位按需握手、命名槽位惰性单飞初始化、并行零串权、`auth_profile="none"` 跳过鉴权）。
+  - `engine/functions.py` 重构为静态 `_FUNCTION_REGISTRY`（括号/引号平衡 `_split_args`、异常零密钥回显）并零新依赖新增 10 个企业加密/签名函数：`$aes_cbc_encrypt`/`decrypt`、`$sm3`、`$sm4_cbc_encrypt`/`decrypt`（省略 IV 强制随机 `os.urandom(16)`）、`$rsa_oaep_encrypt`、`$rsa_pss_sign`、`$rsa_pkcs1_sign`、`$jwt_sign`（禁 `none`）、`$canonical_json`。
+  - 新增 `engine/data_checker.py` 只读 PG/SQLite/Redis 数据校验器（IP Pinning、PG `READ ONLY` + 词法强只读 + 危险函数黑名单 + DSN 参数白名单、SQLite `DATA_SOURCE_SQLITE_ROOT` 根目录隔离 + 禁平台自身 DB 及 `-wal`/`-shm` + `set_authorizer()`、Redis 9 只读命令白名单与体积上限）；自愈强制禁止修改 `data_checks`；调试默认 `run_data_checks=false`。
+  - 引入 `openpyxl>=3.1.5` 支持 `.csv`（UTF-8/BOM/GBK）/ `.xlsx`（`read_only=True` 防 Zip Bomb）DDT 导入导出（导出防公式注入）；新增防代码注入纯数据驱动独立 `pytest + httpx` ZIP 代码包导出（`GET /suites/{sid}/export-pytest`、`POST /projects/{pid}/cases/export-pytest`、`api-pilot export-pytest`）。
+  - 新增 `POST /projects/{pid}/cases/batch-delete`（`with_for_update()` 清理套件引用）与 `POST /projects/{pid}/cases/batch-update`（基线与更新后 `CaseRevision` 快照 `source="batch_update"`）；正式套件 Pytest 启用 `-c os.devnull -o addopts= -p no:cacheprovider -p no:anyio -p no:faker -p no:asyncio`；新增独立多 Tab 快速调试工作台 `/projects/:pid/debug`（`sessionStorage` 全字段脱敏）。
+- **Phase 19（零新增表）**：
+  - `specs/schema_utils.py` 新增 `prune_schema_for_prompt` 与 `serialize_bounded_json` 替换 4 处 Prompt 无上限序列化锚点（绝不篡改原始 Schema / `mock_context`）。
+  - 剩余 4 个后端巨石文件（`security.py`、`extractor.py`、`ai_generator.py`、`runner_service.py`）与 2 个前端视图（`EndpointsView.vue`、`CasesView.vue`）完成绞杀者拆包。
+  - 清零 `SlidingWindowRateLimiter`/`rate_limiter` 死代码与 `hydrate_case_from_yaml` 空壳（`GET /projects/{pid}/cases` 仍宽容忽略旧客户端可选的 `hydrate_yaml` 查询参数）。
+
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。
 - 不包含前端 UI 自动化（Playwright / Selenium / Appium）。

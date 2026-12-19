@@ -11,6 +11,7 @@ import {
   NRadioGroup,
   NSelect,
   NSpace,
+  type SelectOption,
 } from 'naive-ui';
 import { Plus, Trash2 } from 'lucide-vue-next';
 import type { ExtractMatchMode, ExtractRule, ExtractSource } from '@/api/types';
@@ -34,9 +35,12 @@ import {
 interface Props {
   form: Readonly<CaseFormState>;
   availableVariables: AvailableVariableItem[];
+  authProfileOptions?: SelectOption[];
 }
 
-const props = defineProps<Props>();
+const props = withDefaults(defineProps<Props>(), {
+  authProfileOptions: () => [],
+});
 
 const emit = defineEmits<{
   patch: [updates: Partial<CaseFormState>];
@@ -117,6 +121,18 @@ defineExpose({ focusPathInput });
         />
       </NFormItem>
     </div>
+
+    <NFormItem label="鉴权身份槽位 (auth_profile，默认继承环境 auth_config)">
+      <NSelect
+        :value="form.auth_profile"
+        :options="authProfileOptions"
+        clearable
+        filterable
+        tag
+        placeholder="默认（使用环境 auth_config）"
+        @update:value="(val) => emit('patch', { auth_profile: val ? String(val).trim() : null })"
+      />
+    </NFormItem>
 
     <NFormItem label="Headers">
       <KeyValueEditor

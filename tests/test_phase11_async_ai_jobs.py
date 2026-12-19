@@ -24,7 +24,6 @@ from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.core.llm_client import LLMClient, ResolvedLLMConfig
 from api_pilot.core.migrations import HEAD_MIGRATION_VERSION, get_migration_status
 from api_pilot.core.redis_coord import reset_coordinator
-from api_pilot.core.security import rate_limiter
 from api_pilot.main import app
 from api_pilot.models import (
     AiGenerationJob,
@@ -85,7 +84,7 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
 
 @pytest.fixture
 def isolated_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Session], Path]]:
-    rate_limiter.reset()
+    reset_coordinator()
     reset_coordinator()
     settings = _make_settings(tmp_path)
     engine = create_db_engine(settings.database_url)
@@ -106,7 +105,7 @@ def isolated_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Sessio
         yield settings, factory, tmp_path
     finally:
         app.dependency_overrides.clear()
-        rate_limiter.reset()
+        reset_coordinator()
         reset_coordinator()
         engine.dispose()
 
@@ -292,8 +291,15 @@ def test_v009_to_v010_migration_backup_and_retention(
     rc = cli.main(["migrate", "--no-backup", "--database-url", db_url])
     assert rc == 0
     mig_out = json.loads(capsys.readouterr().out)
-    assert mig_out["current_version"] == HEAD_MIGRATION_VERSION == "V011"
-    assert mig_out["newly_applied"] == ["V010", "V011"]
+    expected_applied = [
+        spec.version
+        for spec in __import__(
+            "api_pilot.core.migrations", fromlist=["MIGRATIONS"]
+        ).MIGRATIONS
+        if spec.version > "V009"
+    ]
+    assert mig_out["current_version"] == HEAD_MIGRATION_VERSION
+    assert mig_out["newly_applied"] == expected_applied
 
     engine = create_db_engine(db_url)
     try:
@@ -305,7 +311,7 @@ def test_v009_to_v010_migration_backup_and_retention(
         assert {"timeout_seconds", "reasoning_effort", "max_tokens", "temperature"}.issubset(
             llm_cols
         )
-        assert get_migration_status(engine)["head_version"] == "V011"
+        assert get_migration_status(engine)["head_version"] == HEAD_MIGRATION_VERSION
 
         factory = sessionmaker(
             bind=engine,
@@ -718,7 +724,7 @@ async def test_ai_jobs_rbac_isolation_and_secret_safety(
     tmp_path: Path,
 ) -> None:
     """验证非成员 404/403、viewer 403、跨项目 env/endpoint 404 及响应零密钥泄露。"""
-    rate_limiter.reset()
+    reset_coordinator()
     reset_coordinator()
     settings = _make_settings(tmp_path, auth_enabled=True)
     engine = create_db_engine(settings.database_url)
@@ -828,7 +834,7 @@ async def test_ai_jobs_rbac_isolation_and_secret_safety(
             await _poll_job_terminal(ac, jid, headers=h_viewer)
     finally:
         app.dependency_overrides.clear()
-        rate_limiter.reset()
+        reset_coordinator()
         reset_coordinator()
         engine.dispose()
 

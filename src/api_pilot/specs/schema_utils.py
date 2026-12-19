@@ -250,3 +250,193 @@ def compute_contract_hash(
         separators=(",", ":"),
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+_SCHEMA_CONSTRAINT_KEYS = frozenset(
+    {
+        "enum",
+        "const",
+        "pattern",
+        "format",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "multipleOf",
+    }
+)
+
+
+def _prune_schema_node(
+    node: Any,
+    *,
+    depth: int,
+    max_depth: int,
+    max_properties: int,
+) -> Any:
+    """递归裁剪单个 Schema 节点（仅返回新对象，绝不篡改原始输入）。"""
+    if isinstance(node, list):
+        return [
+            _prune_schema_node(
+                item,
+                depth=depth,
+                max_depth=max_depth,
+                max_properties=max_properties,
+            )
+            for item in node[:12]
+        ]
+    if not isinstance(node, dict):
+        if isinstance(node, str) and len(node) > 120:
+            return node[:120] + "…"
+        return node
+
+    if depth >= max_depth and ("properties" in node or "items" in node):
+        summary: dict[str, Any] = {
+            "type": node.get("type", "object" if "properties" in node else "array"),
+            "__pruned_depth__": True,
+        }
+        return summary
+
+    cleaned: dict[str, Any] = {}
+    raw_req = node.get("required")
+    required_set = {str(k) for k in raw_req} if isinstance(raw_req, list) else set()
+
+    for k, v in node.items():
+        ks = str(k)
+        # 剥离冗余扩展与示例，瘦身超长描述
+        if ks in {"examples"} or ks.startswith("x-"):
+            continue
+        if ks == "description" and isinstance(v, str):
+            cleaned[ks] = v[:120] + "…" if len(v) > 120 else v
+            continue
+        if ks == "properties" and isinstance(v, dict):
+            # 保留优先级：required > 含约束字段 > 普通可选字段
+            scored: list[tuple[int, str, Any]] = []
+            for prop_name, prop_schema in v.items():
+                pn = str(prop_name)
+                if pn in required_set:
+                    rank = 0
+                elif isinstance(prop_schema, dict) and any(
+                    ck in prop_schema for ck in _SCHEMA_CONSTRAINT_KEYS
+                ):
+                    rank = 1
+                else:
+                    rank = 2
+                scored.append((rank, pn, prop_schema))
+            scored.sort(key=lambda item: (item[0], item[1]))
+            kept_props: dict[str, Any] = {}
+            for _rank, pn, ps in scored[:max_properties]:
+                kept_props[pn] = _prune_schema_node(
+                    ps,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    max_properties=max_properties,
+                )
+            dropped = len(scored) - len(kept_props)
+            if dropped > 0:
+                cleaned["__pruned_optional_fields__"] = dropped
+            cleaned[ks] = kept_props
+            continue
+        cleaned[ks] = _prune_schema_node(
+            v,
+            depth=depth + 1 if ks in {"items", "allOf", "anyOf", "oneOf"} else depth,
+            max_depth=max_depth,
+            max_properties=max_properties,
+        )
+    return cleaned
+
+
+def prune_schema_for_prompt(
+    schema: dict[str, Any] | None,
+    *,
+    max_depth: int = 5,
+    max_properties: int = 35,
+    max_chars: int = 12000,
+) -> dict[str, Any]:
+    """Prompt 专用 OpenAPI Schema 智能裁剪器（保 required/约束，绝不篡改原始 Schema）。"""
+    if not isinstance(schema, dict) or not schema:
+        return {}
+    cur_depth = max(1, max_depth)
+    cur_props = max(5, max_properties)
+    while True:
+        pruned = _prune_schema_node(
+            schema,
+            depth=0,
+            max_depth=cur_depth,
+            max_properties=cur_props,
+        )
+        rendered = json.dumps(pruned, ensure_ascii=False, indent=2)
+        if len(rendered) <= max_chars or (cur_props <= 5 and cur_depth <= 1):
+            return pruned if isinstance(pruned, dict) else {}
+        if cur_props > 10:
+            cur_props = max(10, cur_props // 2)
+        elif cur_depth > 2:
+            cur_depth -= 1
+        elif cur_props > 5:
+            cur_props = 5
+        else:
+            cur_depth = 1
+
+
+def _shrink_value_for_prompt(value: Any, *, depth: int, max_depth: int, max_items: int) -> Any:
+    if isinstance(value, str):
+        return value[:500] + "…" if len(value) > 500 else value
+    if isinstance(value, list):
+        if depth >= max_depth:
+            return f"<list len={len(value)} pruned>"
+        out = [
+            _shrink_value_for_prompt(
+                item, depth=depth + 1, max_depth=max_depth, max_items=max_items
+            )
+            for item in value[:max_items]
+        ]
+        if len(value) > max_items:
+            out.append(f"<... {len(value) - max_items} more items pruned>")
+        return out
+    if isinstance(value, dict):
+        if depth >= max_depth:
+            return {"__pruned_depth__": True, "__keys_count__": len(value)}
+        items = list(value.items())
+        out_dict: dict[str, Any] = {}
+        for k, v in items[:max_items]:
+            out_dict[str(k)] = _shrink_value_for_prompt(
+                v,
+                depth=depth + 1,
+                max_depth=max_depth,
+                max_items=max_items,
+            )
+        if len(items) > max_items:
+            out_dict["__pruned_fields__"] = len(items) - max_items
+        return out_dict
+    return value
+
+
+def serialize_bounded_json(
+    payload: Any,
+    *,
+    max_chars: int = 8000,
+    indent: int | None = 2,
+) -> str:
+    """将任意 JSON 载荷序列化为严格有界且永远合法的 JSON 字符串。"""
+    rendered = json.dumps(payload, ensure_ascii=False, indent=indent, default=str)
+    if len(rendered) <= max_chars:
+        return rendered
+    compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+    if len(compact) <= max_chars:
+        return compact
+    for max_depth, max_items in ((5, 25), (4, 15), (3, 10), (2, 6), (1, 4)):
+        shrunk = _shrink_value_for_prompt(
+            payload,
+            depth=0,
+            max_depth=max_depth,
+            max_items=max_items,
+        )
+        candidate = json.dumps(shrunk, ensure_ascii=False, separators=(",", ":"), default=str)
+        if len(candidate) <= max_chars:
+            return candidate
+    preview = compact[: max(64, max_chars - 64)]
+    return json.dumps({"__truncated__": True, "preview": preview}, ensure_ascii=False)

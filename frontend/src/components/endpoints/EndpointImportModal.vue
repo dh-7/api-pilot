@@ -1,0 +1,417 @@
+<script setup lang="ts">
+import { reactive, ref, watch } from 'vue';
+import {
+  NAlert,
+  NButton,
+  NForm,
+  NFormItem,
+  NInput,
+  NModal,
+  NSpace,
+  NSwitch,
+  NTabPane,
+  NTabs,
+  NTag,
+  NUpload,
+  useMessage,
+  type UploadCustomRequestOptions,
+} from 'naive-ui';
+import { Upload } from 'lucide-vue-next';
+import { extractApiErrorMessage } from '@/api/client';
+import {
+  diffOpenApiUrl,
+  importCurlCommand,
+  importHarArchive,
+  importOpenApiUrl,
+  importPostmanCollection,
+} from '@/api/endpoints';
+import type { OpenAPIDiffResult } from '@/api/types';
+
+interface Props {
+  show: boolean;
+  projectId: number;
+}
+
+const props = defineProps<Props>();
+
+const emit = defineEmits<{
+  'update:show': [value: boolean];
+  imported: [];
+}>();
+
+const message = useMessage();
+const activeTab = ref<'url' | 'curl' | 'postman' | 'har'>('url');
+
+const urlForm = reactive({
+  url: '',
+  sync_deprecated: true,
+  remove_deprecated: false,
+});
+const urlImporting = ref(false);
+const urlDiffLoading = ref(false);
+const diffPreview = ref<OpenAPIDiffResult | null>(null);
+
+watch(
+  () => props.show,
+  (visible) => {
+    if (visible) {
+      diffPreview.value = null;
+    }
+  },
+);
+
+const curlForm = reactive({
+  command: '',
+  case_name: '',
+  module: '',
+  create_endpoint: true,
+});
+const curlImporting = ref(false);
+
+const postmanOptions = reactive({
+  create_endpoints: true,
+  create_suite: true,
+  suite_name: '',
+});
+const postmanImporting = ref(false);
+
+const harOptions = reactive({
+  host_filter: '',
+  path_prefix: '',
+  create_endpoints: true,
+  create_suite: true,
+  suite_name: '',
+});
+const harImporting = ref(false);
+
+async function handleDiffOpenApiUrl(): Promise<void> {
+  if (!urlForm.url.trim()) {
+    message.warning('请输入 Swagger / OpenAPI URL');
+    return;
+  }
+  urlDiffLoading.value = true;
+  diffPreview.value = null;
+  try {
+    diffPreview.value = await diffOpenApiUrl(props.projectId, { url: urlForm.url.trim() });
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    urlDiffLoading.value = false;
+  }
+}
+
+async function handleImportOpenApiUrl(): Promise<void> {
+  if (!urlForm.url.trim()) {
+    message.warning('请输入 Swagger / OpenAPI URL');
+    return;
+  }
+  urlImporting.value = true;
+  try {
+    const res = await importOpenApiUrl(props.projectId, {
+      url: urlForm.url.trim(),
+      sync_deprecated: urlForm.sync_deprecated,
+      remove_deprecated: urlForm.remove_deprecated,
+    });
+    message.success(
+      `URL 同步完成：共 ${res.total} 个（新增 ${res.created}，更新 ${res.updated}，废弃 ${res.deprecated ?? 0}，删除 ${res.removed ?? 0}）`,
+    );
+    diffPreview.value = null;
+    emit('update:show', false);
+    emit('imported');
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    urlImporting.value = false;
+  }
+}
+
+async function handleImportCurl(): Promise<void> {
+  if (!curlForm.command.trim()) {
+    message.warning('请粘贴 cURL 命令');
+    return;
+  }
+  curlImporting.value = true;
+  try {
+    const res = await importCurlCommand(props.projectId, {
+      command: curlForm.command,
+      case_name: curlForm.case_name.trim() || null,
+      module: curlForm.module.trim() || null,
+      create_endpoint: curlForm.create_endpoint,
+    });
+    message.success(`已创建用例「${res.case.name}」`);
+    curlForm.command = '';
+    curlForm.case_name = '';
+    emit('update:show', false);
+    emit('imported');
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    curlImporting.value = false;
+  }
+}
+
+async function handlePostmanUpload(options: UploadCustomRequestOptions): Promise<void> {
+  const file = options.file.file;
+  if (!file) {
+    options.onError();
+    return;
+  }
+  postmanImporting.value = true;
+  try {
+    const res = await importPostmanCollection(props.projectId, file, {
+      create_endpoints: postmanOptions.create_endpoints,
+      create_suite: postmanOptions.create_suite,
+      suite_name: postmanOptions.suite_name.trim() || undefined,
+    });
+    message.success(
+      `Postman「${res.collection_name}」导入完成：新增端点 ${res.endpoints_created}，生成用例 ${res.cases_created}`,
+    );
+    emit('update:show', false);
+    emit('imported');
+    options.onFinish();
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+    options.onError();
+  } finally {
+    postmanImporting.value = false;
+  }
+}
+
+async function handleHarUpload(options: UploadCustomRequestOptions): Promise<void> {
+  const file = options.file.file;
+  if (!file) {
+    options.onError();
+    return;
+  }
+  harImporting.value = true;
+  try {
+    const res = await importHarArchive(props.projectId, file, {
+      host_filter: harOptions.host_filter.trim() || undefined,
+      path_prefix: harOptions.path_prefix.trim() || undefined,
+      create_endpoints: harOptions.create_endpoints,
+      create_suite: harOptions.create_suite,
+      suite_name: harOptions.suite_name.trim() || undefined,
+    });
+    message.success(
+      `HAR「${res.archive_title}」导入完成：新增端点 ${res.endpoints_created}，生成用例 ${res.cases_created}`,
+    );
+    emit('update:show', false);
+    emit('imported');
+    options.onFinish();
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+    options.onError();
+  } finally {
+    harImporting.value = false;
+  }
+}
+</script>
+
+<template>
+  <NModal
+    :show="show"
+    preset="card"
+    title="多源导入与差量同步中心"
+    style="width: 760px; max-width: 96vw"
+    @update:show="(v) => emit('update:show', v)"
+  >
+    <NTabs v-model:value="activeTab" type="line">
+      <NTabPane name="url" tab="Swagger / OpenAPI URL">
+        <NForm label-placement="top" size="small">
+          <NFormItem label="文档 URL（支持 OpenAPI 3.x / Swagger 2.0 的 JSON 或 YAML）" required>
+            <NInput
+              v-model:value="urlForm.url"
+              class="mono-text"
+              placeholder="http://127.0.0.1:8001/openapi.json"
+            />
+          </NFormItem>
+          <NSpace :size="16" align="center" style="margin-bottom: 12px">
+            <NSwitch v-model:value="urlForm.sync_deprecated" />
+            <span>标记文档中已移除的接口为「已废弃」</span>
+            <NSwitch v-model:value="urlForm.remove_deprecated" />
+            <span>直接删除已废弃接口</span>
+          </NSpace>
+          <NSpace :size="8">
+            <NButton :loading="urlDiffLoading" @click="handleDiffOpenApiUrl">差量对比预览</NButton>
+            <NButton type="primary" :loading="urlImporting" @click="handleImportOpenApiUrl">
+              在线导入并同步
+            </NButton>
+          </NSpace>
+        </NForm>
+
+        <NAlert v-if="diffPreview" type="info" style="margin-top: 14px">
+          对比结果：远端共 {{ diffPreview.total_incoming }} 个接口 · 新增
+          {{ diffPreview.added.length }} · 变更 {{ diffPreview.changed.length }} · 废弃
+          {{ diffPreview.deprecated.length }} · 未变化 {{ diffPreview.unchanged_count }}
+        </NAlert>
+
+        <NSpace v-if="diffPreview" vertical :size="8" style="margin-top: 10px">
+          <div v-if="diffPreview.added.length > 0">
+            <strong>新增接口：</strong>
+            <NSpace :size="4" wrap style="margin-top: 4px">
+              <NTag
+                v-for="item in diffPreview.added"
+                :key="`add-${item.method}-${item.path}`"
+                type="success"
+                size="small"
+              >
+                {{ item.method }} {{ item.path }}
+              </NTag>
+            </NSpace>
+          </div>
+          <div v-if="diffPreview.changed.length > 0">
+            <strong>变更接口：</strong>
+            <NSpace :size="4" wrap style="margin-top: 4px">
+              <NTag
+                v-for="item in diffPreview.changed"
+                :key="`chg-${item.method}-${item.path}`"
+                type="warning"
+                size="small"
+              >
+                {{ item.method }} {{ item.path }} ({{ item.changed_fields.join(', ') }})
+              </NTag>
+            </NSpace>
+          </div>
+          <div v-if="diffPreview.deprecated.length > 0">
+            <strong>废弃接口：</strong>
+            <NSpace :size="4" wrap style="margin-top: 4px">
+              <NTag
+                v-for="item in diffPreview.deprecated"
+                :key="`dep-${item.method}-${item.path}`"
+                type="error"
+                size="small"
+              >
+                {{ item.method }} {{ item.path }} (关联用例 {{ item.linked_case_count }})
+              </NTag>
+            </NSpace>
+          </div>
+          <NAlert
+            v-if="diffPreview.impact_analysis && diffPreview.impact_analysis.total_changes > 0"
+            :type="diffPreview.impact_analysis.breaking_changes > 0 ? 'warning' : 'info'"
+            title="字段级契约影响分析"
+          >
+            共检测 {{ diffPreview.impact_analysis.total_changes }} 项字段/状态码变更（其中破坏性变更
+            {{ diffPreview.impact_analysis.breaking_changes }} 项），影响
+            {{ diffPreview.impact_analysis.impacted_case_count }} 条关联用例：
+            <div
+              v-for="ep in diffPreview.impact_analysis.endpoints"
+              :key="`imp-${ep.method}-${ep.path}`"
+              style="margin-top: 6px; font-size: 12px"
+            >
+              <strong>{{ ep.method }} {{ ep.path }}</strong>：
+              {{ ep.changes.map((c) => c.summary || c.field_path).join('；') }}
+              <div v-if="ep.impacted_cases.length > 0" style="opacity: 0.85">
+                受影响用例：{{
+                  ep.impacted_cases.map((ic) => `${ic.case_name} (${ic.impact_reasons[0] ?? ''})`).join('、')
+                }}
+              </div>
+            </div>
+          </NAlert>
+        </NSpace>
+      </NTabPane>
+
+      <NTabPane name="curl" tab="cURL 快速导入">
+        <NForm label-placement="top" size="small">
+          <NFormItem label="cURL 命令" required>
+            <NInput
+              v-model:value="curlForm.command"
+              type="textarea"
+              :rows="5"
+              class="mono-text"
+              placeholder="curl -X POST https://api.example.com/orders -H 'Content-Type: application/json' -d '{&quot;product_id&quot;: 1}'"
+            />
+          </NFormItem>
+          <div class="ep-grid-2">
+            <NFormItem label="自定义用例标题（可选）">
+              <NInput v-model:value="curlForm.case_name" placeholder="留空自动按方法与路径命名" />
+            </NFormItem>
+            <NFormItem label="所属模块（可选）">
+              <NInput v-model:value="curlForm.module" placeholder="留空自动推导" />
+            </NFormItem>
+          </div>
+          <NSpace align="center" justify="space-between">
+            <NSpace align="center" :size="8">
+              <NSwitch v-model:value="curlForm.create_endpoint" />
+              <span>同时将接口录入接口资产</span>
+            </NSpace>
+            <NButton type="primary" :loading="curlImporting" @click="handleImportCurl">
+              解析并导入用例
+            </NButton>
+          </NSpace>
+        </NForm>
+      </NTabPane>
+
+      <NTabPane name="postman" tab="Postman Collection">
+        <NForm label-placement="top" size="small">
+          <NSpace :size="16" align="center" style="margin-bottom: 12px">
+            <NSwitch v-model:value="postmanOptions.create_endpoints" />
+            <span>自动生成去重接口资产</span>
+            <NSwitch v-model:value="postmanOptions.create_suite" />
+            <span>自动创建测试集</span>
+          </NSpace>
+          <NFormItem label="测试集名称（可选）">
+            <NInput v-model:value="postmanOptions.suite_name" placeholder="默认使用 Collection 名称" />
+          </NFormItem>
+          <NUpload
+            accept=".json"
+            :show-file-list="false"
+            :custom-request="handlePostmanUpload"
+            :disabled="postmanImporting"
+          >
+            <NButton type="primary" :loading="postmanImporting">
+              <template #icon><Upload :size="14" /></template>
+              选择 Postman Collection v2.0/v2.1 JSON 文件
+            </NButton>
+          </NUpload>
+        </NForm>
+      </NTabPane>
+
+      <NTabPane name="har" tab="HAR 1.2 流量录制">
+        <NForm label-placement="top" size="small">
+          <div class="ep-grid-2">
+            <NFormItem label="按 Host 过滤（可选，如 api.example.com）">
+              <NInput v-model:value="harOptions.host_filter" placeholder="留空不过滤域名" />
+            </NFormItem>
+            <NFormItem label="按路径前缀过滤（可选，如 /api）">
+              <NInput v-model:value="harOptions.path_prefix" placeholder="留空不过滤前缀" />
+            </NFormItem>
+          </div>
+          <NSpace :size="16" align="center" style="margin-bottom: 12px">
+            <NSwitch v-model:value="harOptions.create_endpoints" />
+            <span>提取并写入接口资产</span>
+            <NSwitch v-model:value="harOptions.create_suite" />
+            <span>生成回放回归套件</span>
+          </NSpace>
+          <NFormItem label="测试集名称（可选）">
+            <NInput v-model:value="harOptions.suite_name" placeholder="默认按 HAR 归档标题命名" />
+          </NFormItem>
+          <NUpload
+            accept=".har,.json"
+            :show-file-list="false"
+            :custom-request="handleHarUpload"
+            :disabled="harImporting"
+          >
+            <NButton type="primary" :loading="harImporting">
+              <template #icon><Upload :size="14" /></template>
+              上传浏览器导出 .har 录制文件（自动过滤静态资源）
+            </NButton>
+          </NUpload>
+        </NForm>
+      </NTabPane>
+    </NTabs>
+  </NModal>
+</template>
+
+<style scoped>
+.ep-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 640px) {
+  .ep-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

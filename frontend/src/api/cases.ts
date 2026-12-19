@@ -6,9 +6,14 @@ import type {
   CaseReviewStatus,
   CaseType,
   DeleteResponse,
+  ExportPytestCasesRequest,
   PaginatedResult,
+  TestCaseBatchDeleteRequest,
+  TestCaseBatchDeleteResponse,
   TestCaseBatchReviewRequest,
   TestCaseBatchReviewResponse,
+  TestCaseBatchUpdateRequest,
+  TestCaseBatchUpdateResponse,
   TestCaseCreate,
   TestCaseRead,
   TestCaseUpdate,
@@ -25,7 +30,6 @@ export interface ListCasesPagedParams {
   keyword?: string | null;
   limit: number;
   offset: number;
-  hydrateYaml?: boolean;
 }
 
 export async function listCasesPaged(
@@ -35,7 +39,6 @@ export async function listCasesPaged(
   const params: Record<string, unknown> = {
     limit: options.limit,
     offset: options.offset,
-    hydrate_yaml: options.hydrateYaml ?? false,
   };
   if (options.endpointId) {
     params.endpoint_id = options.endpointId;
@@ -84,7 +87,6 @@ export async function listCasesByIds(pid: number, ids: number[]): Promise<TestCa
         ids: chunk,
         limit: chunk.length,
         offset: 0,
-        hydrateYaml: false,
       }),
     ),
   );
@@ -187,6 +189,40 @@ export async function debugCase(
     `/api/v1/projects/${pid}/cases/debug`,
     payload,
     { timeout: 65000 },
+  );
+  return data;
+}
+
+export async function batchDeleteCases(
+  pid: number,
+  payload: TestCaseBatchDeleteRequest,
+): Promise<TestCaseBatchDeleteResponse> {
+  const { data } = await apiClient.post<TestCaseBatchDeleteResponse>(
+    `/api/v1/projects/${pid}/cases/batch-delete`,
+    payload,
+  );
+  return data;
+}
+
+export async function batchUpdateCases(
+  pid: number,
+  payload: TestCaseBatchUpdateRequest,
+): Promise<TestCaseBatchUpdateResponse> {
+  const { data } = await apiClient.post<TestCaseBatchUpdateResponse>(
+    `/api/v1/projects/${pid}/cases/batch-update`,
+    payload,
+  );
+  return data;
+}
+
+export async function exportCasesPytest(
+  pid: number,
+  payload: ExportPytestCasesRequest,
+): Promise<Blob> {
+  const { data } = await apiClient.post<Blob>(
+    `/api/v1/projects/${pid}/cases/export-pytest`,
+    payload,
+    { responseType: 'blob' },
   );
   return data;
 }

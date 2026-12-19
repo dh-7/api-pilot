@@ -12,9 +12,9 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import func, select, text
@@ -48,7 +48,7 @@ from api_pilot.services.auth_service import (
 from api_pilot.services.mock_service import (
     MockResolution,
     resolve_and_record_mock_hit,
-    verify_project_mock_token,
+    verify_persisted_project_mock_token,
 )
 from api_pilot.services.runner_service import get_active_run_count, shutdown_active_runs
 from api_pilot.services.scheduler_service import scheduler_loop
@@ -135,6 +135,14 @@ def validate_production_baseline(
     if "*" in cors_origins:
         raise RuntimeError(
             "Production startup blocked: CORS_ALLOWED_ORIGINS cannot contain '*' with credentials"
+        )
+    if (
+        settings.run_dispatch_mode == "worker"
+        and settings.database_url.strip().lower().startswith("sqlite")
+    ):
+        raise RuntimeError(
+            "Production startup blocked: RUN_DISPATCH_MODE=worker requires PostgreSQL, "
+            "SQLite is not supported for multi-node distributed worker deployments"
         )
     if settings.allow_private_network_urls:
         logger.warning(
@@ -288,7 +296,7 @@ async def observability_middleware(
         if (
             request.url.path.startswith("/api/v1/auth/")
             or request.url.path.endswith("/tokens")
-            or request.url.path.endswith("/mocks/token")
+            or request.url.path.endswith(("/mocks/token", "/mocks/token/rotate"))
             or (
                 clean_req_path.startswith("/api/v1/")
                 and clean_req_path.endswith(("/cases/debug", "/environments/test-auth"))
@@ -434,11 +442,16 @@ def readiness_check(
 
 @app.get("/metrics", include_in_schema=False)
 def prometheus_metrics(
-    db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    scope: Annotated[
+        Literal["all", "process", "cluster"],
+        Query(description="Metrics scope: process (no DB/Redis), cluster, or all"),
+    ] = "all",
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
 ) -> Response:
-    """Expose Prometheus metrics (requires metrics token or superadmin in auth mode)."""
+    """Expose Prometheus metrics (scope=process avoids DB/Redis completely)."""
+    needs_db_for_auth = False
+    bearer_token: str | None = None
     if settings.auth_enabled:
         raw_header = (authorization or "").strip()
         parts = raw_header.split(None, 1)
@@ -448,10 +461,17 @@ def prometheus_metrics(
                 detail="Authentication credentials required for /metrics",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        token = parts[1].strip()
+        bearer_token = parts[1].strip()
         metrics_secret = settings.metrics_auth_token.strip()
-        if not (metrics_secret and hmac.compare_digest(token, metrics_secret)):
-            principal = resolve_bearer_principal(db, token, settings=settings)
+        if not (metrics_secret and hmac.compare_digest(bearer_token, metrics_secret)):
+            needs_db_for_auth = True
+
+    needs_db_for_metrics = scope in {"all", "cluster"}
+
+    def _run_with_optional_db(db: Session | None) -> str:
+        if needs_db_for_auth and bearer_token is not None:
+            assert db is not None
+            principal = resolve_bearer_principal(db, bearer_token, settings=settings)
             if principal.auth_method == "jwt" and principal.must_change_password:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -463,17 +483,36 @@ def prometheus_metrics(
                     detail="Forbidden: superadmin or metrics token required",
                 )
 
-    online_workers = 0
-    try:
-        online_workers = get_coordinator(settings).count_online_workers()
-    except Exception:
         online_workers = 0
+        if needs_db_for_metrics:
+            try:
+                online_workers = get_coordinator(settings).count_online_workers()
+            except Exception:
+                online_workers = 0
 
-    body = metrics_registry.render_prometheus(
-        db,
-        active_runs=get_active_run_count(),
-        online_workers=online_workers,
-    )
+        return metrics_registry.render_prometheus(
+            db if needs_db_for_metrics else None,
+            active_runs=get_active_run_count(),
+            online_workers=online_workers,
+            scope=scope,
+        )
+
+    if not needs_db_for_auth and not needs_db_for_metrics:
+        body = _run_with_optional_db(None)
+    else:
+        override = app.dependency_overrides.get(get_db)
+        if override is not None:
+            gen = override()
+            db_obj = next(gen)
+            try:
+                body = _run_with_optional_db(db_obj)
+            finally:
+                with suppress(StopIteration):
+                    next(gen)
+        else:
+            with SessionLocal() as db_obj:
+                body = _run_with_optional_db(db_obj)
+
     return Response(
         content=body,
         media_type="text/plain; version=0.0.4; charset=utf-8",
@@ -491,7 +530,6 @@ async def _dispatch_mock_gateway(
 ) -> Response:
     """无状态契约 Mock 运行时入口：先限流与鉴权，短事务匹配写库释放连接后再异步延迟。"""
     query_params = dict(request.query_params)
-    query_mock_token = query_params.pop("mock_token", None)
     headers = dict(request.headers)
     proxies = parse_csv_list(settings.trusted_proxy_ips)
     client_ip = get_client_ip(request, trusted_proxies=proxies) or "local"
@@ -506,8 +544,9 @@ async def _dispatch_mock_gateway(
     def _authorize_mock_access(db: Session) -> None:
         if not settings.auth_enabled or settings.mock_gateway_allow_anonymous:
             return
-        candidate_mock_token = headers.get("x-apipilot-mock-token") or query_mock_token
-        if verify_project_mock_token(project_id, candidate_mock_token, settings=settings):
+        # 仅接受请求头鉴权，彻底禁止 ?mock_token= 明文落入反代日志
+        candidate_mock_token = headers.get("x-apipilot-mock-token")
+        if verify_persisted_project_mock_token(db, project_id, candidate_mock_token):
             return
         raw_auth = (headers.get("authorization") or "").strip()
         parts = raw_auth.split(None, 1)

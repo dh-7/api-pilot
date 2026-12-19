@@ -40,6 +40,7 @@ interface Props {
   modelValue: EnvironmentAuthConfig | null;
   projectId: number;
   envId?: number | null;
+  profileName?: string | null;
   baseUrl: string;
   verifyTls: boolean;
   serviceUrls: Record<string, string>;
@@ -395,6 +396,7 @@ async function handleTestAuth(): Promise<void> {
       global_vars: props.globalVars,
       secret_vars: props.secretVars,
       auth_config: authPayload,
+      ...(props.profileName ? { profile_name: props.profileName } : {}),
     });
   } catch (error) {
     message.error(extractApiErrorMessage(error));

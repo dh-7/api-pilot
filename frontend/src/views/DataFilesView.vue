@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router';
 import {
   NButton,
   NCard,
+  NDropdown,
   NEmpty,
   NInput,
   NList,
@@ -13,11 +14,21 @@ import {
   NSpace,
   NSpin,
   NTag,
+  NUpload,
   useMessage,
+  type DropdownOption,
+  type UploadCustomRequestOptions,
 } from 'naive-ui';
-import { Plus, RefreshCw, Save, Trash2 } from 'lucide-vue-next';
+import { Download, Plus, RefreshCw, Save, Trash2, Upload } from 'lucide-vue-next';
 import { extractApiErrorMessage } from '@/api/client';
-import { deleteDataFile, getDataFile, listDataFiles, upsertDataFile } from '@/api/dataFiles';
+import {
+  deleteDataFile,
+  exportDataFile,
+  getDataFile,
+  importDataFile,
+  listDataFiles,
+  upsertDataFile,
+} from '@/api/dataFiles';
 import type { DataFileRead, DataFileSummary } from '@/api/types';
 import DdtGridEditor from '@/components/common/DdtGridEditor.vue';
 
@@ -134,6 +145,48 @@ async function handleDeleteFile(filename: string): Promise<void> {
   }
 }
 
+const exportFormatOptions: DropdownOption[] = [
+  { label: '导出 YAML (.yaml)', key: 'yaml' },
+  { label: '导出 CSV (.csv，防公式注入)', key: 'csv' },
+  { label: '导出 Excel (.xlsx，防公式注入)', key: 'xlsx' },
+];
+
+async function handleImportTabular(options: UploadCustomRequestOptions): Promise<void> {
+  const file = options.file.file;
+  if (!file) {
+    options.onError();
+    return;
+  }
+  try {
+    const saved = await importDataFile(pid.value, file);
+    message.success(`已导入 ${saved.data_file}（${saved.row_count} 行）`);
+    await loadFiles();
+    await selectFile(saved.filename);
+    options.onFinish();
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+    options.onError();
+  }
+}
+
+async function handleExportFormat(key: string): Promise<void> {
+  if (!selectedFilename.value) return;
+  const fmt = key as 'yaml' | 'csv' | 'xlsx';
+  try {
+    const blob = await exportDataFile(pid.value, selectedFilename.value, fmt);
+    const stem = selectedFilename.value.replace(/\.(yaml|yml)$/i, '');
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${stem}.${fmt}`;
+    a.click();
+    URL.revokeObjectURL(url);
+    message.success(`已导出 ${stem}.${fmt}`);
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  }
+}
+
 watch(pid, () => {
   selectedFilename.value = null;
   currentFile.value = null;
@@ -154,6 +207,16 @@ onMounted(() => {
           <NButton size="tiny" :loading="listLoading" @click="loadFiles">
             <template #icon><RefreshCw :size="12" /></template>
           </NButton>
+          <NUpload
+            accept=".csv,.xlsx,.yaml,.yml"
+            :show-file-list="false"
+            :custom-request="handleImportTabular"
+          >
+            <NButton size="tiny">
+              <template #icon><Upload :size="12" /></template>
+              导入
+            </NButton>
+          </NUpload>
           <NButton size="tiny" type="primary" @click="createModalVisible = true">
             <template #icon><Plus :size="12" /></template>
             新建
@@ -193,6 +256,12 @@ onMounted(() => {
       <template #header-extra>
         <NSpace v-if="currentFile" align="center" :size="8">
           <NTag size="small">{{ rowsData.length }} 行</NTag>
+          <NDropdown :options="exportFormatOptions" @select="handleExportFormat">
+            <NButton size="small">
+              <template #icon><Download :size="14" /></template>
+              导出
+            </NButton>
+          </NDropdown>
           <NButton size="small" type="primary" :loading="saving" @click="handleSaveRows">
             <template #icon><Save :size="14" /></template>
             保存数据文件

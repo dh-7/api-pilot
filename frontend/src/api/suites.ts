@@ -75,3 +75,11 @@ export async function runSuite(
   const { data } = await apiClient.post<TestSuiteRunResponse>(`/api/v1/suites/${sid}/run`, payload);
   return data;
 }
+
+export async function exportSuitePytest(sid: number, envId?: number | null): Promise<Blob> {
+  const { data } = await apiClient.get<Blob>(`/api/v1/suites/${sid}/export-pytest`, {
+    params: envId ? { env_id: envId } : undefined,
+    responseType: 'blob',
+  });
+  return data;
+}

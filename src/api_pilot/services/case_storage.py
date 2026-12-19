@@ -174,6 +174,10 @@ def build_yaml_payload(
         payload["skip_if"] = dict(case.skip_if or {})
     if getattr(case, "for_each", None):
         payload["for_each"] = dict(case.for_each or {})
+    if getattr(case, "auth_profile", None):
+        payload["auth_profile"] = str(case.auth_profile).strip()
+    if getattr(case, "data_checks", None):
+        payload["data_checks"] = [dict(r) for r in (case.data_checks or [])]
     return payload
 
 
@@ -373,11 +377,6 @@ def load_case_spec_from_yaml(yaml_path: str | Path) -> TestCaseSpec:
         return TestCaseSpec.model_validate(loaded)
     except ValidationError as exc:
         raise CaseYamlError(f"Invalid TestCaseSpec in YAML '{path}': {exc}") from exc
-
-
-def hydrate_case_from_yaml(case: TestCase) -> TestCase:
-    """保留兼容签名：企业版以数据库为唯一事实源，不再读取磁盘 YAML 覆盖 ORM 记录。"""
-    return case
 
 
 def resolve_project_data_dir(
@@ -689,6 +688,10 @@ def load_case_execution_payload(
         payload["skip_if"] = dict(case.skip_if or {})
     if getattr(case, "for_each", None):
         payload["for_each"] = dict(case.for_each or {})
+    if getattr(case, "auth_profile", None):
+        payload["auth_profile"] = str(case.auth_profile).strip()
+    if getattr(case, "data_checks", None):
+        payload["data_checks"] = [dict(r) for r in (case.data_checks or [])]
     if endpoint_response_schema:
         payload["endpoint_response_schema"] = dict(endpoint_response_schema)
     return payload
@@ -714,7 +717,7 @@ def delete_project_cases_dir(project_id: int, *, cases_dir: Path | None = None) 
 def export_project_cases_yaml(project_id: int, cases: Sequence[TestCase]) -> str:
     """Export all project test cases as a single multi-case YAML document."""
     serialized = [
-        build_yaml_payload(hydrate_case_from_yaml(case), omit_default_test_data=True)
+        build_yaml_payload(case, omit_default_test_data=True)
         for case in cases
     ]
     doc = {
@@ -808,6 +811,10 @@ def apply_spec_to_case(
     case.depends_on = list(spec.depends_on)
     case.skip_if = spec.skip_if.model_dump() if spec.skip_if is not None else None
     case.for_each = spec.for_each.model_dump() if spec.for_each is not None else None
+    case.auth_profile = (
+        spec.auth_profile.strip() if spec.auth_profile and spec.auth_profile.strip() else None
+    )
+    case.data_checks = [rule.model_dump() for rule in spec.data_checks]
     case.request_data = dump_request_spec(spec.request)
     case.extract_rules = [dump_extract_rule(rule) for rule in spec.extract]
     case.assertions = [rule.model_dump() for rule in spec.assertions]

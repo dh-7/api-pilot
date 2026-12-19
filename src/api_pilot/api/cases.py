@@ -27,7 +27,7 @@ from api_pilot.api.deps import (
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.security import read_upload_bytes_limited
-from api_pilot.models import ApiEndpoint, TestCase
+from api_pilot.models import ApiEndpoint, CaseRevision, Environment, TestCase, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.schemas import (
     CaseDebugRequest,
@@ -39,8 +39,13 @@ from api_pilot.schemas import (
     DataFileSummary,
     DataFileUpsert,
     DeleteResponse,
+    ExportPytestCasesRequest,
+    TestCaseBatchDeleteRequest,
+    TestCaseBatchDeleteResponse,
     TestCaseBatchReviewRequest,
     TestCaseBatchReviewResponse,
+    TestCaseBatchUpdateRequest,
+    TestCaseBatchUpdateResponse,
     TestCaseCreate,
     TestCaseRead,
     TestCaseUpdate,
@@ -64,7 +69,6 @@ from api_pilot.services import (
     delete_project_data_file,
     dump_case_yaml,
     export_project_cases_yaml,
-    hydrate_case_from_yaml,
     list_project_data_files,
     parse_cases_yaml_bytes,
     read_project_data_file,
@@ -73,7 +77,16 @@ from api_pilot.services import (
     save_cases_yaml_batch,
     save_project_data_file,
 )
+from api_pilot.services.ai_repairer import _create_revision_snapshot
 from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
+from api_pilot.services.portable_yaml import sync_project_suites_yaml
+from api_pilot.services.pytest_exporter import export_cases_as_pytest_zip
+from api_pilot.services.tabular_ddt import (
+    TabularDdtError,
+    export_ddt_rows,
+    normalize_ddt_target_filename,
+    parse_tabular_ddt_bytes,
+)
 
 router = APIRouter(tags=["cases"])
 
@@ -279,9 +292,7 @@ def list_cases(
     if limit is not None:
         stmt = stmt.limit(limit)
     cases = list(db.scalars(stmt).all())
-    if not hydrate_yaml:
-        return cases
-    return [hydrate_case_from_yaml(case) for case in cases]
+    return cases
 
 
 @router.post(
@@ -336,6 +347,228 @@ def batch_review_cases(
         updated=len(rows),
         review_status=payload.review_status,
         case_ids=unique_ids,
+    )
+
+
+@router.post(
+    "/projects/{pid}/cases/batch-delete",
+    response_model=TestCaseBatchDeleteResponse,
+)
+def batch_delete_cases(
+    pid: int,
+    payload: TestCaseBatchDeleteRequest,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> TestCaseBatchDeleteResponse:
+    """批量删除测试用例并加行锁清理同项目套件中的失效引用（maintainer+）。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    unique_ids = list(dict.fromkeys(payload.case_ids))
+    rows = list(
+        db.scalars(
+            select(TestCase).where(TestCase.project_id == pid, TestCase.id.in_(unique_ids))
+        ).all()
+    )
+    if len(rows) != len(unique_ids):
+        found_ids = {r.id for r in rows}
+        missing = [cid for cid in unique_ids if cid not in found_ids]
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Test case(s) {missing} not found in project {pid}",
+        )
+
+    deleted_set = set(unique_ids)
+    yaml_paths = [tc.yaml_path for tc in rows]
+    suites_updated = 0
+    suite_rows = list(
+        db.scalars(
+            select(TestSuite)
+            .where(TestSuite.project_id == pid)
+            .with_for_update()
+        ).all()
+    )
+    for suite in suite_rows:
+        orig_ids = list(suite.case_ids or [])
+        cleaned_ids = [cid for cid in orig_ids if cid not in deleted_set]
+        if len(cleaned_ids) != len(orig_ids):
+            suite.case_ids = cleaned_ids
+            suites_updated += 1
+
+    for tc in rows:
+        db.delete(tc)
+    db.commit()
+
+    for yp in yaml_paths:
+        delete_case_yaml(yp)
+    if suites_updated > 0:
+        sync_project_suites_yaml(db, pid, cases_dir=resolve_cases_dir(settings))
+
+    record_audit_log(
+        db,
+        action="case.batch_delete",
+        resource_type="test_case",
+        resource_id=",".join(str(i) for i in unique_ids[:20]),
+        project_id=pid,
+        principal=principal,
+        detail={"case_ids": unique_ids, "suites_updated": suites_updated},
+        request=request,
+    )
+    return TestCaseBatchDeleteResponse(
+        deleted=len(rows),
+        case_ids=unique_ids,
+        suites_updated=suites_updated,
+    )
+
+
+@router.post(
+    "/projects/{pid}/cases/batch-update",
+    response_model=TestCaseBatchUpdateResponse,
+)
+def batch_update_cases(
+    pid: int,
+    payload: TestCaseBatchUpdateRequest,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> TestCaseBatchUpdateResponse:
+    """批量修改模块/优先级/角色槽位/公共请求头，自动补齐基线与更新后版本快照（maintainer+）。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    updates = payload.model_dump(exclude_unset=True)
+    unique_ids = list(dict.fromkeys(payload.case_ids))
+    rows = list(
+        db.scalars(
+            select(TestCase).where(TestCase.project_id == pid, TestCase.id.in_(unique_ids))
+        ).all()
+    )
+    if len(rows) != len(unique_ids):
+        found_ids = {r.id for r in rows}
+        missing = [cid for cid in unique_ids if cid not in found_ids]
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Test case(s) {missing} not found in project {pid}",
+        )
+
+    remove_lower = {k.strip().lower() for k in (payload.remove_header_keys or []) if k.strip()}
+    add_headers = {
+        str(k).strip(): str(v)
+        for k, v in (payload.add_headers or {}).items()
+        if str(k).strip()
+    }
+
+    for tc in rows:
+        has_baseline = db.scalar(
+            select(func.count(CaseRevision.id)).where(CaseRevision.case_id == tc.id)
+        )
+        cur_ver = int(getattr(tc, "version", 1) or 1)
+        if not has_baseline:
+            _create_revision_snapshot(
+                db,
+                tc,
+                version=cur_ver,
+                change_summary="批量更新前自动基线快照",
+                source="batch_update",
+            )
+
+        changed_fields: list[str] = []
+        if "module" in updates and payload.module is not None:
+            tc.module = payload.module
+            changed_fields.append("module")
+        if "priority" in updates and payload.priority is not None:
+            tc.priority = payload.priority
+            changed_fields.append("priority")
+        if "auth_profile" in updates:
+            tc.auth_profile = payload.auth_profile
+            changed_fields.append("auth_profile")
+        if remove_lower or add_headers:
+            req_dict = copy.deepcopy(dict(tc.request_data or {}))
+            old_req_spec = RequestSpec.model_validate(req_dict) if req_dict else None
+            headers = dict(req_dict.get("headers") or {})
+            if remove_lower:
+                headers = {
+                    k: v
+                    for k, v in headers.items()
+                    if str(k).strip().lower() not in remove_lower
+                }
+            if add_headers:
+                headers.update(add_headers)
+            req_dict["headers"] = headers
+            tc.request_data = req_dict
+            if old_req_spec is not None and is_default_test_data(tc.test_data, old_req_spec):
+                tc.test_data = build_default_test_data(RequestSpec.model_validate(req_dict))
+            changed_fields.append("headers")
+
+        next_ver = cur_ver + 1
+        tc.version = next_ver
+        _create_revision_snapshot(
+            db,
+            tc,
+            version=next_ver,
+            change_summary=f"批量更新字段: {', '.join(changed_fields) or 'none'}",
+            source="batch_update",
+        )
+
+    save_cases_yaml_batch(db, rows, cases_dir=resolve_cases_dir(settings))
+    record_audit_log(
+        db,
+        action="case.batch_update",
+        resource_type="test_case",
+        resource_id=",".join(str(i) for i in unique_ids[:20]),
+        project_id=pid,
+        principal=principal,
+        detail={
+            "case_ids": unique_ids,
+            "fields": sorted(k for k in updates.keys() if k != "case_ids"),
+        },
+        request=request,
+    )
+    return TestCaseBatchUpdateResponse(updated=len(rows), case_ids=unique_ids)
+
+
+@router.post("/projects/{pid}/cases/export-pytest")
+def export_selected_cases_pytest(
+    pid: int,
+    payload: ExportPytestCasesRequest,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> Response:
+    """将选中的测试用例打包导出为独立可执行 pytest + httpx ZIP（viewer+，上限 200 条）。"""
+    require_project_access(db, principal, pid, min_role="viewer")
+    unique_ids = list(dict.fromkeys(payload.case_ids))
+    found = {
+        tc.id: tc
+        for tc in db.scalars(
+            select(TestCase).where(TestCase.project_id == pid, TestCase.id.in_(unique_ids))
+        ).all()
+    }
+    if len(found) != len(unique_ids):
+        missing = [cid for cid in unique_ids if cid not in found]
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Test case(s) {missing} not found in project {pid}",
+        )
+    ordered_cases = [found[cid] for cid in unique_ids]
+    env_obj: Environment | None = None
+    if payload.env_id is not None:
+        env_obj = db.get(Environment, payload.env_id)
+        if env_obj is None or env_obj.project_id != pid:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Environment {payload.env_id} not found in project {pid}",
+            )
+    zip_bytes, filename = export_cases_as_pytest_zip(
+        db,
+        ordered_cases,
+        env=env_obj,
+        bundle_name=f"project_{pid}_cases_pytest",
+        cases_dir=resolve_cases_dir(settings),
+    )
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
@@ -433,7 +666,7 @@ def clone_case(
     """一键深拷贝已有测试用例为新草稿副本并写入独立 YAML（maintainer+）。"""
     orig = _get_case_or_404(db, cid)
     require_project_access(db, principal, orig.project_id, min_role="maintainer")
-    src = hydrate_case_from_yaml(orig)
+    src = orig
 
     cloned = TestCase(
         project_id=src.project_id,
@@ -455,6 +688,8 @@ def clone_case(
         depends_on=copy.deepcopy(list(src.depends_on or [])),
         skip_if=copy.deepcopy(src.skip_if) if src.skip_if is not None else None,
         for_each=copy.deepcopy(src.for_each) if src.for_each is not None else None,
+        auth_profile=getattr(src, "auth_profile", None),
+        data_checks=copy.deepcopy(list(getattr(src, "data_checks", None) or [])),
         version=1,
         contract_fingerprint=None,
         yaml_path=None,
@@ -490,7 +725,7 @@ def get_case(
     """Get a single standardized test case by ID (viewer+)."""
     tc = _get_case_or_404(db, cid)
     require_project_access(db, principal, tc.project_id, min_role="viewer")
-    return hydrate_case_from_yaml(tc)
+    return tc
 
 
 @router.get("/cases/{cid}/yaml")
@@ -502,7 +737,7 @@ def get_case_yaml(
     """Return the standardized 8-element YAML representation of a test case (viewer+)."""
     tc = _get_case_or_404(db, cid)
     require_project_access(db, principal, tc.project_id, min_role="viewer")
-    test_case = hydrate_case_from_yaml(tc)
+    test_case = tc
     return Response(
         content=dump_case_yaml(test_case),
         media_type="text/yaml; charset=utf-8",
@@ -575,7 +810,7 @@ def update_case(
     """Update an existing standardized test case and sync its YAML file (maintainer+)."""
     raw_tc = _get_case_or_404(db, cid)
     require_project_access(db, principal, raw_tc.project_id, min_role="maintainer")
-    test_case = hydrate_case_from_yaml(raw_tc)
+    test_case = raw_tc
     updates = payload.model_dump(exclude_unset=True)
 
     old_request_data = dict(test_case.request_data or {})
@@ -633,6 +868,15 @@ def update_case(
         test_case.skip_if = payload.skip_if.model_dump() if payload.skip_if is not None else None
     if "for_each" in updates:
         test_case.for_each = payload.for_each.model_dump() if payload.for_each is not None else None
+    if "auth_profile" in updates:
+        raw_ap = payload.auth_profile
+        test_case.auth_profile = raw_ap.strip() if raw_ap and raw_ap.strip() else None
+    if "data_checks" in updates:
+        test_case.data_checks = (
+            [rule.model_dump() for rule in payload.data_checks]
+            if payload.data_checks is not None
+            else []
+        )
     if getattr(test_case, "for_each", None) is not None:
         if test_case.parameters or test_case.data_file:
             raise HTTPException(
@@ -697,6 +941,82 @@ def list_data_files(
             detail=str(exc),
         ) from exc
     return [DataFileSummary.model_validate(item) for item in items]
+
+
+@router.post("/projects/{pid}/data-files/import", response_model=DataFileRead)
+async def import_data_file(
+    pid: int,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    file: Annotated[UploadFile, File(...)],
+    target_filename: Annotated[str | None, Query(max_length=120)] = None,
+    sheet_name: Annotated[str | None, Query(max_length=120)] = None,
+) -> DataFileRead:
+    """导入 .csv / .xlsx / .yaml DDT 数据文件并归一化存入 DB SSOT（maintainer+）。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
+    upload_name = file.filename or "dataset.yaml"
+    try:
+        rows = parse_tabular_ddt_bytes(raw_bytes, upload_name, sheet_name=sheet_name)
+    except TabularDdtError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    resolved_name = normalize_ddt_target_filename(target_filename or upload_name)
+    try:
+        saved = save_project_data_file(
+            pid,
+            resolved_name,
+            rows,
+            db=db,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except CaseYamlError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return DataFileRead.model_validate(saved)
+
+
+@router.get("/projects/{pid}/data-files/{filename}/export")
+def export_data_file(
+    pid: int,
+    filename: str,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    format: Annotated[str, Query(pattern=r"^(yaml|csv|xlsx)$")] = "yaml",
+) -> Response:
+    """导出项目 DDT 数据文件为 yaml / csv / xlsx（CSV 与 Excel 自动防公式注入，viewer+）。"""
+    require_project_access(db, principal, pid, min_role="viewer")
+    try:
+        rows = read_project_data_file(
+            pid,
+            filename,
+            db=db,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except CaseYamlError as exc:
+        code = (
+            status.HTTP_404_NOT_FOUND
+            if "not found" in str(exc).lower()
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+    content, media_type, dl_name = export_ddt_rows(
+        rows,
+        fmt=format,  # type: ignore[arg-type]
+        base_name=filename,
+    )
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{dl_name}"'},
+    )
 
 
 @router.get("/projects/{pid}/data-files/{filename}", response_model=DataFileRead)

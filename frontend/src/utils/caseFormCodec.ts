@@ -7,6 +7,7 @@ import type {
   CasePhase,
   CasePriority,
   CaseType,
+  DataCheckRule,
   ExtractRule,
   ForEachSpec,
   HttpMethod,
@@ -59,6 +60,8 @@ export interface CaseFormState {
   advanced: CaseAdvancedModel;
   extract: ExtractRule[];
   assertions: AssertionDraft[];
+  auth_profile: string | null;
+  data_checks: DataCheckRule[];
   data_file: string | null;
   parameters: Array<Record<string, unknown>>;
   is_ai_generated: boolean;
@@ -228,6 +231,8 @@ export function createEmptyCaseFormState(): CaseFormState {
     },
     extract: [],
     assertions: [makeAssertionDraft('status_code', '', '200')],
+    auth_profile: null,
+    data_checks: [],
     data_file: null,
     parameters: [],
     is_ai_generated: false,
@@ -320,6 +325,8 @@ export function applySourceDataToFormState(
   form.assertions = (src.assertions ?? []).map((rule) =>
     makeAssertionDraft(rule.type, rule.target, formatExpectedForInput(rule.expected, rule.type)),
   );
+  form.auth_profile = src.auth_profile ? String(src.auth_profile).trim() : null;
+  form.data_checks = Array.isArray(src.data_checks) ? clonePlainJson(src.data_checks) : [];
   form.data_file = src.data_file ?? null;
   form.parameters = (src.parameters ?? []).map((row) => ({ ...row }));
   form.is_ai_generated = Boolean(src.is_ai_generated);
@@ -439,6 +446,8 @@ export function buildPayloadFromForm(
     for_each: form.advanced.forEach ? clonePlainJson(form.advanced.forEach) : null,
     depends_on: [...form.advanced.dependsOn],
     coverage_points: [...form.advanced.coveragePoints],
+    auth_profile: form.auth_profile?.trim() ? form.auth_profile.trim() : null,
+    data_checks: clonePlainJson(form.data_checks ?? []),
     request,
     extract,
     assertions,
@@ -547,6 +556,8 @@ export function parseYamlToPayload(
         : null,
     depends_on: Array.isArray(obj.depends_on) ? obj.depends_on.map(String) : [],
     coverage_points: Array.isArray(obj.coverage_points) ? obj.coverage_points.map(String) : [],
+    auth_profile: typeof obj.auth_profile === 'string' && obj.auth_profile.trim() ? obj.auth_profile.trim() : null,
+    data_checks: Array.isArray(obj.data_checks) ? clonePlainJson(obj.data_checks as DataCheckRule[]) : [],
     request: extractRequestSpecFromYamlObj(req),
     extract: Array.isArray(obj.extract) ? (obj.extract as ExtractRule[]) : [],
     assertions: Array.isArray(obj.assertions) ? (obj.assertions as AssertionRule[]) : [],
@@ -588,6 +599,8 @@ export function buildDebugDraftFromYaml(
       typeof obj.load_profile === 'object' && obj.load_profile !== null
         ? (obj.load_profile as LoadProfile)
         : null,
+    auth_profile: typeof obj.auth_profile === 'string' && obj.auth_profile.trim() ? obj.auth_profile.trim() : null,
+    data_checks: Array.isArray(obj.data_checks) ? clonePlainJson(obj.data_checks as DataCheckRule[]) : [],
   };
 }
 
@@ -604,6 +617,8 @@ export function buildDebugDraftFromForm(form: CaseFormState): CaseDebugDraft {
     parameters: form.parameters,
     data_file: form.data_file || null,
     load_profile: form.advanced.loadProfile ? clonePlainJson(form.advanced.loadProfile) : null,
+    auth_profile: form.auth_profile?.trim() ? form.auth_profile.trim() : null,
+    data_checks: clonePlainJson(form.data_checks ?? []),
   };
 }
 

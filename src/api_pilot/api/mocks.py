@@ -17,13 +17,16 @@ from api_pilot.schemas import (
     MockStubRead,
     MockStubUpdate,
     MockTokenRead,
+    MockTokenRotateResponse,
 )
 from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
 from api_pilot.services.mock_service import (
     create_mock_stub,
     delete_mock_stub,
-    derive_project_mock_token,
+    get_project_mock_token_status,
     list_project_mock_stubs,
+    revoke_project_mock_token,
+    rotate_project_mock_token,
     update_mock_stub,
 )
 
@@ -73,17 +76,83 @@ def get_project_mock_token(
     settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> MockTokenRead:
-    """获取项目级 Mock 网关访问令牌（viewer+），严禁浏览器与代理缓存。"""
+    """获取项目级 Mock 网关令牌脱敏状态（viewer+，不返回明文）。"""
     require_project_access(db, principal, pid, min_role="viewer")
     response.headers["Cache-Control"] = "no-store"
+    active = get_project_mock_token_status(db, pid)
     return MockTokenRead(
         project_id=pid,
-        mock_token=derive_project_mock_token(pid, settings=settings),
+        has_active_token=active is not None,
+        token_prefix=active.token_prefix if active is not None else None,
+        created_at=active.created_at if active is not None else None,
+        last_used_at=active.last_used_at if active is not None else None,
         header_name="X-ApiPilot-Mock-Token",
         anonymous_allowed=bool(
             not settings.auth_enabled or settings.mock_gateway_allow_anonymous
         ),
     )
+
+
+@router.post("/token/rotate", response_model=MockTokenRotateResponse)
+def rotate_project_mock_token_route(
+    pid: int,
+    request: Request,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> MockTokenRotateResponse:
+    """签发或轮转项目级持久化 Mock 网关令牌（maintainer+，仅本次返回明文）。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    response.headers["Cache-Control"] = "no-store"
+    row, raw_token = rotate_project_mock_token(
+        db,
+        pid,
+        created_by=principal.user_id,
+    )
+    record_audit_log(
+        db,
+        action="mock_token.rotate",
+        resource_type="mock_token",
+        resource_id=row.id,
+        project_id=pid,
+        principal=principal,
+        detail={"token_prefix": row.token_prefix},
+        request=request,
+    )
+    return MockTokenRotateResponse(
+        project_id=pid,
+        mock_token=raw_token,
+        token_prefix=row.token_prefix,
+        created_at=row.created_at,
+        header_name="X-ApiPilot-Mock-Token",
+        anonymous_allowed=bool(
+            not settings.auth_enabled or settings.mock_gateway_allow_anonymous
+        ),
+    )
+
+
+@router.delete("/token", response_model=DeleteResponse)
+def revoke_project_mock_token_route(
+    pid: int,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> DeleteResponse:
+    """吊销项目当前有效的 Mock 网关访问令牌（maintainer+）。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    revoked_count = revoke_project_mock_token(db, pid)
+    record_audit_log(
+        db,
+        action="mock_token.revoke",
+        resource_type="mock_token",
+        resource_id=pid,
+        project_id=pid,
+        principal=principal,
+        detail={"revoked_count": revoked_count},
+        request=request,
+    )
+    return DeleteResponse(deleted=revoked_count > 0, id=pid)
 
 
 @router.put("/{stub_id}", response_model=MockStubRead)

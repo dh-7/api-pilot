@@ -124,7 +124,6 @@ async function fetchPoolCases(): Promise<void> {
       keyword: keyword.value.trim() || undefined,
       limit: POOL_PAGE_SIZE,
       offset: (poolPage.value - 1) * POOL_PAGE_SIZE,
-      hydrateYaml: false,
     });
     if (currentSeq !== poolRequestSeq) {
       return;

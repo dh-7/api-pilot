@@ -23,6 +23,7 @@ from api_pilot.core.security import redact_sensitive_payload
 from api_pilot.engine.extractor import find_unresolved_placeholders
 from api_pilot.models import ApiEndpoint, CaseResult, TestCase, TestRun
 from api_pilot.services.runner_service import TestRunNotFoundError
+from api_pilot.specs.schema_utils import prune_schema_for_prompt, serialize_bounded_json
 
 DIAGNOSIS_CATEGORIES = frozenset(
     {
@@ -300,8 +301,16 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         else "无关联 TestCase（基于执行快照诊断）"
     )
 
-    req_schema_json = json.dumps(context.request_schema, ensure_ascii=False, indent=2)
-    resp_schema_json = json.dumps(context.response_schema, ensure_ascii=False, indent=2)
+    req_schema_json = json.dumps(
+        prune_schema_for_prompt(context.request_schema, max_chars=8000),
+        ensure_ascii=False,
+        indent=2,
+    )
+    resp_schema_json = json.dumps(
+        prune_schema_for_prompt(context.response_schema, max_chars=8000),
+        ensure_ascii=False,
+        indent=2,
+    )
     unresolved_vars = context.actual_request.get("unresolved_vars")
     if not isinstance(unresolved_vars, list) or not unresolved_vars:
         unresolved_vars = find_unresolved_placeholders(context.actual_request)
@@ -369,13 +378,13 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         f"- Expected Assertions:\n"
         f"{json.dumps(context.expected_assertions, ensure_ascii=False, indent=2)}\n\n"
         "## 3. 实际请求报文 (actual_request)\n"
-        f"{json.dumps(safe_actual_req, ensure_ascii=False, indent=2)}\n\n"
+        f"{serialize_bounded_json(safe_actual_req, max_chars=6000)}\n\n"
         "## 4. 实际响应报文 (actual_response)\n"
-        f"{json.dumps(safe_actual_resp, ensure_ascii=False, indent=2)}\n\n"
+        f"{serialize_bounded_json(safe_actual_resp, max_chars=8000)}\n\n"
         "## 5. 断言失败详情与错误信息\n"
         f"- Error Message: {safe_err_msg}\n"
         f"- Assertion Results:\n"
-        f"{json.dumps(safe_assertions, ensure_ascii=False, indent=2)}\n\n"
+        f"{serialize_bounded_json(safe_assertions, max_chars=6000)}\n\n"
         f"{history_section}"
         "请严格按照 7 类归因枚举输出原始 JSON（包含 category, confidence, "
         "is_repairable_by_case_update, root_cause, evidence, suggestion），"

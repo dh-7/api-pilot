@@ -1,0 +1,191 @@
+import type { ReasoningEffort } from './common';
+
+export interface ProjectCreate {
+  name: string;
+  description?: string | null;
+  auto_approve_on_trial_pass?: boolean;
+}
+
+export interface ProjectUpdate {
+  name?: string | null;
+  description?: string | null;
+  auto_approve_on_trial_pass?: boolean | null;
+}
+
+export interface ProjectRead {
+  id: number;
+  name: string;
+  description: string | null;
+  auto_approve_on_trial_pass?: boolean;
+  created_at: string;
+}
+
+export interface ProjectBundleImportResult {
+  project_id: number;
+  project_name: string;
+  contracts_imported?: number;
+  environments_imported: number;
+  data_files_imported: number;
+  cases_imported: number;
+  suites_imported: number;
+}
+
+export interface OAuth2ClientCredentialsAuthConfig {
+  type: 'oauth2_client_credentials';
+  token_url: string;
+  client_id: string;
+  client_secret_key: string;
+  scope?: string | null;
+  audience?: string | null;
+  inject_header?: string;
+  token_prefix?: string;
+  export_var?: string;
+  refresh_on_401?: boolean;
+}
+
+export interface HttpLoginAuthConfig {
+  type: 'http_login';
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH';
+  path_or_url: string;
+  headers?: Record<string, unknown>;
+  json_body?: unknown;
+  form_body?: Record<string, unknown> | null;
+  extract_source?: 'json' | 'header' | 'cookie';
+  extract_expr: string;
+  export_var?: string;
+  inject_header?: string;
+  token_prefix?: string;
+  refresh_on_401?: boolean;
+}
+
+export type EnvironmentAuthConfig = OAuth2ClientCredentialsAuthConfig | HttpLoginAuthConfig;
+
+export interface DataSourceConfig {
+  type: 'postgres' | 'sqlite' | 'redis';
+  dsn: string;
+  timeout_ms?: number;
+}
+
+export interface EnvironmentCreate {
+  name: string;
+  base_url: string;
+  global_vars?: Record<string, unknown>;
+  secret_vars?: Record<string, string>;
+  default_headers?: Record<string, string>;
+  verify_tls?: boolean;
+  service_urls?: Record<string, string>;
+  auth_config?: EnvironmentAuthConfig | null;
+  auth_profiles?: Record<string, EnvironmentAuthConfig>;
+  data_sources?: Record<string, DataSourceConfig>;
+}
+
+export interface EnvironmentUpdate {
+  name?: string | null;
+  base_url?: string | null;
+  global_vars?: Record<string, unknown> | null;
+  secret_vars?: Record<string, string> | null;
+  default_headers?: Record<string, string> | null;
+  verify_tls?: boolean | null;
+  service_urls?: Record<string, string> | null;
+  auth_config?: EnvironmentAuthConfig | null;
+  auth_profiles?: Record<string, EnvironmentAuthConfig>;
+  data_sources?: Record<string, DataSourceConfig>;
+}
+
+export interface EnvironmentRead {
+  id: number;
+  project_id: number;
+  name: string;
+  base_url: string;
+  global_vars: Record<string, unknown>;
+  secret_vars_masked?: Record<string, string>;
+  secret_keys?: string[];
+  default_headers?: Record<string, string>;
+  verify_tls?: boolean;
+  service_urls?: Record<string, string>;
+  auth_config?: EnvironmentAuthConfig | null;
+  auth_profiles?: Record<string, EnvironmentAuthConfig>;
+  data_sources?: Record<string, DataSourceConfig>;
+  created_at: string;
+}
+
+export interface EnvironmentYamlImportResult {
+  project_id: number;
+  created: number;
+  updated: number;
+  total: number;
+  environments: EnvironmentRead[];
+}
+
+export interface LLMConfigCreate {
+  name: string;
+  provider: string;
+  base_url: string;
+  api_key: string;
+  model: string;
+  is_default?: boolean;
+  timeout_seconds?: number | null;
+  reasoning_effort?: ReasoningEffort | null;
+  max_tokens?: number | null;
+  temperature?: number | null;
+}
+
+export interface LLMConfigUpdate {
+  name?: string | null;
+  provider?: string | null;
+  base_url?: string | null;
+  api_key?: string | null;
+  model?: string | null;
+  is_default?: boolean | null;
+  timeout_seconds?: number | null;
+  reasoning_effort?: ReasoningEffort | null;
+  max_tokens?: number | null;
+  temperature?: number | null;
+}
+
+export interface LLMConfigRead {
+  id: number;
+  name: string;
+  provider: string;
+  base_url: string;
+  api_key_masked: string;
+  model: string;
+  is_default: boolean;
+  timeout_seconds?: number | null;
+  reasoning_effort?: ReasoningEffort | null;
+  max_tokens?: number | null;
+  temperature?: number | null;
+  created_at: string;
+}
+
+export interface LLMConfigTestResult {
+  ok: boolean;
+  mode: string;
+  provider: string;
+  model: string;
+  message: string;
+}
+
+
+export interface EnvironmentAuthTestRequest {
+  env_id?: number | null;
+  base_url?: string | null;
+  verify_tls?: boolean | null;
+  service_urls?: Record<string, string> | null;
+  global_vars?: Record<string, unknown> | null;
+  secret_vars?: Record<string, string> | null;
+  auth_config?: EnvironmentAuthConfig | null;
+  auth_profiles?: Record<string, EnvironmentAuthConfig>;
+  data_sources?: Record<string, DataSourceConfig>;
+}
+
+export interface EnvironmentAuthTestResponse {
+  ok: boolean;
+  auth_type?: string | null;
+  status_code?: number | null;
+  duration_ms: number;
+  inject_header?: string | null;
+  export_var?: string | null;
+  token_preview?: string | null;
+  error_msg?: string | null;
+}

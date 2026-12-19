@@ -57,11 +57,13 @@ const STAGE_INDEX: Record<AiJobStage, number> = {
   generating: 3,
   validating: 4,
   hygiene_and_saving: 5,
+  diagnosing: 3,
   done: 6,
 };
 
 function getJobTypeLabel(jobType: AiJobType): string {
   if (jobType === 'batch_endpoints') return '批量并发';
+  if (jobType === 'diagnose_run') return '批量根因诊断';
   if (jobType === 'flow') return '串联流';
   return '单接口';
 }
@@ -257,7 +259,7 @@ onBeforeUnmount(() => {
             <div style="font-size: 12px; opacity: 0.85">{{ job.stage_message }}</div>
 
             <NSteps
-              v-if="job.job_type !== 'batch_endpoints'"
+              v-if="job.job_type !== 'batch_endpoints' && job.job_type !== 'diagnose_run'"
               :current="STAGE_INDEX[job.current_stage] ?? 1"
               size="small"
               :status="
@@ -292,7 +294,8 @@ onBeforeUnmount(() => {
                     : 'default'
               "
             >
-              {{ job.progress_completed }} / {{ job.progress_total }} 接口
+              {{ job.progress_completed }} / {{ job.progress_total }}
+              {{ job.job_type === 'diagnose_run' ? '条失败用例' : '接口' }}
             </NProgress>
 
             <NAlert v-if="job.error_msg" type="error" :bordered="false" style="font-size: 12px">
@@ -306,17 +309,32 @@ onBeforeUnmount(() => {
               wrap
             >
               <NSpace align="center" :size="8" wrap>
-                <NTag size="tiny" type="success" :bordered="false">
-                  共生成 {{ job.result_summary?.total_cases ?? 0 }} 条
-                </NTag>
-                <NTag
-                  v-if="(job.result_summary?.saved_case_ids?.length ?? 0) > 0"
-                  size="tiny"
-                  type="info"
-                  :bordered="false"
-                >
-                  已入库草稿 {{ job.result_summary?.saved_case_ids?.length }} 条
-                </NTag>
+                <template v-if="job.job_type === 'diagnose_run'">
+                  <NTag size="tiny" type="success" :bordered="false">
+                    已诊断 {{ job.result_summary?.diagnosed_count ?? 0 }} 条
+                  </NTag>
+                  <NTag
+                    v-if="(job.result_summary?.failed_count ?? 0) > 0"
+                    size="tiny"
+                    type="error"
+                    :bordered="false"
+                  >
+                    失败 {{ job.result_summary?.failed_count }} 条
+                  </NTag>
+                </template>
+                <template v-else>
+                  <NTag size="tiny" type="success" :bordered="false">
+                    共生成 {{ job.result_summary?.total_cases ?? 0 }} 条
+                  </NTag>
+                  <NTag
+                    v-if="(job.result_summary?.saved_case_ids?.length ?? 0) > 0"
+                    size="tiny"
+                    type="info"
+                    :bordered="false"
+                  >
+                    已入库草稿 {{ job.result_summary?.saved_case_ids?.length }} 条
+                  </NTag>
+                </template>
                 <NTag
                   v-if="job.result_summary?.llm_model"
                   size="tiny"
@@ -342,7 +360,25 @@ onBeforeUnmount(() => {
                   保存预览用例为草稿
                 </NButton>
                 <NButton
-                  v-if="(job.result_summary?.saved_case_ids?.length ?? 0) > 0 || savedPreviewJobIds[job.id]"
+                  v-if="job.job_type === 'diagnose_run' && job.result_summary?.run_id"
+                  size="tiny"
+                  type="primary"
+                  secondary
+                  @click="
+                    () => {
+                      aiJobsStore.closeDrawer();
+                      void router.push(`/projects/${job.project_id}/runs/${job.result_summary.run_id}`);
+                    }
+                  "
+                >
+                  <template #icon><ExternalLink :size="12" /></template>
+                  查看执行报告
+                </NButton>
+                <NButton
+                  v-if="
+                    job.job_type !== 'diagnose_run' &&
+                    ((job.result_summary?.saved_case_ids?.length ?? 0) > 0 || savedPreviewJobIds[job.id])
+                  "
                   size="tiny"
                   type="primary"
                   secondary

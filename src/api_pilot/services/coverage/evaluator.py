@@ -22,7 +22,6 @@ from api_pilot.schemas.endpoint import (
 from api_pilot.schemas.test_case import infer_module_from_path
 from api_pilot.services.case_storage import (
     CaseYamlError,
-    hydrate_case_from_yaml,
     load_case_dataset_rows,
 )
 from api_pilot.services.coverage.models import PlannedCoveragePoint
@@ -37,7 +36,7 @@ def extract_case_coverage_signals(
     cases_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Extract normalized coverage signals from a TestCase and its DDT rows."""
-    hydrated = hydrate_case_from_yaml(case)
+    hydrated = case
     expected_statuses: set[int] = set()
     status_lists: list[list[int]] = []
     assertion_types: set[str] = set()

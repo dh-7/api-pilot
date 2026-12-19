@@ -1,0 +1,254 @@
+"""隔离 Pytest 子进程环境变量构造、进程树强杀与超时预算计算。"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+import subprocess
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+EXECUTOR_PATH = Path(__file__).resolve().parent.parent / "engine" / "test_executor.py"
+SRC_ROOT = Path(__file__).resolve().parent.parent.parent
+PROJECT_ROOT = SRC_ROOT.parent
+
+_SUBPROCESS_TIMEOUT_SECONDS = 120.0
+_TERMINAL_RUN_STATUSES = frozenset(
+    {"completed", "failed", "cancelled", "timed_out", "interrupted"}
+)
+_background_tasks: set[asyncio.Task[None]] = set()
+logger = logging.getLogger(__name__)
+
+
+_SUBPROCESS_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "PYTHONUTF8",
+        "PYTHONIOENCODING",
+        "PYTHONDONTWRITEBYTECODE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "VIRTUAL_ENV",
+        "UV_CACHE_DIR",
+    }
+)
+
+
+@dataclass(slots=True)
+class _ActiveRunHandle:
+    """In-memory handle used to terminate an active suite subprocess on cancellation."""
+
+    run_id: int
+    cancel_requested: bool = False
+    shutdown_requested: bool = False
+    async_proc: asyncio.subprocess.Process | None = None
+    sync_proc: subprocess.Popen[str] | None = None
+    task: asyncio.Task[None] | None = None
+
+    def request_cancel(self) -> None:
+        self.cancel_requested = True
+        _terminate_subprocess_tree(self.async_proc)
+        _terminate_subprocess_tree(self.sync_proc)
+        if (
+            self.task is not None
+            and not self.task.done()
+            and self.async_proc is None
+            and self.sync_proc is None
+        ):
+            self.task.cancel()
+
+    def request_shutdown(self) -> None:
+        self.shutdown_requested = True
+        _terminate_subprocess_tree(self.async_proc)
+        _terminate_subprocess_tree(self.sync_proc)
+        if (
+            self.task is not None
+            and not self.task.done()
+            and self.async_proc is None
+            and self.sync_proc is None
+        ):
+            self.task.cancel()
+
+def _subprocess_group_kwargs() -> dict[str, Any]:
+    """Return platform-specific Popen/create_subprocess_exec kwargs for isolated process groups."""
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"creationflags": creationflags} if creationflags else {}
+    return {"start_new_session": True}
+
+
+def _terminate_subprocess_tree(
+    proc: asyncio.subprocess.Process | subprocess.Popen[str] | None,
+) -> None:
+    """Terminate a subprocess and its process group cleanly across POSIX and Windows."""
+    if proc is None:
+        return
+    pid = getattr(proc, "pid", None)
+    is_running = (
+        getattr(proc, "returncode", None) is None
+        if isinstance(proc, asyncio.subprocess.Process)
+        else proc.poll() is None
+    )
+    if not is_running:
+        return
+    killpg_fn = getattr(os, "killpg", None)
+    sigkill_val = getattr(signal, "SIGKILL", None)
+    if (
+        os.name != "nt"
+        and callable(killpg_fn)
+        and isinstance(sigkill_val, int)
+        and isinstance(pid, int)
+        and pid > 0
+    ):
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            killpg_fn(pid, sigkill_val)
+            return
+    with suppress(ProcessLookupError, OSError):
+        proc.kill()
+
+def _build_subprocess_env(
+    input_path: Path | None,
+    output_path: Path,
+    *,
+    use_stdin: bool = False,
+    stream_path: Path | None = None,
+) -> dict[str, str]:
+    """仅透传白名单必需系统环境变量，杜绝主进程密钥泄露给 Pytest 子进程。"""
+    proc_env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        if key.upper() in _SUBPROCESS_ENV_ALLOWLIST:
+            proc_env[key] = value
+    if use_stdin:
+        proc_env["APIPILOT_RUN_INPUT"] = "-"
+    elif input_path is not None:
+        proc_env["APIPILOT_RUN_INPUT"] = str(input_path.resolve())
+    proc_env["APIPILOT_RUN_OUTPUT"] = str(output_path.resolve())
+    proc_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    if stream_path is not None:
+        proc_env["APIPILOT_RUN_STREAM"] = str(stream_path.resolve())
+
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    src_str = str(SRC_ROOT)
+    if existing_pythonpath:
+        parts = existing_pythonpath.split(os.pathsep)
+        if src_str not in parts:
+            proc_env["PYTHONPATH"] = f"{src_str}{os.pathsep}{existing_pythonpath}"
+        else:
+            proc_env["PYTHONPATH"] = existing_pythonpath
+    else:
+        proc_env["PYTHONPATH"] = src_str
+
+    return proc_env
+
+
+def _close_async_subprocess_transport(
+    proc: asyncio.subprocess.Process | None,
+) -> None:
+    """显式关闭异步子进程底层管道传输句柄，防止 Windows ProactorEventLoop 泄漏告警。"""
+    if proc is None:
+        return
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        try:
+            transport.close()
+        except Exception:
+            pass
+
+
+def _run_pytest_subprocess_sync(
+    cmd: list[str],
+    proc_env: dict[str, str],
+    handle: _ActiveRunHandle,
+    timeout_seconds: float,
+    *,
+    stdin_text: str | None = None,
+) -> tuple[int, str, str]:
+    """Run Pytest in an interruptible Popen subprocess (SelectorEventLoop fallback)."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(PROJECT_ROOT),
+        env=proc_env,
+        stdin=subprocess.PIPE if stdin_text is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **_subprocess_group_kwargs(),
+    )
+    handle.sync_proc = proc
+    if handle.cancel_requested:
+        handle.request_cancel()
+    elif handle.shutdown_requested:
+        handle.request_shutdown()
+
+    try:
+        stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        _terminate_subprocess_tree(proc)
+        proc.communicate()
+        raise
+    return proc.returncode, stdout_text, stderr_text
+
+def _compute_subprocess_timeout(
+    execution_cases: list[dict[str, Any]],
+    *,
+    max_timeout_seconds: int = 7200,
+) -> float:
+    """Compute a generous subprocess timeout considering repeat, load_profile, and DDT rows."""
+    total_case_timeout_s = 0.0
+    for item in execution_cases:
+        req = item.get("request")
+        timeout_ms = req.get("timeout_ms") if isinstance(req, dict) else None
+        repeat = (
+            max(1, int(req.get("repeat", 1)))
+            if isinstance(req, dict) and isinstance(req.get("repeat"), int)
+            else 1
+        )
+        per_exec_s = (
+            float(timeout_ms) / 1000.0
+            if isinstance(timeout_ms, (int, float)) and timeout_ms > 0
+            else 30.0
+        ) * repeat
+        retry_cfg = req.get("retry") if isinstance(req, dict) else None
+        if isinstance(retry_cfg, dict) and int(retry_cfg.get("max_retries") or 0) > 0:
+            retries = min(5, int(retry_cfg.get("max_retries", 0)))
+            backoff_s = float(retry_cfg.get("backoff_ms", 200)) / 1000.0
+            per_exec_s = per_exec_s * (retries + 1) + backoff_s * (2**retries)
+        poll_cfg = req.get("poll_until") if isinstance(req, dict) else None
+        if isinstance(poll_cfg, dict) and poll_cfg.get("timeout_ms"):
+            per_exec_s = max(per_exec_s, float(poll_cfg["timeout_ms"]) / 1000.0 + 10.0)
+        load_profile = item.get("load_profile")
+        if isinstance(load_profile, dict) and load_profile:
+            per_exec_s = max(per_exec_s, float(load_profile.get("timeout_seconds", 30.0)) + 15.0)
+        for_each_cfg = item.get("for_each")
+        for_each_factor = 1
+        if isinstance(for_each_cfg, dict) and for_each_cfg.get("items_var"):
+            for_each_factor = max(1, min(50, int(for_each_cfg.get("max_iterations") or 20)))
+        row_count = max(1, len(item.get("dataset_rows") or []))
+        total_case_timeout_s += per_exec_s * row_count * for_each_factor
+    cap = max(120.0, float(max_timeout_seconds))
+    return max(_SUBPROCESS_TIMEOUT_SECONDS, min(total_case_timeout_s + 30.0, cap))

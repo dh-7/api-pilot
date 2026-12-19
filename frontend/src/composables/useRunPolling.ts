@@ -8,7 +8,7 @@ export function useRunPolling(runId: Ref<number>) {
 
   const query = useQuery<TestRunDetailRead>({
     queryKey: computed(() => ['run-detail', runId.value]),
-    queryFn: () => getRunDetail(runId.value),
+    queryFn: () => getRunDetail(runId.value, { includeResults: false }),
     enabled,
     refetchInterval: (q) => {
       const status = q.state.data?.status;

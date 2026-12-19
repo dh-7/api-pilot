@@ -34,3 +34,37 @@ export async function deleteDataFile(
   );
   return data;
 }
+
+export async function importDataFile(
+  pid: number,
+  file: File,
+  options?: { targetFilename?: string; sheetName?: string },
+): Promise<DataFileRead> {
+  const formData = new FormData();
+  formData.append('file', file);
+  const params: Record<string, string> = {};
+  if (options?.targetFilename?.trim()) {
+    params.target_filename = options.targetFilename.trim();
+  }
+  if (options?.sheetName?.trim()) {
+    params.sheet_name = options.sheetName.trim();
+  }
+  const { data } = await apiClient.post<DataFileRead>(
+    `/api/v1/projects/${pid}/data-files/import`,
+    formData,
+    { params: Object.keys(params).length > 0 ? params : undefined },
+  );
+  return data;
+}
+
+export async function exportDataFile(
+  pid: number,
+  filename: string,
+  format: 'yaml' | 'csv' | 'xlsx',
+): Promise<Blob> {
+  const { data } = await apiClient.get<Blob>(
+    `/api/v1/projects/${pid}/data-files/${encodeURIComponent(filename)}/export`,
+    { params: { format }, responseType: 'blob' },
+  );
+  return data;
+}

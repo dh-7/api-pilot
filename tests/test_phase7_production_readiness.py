@@ -28,11 +28,11 @@ from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.core.llm_client import LLMClient, LLMInvocationError
 from api_pilot.core.observability import metrics_registry
+from api_pilot.core.redis_coord import reset_coordinator
 from api_pilot.core.security import (
     decrypt_secret_value,
     encrypt_secret_value,
     encrypt_secret_value_v1,
-    rate_limiter,
 )
 from api_pilot.engine.test_executor import execute_run
 from api_pilot.main import app, validate_production_baseline
@@ -70,7 +70,7 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
 
 @pytest.fixture
 def p7_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Session], Path]]:
-    rate_limiter.reset()
+    reset_coordinator()
     metrics_registry.reset()
     settings = _make_settings(tmp_path)
     db_engine = create_db_engine(settings.database_url)
@@ -94,7 +94,7 @@ def p7_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Session], Pa
         yield settings, factory, tmp_path
     finally:
         app.dependency_overrides.clear()
-        rate_limiter.reset()
+        reset_coordinator()
         metrics_registry.reset()
         db_engine.dispose()
 
@@ -382,7 +382,7 @@ async def test_t34_fail_fast_jwt_revocation_trusted_proxy_and_security_headers(
     assert get_client_ip(fake_req, trusted_proxies=()) == "198.51.100.7"
     assert get_client_ip(fake_req, trusted_proxies=("198.51.100.0/24",)) == "1.2.3.4"
 
-    rate_limiter.reset()
+    reset_coordinator()
     tight_settings = _make_settings(tmp_path, rate_limit_login_per_minute=2, trusted_proxy_ips="")
     app.dependency_overrides[get_settings] = lambda: tight_settings
     for idx in range(2):

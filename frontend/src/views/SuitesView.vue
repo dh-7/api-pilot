@@ -28,6 +28,7 @@ import { listEnvironments } from '@/api/environments';
 import {
   createSuite,
   deleteSuite,
+  exportSuitePytest,
   exportSuitesYaml,
   getSuite,
   importSuitesYaml,
@@ -308,6 +309,21 @@ async function handleDeleteSuite(row: TestSuiteRead): Promise<void> {
   }
 }
 
+async function handleExportSuitePytest(row: TestSuiteRead): Promise<void> {
+  try {
+    const blob = await exportSuitePytest(row.id, projectStore.activeEnvId);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `suite_${row.id}_pytest.zip`;
+    a.click();
+    URL.revokeObjectURL(url);
+    message.success(`已导出套件「${row.name}」独立 Pytest 代码包`);
+  } catch (error) {
+    message.error(extractApiErrorMessage(error));
+  }
+}
+
 function openRunModal(row: TestSuiteRead): void {
   targetRunSuite.value = row;
   selectedEnvId.value = projectStore.activeEnvId ?? environments.value[0]?.id ?? null;
@@ -401,7 +417,7 @@ const columns = computed<DataTableColumns<TestSuiteRead>>(() => [
   {
     title: '操作',
     key: 'actions',
-    width: 210,
+    width: 280,
     fixed: 'right',
     render: (row) =>
       h(NSpace, { size: 6 }, () => [
@@ -415,6 +431,11 @@ const columns = computed<DataTableColumns<TestSuiteRead>>(() => [
           () => '运行',
         ),
         h(NButton, { size: 'tiny', onClick: () => openEditModal(row) }, () => '编排'),
+        h(
+          NButton,
+          { size: 'tiny', secondary: true, onClick: () => handleExportSuitePytest(row) },
+          () => '导出 Pytest',
+        ),
         h(
           NPopconfirm,
           { onPositiveClick: () => handleDeleteSuite(row) },

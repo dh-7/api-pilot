@@ -285,6 +285,8 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
                 else max(1, min(20, int(getattr(suite, "parallelism", 1) or 1)))
             )
             auth_cfg = getattr(env, "auth_config", None)
+            auth_profiles = getattr(env, "auth_profiles", None)
+            data_sources = getattr(env, "data_sources", None)
             try:
                 result_payload = _execute_run_with_timeout(
                     {
@@ -305,6 +307,12 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
                         "default_headers": dict(getattr(env, "default_headers", None) or {}),
                         "service_urls": dict(getattr(env, "service_urls", None) or {}),
                         "auth_config": dict(auth_cfg) if isinstance(auth_cfg, dict) else None,
+                        "auth_profiles": (
+                            dict(auth_profiles) if isinstance(auth_profiles, dict) else {}
+                        ),
+                        "data_sources": (
+                            dict(data_sources) if isinstance(data_sources, dict) else {}
+                        ),
                         "cases": execution_cases,
                     },
                     timeout_seconds=getattr(args, "timeout", None),
@@ -492,6 +500,8 @@ def _run_project_yaml_dir(
     verify_tls = True
     service_urls: dict[str, Any] = {}
     auth_config: dict[str, Any] | None = None
+    auth_profiles: dict[str, Any] = {}
+    data_sources: dict[str, Any] = {}
     secret_keys: list[str] = []
     sensitive_values: list[str] = []
     env_label = env_name or "cli"
@@ -523,6 +533,10 @@ def _run_project_yaml_dir(
             service_urls = dict(matched_env["service_urls"])
         if isinstance(matched_env.get("auth_config"), dict):
             auth_config = dict(matched_env["auth_config"])
+        if isinstance(matched_env.get("auth_profiles"), dict):
+            auth_profiles = dict(matched_env["auth_profiles"])
+        if isinstance(matched_env.get("data_sources"), dict):
+            data_sources = dict(matched_env["data_sources"])
         if isinstance(matched_env.get("secret_vars"), dict):
             for sk, sv in matched_env["secret_vars"].items():
                 sk_s = str(sk).strip()
@@ -688,6 +702,8 @@ def _run_project_yaml_dir(
             "default_headers": default_headers,
             "service_urls": service_urls,
             "auth_config": auth_config,
+            "auth_profiles": auth_profiles,
+            "data_sources": data_sources,
             "cases": execution_cases,
         },
         timeout_seconds=timeout_seconds,
@@ -1369,7 +1385,57 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mig_p.add_argument("--database-url", type=str, default=None)
 
+    exp_p = sub.add_parser(
+        "export-pytest",
+        help="Export a test suite as a standalone pytest + httpx ZIP bundle",
+    )
+    exp_p.add_argument("--suite-id", required=True, type=int)
+    exp_p.add_argument("--env-id", type=int, default=None)
+    exp_p.add_argument("--out", required=True, type=str, help="Output .zip file path")
+    exp_p.add_argument("--database-url", type=str, default=None)
+
     return parser
+
+
+def _cmd_export_pytest(args: argparse.Namespace) -> int:
+    """将指定测试套件导出为脱离平台可独立运行的 pytest + httpx ZIP 包。"""
+    from api_pilot.services.pytest_exporter import export_suite_as_pytest_zip
+
+    settings = get_settings()
+    db_url = args.database_url or settings.database_url
+    engine = create_db_engine(db_url)
+    session_factory = sessionmaker(
+        bind=engine,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    try:
+        with session_factory() as db:
+            suite = db.get(TestSuite, args.suite_id)
+            if suite is None:
+                print(f"Error: Suite {args.suite_id} not found", file=sys.stderr)
+                return EXIT_CONFIG_ERROR
+            env_obj: Environment | None = None
+            if args.env_id is not None:
+                env_obj = db.get(Environment, args.env_id)
+                if env_obj is None or env_obj.project_id != suite.project_id:
+                    print(
+                        f"Error: Environment {args.env_id} not found in project {suite.project_id}",
+                        file=sys.stderr,
+                    )
+                    return EXIT_CONFIG_ERROR
+            zip_bytes, _name = export_suite_as_pytest_zip(db, suite, env=env_obj)
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(zip_bytes)
+            print(f"Exported pytest bundle to {out_path} ({len(zip_bytes)} bytes)")
+            return EXIT_SUCCESS
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+    finally:
+        engine.dispose()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1398,6 +1464,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_eval_llm(args)
     if args.command == "migrate":
         return _cmd_migrate(args)
+    if args.command == "export-pytest":
+        return _cmd_export_pytest(args)
     return EXIT_CONFIG_ERROR
 
 

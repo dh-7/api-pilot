@@ -7,6 +7,10 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _SERVICE_ALIAS_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
+_RESERVED_AUTH_PROFILES: frozenset[str] = frozenset({"default", "none"})
+_MAX_AUTH_PROFILES = 20
+_MAX_DATA_SOURCES = 20
+_ALLOWED_PG_DSN_PARAMS: frozenset[str] = frozenset({"sslmode", "connect_timeout"})
 _SECRET_FIELD_KEY_RE = re.compile(
     r"(password|passwd|secret|api_key|apikey|authorization|token|cookie|credential)",
     re.IGNORECASE,
@@ -149,6 +153,84 @@ def _validate_service_urls_map(value: dict[str, Any]) -> dict[str, str]:
     return normalized
 
 
+def _validate_auth_profiles_map(
+    value: dict[str, EnvironmentAuthConfig],
+) -> dict[str, EnvironmentAuthConfig]:
+    if len(value) > _MAX_AUTH_PROFILES:
+        raise ValueError(f"auth_profiles cannot exceed {_MAX_AUTH_PROFILES} profiles")
+    normalized: dict[str, EnvironmentAuthConfig] = {}
+    for raw_key, cfg in value.items():
+        key = str(raw_key).strip()
+        if not _SERVICE_ALIAS_RE.match(key):
+            raise ValueError(
+                f"Invalid auth_profiles key {key!r}: must match ^[a-zA-Z][a-zA-Z0-9_-]{{0,31}}$"
+            )
+        if key.lower() in _RESERVED_AUTH_PROFILES:
+            raise ValueError(
+                f"auth_profiles key {key!r} is reserved (cannot be 'default' or 'none')"
+            )
+        normalized[key] = cfg
+    return normalized
+
+
+class DataSourceConfig(BaseModel):
+    """环境级只读数据源配置（DSN 密码必须使用 {{secret_key}} 占位符）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["postgresql", "sqlite", "redis"]
+    dsn: str = Field(min_length=1, max_length=1000)
+    timeout_seconds: float = Field(default=3.0, ge=0.5, le=10.0)
+
+    @model_validator(mode="after")
+    def _validate_dsn_security(self) -> "DataSourceConfig":
+        from urllib.parse import parse_qs, urlsplit
+
+        raw = self.dsn.strip()
+        if self.type == "sqlite":
+            if not raw or ":memory:" in raw.lower():
+                raise ValueError("SQLite data_source dsn must reference an explicit file path")
+            return self
+        parsed = urlsplit(raw)
+        if self.type == "postgresql":
+            if parsed.scheme not in {"postgresql", "postgresql+psycopg", "postgres"}:
+                raise ValueError("PostgreSQL data_source dsn must start with postgresql://")
+            if parsed.query:
+                qs = parse_qs(parsed.query, keep_blank_values=True)
+                disallowed = sorted(set(qs.keys()) - _ALLOWED_PG_DSN_PARAMS)
+                if disallowed:
+                    raise ValueError(
+                        f"Disallowed PostgreSQL DSN query parameter(s): {', '.join(disallowed)}; "
+                        f"allowed: {', '.join(sorted(_ALLOWED_PG_DSN_PARAMS))}"
+                    )
+        elif self.type == "redis":
+            if parsed.scheme not in {"redis", "rediss"}:
+                raise ValueError("Redis data_source dsn must start with redis:// or rediss://")
+        if parsed.password is not None and parsed.password != "":
+            if not _TEMPLATE_REF_RE.search(parsed.password):
+                raise ValueError(
+                    "data_source dsn password must use a secret variable placeholder "
+                    "(e.g. '{{db_password}}') instead of plaintext credentials"
+                )
+        return self
+
+
+def _validate_data_sources_map(
+    value: dict[str, DataSourceConfig],
+) -> dict[str, DataSourceConfig]:
+    if len(value) > _MAX_DATA_SOURCES:
+        raise ValueError(f"data_sources cannot exceed {_MAX_DATA_SOURCES} entries")
+    normalized: dict[str, DataSourceConfig] = {}
+    for raw_key, cfg in value.items():
+        key = str(raw_key).strip()
+        if not _SERVICE_ALIAS_RE.match(key):
+            raise ValueError(
+                f"Invalid data_sources key {key!r}: must match ^[a-zA-Z][a-zA-Z0-9_-]{{0,31}}$"
+            )
+        normalized[key] = cfg
+    return normalized
+
+
 class EnvironmentCreate(BaseModel):
     """Payload to create a test environment under a project."""
 
@@ -160,6 +242,8 @@ class EnvironmentCreate(BaseModel):
     verify_tls: bool = True
     service_urls: dict[str, str] = Field(default_factory=dict)
     auth_config: EnvironmentAuthConfig | None = None
+    auth_profiles: dict[str, EnvironmentAuthConfig] = Field(default_factory=dict)
+    data_sources: dict[str, DataSourceConfig] = Field(default_factory=dict)
 
     @field_validator("service_urls")
     @classmethod
@@ -170,6 +254,22 @@ class EnvironmentCreate(BaseModel):
     @classmethod
     def _check_default_headers(cls, value: dict[str, Any]) -> dict[str, Any]:
         return _assert_no_plaintext_secret_in_headers(value)
+
+    @field_validator("auth_profiles")
+    @classmethod
+    def _check_auth_profiles(
+        cls,
+        value: dict[str, EnvironmentAuthConfig],
+    ) -> dict[str, EnvironmentAuthConfig]:
+        return _validate_auth_profiles_map(value)
+
+    @field_validator("data_sources")
+    @classmethod
+    def _check_data_sources(
+        cls,
+        value: dict[str, DataSourceConfig],
+    ) -> dict[str, DataSourceConfig]:
+        return _validate_data_sources_map(value)
 
 
 class EnvironmentUpdate(BaseModel):
@@ -183,6 +283,8 @@ class EnvironmentUpdate(BaseModel):
     verify_tls: bool | None = None
     service_urls: dict[str, str] | None = None
     auth_config: EnvironmentAuthConfig | None = None
+    auth_profiles: dict[str, EnvironmentAuthConfig] | None = None
+    data_sources: dict[str, DataSourceConfig] | None = None
 
     @field_validator("service_urls")
     @classmethod
@@ -197,6 +299,26 @@ class EnvironmentUpdate(BaseModel):
         if value is None:
             return None
         return _assert_no_plaintext_secret_in_headers(value)
+
+    @field_validator("auth_profiles")
+    @classmethod
+    def _check_auth_profiles(
+        cls,
+        value: dict[str, EnvironmentAuthConfig] | None,
+    ) -> dict[str, EnvironmentAuthConfig] | None:
+        if value is None:
+            return None
+        return _validate_auth_profiles_map(value)
+
+    @field_validator("data_sources")
+    @classmethod
+    def _check_data_sources(
+        cls,
+        value: dict[str, DataSourceConfig] | None,
+    ) -> dict[str, DataSourceConfig] | None:
+        if value is None:
+            return None
+        return _validate_data_sources_map(value)
 
 
 class EnvironmentRead(BaseModel):
@@ -215,6 +337,8 @@ class EnvironmentRead(BaseModel):
     verify_tls: bool = True
     service_urls: dict[str, str] = Field(default_factory=dict)
     auth_config: dict[str, Any] | None = None
+    auth_profiles: dict[str, Any] = Field(default_factory=dict)
+    data_sources: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
 
 
@@ -238,6 +362,7 @@ class EnvironmentAuthTestRequest(BaseModel):
     global_vars: dict[str, Any] | None = None
     secret_vars: dict[str, str] | None = None
     auth_config: EnvironmentAuthConfig | None = None
+    profile_name: str | None = Field(default=None, max_length=64)
 
     @field_validator("service_urls")
     @classmethod

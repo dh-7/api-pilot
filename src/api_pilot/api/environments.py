@@ -89,11 +89,25 @@ def list_environments(
     return list(db.scalars(stmt).all())
 
 
+def _validate_single_auth_urls(auth_config: dict[str, Any] | None) -> None:
+    if not isinstance(auth_config, dict):
+        return
+    if auth_config.get("type") == "oauth2_client_credentials":
+        raw_tok = str(auth_config.get("token_url") or "").strip()
+        if raw_tok.startswith(("http://", "https://")):
+            validate_static_outbound_url(raw_tok, allow_private_networks=True)
+    elif auth_config.get("type") == "http_login":
+        raw_login = str(auth_config.get("path_or_url") or "").strip()
+        if raw_login.startswith(("http://", "https://")):
+            validate_static_outbound_url(raw_login, allow_private_networks=True)
+
+
 def _validate_env_urls_payload(
     *,
     base_url: str | None = None,
     service_urls: dict[str, str] | None = None,
     auth_config: dict[str, Any] | None = None,
+    auth_profiles: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[str | None, dict[str, str] | None]:
     """校验环境及多服务映射 URL（防云元数据 SSRF，允许私网配置在执行器阶段强拦截）。"""
     clean_base: str | None = None
@@ -106,15 +120,10 @@ def _validate_env_urls_payload(
                 alias: validate_static_outbound_url(str(raw_url), allow_private_networks=True)
                 for alias, raw_url in service_urls.items()
             }
-        if isinstance(auth_config, dict):
-            if auth_config.get("type") == "oauth2_client_credentials":
-                raw_tok = str(auth_config.get("token_url") or "").strip()
-                if raw_tok.startswith(("http://", "https://")):
-                    validate_static_outbound_url(raw_tok, allow_private_networks=True)
-            elif auth_config.get("type") == "http_login":
-                raw_login = str(auth_config.get("path_or_url") or "").strip()
-                if raw_login.startswith(("http://", "https://")):
-                    validate_static_outbound_url(raw_login, allow_private_networks=True)
+        _validate_single_auth_urls(auth_config)
+        if isinstance(auth_profiles, dict):
+            for prof_cfg in auth_profiles.values():
+                _validate_single_auth_urls(prof_cfg)
     except SSRFBlockedError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -135,10 +144,17 @@ def create_environment(
     """Create a new test environment with optional encrypted secret_vars (maintainer+)."""
     require_project_access(db, principal, pid, min_role="maintainer")
     auth_dict = payload.auth_config.model_dump() if payload.auth_config is not None else None
+    auth_profiles_dict = {
+        k: v.model_dump() for k, v in (payload.auth_profiles or {}).items()
+    }
+    data_sources_dict = {
+        k: v.model_dump() for k, v in (payload.data_sources or {}).items()
+    }
     clean_base, clean_services = _validate_env_urls_payload(
         base_url=payload.base_url,
         service_urls=payload.service_urls,
         auth_config=auth_dict,
+        auth_profiles=auth_profiles_dict,
     )
     cleaned_secrets = {
         str(k): str(v)
@@ -155,6 +171,8 @@ def create_environment(
         verify_tls=bool(payload.verify_tls),
         service_urls=clean_services or {},
         auth_config=auth_dict,
+        auth_profiles=auth_profiles_dict,
+        data_sources=data_sources_dict,
     )
     db.add(env)
     db.commit()
@@ -271,6 +289,14 @@ def update_environment(
     updates = payload.model_dump(exclude_unset=True)
     if "auth_config" in updates and payload.auth_config is not None:
         updates["auth_config"] = payload.auth_config.model_dump()
+    if "auth_profiles" in updates and payload.auth_profiles is not None:
+        updates["auth_profiles"] = {
+            k: v.model_dump() for k, v in payload.auth_profiles.items()
+        }
+    if "data_sources" in updates and payload.data_sources is not None:
+        updates["data_sources"] = {
+            k: v.model_dump() for k, v in payload.data_sources.items()
+        }
     clean_base, clean_services = _validate_env_urls_payload(
         base_url=str(updates["base_url"]) if updates.get("base_url") is not None else None,
         service_urls=(
@@ -281,6 +307,11 @@ def update_environment(
         auth_config=(
             dict(updates["auth_config"])
             if isinstance(updates.get("auth_config"), dict)
+            else None
+        ),
+        auth_profiles=(
+            dict(updates["auth_profiles"])
+            if isinstance(updates.get("auth_profiles"), dict)
             else None
         ),
     )

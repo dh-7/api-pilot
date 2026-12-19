@@ -9,7 +9,7 @@ import time
 from collections import defaultdict
 from contextvars import ContextVar
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -190,49 +190,81 @@ class MetricsRegistry:
 
     def render_prometheus(
         self,
-        db: Session,
+        db: Session | None,
         *,
         active_runs: int = 0,
         online_workers: int = 0,
         bypass_cache: bool = False,
+        scope: Literal["all", "process", "cluster"] = "all",
     ) -> str:
-        """Render Prometheus text exposition format (0.0.4) combining HTTP, run, and LLM metrics."""
-        lines: list[str] = [
-            "# HELP apipilot_http_requests_total Total HTTP requests handled by ApiPilot.",
-            "# TYPE apipilot_http_requests_total counter",
-        ]
-        with self._lock:
-            items = sorted(self._http_requests.items())
-            dur_buckets = list(self._http_duration_buckets)
-            dur_sum = self._http_duration_sum
-            dur_count = self._http_duration_count
-            llm_requests_processed = self._llm_requests_processed
-
-        for (method, path, status_code), count in items:
-            safe_path = path.replace("\\", "\\\\").replace('"', '\\"')
-            lines.append(
-                f'apipilot_http_requests_total{{method="{method}",'
-                f'path="{safe_path}",status="{status_code}"}} {count}'
+        """Render Prometheus text format (0.0.4) supporting process/cluster/all scopes."""
+        lines: list[str] = []
+        if scope in {"all", "process"}:
+            lines.extend(
+                [
+                    "# HELP apipilot_http_requests_total Total HTTP requests handled by ApiPilot.",
+                    "# TYPE apipilot_http_requests_total counter",
+                ]
             )
+            with self._lock:
+                items = sorted(self._http_requests.items())
+                dur_buckets = list(self._http_duration_buckets)
+                dur_sum = self._http_duration_sum
+                dur_count = self._http_duration_count
+                llm_requests_processed = self._llm_requests_processed
 
-        lines.extend(
-            [
-                "# HELP apipilot_http_request_duration_seconds HTTP request latency histogram.",
-                "# TYPE apipilot_http_request_duration_seconds histogram",
-            ]
-        )
-        for idx, upper in enumerate(_LATENCY_BUCKETS):
-            lines.append(
-                f'apipilot_http_request_duration_seconds_bucket{{le="{upper}"}} '
-                f"{dur_buckets[idx]}"
+            for (method, path, status_code), count in items:
+                safe_path = path.replace("\\", "\\\\").replace('"', '\\"')
+                lines.append(
+                    f'apipilot_http_requests_total{{method="{method}",'
+                    f'path="{safe_path}",status="{status_code}"}} {count}'
+                )
+
+            lines.extend(
+                [
+                    (
+                        "# HELP apipilot_http_request_duration_seconds "
+                        "HTTP request latency histogram."
+                    ),
+                    "# TYPE apipilot_http_request_duration_seconds histogram",
+                ]
             )
-        lines.extend(
-            [
-                f'apipilot_http_request_duration_seconds_bucket{{le="+Inf"}} {dur_buckets[-1]}',
-                f"apipilot_http_request_duration_seconds_sum {dur_sum:.6f}",
-                f"apipilot_http_request_duration_seconds_count {dur_count}",
-            ]
-        )
+            for idx, upper in enumerate(_LATENCY_BUCKETS):
+                lines.append(
+                    f'apipilot_http_request_duration_seconds_bucket{{le="{upper}"}} '
+                    f"{dur_buckets[idx]}"
+                )
+            lines.extend(
+                [
+                    (
+                        'apipilot_http_request_duration_seconds_bucket{le="+Inf"} '
+                        f"{dur_buckets[-1]}"
+                    ),
+                    f"apipilot_http_request_duration_seconds_sum {dur_sum:.6f}",
+                    f"apipilot_http_request_duration_seconds_count {dur_count}",
+                    (
+                        "# HELP apipilot_llm_requests_processed_total "
+                        "Monotonic processed LLM requests."
+                    ),
+                    "# TYPE apipilot_llm_requests_processed_total counter",
+                    f"apipilot_llm_requests_processed_total {llm_requests_processed}",
+                ]
+            )
+            if scope == "process":
+                lines.extend(
+                    [
+                        (
+                            "# HELP apipilot_active_runs "
+                            "Currently active Pytest subprocess runs in this process."
+                        ),
+                        "# TYPE apipilot_active_runs gauge",
+                        f"apipilot_active_runs {max(0, int(active_runs))}",
+                    ]
+                )
+                return "\n".join(lines) + "\n"
+
+        if db is None:
+            raise ValueError(f"Database session is required for metrics scope={scope!r}")
 
         (
             run_rows,
@@ -245,12 +277,17 @@ class MetricsRegistry:
             bypass_cache=bypass_cache,
         )
         run_status_map = dict(run_rows)
-        effective_active_runs = max(max(0, int(active_runs)), run_status_map.get("running", 0))
+        if scope == "all":
+            effective_active_runs = max(max(0, int(active_runs)), run_status_map.get("running", 0))
+            lines.extend(
+                [
+                    "# HELP apipilot_active_runs Currently active Pytest subprocess runs.",
+                    "# TYPE apipilot_active_runs gauge",
+                    f"apipilot_active_runs {effective_active_runs}",
+                ]
+            )
         lines.extend(
             [
-                "# HELP apipilot_active_runs Currently active Pytest subprocess runs.",
-                "# TYPE apipilot_active_runs gauge",
-                f"apipilot_active_runs {effective_active_runs}",
                 "# HELP apipilot_test_runs_total Total test runs grouped by status.",
                 "# TYPE apipilot_test_runs_total gauge",
             ]
@@ -287,9 +324,6 @@ class MetricsRegistry:
                 "# HELP apipilot_llm_tokens_total Recorded LLM tokens in retained usage logs.",
                 "# TYPE apipilot_llm_tokens_total gauge",
                 f"apipilot_llm_tokens_total {total_tokens}",
-                "# HELP apipilot_llm_requests_processed_total Monotonic processed LLM requests.",
-                "# TYPE apipilot_llm_requests_processed_total counter",
-                f"apipilot_llm_requests_processed_total {llm_requests_processed}",
             ]
         )
         return "\n".join(lines) + "\n"

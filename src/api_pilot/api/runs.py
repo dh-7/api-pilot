@@ -32,6 +32,7 @@ from api_pilot.schemas import (
     TestRunStatus,
     TestSuiteRunResponse,
 )
+from api_pilot.schemas.ai_job import AiGenerationJobRead
 from api_pilot.schemas.auth import ProjectRole
 from api_pilot.schemas.schedule import ProjectFlakyReport, ProjectTrendsReport
 from api_pilot.services import (
@@ -50,6 +51,13 @@ from api_pilot.services import (
     export_run_html_report,
     export_run_junit_xml,
     resolve_cases_dir,
+)
+from api_pilot.services.ai_job_service import (
+    AiJobActiveLimitError,
+    AiJobConflictError,
+    AiJobResourceNotFoundError,
+    AiJobValidationError,
+    submit_diagnose_run_job,
 )
 from api_pilot.services.analytics_service import get_project_flaky_cases, get_project_trends
 from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
@@ -70,27 +78,192 @@ def _assert_run_project_access(
         require_project_access(db, principal, suite.project_id, min_role=min_role)
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 @router.get("/runs/{rid}", response_model=TestRunDetailRead)
 def get_run_detail(
     rid: int,
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
-) -> TestRun:
-    """Fetch a test run along with its per-case execution results (viewer+)."""
-    stmt = (
-        select(TestRun)
-        .options(selectinload(TestRun.case_results))
-        .where(TestRun.id == rid)
-    )
-    test_run = db.scalar(stmt)
+    include_results: Annotated[
+        bool,
+        Query(description="Whether to include full case_results list (default true)"),
+    ] = True,
+) -> TestRun | TestRunDetailRead:
+    """Fetch a test run summary and optionally its per-case execution results (viewer+)."""
+    if include_results:
+        stmt = (
+            select(TestRun)
+            .options(selectinload(TestRun.case_results))
+            .where(TestRun.id == rid)
+        )
+        test_run = db.scalar(stmt)
+    else:
+        test_run = db.get(TestRun, rid)
     if test_run is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Test run {rid} not found",
         )
     _assert_run_project_access(db, principal, test_run, min_role="viewer")
-    test_run.case_results.sort(key=lambda item: item.id)
-    return test_run
+    if include_results:
+        test_run.case_results.sort(key=lambda item: item.id)
+        return test_run
+    return TestRunDetailRead(
+        id=test_run.id,
+        suite_id=test_run.suite_id,
+        env_id=test_run.env_id,
+        status=test_run.status,  # type: ignore[arg-type]
+        total=test_run.total,
+        passed=test_run.passed,
+        failed=test_run.failed,
+        skipped=test_run.skipped,
+        duration_ms=test_run.duration_ms,
+        trigger_source=test_run.trigger_source,
+        schedule_id=test_run.schedule_id,
+        worker_id=test_run.worker_id,
+        timeout_seconds=test_run.timeout_seconds,
+        allow_draft=test_run.allow_draft,
+        parent_run_id=test_run.parent_run_id,
+        started_at=test_run.started_at,
+        finished_at=test_run.finished_at,
+        case_results=[],
+    )
+
+
+@router.get("/runs/{rid}/case-results", response_model=list[CaseResultRead])
+def list_run_case_results(
+    rid: int,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    result_status: Annotated[
+        str | None,
+        Query(alias="status", description="Filter by status (supports comma-separated values)"),
+    ] = None,
+    diagnosis_category: Annotated[
+        str | None,
+        Query(description="Filter by AI diagnosis category"),
+    ] = None,
+    keyword: Annotated[
+        str | None,
+        Query(description="Substring filter on case_name or error_msg"),
+    ] = None,
+    include_payload: Annotated[
+        bool,
+        Query(description="Include full actual_request and actual_response JSON"),
+    ] = False,
+    limit: Annotated[int, Query(ge=1, le=200, description="Page size")] = 50,
+    offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
+) -> list[CaseResultRead]:
+    """Paginated case results query for a run with optional lazy payload loading (viewer+)."""
+    test_run = db.get(TestRun, rid)
+    if test_run is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Test run {rid} not found",
+        )
+    _assert_run_project_access(db, principal, test_run, min_role="viewer")
+
+    filters: list[Any] = [CaseResult.run_id == rid]
+    if result_status:
+        parts = [p.strip() for p in result_status.split(",") if p.strip()]
+        if len(parts) == 1:
+            filters.append(CaseResult.status == parts[0])
+        elif len(parts) > 1:
+            filters.append(CaseResult.status.in_(parts))
+    if diagnosis_category:
+        filters.append(CaseResult.diagnosis_category == diagnosis_category.strip())
+    if keyword and keyword.strip():
+        escaped = f"%{_escape_like(keyword.strip())}%"
+        filters.append(
+            CaseResult.case_name.ilike(escaped, escape="\\")
+            | CaseResult.error_msg.ilike(escaped, escape="\\")
+        )
+
+    total = int(
+        db.scalar(select(func.count(CaseResult.id)).where(*filters)) or 0
+    )
+    response.headers["X-Total-Count"] = str(total)
+
+    if include_payload:
+        rows = db.scalars(
+            select(CaseResult)
+            .where(*filters)
+            .order_by(CaseResult.id.asc())
+            .limit(limit)
+            .offset(offset)
+        ).all()
+        return [CaseResultRead.model_validate(row) for row in rows]
+
+    # 列投影跳过大 JSON 列 actual_request / actual_response，避免大套件轮询与列表 I/O 放大
+    projected = db.execute(
+        select(
+            CaseResult.id,
+            CaseResult.run_id,
+            CaseResult.case_id,
+            CaseResult.case_name,
+            CaseResult.status,
+            CaseResult.duration_ms,
+            CaseResult.assertion_results,
+            CaseResult.coverage_points,
+            CaseResult.attempts,
+            CaseResult.dataset_row_index,
+            CaseResult.error_msg,
+            CaseResult.ai_diagnosis,
+            CaseResult.diagnosis_category,
+        )
+        .where(*filters)
+        .order_by(CaseResult.id.asc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return [
+        CaseResultRead(
+            id=int(row.id),
+            run_id=int(row.run_id),
+            case_id=row.case_id,
+            case_name=str(row.case_name),
+            status=row.status,
+            duration_ms=int(row.duration_ms),
+            actual_request={},
+            actual_response={},
+            assertion_results=list(row.assertion_results or []),
+            coverage_points=list(row.coverage_points or []),
+            attempts=int(row.attempts or 1),
+            dataset_row_index=row.dataset_row_index,
+            error_msg=row.error_msg,
+            ai_diagnosis=row.ai_diagnosis,
+            diagnosis_category=row.diagnosis_category,
+            has_payload=True,
+        )
+        for row in projected
+    ]
+
+
+@router.get("/case-results/{crid}", response_model=CaseResultRead)
+def get_case_result_detail(
+    crid: int,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> CaseResult:
+    """Fetch full request/response snapshot and diagnosis for one CaseResult (viewer+)."""
+    cr = db.get(CaseResult, crid)
+    if cr is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Case result {crid} not found",
+        )
+    run_row = db.get(TestRun, cr.run_id)
+    if run_row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Test run {cr.run_id} not found",
+        )
+    _assert_run_project_access(db, principal, run_row, min_role="viewer")
+    return cr
 
 
 @router.get("/projects/{pid}/runs", response_model=list[TestRunRead])
@@ -346,6 +519,74 @@ async def diagnose_run_failed(
         failed_diagnoses=result.failed_diagnoses,
         case_results=[CaseResultRead.model_validate(item) for item in result.case_results],
     )
+
+
+@router.post(
+    "/runs/{rid}/diagnose-failed/async",
+    response_model=AiGenerationJobRead,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def diagnose_run_failed_async(
+    rid: int,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    llm_client: Annotated[LLMClient, Depends(get_llm_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    payload: Annotated[DiagnoseFailedRequest | None, Body()] = None,
+) -> Any:
+    """异步提交批量失败用例 AI 根因诊断任务（maintainer+，返回 202）。"""
+    test_run = db.get(TestRun, rid)
+    if test_run is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Test run {rid} not found",
+        )
+    suite = db.get(TestSuite, test_run.suite_id)
+    if suite is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Test suite {test_run.suite_id} not found",
+        )
+    require_project_access(db, principal, suite.project_id, min_role="maintainer")
+    await enforce_llm_rate_limit_async(request, principal, settings)
+    req = payload or DiagnoseFailedRequest()
+    try:
+        return submit_diagnose_run_job(
+            db,
+            run_id=rid,
+            project_id=suite.project_id,
+            llm_config_id=req.llm_config_id,
+            force=req.force,
+            created_by=principal.user_id,
+            settings=settings,
+            llm_client=llm_client,
+        )
+    except LLMQuotaExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
+    except AiJobActiveLimitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
+    except AiJobConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except (AiJobResourceNotFoundError, LLMConfigNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except AiJobValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
 
 
 def _load_finished_run_for_report(

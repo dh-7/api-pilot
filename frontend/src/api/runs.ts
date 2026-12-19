@@ -1,5 +1,6 @@
 import { apiClient, parseTotalCountHeader } from './client';
 import type {
+  AiGenerationJobRead,
   CaseResultRead,
   DiagnoseFailedRequest,
   DiagnoseRequest,
@@ -29,8 +30,47 @@ export async function listProjectRunsPaged(
   };
 }
 
-export async function getRunDetail(rid: number): Promise<TestRunDetailRead> {
-  const { data } = await apiClient.get<TestRunDetailRead>(`/api/v1/runs/${rid}`);
+export async function getRunDetail(
+  rid: number,
+  options: { includeResults?: boolean } = {},
+): Promise<TestRunDetailRead> {
+  const params =
+    options.includeResults === undefined
+      ? undefined
+      : { include_results: options.includeResults };
+  const { data } = await apiClient.get<TestRunDetailRead>(`/api/v1/runs/${rid}`, { params });
+  return data;
+}
+
+export async function listRunCaseResults(
+  rid: number,
+  options: {
+    status?: string;
+    diagnosisCategory?: string;
+    keyword?: string;
+    includePayload?: boolean;
+    limit?: number;
+    offset?: number;
+  } = {},
+): Promise<PaginatedResult<CaseResultRead>> {
+  const resp = await apiClient.get<CaseResultRead[]>(`/api/v1/runs/${rid}/case-results`, {
+    params: {
+      status: options.status || undefined,
+      diagnosis_category: options.diagnosisCategory || undefined,
+      keyword: options.keyword || undefined,
+      include_payload: options.includePayload ?? false,
+      limit: options.limit ?? 50,
+      offset: options.offset ?? 0,
+    },
+  });
+  return {
+    items: resp.data,
+    total: parseTotalCountHeader(resp.headers, resp.data.length),
+  };
+}
+
+export async function getCaseResultDetail(crid: number): Promise<CaseResultRead> {
+  const { data } = await apiClient.get<CaseResultRead>(`/api/v1/case-results/${crid}`);
   return data;
 }
 
@@ -74,6 +114,17 @@ export async function diagnoseRunFailedCases(
     `/api/v1/runs/${rid}/diagnose-failed`,
     payload,
     { timeout: 180000 },
+  );
+  return data;
+}
+
+export async function diagnoseRunFailedCasesAsync(
+  rid: number,
+  payload: DiagnoseFailedRequest = {},
+): Promise<AiGenerationJobRead> {
+  const { data } = await apiClient.post<AiGenerationJobRead>(
+    `/api/v1/runs/${rid}/diagnose-failed/async`,
+    payload,
   );
   return data;
 }

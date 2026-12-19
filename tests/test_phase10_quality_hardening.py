@@ -171,14 +171,21 @@ def test_q0_migrate_cli_upgrades_v006_legacy_db_to_v009(
     assert rc_status == 0
     status_out = json.loads(capsys.readouterr().out)
     assert status_out["current_version"] == "V006"
-    assert status_out["pending_versions"] == ["V007", "V008", "V009", "V010", "V011"]
+    expected_pending = [
+        spec.version
+        for spec in __import__(
+            "api_pilot.core.migrations", fromlist=["MIGRATIONS"]
+        ).MIGRATIONS
+        if spec.version > "V006"
+    ]
+    assert status_out["pending_versions"] == expected_pending
 
     rc_mig = cli.main(["migrate", "--no-backup", "--database-url", db_url])
     assert rc_mig == 0
     mig_out = json.loads(capsys.readouterr().out)
     assert mig_out["migrated"] is True
-    assert mig_out["current_version"] == HEAD_MIGRATION_VERSION == "V011"
-    assert mig_out["newly_applied"] == ["V007", "V008", "V009", "V010", "V011"]
+    assert mig_out["current_version"] == HEAD_MIGRATION_VERSION
+    assert mig_out["newly_applied"] == expected_pending
 
     engine = create_db_engine(db_url)
     try:
@@ -186,7 +193,7 @@ def test_q0_migrate_cli_upgrades_v006_legacy_db_to_v009(
         assert "description" in ep_cols
         with engine.connect() as sa_conn:
             rev = sa_conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
-            assert rev == "V011"
+            assert rev == HEAD_MIGRATION_VERSION
         assert get_migration_status(engine)["up_to_date"] is True
     finally:
         engine.dispose()

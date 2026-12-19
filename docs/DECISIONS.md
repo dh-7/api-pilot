@@ -208,3 +208,23 @@
   2. **第二批绞杀者拆包（保持零 DB 迁移、零相对导入、Facade 全重导出）**:
      - 从 `test_executor.py` 拆离 `engine/http_transport.py`（Cookie 策略、BorrowedTransport、URL/Multipart/Header 组装、有界请求与安全重试）与 `engine/env_auth.py`（`_EnvAuthManager`）；传输层不硬绑定 `create_ssrf_safe_*` 客户端工厂，保障 `monkeypatch` 穿透；
      - 从 `coverage_planner.py` 拆离 `services/coverage/point_planner.py`（嵌套路径操作、基线请求构造、检查点规划、fast 筛选与 Prompt 格式化），原入口保留全部重导出与 `_build_baseline_request` 别名。
+
+## ADR-031: 纯 Alembic 单轨迁移、流式字节偏移读与持久化项目 Mock Token（L2）
+- **决策**：
+  1. 自 `V008+` 起彻底收敛为纯 Alembic 单轨托管（`migrations.py` 仅保留版本元数据目录），消除手写 DDL 双轨漂移。
+  2. 执行流式回传改为 `"rb"` + `seek()` + `readline()` 字节偏移增量读，拆分 `stream_byte_offset` 与 `ingested_count`，彻底根除 O(N²) 重读与损坏行死循环。
+  3. 新增 `project_mock_tokens` 表（`V012`）实现可独立轮转/吊销的持久化 Mock 令牌，`/mock/{pid}/...` 移除 `?mock_token=` Query 明文接收并采用 60s 节流 + 条件原子更新 `last_used_at`。
+  4. `/metrics` 拆分为 `scope=process|cluster|all`，`scope=process` 零 DB/Redis 依赖；批量失败诊断复用 `ai_generation_jobs` 异步化并防重 `409`；`APP_ENV=prod` + `RUN_DISPATCH_MODE=worker` 禁止 SQLite。
+
+## ADR-032: 引入 `openpyxl>=3.1.5` 支持 Excel `.xlsx` DDT 与防注入独立 Pytest 导出（L2）
+- **决策**：
+  1. 新增运行依赖 `openpyxl>=3.1.5` 至 `pyproject.toml`（仅用于 `.xlsx` 表格化 DDT 读写）。
+  2. 导入侧强制 `read_only=True` 与 `<= 2000` 行 / `<= 100` 列上限防 Zip Bomb；导出侧对以 `= + - @ \t \r` 开头的字符串单元格自动前置 `'` 防公式注入。
+  3. 同步交付纯数据驱动、经 `ast.parse` 语法门禁的独立 `pytest + httpx` ZIP 代码包导出（`services/pytest_exporter.py`），解除专业 QA 对平台的锁定顾虑。
+
+## ADR-033: Prompt Schema 智能裁剪器、剩余巨石文件绞杀者拆包与死代码清零（L2）
+- **决策**：
+  1. 在 `specs/schema_utils.py` 新增 `prune_schema_for_prompt` 与 `serialize_bounded_json`，保留 `required` 与业务约束字段并注入 `__pruned_optional_fields__`/`__pruned_depth__` 标记，仅作用于 Prompt 文本序列化，严禁篡改 `mock_context` 或 ORM 原始 Schema。
+  2. 完成剩余 4 个后端巨石文件（`core/security.py` → 137 行、`engine/extractor.py` → 67 行、`services/ai_generator.py` → 85 行、`services/runner_service.py` → 464 行）与 2 个前端视图（`EndpointsView.vue` → 544 行、`CasesView.vue` 模块树与弹窗组件化）的绞杀者拆包，保留完整 Facade 重导出与 `monkeypatch` 穿透。
+  3. 彻底清零 `SlidingWindowRateLimiter`/`rate_limiter` 死代码（测试统一迁移至 `reset_coordinator()`）与 `hydrate_case_from_yaml` 空壳（`GET /projects/{pid}/cases` 仍宽容忽略旧客户端 `hydrate_yaml` 查询参数）。
+

@@ -42,6 +42,8 @@ def build_raw_env_execution_payload(
     verify_tls: bool = True,
     service_urls: dict[str, str] | None = None,
     auth_config: dict[str, Any] | None = None,
+    auth_profiles: dict[str, Any] | None = None,
+    data_sources: dict[str, Any] | None = None,
     cases: list[dict[str, Any]],
     settings: Settings | None = None,
     run_id: int = 0,
@@ -91,6 +93,11 @@ def build_raw_env_execution_payload(
         "default_headers": dict(default_headers or {}),
         "service_urls": dict(service_urls or {}),
         "auth_config": dict(auth_config) if isinstance(auth_config, dict) else None,
+        "auth_profiles": dict(auth_profiles) if isinstance(auth_profiles, dict) else {},
+        "data_sources": dict(data_sources) if isinstance(data_sources, dict) else {},
+        "data_source_sqlite_root": active_settings.data_source_sqlite_root,
+        "platform_db_path": active_settings.database_url,
+        "run_data_checks": bool(data_sources),
         "cases": cases,
     }
     if include_extracted_vars:
@@ -114,6 +121,8 @@ def build_env_execution_payload(
     """按项目环境与全局安全配置组装与正式执行一致的隔离执行器载荷。"""
     decrypted_secrets = env.decrypted_secret_vars
     auth_cfg = getattr(env, "auth_config", None)
+    auth_profiles = getattr(env, "auth_profiles", None)
+    data_sources = getattr(env, "data_sources", None)
     return build_raw_env_execution_payload(
         env_id=env.id,
         base_url=env.base_url,
@@ -123,6 +132,8 @@ def build_env_execution_payload(
         verify_tls=bool(getattr(env, "verify_tls", True)),
         service_urls=dict(getattr(env, "service_urls", None) or {}),
         auth_config=dict(auth_cfg) if isinstance(auth_cfg, dict) else None,
+        auth_profiles=dict(auth_profiles) if isinstance(auth_profiles, dict) else {},
+        data_sources=dict(data_sources) if isinstance(data_sources, dict) else {},
         cases=cases,
         settings=settings,
         run_id=run_id,
@@ -147,6 +158,7 @@ async def run_isolated_executor(
             out_path = Path(tmp_dir) / "output.json"
             proc_env = _build_subprocess_env(None, out_path, use_stdin=True)
             cmd = [sys.executable, "-B", "-m", "api_pilot.engine.test_executor", "-", str(out_path)]
+            # 此处仅在异步回退分支使用，补齐 -B 避免只读根文件系统写 .pyc
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(PROJECT_ROOT),
@@ -189,7 +201,7 @@ async def run_isolated_executor(
     with tempfile.TemporaryDirectory(prefix="apipilot_isolated_exec_") as tmp_dir:
         out_path = Path(tmp_dir) / "output.json"
         proc_env = _build_subprocess_env(None, out_path, use_stdin=True)
-        cmd = [sys.executable, "-m", "api_pilot.engine.test_executor", "-", str(out_path)]
+        cmd = [sys.executable, "-B", "-m", "api_pilot.engine.test_executor", "-", str(out_path)]
 
         try:
             proc = await asyncio.create_subprocess_exec(

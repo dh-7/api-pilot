@@ -29,11 +29,14 @@ import {
   listEnvironments,
   updateEnvironment,
 } from '@/api/environments';
-import type { EnvironmentAuthConfig, EnvironmentRead } from '@/api/types';
+import type { DataSourceConfig, EnvironmentAuthConfig, EnvironmentRead } from '@/api/types';
 import AuthConfigEditor from '@/components/environments/AuthConfigEditor.vue';
 import KeyValueEditor from '@/components/common/KeyValueEditor.vue';
 import { useProjectStore } from '@/stores/project';
 import { downloadTextFile, formatDateTime } from '@/utils/format';
+
+const AUTH_PROFILE_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/;
+const RESERVED_AUTH_PROFILES = new Set(['default', 'none']);
 
 const route = useRoute();
 const message = useMessage();
@@ -48,6 +51,9 @@ const saving = ref(false);
 const editingEnvId = ref<number | null>(null);
 const maskSecrets = ref(false);
 const authEditorRef = ref<InstanceType<typeof AuthConfigEditor> | null>(null);
+const profileEditorRef = ref<InstanceType<typeof AuthConfigEditor> | null>(null);
+const newProfileName = ref('');
+const selectedProfileName = ref<string | null>(null);
 
 const form = reactive({
   name: '',
@@ -58,7 +64,11 @@ const form = reactive({
   verify_tls: true,
   service_urls: {} as Record<string, unknown>,
   auth_config: null as EnvironmentAuthConfig | null,
+  auth_profiles: {} as Record<string, EnvironmentAuthConfig>,
+  data_sources: {} as Record<string, DataSourceConfig>,
 });
+
+const authProfileKeys = computed(() => Object.keys(form.auth_profiles).sort());
 
 const stringSecretVars = computed<Record<string, string>>(() =>
   Object.fromEntries(
@@ -98,6 +108,10 @@ function openCreateModal(): void {
   form.verify_tls = true;
   form.service_urls = {};
   form.auth_config = null;
+  form.auth_profiles = {};
+  form.data_sources = {};
+  newProfileName.value = '';
+  selectedProfileName.value = null;
   modalVisible.value = true;
 }
 
@@ -113,7 +127,67 @@ function openEditModal(row: EnvironmentRead): void {
   form.auth_config = row.auth_config
     ? (JSON.parse(JSON.stringify(row.auth_config)) as EnvironmentAuthConfig)
     : null;
+  form.auth_profiles = row.auth_profiles
+    ? (JSON.parse(JSON.stringify(row.auth_profiles)) as Record<string, EnvironmentAuthConfig>)
+    : {};
+  form.data_sources = row.data_sources
+    ? (JSON.parse(JSON.stringify(row.data_sources)) as Record<string, DataSourceConfig>)
+    : {};
+  newProfileName.value = '';
+  const keys = Object.keys(form.auth_profiles).sort();
+  selectedProfileName.value = keys[0] ?? null;
   modalVisible.value = true;
+}
+
+function addAuthProfile(): void {
+  const key = newProfileName.value.trim();
+  if (!key) {
+    message.warning('请输入角色槽位名称（如 admin / buyer / tenant_b）');
+    return;
+  }
+  if (!AUTH_PROFILE_KEY_RE.test(key) || RESERVED_AUTH_PROFILES.has(key.toLowerCase())) {
+    message.error('角色槽位名须匹配 ^[a-zA-Z][a-zA-Z0-9_-]{0,31}$，且不能为 default 或 none');
+    return;
+  }
+  if (key in form.auth_profiles) {
+    selectedProfileName.value = key;
+    newProfileName.value = '';
+    return;
+  }
+  if (Object.keys(form.auth_profiles).length >= 20) {
+    message.warning('单个环境最多支持 20 个多角色鉴权槽位');
+    return;
+  }
+  form.auth_profiles[key] = {
+    type: 'http_login',
+    method: 'POST',
+    path_or_url: '/api/login',
+    headers: {},
+    json_body: { username: key, password: `{{${key}_password}}` },
+    form_body: null,
+    extract_source: 'json',
+    extract_expr: '$.data.access_token',
+    export_var: `${key}_token`,
+    inject_header: 'Authorization',
+    token_prefix: 'Bearer',
+    refresh_on_401: true,
+  };
+  selectedProfileName.value = key;
+  newProfileName.value = '';
+}
+
+function removeAuthProfile(key: string): void {
+  delete form.auth_profiles[key];
+  if (selectedProfileName.value === key) {
+    const rest = Object.keys(form.auth_profiles).sort();
+    selectedProfileName.value = rest[0] ?? null;
+  }
+}
+
+function updateActiveProfileConfig(val: EnvironmentAuthConfig | null): void {
+  const key = selectedProfileName.value;
+  if (!key || !val) return;
+  form.auth_profiles[key] = val;
 }
 
 async function handleSave(): Promise<void> {
@@ -127,8 +201,19 @@ async function handleSave(): Promise<void> {
     message.error(authError);
     return;
   }
+  const profileError = profileEditorRef.value?.validate();
+  if (profileError) {
+    message.error(`多角色槽位 [${selectedProfileName.value}]: ${profileError}`);
+    return;
+  }
 
   const parsedAuthConfig: EnvironmentAuthConfig | null = form.auth_config;
+  const serializedProfiles: Record<string, EnvironmentAuthConfig> = JSON.parse(
+    JSON.stringify(form.auth_profiles),
+  ) as Record<string, EnvironmentAuthConfig>;
+  const serializedDataSources: Record<string, DataSourceConfig> = JSON.parse(
+    JSON.stringify(form.data_sources),
+  ) as Record<string, DataSourceConfig>;
 
   const stringHeaders = Object.fromEntries(
     Object.entries(form.default_headers).map(([k, v]) => [k, String(v ?? '')]),
@@ -149,6 +234,8 @@ async function handleSave(): Promise<void> {
         verify_tls: form.verify_tls,
         service_urls: stringServices,
         auth_config: parsedAuthConfig,
+        auth_profiles: serializedProfiles,
+        data_sources: serializedDataSources,
       });
       message.success('环境已更新');
     } else {
@@ -161,6 +248,8 @@ async function handleSave(): Promise<void> {
         verify_tls: form.verify_tls,
         service_urls: stringServices,
         auth_config: parsedAuthConfig,
+        auth_profiles: serializedProfiles,
+        data_sources: serializedDataSources,
       });
       message.success('环境已创建');
     }
@@ -377,6 +466,48 @@ onMounted(() => {
             :global-vars="form.global_vars"
             :secret-vars="stringSecretVars"
           />
+        </NFormItem>
+        <NFormItem label="多角色身份槽位 (auth_profiles，供用例 auth_profile 指定)">
+          <NSpace vertical style="width: 100%" :size="8">
+            <NSpace :size="6" align="center" wrap>
+              <NInput
+                v-model:value="newProfileName"
+                size="small"
+                placeholder="新增角色名，如 admin / buyer"
+                class="mono-text"
+                style="width: 220px"
+                @keyup.enter="addAuthProfile"
+              />
+              <NButton size="small" secondary @click="addAuthProfile">添加角色槽位</NButton>
+              <NTag
+                v-for="pk in authProfileKeys"
+                :key="pk"
+                size="small"
+                class="mono-text"
+                :type="selectedProfileName === pk ? 'primary' : 'default'"
+                closable
+                style="cursor: pointer"
+                @click="selectedProfileName = pk"
+                @close.stop="removeAuthProfile(pk)"
+              >
+                {{ pk }}
+              </NTag>
+            </NSpace>
+            <AuthConfigEditor
+              v-if="selectedProfileName && form.auth_profiles[selectedProfileName]"
+              ref="profileEditorRef"
+              :model-value="form.auth_profiles[selectedProfileName]"
+              :project-id="pid"
+              :env-id="editingEnvId"
+              :profile-name="selectedProfileName"
+              :base-url="form.base_url"
+              :verify-tls="form.verify_tls"
+              :service-urls="stringServiceUrls"
+              :global-vars="form.global_vars"
+              :secret-vars="stringSecretVars"
+              @update:model-value="updateActiveProfileConfig"
+            />
+          </NSpace>
         </NFormItem>
       </NForm>
 

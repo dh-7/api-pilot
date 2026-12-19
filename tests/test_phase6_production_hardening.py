@@ -23,11 +23,12 @@ from sqlalchemy.orm import Session, sessionmaker
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.core.llm_client import LLMClient
+from api_pilot.core.migrations import HEAD_MIGRATION_VERSION, MIGRATIONS
+from api_pilot.core.redis_coord import reset_coordinator
 from api_pilot.core.security import (
     SecretDecryptionError,
     decrypt_secret_value,
     encrypt_secret_value,
-    rate_limiter,
 )
 from api_pilot.main import app
 from api_pilot.models import ApiToken, Environment, LLMConfig, LLMUsageLog, Project, TestRun
@@ -56,7 +57,7 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
 
 @pytest.fixture
 def isolated_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Session], Path]]:
-    rate_limiter.reset()
+    reset_coordinator()
     settings = _make_settings(tmp_path)
     db_engine = create_db_engine(settings.database_url)
     init_db(db_engine)
@@ -79,7 +80,7 @@ def isolated_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Sessio
         yield settings, factory, tmp_path
     finally:
         app.dependency_overrides.clear()
-        rate_limiter.reset()
+        reset_coordinator()
         db_engine.dispose()
 
 
@@ -482,7 +483,7 @@ async def test_t28_encryption_at_rest_secret_vars_sanitization_and_rate_limit(
         server.server_close()
 
     # 4. Login sliding-window rate limiter enforces 429
-    rate_limiter.reset()
+    reset_coordinator()
     low_limit_settings = _make_settings(tmp_path, rate_limit_login_per_minute=2)
     app.dependency_overrides[get_settings] = lambda: low_limit_settings
     for _ in range(2):
@@ -616,10 +617,10 @@ async def test_t30_migrations_retention_cleanup_and_online_backup(
     mig_resp = await auth_client.get("/api/v1/admin/migrations", headers=admin_hdr)
     assert mig_resp.status_code == 200
     mig = mig_resp.json()
-    assert mig["head_version"] == "V011"
-    assert mig["current_version"] == "V011"
+    assert mig["head_version"] == HEAD_MIGRATION_VERSION
+    assert mig["current_version"] == HEAD_MIGRATION_VERSION
     assert mig["up_to_date"] is True
-    assert mig["applied_count"] == 11
+    assert mig["applied_count"] == len(MIGRATIONS)
 
     # 2. Seed old run + 4 recent runs + 1 running run + corresponding runs/{rid} directories
     pid = (
@@ -766,7 +767,7 @@ async def test_t31_observability_readiness_metrics_and_graceful_shutdown(
     r_data = ready.json()
     assert r_data["status"] == "ready"
     assert r_data["checks"]["database"]["ok"] is True
-    assert r_data["checks"]["database"]["migration_version"] == "V011"
+    assert r_data["checks"]["database"]["migration_version"] == HEAD_MIGRATION_VERSION
     assert "X-Request-ID" in ready.headers
 
     unauth_metrics = await auth_client.get("/metrics")

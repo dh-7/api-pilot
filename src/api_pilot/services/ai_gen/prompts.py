@@ -1,0 +1,535 @@
+"""AI 单接口/串联流/自修复 Prompt 构造与环境上下文格式化。"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from typing import Any
+
+from api_pilot.models import ApiEndpoint, Environment
+from api_pilot.schemas.test_case import (
+    CaseType,
+    CoverageLevel,
+    FlowMode,
+    LoadProfile,
+)
+from api_pilot.services.ai_gen.models import FailedCaseItem
+from api_pilot.services.coverage_planner import (
+    build_baseline_request,
+)
+from api_pilot.specs.schema_utils import prune_schema_for_prompt
+
+_SYSTEM_PROMPT = """You are a senior API QA engineer.
+Generate structured HTTP API test cases strictly conforming to the TestCaseSpec JSON schema.
+Never output Python code, shell commands, or explanations.
+
+Return ONLY a valid JSON object of the form:
+{
+  "cases": [
+    {
+      "case_code": "TC_MODULE_001",
+      "module": "所属中文模块名，如：认证鉴权、商品管理、订单管理",
+      "name": "简洁清晰的中文用例标题，如：创建订单-正常下单",
+      "case_type": "positive | boundary | negative | security | performance | idempotency",
+      "priority": "P0 | P1 | P2 | P3",
+      "coverage_points": ["positive:valid"],
+      "preconditions": [
+        "前置条件中文说明，例如：已登录并获取有效 {{auth_token}}"
+      ],
+      "steps": [
+        "1. 构造合法请求参数",
+        "2. 发送 HTTP 请求并校验响应状态码与返回字段"
+      ],
+      "expected_result": "清晰的中文预期结果描述，如：返回 HTTP 200 且 $.code 为 0",
+      "request": {
+        "method": "GET | POST | PUT | DELETE | PATCH | HEAD | OPTIONS",
+        "path": "/endpoint/path",
+        "headers": {},
+        "query": {},
+        "json_body": null
+      },
+      "extract": [
+        { "var_name": "variable_name", "jsonpath": "$.data.id" }
+      ],
+      "assertions": [
+        {
+          "type": "status_code",
+          "target": "",
+          "expected": 200
+        }
+      ]
+    }
+  ]
+}
+
+Rules:
+- Every case MUST include QA elements: case_code, module, name, priority, preconditions,
+  steps, expected_result, plus case_type, request, extract, assertions.
+  ("test_data" is auto-derived by the platform from "request"; OMIT "test_data" to save tokens
+  and prevent drift.)
+- Language requirement: ALL human-readable descriptive fields — specifically "module", "name",
+  "preconditions", "steps", and "expected_result" — MUST be written in concise, clear Simplified
+  Chinese (简体中文). Keep protocol enum/key fields ("case_type", "priority", "request.method",
+  "assertions[].type", "case_code", JSONPath expressions, and {{var_name}}) in their exact
+  canonical ASCII format.
+- Only use allowed case_type values:
+  "positive", "boundary", "negative", "security", "performance", "idempotency".
+- Only use allowed priority values: "P0", "P1", "P2", "P3".
+- Allowed assertion types:
+  "status_code", "jsonpath_eq", "jsonpath_ne", "jsonpath_contains", "jsonpath_exists",
+  "jsonpath_all_eq", "jsonpath_any_eq", "jsonpath_len_eq", "jsonpath_len_gte",
+  "jsonpath_len_lte", "jsonpath_regex", "jsonpath_type",
+  "response_time_lt", "json_schema", "header_eq", "header_exists", "header_contains",
+  "body_contains", "body_not_contains", "binary_sha256_eq", "binary_size_gte",
+  "jsonpath_gt", "jsonpath_gte", "jsonpath_lt", "jsonpath_lte",
+  "p95_latency_lt", "p99_latency_lt", "error_rate_lt", "rps_gt", "success_count_lte",
+  "repeat_statuses_eq", "repeat_consistent_jsonpath".
+- For "status_code", "expected" may be a single integer (e.g., 200) OR a list of acceptable
+  integers (e.g., [403, 404] for multi-tenant isolation, or [401, 422] when auth varies).
+- Optional execution & coverage fields:
+  * "coverage_points": list of checklist keys covered by this case (e.g., ["positive:valid"]).
+  * "phase": "setup" | "main" | "teardown"; "depends_on": list of upstream case_code strings.
+  * "load_profile": {"concurrency": 5, "total_requests": 20, "timeout_seconds": 15.0}
+    (only for performance/race cases; cannot combine with repeat > 1, retry, or poll_until).
+  * "request.cookies": explicit Cookie dict; "request.repeat" (1..50),
+    "request.repeat_rerender" (bool), "request.delay_before_ms" (0..60000).
+  * "request.retry": {"max_retries": 2, "backoff_ms": 200, "allow_non_idempotent": false};
+    "request.poll_until": {"interval_ms": 500, "timeout_ms": 15000, "until_assertions": [...]}.
+  * "extract" supports 6 sources via {"var_name": "...",
+    "source": "json|header|cookie|regex|text|binary", "expression": "...",
+    "match_mode": "first|all|count|last", "required": false, "default": null,
+    "sensitive": false}.
+  * Optional flow-control fields:
+    "skip_if": {"left": "token", "operator": "empty", "right": "", "reason": "skip when empty"},
+    "for_each": {"items_var": "items", "item_alias": "item",
+      "index_alias": "loop_index", "max_iterations": 20}
+    (for_each cannot combine with load_profile, parameters, or data_file);
+    "request.path" also supports "@service_alias/path" for multi-microservice projects.
+- If Response Schema contains "error_responses" or "error_codes" (4xx/5xx), generate negative or
+  security cases covering those documented error codes and response formats.
+- Anti-hallucination rule for error bodies: When the OpenAPI Response Schema does NOT explicitly
+  define an "error_responses" JSON object schema ("properties") for a 4xx/5xx status code, NEVER
+  fabricate JSONPath assertions on guessed error body keys such as $.status, $.message, $.code, or
+  $.detail; assert ONLY HTTP "status_code" and safety assertions like "body_not_contains".
+- Request body options (use at most one of json_body, form_body, multipart_body, raw_body;
+  optional timeout_ms): "json_body" (JSON), "form_body" (x-www-form-urlencoded dict),
+  "multipart_body" (dict), "raw_body" (raw string for malformed JSON or text/plain probes),
+  "timeout_ms" (integer ms, 100~300000).
+- Negative/boundary payload hygiene:
+  * Never place malformed raw JSON strings inside "json_body" (use "raw_body" instead when
+    testing malformed JSON syntax); test schema violations with missing required fields, {},
+    null, invalid types, invalid enums, or out-of-range boundaries instead.
+  * Check "required" vs "default" in Request Schema before expecting 422 when omitting a field:
+    optional or defaulted fields (e.g., OAuth2 password with default "") may return [401, 422]
+    rather than strictly 422.
+- Dynamic placeholders supported:
+  "{{var_name}}", "{{$random_phone}}", "{{$random_email}}",
+  "{{$random_str(length?)}}" (length MUST be in [1, 256]; use literal text if longer),
+  "{{$random_int(min?, max?)}}", "{{$timestamp}}", "{{$uuid}}",
+  "{{$hmac_sha256(key, msg)}}", "{{$hmac_sha1(key, msg)}}", "{{$hmac_sha512(key, msg)}}",
+  "{{$base64_encode(...)}}", "{{$url_encode(...)}}", "{{$url_decode(...)}}",
+  "{{$canonical_query(obj)}}", "{{$aes_gcm_encrypt(key_b64, plaintext)}}", "{{$calc(expr)}}".
+- NEVER invent undefined {{...}} placeholders for dummy or invalid test values (e.g., use literal
+  "invalid_token", NOT "{{invalid_token}}"). Only use {{var_name}} when var_name comes from an
+  upstream extract rule, available_vars, or known environment/auth context (e.g., {{auth_token}}).
+- For positive and security cases, populate schema properties that carry explicit "example" or
+  "default" values (including non-readOnly "id" fields) so payloads satisfy server expectations,
+  unless the case specifically tests omitting an optional field.
+- Isolate concerns (Single-Variable Mutation Rule):
+  * In "negative" and "boundary" cases, copy the Baseline Valid Request verbatim and mutate ONLY
+    ONE target field or constraint per case, keeping all other fields and auth headers valid.
+  * In "security" cases keep path, query, and json_body completely valid.
+- Unique field randomization: for creation/registration POST/PUT requests, use dynamic templates
+  like "{{$random_email}}", "{{$random_phone}}", or "{{$random_str(8)}}" for unique fields
+  (username, email, phone) unless the case explicitly tests duplicate/conflict handling.
+- Grounded 2xx assertions: when an Observed Live Response skeleton or Response Schema is provided,
+  ONLY reference JSONPath paths that exist in the observed skeleton or Response Schema.
+- If Request Schema contains "security" (e.g., HTTP Bearer or apiKey header), include the required
+  authentication header (such as {"Authorization": "Bearer {{auth_token}}"}) in positive, boundary,
+  and non-auth negative cases — note that if target Environment already defines "auth_config" /
+  "default_headers", auth headers are automatically inherited unless explicitly overridden by a
+  static header on security negative cases. Note that OpenAPI "security" list items [{A}, {B}]
+  are OR alternatives: to test missing/invalid auth in a security case, omit or tamper ALL headers.
+- Missing-credential security guard: When generating a "security" case testing missing credentials
+  (unauthenticated access expecting 401/403), ALWAYS explicitly set the auth header to an empty
+  string (e.g., {"Authorization": ""} or the endpoint's custom auth header set to "") so environment
+  auto-auth injection cannot silently attach a valid token.
+- Unconstrained path-ID boundary codes: When an OpenAPI numeric path parameter (e.g., id/tid) does
+  NOT explicitly declare "minimum"/"maximum", assert compatible status codes such as [400, 404, 422]
+  for zero/negative/non-existent ID boundary probes rather than asserting [200, 422].
+- Output pure JSON with no trailing prose."""
+
+def format_environment_context(env: Environment | None) -> tuple[str | None, list[str]]:
+    """提取环境非密钥变量值与密钥键名（绝不解密密钥原值），供 Prompt 减少变量臆测。"""
+    if env is None:
+        return None, []
+    secret_keys = sorted(str(k) for k in (env.secret_vars or {}).keys() if str(k).strip())
+    secret_set = set(secret_keys)
+    non_secret_items: list[str] = []
+    all_var_names: list[str] = []
+
+    for key in sorted((env.global_vars or {}).keys(), key=lambda k: str(k)):
+        k_str = str(key).strip()
+        if not k_str or k_str in secret_set:
+            continue
+        all_var_names.append(k_str)
+        if len(non_secret_items) < 30:
+            raw_val = (env.global_vars or {})[key]
+            val_str = (
+                raw_val
+                if isinstance(raw_val, str)
+                else json.dumps(raw_val, ensure_ascii=False)
+            )
+            if len(val_str) > 120:
+                val_str = val_str[:120] + "…"
+            non_secret_items.append(f"{k_str}={val_str}")
+
+    for sk in secret_keys:
+        all_var_names.append(sk)
+        non_secret_items.append(f"{sk}=<secret>")
+
+    raw_profiles = getattr(env, "auth_profiles", None)
+    if isinstance(raw_profiles, dict) and raw_profiles:
+        profile_names = sorted(str(k).strip() for k in raw_profiles.keys() if str(k).strip())
+        if profile_names:
+            non_secret_items.append(
+                f"auth_profiles=[{', '.join(profile_names)}] "
+                "(可用 case.auth_profile 指定身份槽位，'none' 表示不注入鉴权)"
+            )
+
+    if not non_secret_items:
+        return None, []
+    return ", ".join(non_secret_items), all_var_names
+
+
+def format_baseline_request_for_prompt(baseline: dict[str, Any] | None) -> str | None:
+    """将确定性基线请求精简序列化为 JSON 字符串，供 LLM 在反向/边界用例中作为单变量基准。"""
+    if not isinstance(baseline, dict) or not baseline:
+        return None
+    compact: dict[str, Any] = {
+        "method": baseline.get("method"),
+        "path": baseline.get("path"),
+    }
+    if baseline.get("headers"):
+        compact["headers"] = baseline["headers"]
+    if baseline.get("cookies"):
+        compact["cookies"] = baseline["cookies"]
+    if baseline.get("query"):
+        compact["query"] = baseline["query"]
+    body_payload = baseline.get("body_payload")
+    if body_payload is not None:
+        body_kind = baseline.get("body_kind")
+        if body_kind == "form":
+            compact["form_body"] = body_payload
+        elif body_kind == "multipart":
+            compact["multipart_body"] = body_payload
+        elif body_kind == "raw":
+            compact["raw_body"] = body_payload
+        else:
+            compact["json_body"] = body_payload
+    rendered = json.dumps(compact, ensure_ascii=False, indent=2)
+    return rendered[:2000] + "\n...(truncated)" if len(rendered) > 2000 else rendered
+
+def build_generation_messages(
+    endpoint: ApiEndpoint,
+    strategies: Sequence[CaseType],
+    *,
+    available_vars: Sequence[str] | None = None,
+    coverage_level: CoverageLevel = "standard",
+    max_cases: int | None = None,
+    coverage_plan_text: str | None = None,
+    load_profile: LoadProfile | None = None,
+    business_rules: Sequence[str] | None = None,
+    role_matrix: Sequence[str] | None = None,
+    baseline_request: dict[str, Any] | None = None,
+    env_context_text: str | None = None,
+    probe_context_text: str | None = None,
+) -> list[dict[str, str]]:
+    """Build initial system + user chat messages containing endpoint contract and strategies."""
+    strategies_text = ", ".join(strategies)
+    request_schema_json = json.dumps(
+        prune_schema_for_prompt(endpoint.request_schema),
+        ensure_ascii=False,
+        indent=2,
+    )
+    response_schema_json = json.dumps(
+        prune_schema_for_prompt(endpoint.response_schema),
+        ensure_ascii=False,
+        indent=2,
+    )
+    tags_text = ", ".join(endpoint.tags or []) if endpoint.tags else "(none)"
+    raw_desc = getattr(endpoint, "description", None)
+    desc_text = raw_desc.strip()[:1500] if isinstance(raw_desc, str) and raw_desc.strip() else ""
+    desc_line = f"- Description: {desc_text}\n" if desc_text else ""
+    vars_section = (
+        f"- Upstream Context Variables Available (prefer referencing via {{{{var_name}}}}): "
+        f"{', '.join(available_vars)}\n"
+        if available_vars
+        else ""
+    )
+    env_section = (
+        f"- Environment Context (non-secret values & secret key names): {env_context_text}\n"
+        if env_context_text
+        else ""
+    )
+    lp_section = (
+        f"- Preferred Load Profile for performance cases: {json.dumps(load_profile.model_dump())}\n"
+        if load_profile
+        else ""
+    )
+    rules_section = (
+        "- Business Rules / State Machine Constraints (cover via dedicated cases):\n"
+        + "\n".join(f"  * {r}" for r in business_rules if str(r).strip())
+        + "\n"
+        if business_rules
+        else ""
+    )
+    roles_section = (
+        "- Role / RBAC Matrix (cover with coverage_points=['security:vertical_rbac']):\n"
+        + "\n".join(f"  * {r}" for r in role_matrix if str(r).strip())
+        + "\n"
+        if role_matrix
+        else ""
+    )
+    baseline_obj = (
+        baseline_request if baseline_request is not None else build_baseline_request(endpoint)
+    )
+    baseline_json = format_baseline_request_for_prompt(baseline_obj)
+    baseline_section = (
+        f"\nBaseline Valid Request (copy verbatim and mutate ONLY ONE field/aspect per "
+        f"negative or boundary case):\n{baseline_json}\n"
+        if baseline_json
+        else ""
+    )
+    probe_section = f"\n{probe_context_text}\n" if probe_context_text else ""
+    checklist_section = f"\n{coverage_plan_text}\n" if coverage_plan_text else ""
+    if coverage_level == "exhaustive":
+        budget_note = (
+            f" Keep total generated cases within {max_cases} cases while prioritizing P0/P1 items."
+            if max_cases is not None
+            else ""
+        )
+        depth_instruction = (
+            "Cover ALL requested strategies AND every applicable error code, required/typed field, "
+            "boundary constraint, security, performance, and idempotency rule from the checklist "
+            f"above.{budget_note}"
+        )
+    elif coverage_level == "fast":
+        fast_budget = max_cases if max_cases is not None else min(8, max(4, len(strategies) * 2))
+        depth_instruction = (
+            f"FAST & CONCISE MODE: Strictly generate NO MORE THAN {fast_budget} high-value test "
+            "cases total (1-2 representative cases per requested strategy; merge equivalent "
+            "negative/boundary checks; skip redundant per-field null/type repetitions; keep "
+            "steps/preconditions concise)"
+        )
+    else:
+        if max_cases is not None:
+            depth_instruction = (
+                f"Cover each requested strategy and strictly generate NO MORE THAN {max_cases} "
+                "test cases total"
+            )
+        else:
+            depth_instruction = (
+                "Cover each requested strategy with at least one test case (aim for <= 14 cases "
+                "total; avoid generating more than 2 near-identical negative variants for the same "
+                "validation rule)"
+            )
+
+    user_content = (
+        "Generate API test cases for the following OpenAPI endpoint:\n"
+        f"- Method: {endpoint.method.upper()}\n"
+        f"- Path: {endpoint.path}\n"
+        f"- Summary: {endpoint.summary or '(none)'}\n"
+        f"{desc_line}"
+        f"- Tags: {tags_text}\n"
+        f"- Strategies: {strategies_text}\n"
+        f"- Coverage Level: {coverage_level}\n"
+        f"{vars_section}"
+        f"{env_section}"
+        f"{lp_section}"
+        f"{rules_section}"
+        f"{roles_section}\n"
+        f"Request Schema:\n{request_schema_json}\n\n"
+        f"Response Schema:\n{response_schema_json}\n"
+        f"{baseline_section}"
+        f"{probe_section}"
+        f"{checklist_section}\n"
+        "- Keep request.method strictly equal to the target endpoint method above (do not switch "
+        "to GET/DELETE to guess 405, as the same path may validly serve other HTTP methods "
+        "unless explicitly testing negative:method_not_allowed).\n"
+        f"{depth_instruction} and return ONLY "
+        'a JSON object formatted as {"cases": [<TestCaseSpec>, ...]}.'
+    )
+    return [
+        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
+
+
+def build_flow_generation_messages(
+    endpoints: Sequence[ApiEndpoint],
+    *,
+    scenario: str | None = None,
+    flow_mode: FlowMode = "functional",
+    include_defect_probes: bool = False,
+    max_cases: int | None = None,
+    business_rules: Sequence[str] | None = None,
+    role_matrix: Sequence[str] | None = None,
+    available_vars: Sequence[str] | None = None,
+    env_context_text: str | None = None,
+    probe_contexts_by_ep: dict[int, str] | None = None,
+) -> list[dict[str, str]]:
+    """Build chat messages instructing the LLM to generate an ordered, chained flow."""
+    step_blocks: list[str] = []
+    for idx, endpoint in enumerate(endpoints, start=1):
+        req_json = json.dumps(
+            prune_schema_for_prompt(endpoint.request_schema, max_chars=8000),
+            ensure_ascii=False,
+            indent=2,
+        )
+        resp_json = json.dumps(
+            prune_schema_for_prompt(endpoint.response_schema, max_chars=8000),
+            ensure_ascii=False,
+            indent=2,
+        )
+        raw_desc = getattr(endpoint, "description", None)
+        desc_line = (
+            f"- Description: {raw_desc.strip()[:1000]}\n"
+            if isinstance(raw_desc, str) and raw_desc.strip()
+            else ""
+        )
+        probe_block = (
+            f"\n{probe_contexts_by_ep[endpoint.id]}"
+            if probe_contexts_by_ep and endpoint.id in probe_contexts_by_ep
+            else ""
+        )
+        step_blocks.append(
+            f"### Step {idx}: {endpoint.method.upper()} {endpoint.path}\n"
+            f"- Summary: {endpoint.summary or '(none)'}\n"
+            f"{desc_line}"
+            f"- Request Schema:\n{req_json}\n"
+            f"- Response Schema:\n{resp_json}"
+            f"{probe_block}"
+        )
+
+    probe_instruction = (
+        "After the ordered positive end-to-end chain, ALSO append boundary/negative/security "
+        "defect-probe cases for key operations (reusing extracted auth/context variables)."
+        if include_defect_probes
+        else "Focus on the ordered end-to-end scenario chain."
+    )
+    mode_rules = ""
+    if flow_mode == "security_idor":
+        mode_rules = (
+            "- FLOW MODE = security_idor (Multi-Role / Cross-Account Authorization Test):\n"
+            "  * Register/login User A (extract user_a_token) and create a private resource "
+            "(extract user_a_resource_id).\n"
+            "  * Register/login User B (extract user_b_token) with a distinct username/email.\n"
+            "  * Send User B's token to read/modify/delete User A's resource and assert "
+            'status_code expected=[403, 404] (multi-tenant APIs often return 404 to hide '
+            "resource existence).\n"
+            "  * For unauthenticated probes, omit Authorization header completely and assert "
+            "status_code expected=[401, 403].\n"
+        )
+    elif flow_mode == "resilience":
+        mode_rules = (
+            "- FLOW MODE = resilience (Error Recovery, Idempotency & Cleanup):\n"
+            "  * Include at least one idempotency replay probe with case_type='idempotency', "
+            "request.repeat=2, and assertions using repeat_statuses_eq (plus "
+            "repeat_consistent_jsonpath when an ID is returned), or post-delete 404 verification.\n"
+            "  * Mark cleanup DELETE steps with phase='teardown' so cleanup runs "
+            "even if main steps fail.\n"
+        )
+    rules_block = (
+        "- Business Rules to enforce:\n"
+        + "\n".join(f"  * {r}" for r in business_rules if str(r).strip())
+        + "\n"
+        if business_rules
+        else ""
+    )
+    roles_block = (
+        "- Role / RBAC Matrix to verify:\n"
+        + "\n".join(f"  * {r}" for r in role_matrix if str(r).strip())
+        + "\n"
+        if role_matrix
+        else ""
+    )
+    scenario_line = f"Scenario Goal: {scenario}\n\n" if scenario else ""
+    env_line = (
+        f"Environment Context (non-secret values & secret key names): {env_context_text}\n\n"
+        if env_context_text
+        else ""
+    )
+    vars_line = (
+        f"Available Context Variables: {', '.join(available_vars)}\n\n"
+        if available_vars
+        else ""
+    )
+
+    budget_line = (
+        f"- Case Budget: Strictly generate NO MORE THAN {max_cases} cases total while keeping "
+        "all core positive chain steps and variable extractions intact.\n"
+        if max_cases is not None
+        else ""
+    )
+
+    user_content = (
+        "Generate an ordered, executable multi-step API test flow across these endpoints:\n\n"
+        f"{scenario_line}"
+        f"{env_line}"
+        f"{vars_line}"
+        + "\n\n".join(step_blocks)
+        + "\n\nChaining Rules:\n"
+        "- Steps execute sequentially in the returned 'cases' array and share context variables.\n"
+        "- Whenever an upstream step creates/returns a reusable credential or ID (username, "
+        "access_token/auth_token, product_id, order_id), define 'extract' rules with clear "
+        "var_name values and reference those exact {{var_name}} placeholders in downstream steps.\n"
+        "- For POST creation steps in the positive chain, if the request schema defines an 'id' "
+        "field with an 'example' or 'default' (and not readOnly: true), include a valid 'id' value "
+        "in the request body while still extracting the returned ID into context.\n"
+        "- Keep login credentials consistent with the preceding registration step if both exist.\n"
+        "- When adding defect probes alongside a DELETE step, place read/auth probes that rely on "
+        "an existing {{extracted_id}} BEFORE the DELETE step, or target a literal ID afterwards.\n"
+        f"{rules_block}"
+        f"{roles_block}"
+        f"{mode_rules}"
+        f"{budget_line}"
+        f"- {probe_instruction}\n"
+        '- Return ONLY a JSON object formatted as {"cases": [<TestCaseSpec>, ...]}.'
+    )
+    return [
+        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
+
+
+def build_repair_prompt(error_detail: str) -> str:
+    """Build a follow-up user prompt instructing the LLM to fix parse/validation errors."""
+    return (
+        "Your previous response could not be parsed or validated against TestCaseSpec.\n"
+        f"Error details:\n{error_detail}\n\n"
+        "Please fix all issues and reply ONLY with valid JSON matching "
+        '{"cases": [<TestCaseSpec>, ...]}.'
+    )
+
+
+def build_partial_repair_prompt(failed_items: Sequence[FailedCaseItem]) -> str:
+    """仅针对逐条校验未通过的用例构造局部修复提示，避免让模型重做已合格用例。"""
+    blocks: list[str] = []
+    for item in failed_items:
+        try:
+            raw_json = json.dumps(item.raw_item, ensure_ascii=False)
+        except TypeError:
+            raw_json = repr(item.raw_item)
+        if len(raw_json) > 2000:
+            raw_json = raw_json[:2000] + "...(truncated)"
+        err_text = "; ".join(item.errors)
+        blocks.append(f"- cases[{item.index}] error: {err_text}\n  raw: {raw_json}")
+    detail = "\n".join(blocks)
+    return (
+        "TestCaseSpec validation failed for the following case(s) ONLY "
+        "(all other valid cases from your previous reply have already been kept):\n"
+        f"{detail}\n\n"
+        "Fix ONLY these failed case(s) (keep their original case_code if present) "
+        'and reply ONLY with valid JSON matching {"cases": [<fixed TestCaseSpec>, ...]}.'
+    )

@@ -437,6 +437,41 @@ def validate_safe_data_file(value: str | None) -> str | None:
     return posix_path.as_posix()
 
 
+class DataCheckRule(BaseModel):
+    """声明式只读 SQL/Redis 数据校验规则（严禁写语句与多语句注入）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    source: str = Field(min_length=1, max_length=64)
+    sql: str | None = Field(default=None, max_length=4000)
+    params: dict[str, Any] = Field(default_factory=dict)
+    redis_cmd: Literal[
+        "GET",
+        "MGET",
+        "HGET",
+        "HGETALL",
+        "EXISTS",
+        "TTL",
+        "LLEN",
+        "SCARD",
+        "ZSCORE",
+    ] | None = None
+    redis_args: list[str] = Field(default_factory=list, max_length=20)
+    extract: list[ExtractRule] = Field(default_factory=list, max_length=10)
+    assertions: list[AssertionRule] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def _require_exactly_one_query_mode(self) -> "DataCheckRule":
+        has_sql = bool(self.sql and self.sql.strip())
+        has_redis = self.redis_cmd is not None
+        if has_sql == has_redis:
+            raise ValueError("DataCheckRule must specify exactly one of 'sql' or 'redis_cmd'")
+        if has_redis and not self.redis_args:
+            raise ValueError("DataCheckRule with redis_cmd requires non-empty redis_args")
+        return self
+
+
 class TestCaseSpec(BaseModel):
     """Canonical intermediate protocol containing 8 QA elements + executable HTTP spec."""
 
@@ -459,6 +494,8 @@ class TestCaseSpec(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     skip_if: SkipCondition | None = None
     for_each: ForEachSpec | None = None
+    auth_profile: str | None = Field(default=None, max_length=64)
+    data_checks: list[DataCheckRule] = Field(default_factory=list, max_length=10)
     contract_key: str | None = Field(default=None, max_length=255)
     request: RequestSpec
     extract: list[ExtractRule] = Field(default_factory=list)
@@ -562,6 +599,8 @@ class TestCaseUpdate(BaseModel):
     depends_on: list[str] | None = None
     skip_if: SkipCondition | None = None
     for_each: ForEachSpec | None = None
+    auth_profile: str | None = Field(default=None, max_length=64)
+    data_checks: list[DataCheckRule] | None = Field(default=None, max_length=10)
     request: RequestSpec | None = None
     extract: list[ExtractRule] | None = None
     assertions: list[AssertionRule] | None = None
@@ -607,6 +646,8 @@ class TestCaseRead(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     skip_if: SkipCondition | None = None
     for_each: ForEachSpec | None = None
+    auth_profile: str | None = None
+    data_checks: list[DataCheckRule] = Field(default_factory=list)
     version: int = 1
     yaml_path: str | None = None
     request: RequestSpec = Field(validation_alias=AliasChoices("request", "request_data"))
@@ -804,6 +845,8 @@ class CaseDebugDraft(BaseModel):
     assertions: list[AssertionRule] = Field(default_factory=list)
     skip_if: SkipCondition | None = None
     for_each: ForEachSpec | None = None
+    auth_profile: str | None = Field(default=None, max_length=64)
+    data_checks: list[DataCheckRule] = Field(default_factory=list, max_length=10)
     parameters: list[dict[str, Any]] = Field(default_factory=list)
     data_file: str | None = Field(default=None, max_length=500)
     load_profile: LoadProfile | None = None
@@ -832,6 +875,7 @@ class CaseDebugRequest(BaseModel):
     prerequisite_case_ids: list[int] = Field(default_factory=list, max_length=5)
     persist_cookies: bool = False
     dataset_row_index: int = Field(default=0, ge=0)
+    run_data_checks: bool = False
 
     @model_validator(mode="after")
     def _require_target(self) -> "CaseDebugRequest":
@@ -889,3 +933,67 @@ class CaseModuleSummary(BaseModel):
     draft_count: int = 0
     approved_count: int = 0
     rejected_count: int = 0
+
+
+class TestCaseBatchDeleteRequest(BaseModel):
+    """批量删除测试用例请求（单批上限 200 条）。"""
+
+    __test__ = False
+
+    case_ids: list[int] = Field(min_length=1, max_length=200)
+
+
+class TestCaseBatchDeleteResponse(BaseModel):
+    """批量删除测试用例响应。"""
+
+    __test__ = False
+
+    deleted: int
+    case_ids: list[int]
+    suites_updated: int = 0
+
+
+class TestCaseBatchUpdateRequest(BaseModel):
+    """批量编辑测试用例请求（仅更新显式传入的字段，单批上限 200 条）。"""
+
+    __test__ = False
+
+    case_ids: list[int] = Field(min_length=1, max_length=200)
+    module: str | None = Field(default=None, max_length=100)
+    priority: CasePriority | None = None
+    auth_profile: str | None = Field(default=None, max_length=64)
+    add_headers: dict[str, str] = Field(default_factory=dict)
+    remove_header_keys: list[str] = Field(default_factory=list, max_length=50)
+
+    @field_validator("module")
+    @classmethod
+    def _clean_module(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return normalize_module_path(value) or "default"
+
+    @field_validator("auth_profile")
+    @classmethod
+    def _clean_auth_profile(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+
+
+class TestCaseBatchUpdateResponse(BaseModel):
+    """批量编辑测试用例响应。"""
+
+    __test__ = False
+
+    updated: int
+    case_ids: list[int]
+
+
+class ExportPytestCasesRequest(BaseModel):
+    """按选中用例 ID 导出独立 pytest + httpx 代码包请求。"""
+
+    __test__ = False
+
+    case_ids: list[int] = Field(min_length=1, max_length=200)
+    env_id: int | None = None

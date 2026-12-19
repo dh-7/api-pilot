@@ -28,6 +28,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
   const drawerOpen = ref(false);
   const unreadDoneCount = ref(0);
   const lastCompletedStamp = ref(0);
+  const lastDiagnoseCompletedStamp = ref(0);
 
   let generationSeq = 0;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -83,11 +84,15 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     const prevActiveIds = new Set(jobs.value.filter((j) => isAiJobActive(j.status)).map((j) => j.id));
     let newlyFinished = 0;
     let newlySaved = 0;
+    let newlyDiagnosed = 0;
     for (const item of incoming) {
       if (prevActiveIds.has(item.id) && !isAiJobActive(item.status)) {
         newlyFinished += 1;
         if ((item.result_summary?.saved_case_ids?.length ?? 0) > 0) {
           newlySaved += 1;
+        }
+        if (item.job_type === 'diagnose_run') {
+          newlyDiagnosed += 1;
         }
       }
     }
@@ -97,6 +102,9 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     }
     if (newlySaved > 0) {
       lastCompletedStamp.value = Date.now();
+    }
+    if (newlyDiagnosed > 0) {
+      lastDiagnoseCompletedStamp.value = Date.now();
     }
     if (activeCount.value > 0) {
       ensurePolling();
@@ -228,6 +236,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     drawerOpen,
     unreadDoneCount,
     lastCompletedStamp,
+    lastDiagnoseCompletedStamp,
     activeJobs,
     activeCount,
     badgeCount,
@@ -236,6 +245,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     openDrawer,
     closeDrawer,
     refreshJobs,
+    upsertJob,
     submitEndpointJob,
     submitFlowJob,
     submitBatchJob,

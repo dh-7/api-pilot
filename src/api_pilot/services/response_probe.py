@@ -332,6 +332,13 @@ async def probe_endpoints(
         export_var = str(auth_cfg.get("export_var") or "access_token").strip()
         if export_var:
             runtime_auth_vars.add(export_var)
+    auth_profiles_map = getattr(env, "auth_profiles", None)
+    if isinstance(auth_profiles_map, dict):
+        for prof_cfg in auth_profiles_map.values():
+            if isinstance(prof_cfg, dict) and prof_cfg.get("type"):
+                ev = str(prof_cfg.get("export_var") or "access_token").strip()
+                if ev:
+                    runtime_auth_vars.add(ev)
     sensitive_values = [v for v in env.decrypted_secret_vars.values() if v]
 
     for idx, ep in enumerate(endpoints):

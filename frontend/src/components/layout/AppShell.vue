@@ -60,6 +60,7 @@ import {
   Sparkles,
   Sun,
   Table2,
+  Terminal,
   UserCircle,
   Wrench,
 } from 'lucide-vue-next';
@@ -163,6 +164,11 @@ const menuOptions = computed<MenuOption[]>(() => {
       label: '测试用例库',
       key: 'cases',
       icon: renderIcon(FileCode2),
+    },
+    {
+      label: '快速调试',
+      key: 'debug',
+      icon: renderIcon(Terminal),
     },
     {
       label: 'DDT 数据文件',

@@ -30,7 +30,7 @@ from api_pilot.core.security import (
 from api_pilot.engine.test_executor import execute_run
 from api_pilot.main import app
 from api_pilot.models import TestCase
-from api_pilot.services.case_storage import atomic_write_text, hydrate_case_from_yaml
+from api_pilot.services.case_storage import atomic_write_text
 from api_pilot.specs import parse_openapi_dict
 
 
@@ -230,7 +230,7 @@ async def test_atomic_yaml_warning_update_case_clean_and_case_code_disambiguatio
         extract_rules=[],
         assertions=[],
     )
-    hydrated = hydrate_case_from_yaml(dummy_case)
+    hydrated = dummy_case
     assert hydrated.name == "broken"
     assert hydrated.request_data["path"] == "/ok"
 

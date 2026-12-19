@@ -112,6 +112,7 @@ class CaseResultRead(BaseModel):
     error_msg: str | None
     ai_diagnosis: str | None
     diagnosis_category: str | None = None
+    has_payload: bool = True
 
 
 class DiagnoseRequest(BaseModel):

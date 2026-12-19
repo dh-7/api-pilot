@@ -490,6 +490,8 @@ def _apply_h5_unauth_header_guard(
     """H5：为未携带凭据安全用例显式写入空注入头，阻止 env.auth_config 静默注入合法 Token。"""
     if spec.case_type not in {"security", "negative"}:
         return spec, []
+    if (spec.auth_profile or "").strip().lower() == "none":
+        return spec, []
     if not _assertion_expects_401(spec):
         return spec, []
 

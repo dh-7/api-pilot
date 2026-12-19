@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { useQueryClient } from '@tanstack/vue-query';
 import {
   NAlert,
   NButton,
@@ -41,9 +40,11 @@ import {
   cancelRun,
   compareRun,
   diagnoseCaseResult,
-  diagnoseRunFailedCases,
+  diagnoseRunFailedCasesAsync,
   fetchRunHtmlReport,
   fetchRunJunitXml,
+  getCaseResultDetail,
+  listRunCaseResults,
   rerunIncompleteRun,
 } from '@/api/runs';
 import type {
@@ -58,6 +59,7 @@ import type {
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import DiagnosisCard from '@/components/runs/DiagnosisCard.vue';
 import { useRunPolling } from '@/composables/useRunPolling';
+import { useAiJobsStore } from '@/stores/aiJobs';
 import { appendSsrfGuidance } from '@/utils/ssrfHint';
 import {
   downloadTextFile,
@@ -70,7 +72,7 @@ import {
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
-const queryClient = useQueryClient();
+const aiJobsStore = useAiJobsStore();
 
 const pid = computed(() => Number(route.params.pid));
 const rid = computed(() => Number(route.params.rid));
@@ -89,6 +91,14 @@ const comparison = ref<RunComparisonRead | null>(null);
 
 const drawerVisible = ref(false);
 const selectedResultId = ref<number | null>(null);
+const selectedResult = ref<CaseResultRead | null>(null);
+const detailLoading = ref(false);
+
+const caseResultsPage = ref<CaseResultRead[]>([]);
+const caseResultsTotal = ref(0);
+const caseResultsLoading = ref(false);
+const resultPage = ref(1);
+const resultPageSize = ref(50);
 
 const environments = ref<EnvironmentRead[]>([]);
 const repairProposals = ref<RepairProposalRead[]>([]);
@@ -207,23 +217,51 @@ async function handleRollbackRevision(rev: CaseRevisionRead): Promise<void> {
   }
 }
 
-const filteredResults = computed<CaseResultRead[]>(() => {
-  const list = runDetail.value?.case_results ?? [];
-  if (statusFilter.value === 'failed') {
-    return list.filter((item) => item.status === 'failed' || item.status === 'error');
-  }
-  if (statusFilter.value === 'skipped') {
-    return list.filter((item) => item.status === 'skipped');
-  }
-  return list;
-});
+function buildStatusQueryParam(): string | undefined {
+  if (statusFilter.value === 'failed') return 'failed,error';
+  if (statusFilter.value === 'skipped') return 'skipped';
+  return undefined;
+}
 
-const selectedResult = computed<CaseResultRead | null>(() => {
-  if (!runDetail.value || selectedResultId.value === null) {
-    return null;
+async function loadCaseResultsPage(): Promise<void> {
+  if (!Number.isInteger(rid.value) || rid.value <= 0) {
+    caseResultsPage.value = [];
+    caseResultsTotal.value = 0;
+    return;
   }
-  return runDetail.value.case_results.find((item) => item.id === selectedResultId.value) ?? null;
-});
+  caseResultsLoading.value = true;
+  try {
+    const res = await listRunCaseResults(rid.value, {
+      status: buildStatusQueryParam(),
+      includePayload: false,
+      limit: resultPageSize.value,
+      offset: (resultPage.value - 1) * resultPageSize.value,
+    });
+    caseResultsPage.value = res.items;
+    caseResultsTotal.value = res.total;
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    caseResultsLoading.value = false;
+  }
+}
+
+const paginationConfig = computed(() => ({
+  page: resultPage.value,
+  pageSize: resultPageSize.value,
+  itemCount: caseResultsTotal.value,
+  showSizePicker: true,
+  pageSizes: [20, 50, 100, 200],
+  onChange: (page: number) => {
+    resultPage.value = page;
+    void loadCaseResultsPage();
+  },
+  onUpdatePageSize: (size: number) => {
+    resultPageSize.value = size;
+    resultPage.value = 1;
+    void loadCaseResultsPage();
+  },
+}));
 
 const unresolvedVars = computed<string[]>(() => {
   const raw = selectedResult.value?.actual_request?.unresolved_vars;
@@ -258,16 +296,11 @@ const passRateText = computed(() => {
   return `${passRatePercent.value}%`;
 });
 
-const failedCaseCount = computed<number>(
-  () =>
-    (runDetail.value?.case_results ?? []).filter(
-      (item) => item.status === 'failed' || item.status === 'error',
-    ).length,
-);
+const failedCaseCount = computed<number>(() => runDetail.value?.failed ?? 0);
 
-const skippedCaseCount = computed<number>(
-  () => (runDetail.value?.case_results ?? []).filter((item) => item.status === 'skipped').length,
-);
+const skippedCaseCount = computed<number>(() => runDetail.value?.skipped ?? 0);
+
+const totalCaseCount = computed<number>(() => runDetail.value?.total ?? caseResultsTotal.value);
 
 const canRerunIncomplete = computed<boolean>(() => {
   if (isPolling.value || !runDetail.value) return false;
@@ -318,19 +351,13 @@ async function handleCancelRun(): Promise<void> {
 async function handleBatchDiagnose(): Promise<void> {
   batchDiagnosing.value = true;
   try {
-    const res = await diagnoseRunFailedCases(rid.value, {
+    const job = await diagnoseRunFailedCasesAsync(rid.value, {
       llm_config_id: selectedLlmConfigId.value,
       force: false,
     });
-    queryClient.setQueryData(['run-detail', rid.value], (prev: typeof runDetail.value) => {
-      if (!prev) return prev;
-      const updatedMap = new Map(res.case_results.map((item) => [item.id, item]));
-      return {
-        ...prev,
-        case_results: prev.case_results.map((item) => updatedMap.get(item.id) ?? item),
-      };
-    });
-    message.success(`一键诊断完成：新诊断 ${res.diagnosed} 条，跳过已诊断 ${res.skipped} 条`);
+    aiJobsStore.upsertJob(job);
+    aiJobsStore.openDrawer();
+    message.success(`已提交异步批量诊断任务 #${job.id}，可在右侧任务中心查看实时进度`);
   } catch (err) {
     message.error(extractApiErrorMessage(err));
   } finally {
@@ -368,13 +395,18 @@ async function handleDiagnose(cr: CaseResultRead): Promise<void> {
     const updated = await diagnoseCaseResult(cr.id, {
       llm_config_id: selectedLlmConfigId.value,
     });
-    queryClient.setQueryData(['run-detail', rid.value], (prev: typeof runDetail.value) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        case_results: prev.case_results.map((item) => (item.id === cr.id ? updated : item)),
-      };
-    });
+    if (selectedResult.value?.id === cr.id) {
+      selectedResult.value = updated;
+    }
+    caseResultsPage.value = caseResultsPage.value.map((item) =>
+      item.id === cr.id
+        ? {
+            ...updated,
+            actual_request: item.actual_request,
+            actual_response: item.actual_response,
+          }
+        : item,
+    );
     message.success('AI 根因诊断已完成并持久化');
   } catch (err) {
     message.error(extractApiErrorMessage(err));
@@ -383,11 +415,27 @@ async function handleDiagnose(cr: CaseResultRead): Promise<void> {
   }
 }
 
-function openResultDrawer(row: CaseResultRead): void {
+async function openResultDrawer(row: CaseResultRead): Promise<void> {
   selectedResultId.value = row.id;
+  selectedResult.value = row;
   drawerVisible.value = true;
   verifyEnvId.value = runDetail.value?.env_id ?? environments.value[0]?.id ?? null;
-  void loadRepairAndRevisions(row.case_id);
+  detailLoading.value = true;
+  try {
+    const [full] = await Promise.all([
+      getCaseResultDetail(row.id),
+      loadRepairAndRevisions(row.case_id),
+    ]);
+    if (selectedResultId.value === row.id) {
+      selectedResult.value = full;
+    }
+  } catch (err) {
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    if (selectedResultId.value === row.id) {
+      detailLoading.value = false;
+    }
+  }
 }
 
 const resultColumns = computed<DataTableColumns<CaseResultRead>>(() => [
@@ -474,14 +522,49 @@ const assertionColumns: DataTableColumns<AssertionResultItem> = [
 ];
 
 watch(
-  () => [rid.value, runDetail.value?.status],
-  () => {
+  () => [
+    rid.value,
+    runDetail.value?.status,
+    runDetail.value?.passed,
+    runDetail.value?.failed,
+    runDetail.value?.skipped,
+  ] as const,
+  (newVals, oldVals) => {
+    const newRid = newVals[0];
+    const oldRid = oldVals?.[0] ?? 0;
+    if (newRid !== oldRid) {
+      resultPage.value = 1;
+    }
+    if (runDetail.value) {
+      void loadCaseResultsPage();
+    }
     if (!isPolling.value && runDetail.value) {
       void loadComparison();
     }
   },
   { immediate: true },
 );
+
+watch(
+  () => aiJobsStore.lastDiagnoseCompletedStamp,
+  () => {
+    if (runDetail.value) {
+      void loadCaseResultsPage();
+      if (selectedResultId.value !== null && drawerVisible.value) {
+        void getCaseResultDetail(selectedResultId.value).then((full) => {
+          if (selectedResultId.value === full.id) {
+            selectedResult.value = full;
+          }
+        }).catch(() => undefined);
+      }
+    }
+  },
+);
+
+watch(statusFilter, () => {
+  resultPage.value = 1;
+  void loadCaseResultsPage();
+});
 
 onMounted(async () => {
   try {
@@ -557,7 +640,16 @@ onMounted(async () => {
               <template #icon><ArrowLeft :size="14" /></template>
               返回列表
             </NButton>
-            <NButton size="small" :loading="isFetching" @click="() => refetch()">
+            <NButton
+              size="small"
+              :loading="isFetching || caseResultsLoading"
+              @click="
+                () => {
+                  void refetch();
+                  void loadCaseResultsPage();
+                }
+              "
+            >
               <template #icon><RefreshCw :size="14" /></template>
               刷新
             </NButton>
@@ -645,7 +737,7 @@ onMounted(async () => {
         <template #header-extra>
           <NSpace align="center" :size="10">
             <NRadioGroup v-model:value="statusFilter" size="small">
-              <NRadioButton value="all">全部 ({{ runDetail?.case_results.length ?? 0 }})</NRadioButton>
+              <NRadioButton value="all">全部 ({{ totalCaseCount }})</NRadioButton>
               <NRadioButton value="failed">
                 仅失败/异常 ({{ failedCaseCount }})
               </NRadioButton>
@@ -675,8 +767,11 @@ onMounted(async () => {
         </template>
 
         <NDataTable
+          remote
+          :loading="caseResultsLoading"
           :columns="resultColumns"
-          :data="filteredResults"
+          :data="caseResultsPage"
+          :pagination="paginationConfig"
           :row-key="(row: CaseResultRead) => row.id"
           :scroll-x="960"
         />
@@ -685,6 +780,7 @@ onMounted(async () => {
 
     <NDrawer v-model:show="drawerVisible" width="960" style="max-width: 96vw">
       <NDrawerContent :title="selectedResult ? `${selectedResult.case_name} · 快照与诊断` : '执行快照'">
+        <NSpin :show="detailLoading">
         <NSpace v-if="selectedResult" vertical :size="16">
           <NAlert v-if="unresolvedVars.length > 0" type="error" title="检测到未解析模板变量">
             以下变量在执行时未能替换，可能来自上游提取失败或环境未定义：
@@ -850,6 +946,7 @@ onMounted(async () => {
             </NCard>
           </div>
         </NSpace>
+        </NSpin>
       </NDrawerContent>
     </NDrawer>
   </NSpin>

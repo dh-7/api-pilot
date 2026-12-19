@@ -79,6 +79,16 @@ export const appRoutes: RouteRecordRaw[] = [
     },
   },
   {
+    path: '/projects/:pid/debug',
+    name: 'project-debug',
+    component: () => import('@/views/QuickDebugView.vue'),
+    meta: {
+      title: '快速调试工作台',
+      requiresProject: true,
+      navKey: 'debug',
+    },
+  },
+  {
     path: '/projects/:pid/data-files',
     name: 'project-data-files',
     component: () => import('@/views/DataFilesView.vue'),
