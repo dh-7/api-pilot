@@ -215,5 +215,13 @@ test.describe.serial('ApiPilot 阶段 3A 黄金路径冒烟', () => {
       .getByPlaceholder(/open\.feishu\.cn/)
       .fill('https://open.feishu.cn/open-apis/bot/v2/hook/demo-token-123456');
     await expect(page.getByText('已识别：飞书卡片')).toBeVisible();
+
+    // 验证独立多 Tab 快速调试工作台可正常打开并完成真实发包
+    await page.goto(`/projects/${projectId}/debug`);
+    await expect(page.getByRole('heading', { name: '快速调试工作台', exact: true })).toBeVisible();
+    await expect(page.getByText('e2e-target').first()).toBeVisible();
+    await page.getByPlaceholder('/api/v1/resource 或 @alias/path').fill('/health');
+    await page.getByRole('button', { name: /发送/ }).click();
+    await expect(page.getByText('HTTP 200', { exact: true })).toBeVisible();
   });
 });

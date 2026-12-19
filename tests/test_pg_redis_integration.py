@@ -16,6 +16,7 @@ from api_pilot.core.config import Settings
 from api_pilot.core.db import create_db_engine, init_db
 from api_pilot.core.migrations import HEAD_MIGRATION_VERSION, get_migration_status, run_migrations
 from api_pilot.core.redis_coord import RedisCoordinator
+from api_pilot.engine.data_checker import run_data_checks
 from api_pilot.models import (
     AiGenerationJob,
     CaseResult,
@@ -285,3 +286,160 @@ def test_real_redis_coordinator_operations() -> None:
         assert coord.is_cancel_signaled(77) is False
     finally:
         coord.reset()
+
+
+def test_pg_redis_data_checker_readonly_and_batch_delete_for_update() -> None:
+    """验证真实 PG16 + Redis7 下 data_checker 只读隔离护栏与套件 FOR UPDATE 行锁。"""
+    import redis
+
+    engine = create_db_engine(_PG_URL)
+    r_client = redis.Redis.from_url(_REDIS_URL, decode_responses=True)
+    redis_key = "apipilot:ci:data_check:smoke"
+    try:
+        init_db(engine)
+        run_migrations(engine)
+        factory = sessionmaker(
+            bind=engine, autocommit=False, autoflush=False, expire_on_commit=False
+        )
+        with factory() as db:
+            proj = Project(name="PG DataCheck Proj")
+            db.add(proj)
+            db.flush()
+            c1 = TestCase(project_id=proj.id, name="DC Case 1")
+            c2 = TestCase(project_id=proj.id, name="DC Case 2")
+            db.add_all([c1, c2])
+            db.flush()
+            suite = TestSuite(
+                project_id=proj.id,
+                name="DC ForUpdate Suite",
+                case_ids=[c1.id, c2.id],
+            )
+            db.add(suite)
+            db.commit()
+            proj_id = proj.id
+            c1_id = c1.id
+            c2_id = c2.id
+            suite_id = suite.id
+
+        data_sources = {
+            "pg_src": {"type": "postgres", "dsn": _PG_URL},
+            "redis_src": {"type": "redis", "dsn": _REDIS_URL},
+        }
+
+        # 1. PG 只读 SELECT（含参数化提取与断言）
+        ctx: dict[str, object] = {}
+        ok_results, ok_errors = run_data_checks(
+            [
+                {
+                    "name": "query_project",
+                    "source": "pg_src",
+                    "sql": "SELECT id, name FROM projects WHERE name = :proj_name",
+                    "params": {"proj_name": "PG DataCheck Proj"},
+                    "extract": [{"name": "pg_proj_id", "jsonpath": "$.rows[0].id"}],
+                    "assertions": [
+                        {
+                            "type": "jsonpath_eq",
+                            "target": "$.rows[0].name",
+                            "expected": "PG DataCheck Proj",
+                        }
+                    ],
+                }
+            ],
+            data_sources,
+            context_vars=ctx,
+            global_vars={},
+            allow_private_networks=True,
+        )
+        assert ok_errors == []
+        assert ok_results and all(item["passed"] is True for item in ok_results)
+        assert ctx.get("pg_proj_id") == proj_id
+
+        # 2. PG 写语句与危险函数被只读护栏拦截
+        blocked_results, blocked_errors = run_data_checks(
+            [
+                {
+                    "name": "blocked_delete",
+                    "source": "pg_src",
+                    "sql": "DELETE FROM projects WHERE id = :pid",
+                    "params": {"pid": proj_id},
+                },
+                {
+                    "name": "blocked_sleep",
+                    "source": "pg_src",
+                    "sql": "SELECT pg_sleep(1)",
+                    "params": {},
+                },
+            ],
+            data_sources,
+            context_vars={},
+            global_vars={},
+            allow_private_networks=True,
+        )
+        assert len(blocked_results) == 2
+        assert all(item["passed"] is False for item in blocked_results)
+        assert len(blocked_errors) == 2
+
+        # 3. Redis 只读 GET 通过、写命令 SET 被白名单拦截
+        r_client.set(redis_key, "ready-ok", ex=60)
+        redis_ok, redis_ok_err = run_data_checks(
+            [
+                {
+                    "name": "get_smoke_key",
+                    "source": "redis_src",
+                    "redis_cmd": "GET",
+                    "redis_args": [redis_key],
+                    "assertions": [
+                        {
+                            "type": "jsonpath_eq",
+                            "target": "$.value",
+                            "expected": "ready-ok",
+                        }
+                    ],
+                }
+            ],
+            data_sources,
+            context_vars={},
+            global_vars={},
+            allow_private_networks=True,
+        )
+        assert redis_ok_err == []
+        assert redis_ok and all(item["passed"] is True for item in redis_ok)
+
+        redis_blocked, redis_blocked_err = run_data_checks(
+            [
+                {
+                    "name": "blocked_set",
+                    "source": "redis_src",
+                    "redis_cmd": "SET",
+                    "redis_args": [redis_key, "mutated"],
+                }
+            ],
+            data_sources,
+            context_vars={},
+            global_vars={},
+            allow_private_networks=True,
+        )
+        assert len(redis_blocked) == 1
+        assert redis_blocked[0]["passed"] is False
+        assert len(redis_blocked_err) == 1
+
+        # 4. PostgreSQL FOR UPDATE 行锁清理套件失效用例引用（与 batch-delete 同构）
+        with factory() as db:
+            locked_suites = db.scalars(
+                select(TestSuite)
+                .where(TestSuite.project_id == proj_id)
+                .with_for_update()
+            ).all()
+            assert len(locked_suites) == 1
+            for s in locked_suites:
+                s.case_ids = [cid for cid in (s.case_ids or []) if cid != c1_id]
+            db.commit()
+
+        with factory() as db:
+            refreshed = db.get(TestSuite, suite_id)
+            assert refreshed is not None
+            assert refreshed.case_ids == [c2_id]
+    finally:
+        r_client.delete(redis_key)
+        r_client.close()
+        engine.dispose()
