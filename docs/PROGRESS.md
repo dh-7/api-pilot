@@ -1,12 +1,13 @@
 # PROGRESS.md — 项目进度与跨会话接力状态
 
 ## 当前状态
-- **Current Phase**: Phase 16 阶段一（`P16-1`）已完成 — 基线收口、批量 ID/前缀查询与全量拉取止血全绿通过
-- **Last Completed**: 已将存量 98 文件（Phase 14/15/15.1）提交为基线原子 Commit 1（`a9e45e8`）；在此基础上保持 DB Schema `V011` 零迁移，完成 `GET /api/v1/projects/{pid}/cases` 增补 `ids`（去重上限 200、`INT4` 范围校验、跨项目静默过滤）、`module_prefix`（双库 `escape="\\"`）与 `normalize_module_path`（上限 100 字符，对齐 `VARCHAR(100)`，保留空值推断路径）；前端消除 `SuitesView` / `ProjectOverviewView` 无分页全量拉取，`SuiteCaseSorter` 改服务端防抖搜索分页且以 `modelValue` 为顺序真相源防丢，其余残留下拉统一加 `limit: 500` 安全上限。最新 [scripts/verify.ps1](file:///d:/Projects/api-pilot/scripts/verify.ps1) 退出码 `0`（`ruff` 0 错、`mypy` 103 文件 0 错、`pytest` `199 passed, 2 skipped`、前端 `eslint` 0 错、`vitest` 8 文件 `62 passed`、`vue-tsc --noEmit && vite build` `8.92s`），Alembic 双库离线 SQL 校验 `test_wp1_v010_to_v011_migration_and_offline_sql` 通过。
-- **Next Task**: `P16-2` 阶段二 — 真实外部业务项目实战验证（Dogfooding，5 工作日）
+- **Current Phase**: Phase 16 阶段二（`P16-2`）已完成 — 远程 CI 5/5 全绿，真实多域 REST 靶标与真实 LLM 实战验证报告已产出
+- **Last Completed**: 修复 Linux glibc 下 `strftime` 非法指令（`%q`）静默透传缺陷（`9e03a54`），远程 `ApiPilot CI`（`50470449940`）5/5 Job 全绿（含真实 PG16+Redis7 与 Docker+Trivy）；随后在隔离环境完成 25 路径/33 操作多域工单协同靶标 + HAR/cURL/5 类注入故障 + 真实 LLM `opencode/deepseek-v4.1-flash` 端到端实战（`TTFU=3.8s`、AI 可执行率 `100.0%`、误报率 `26.7%`、诊断 `4/5`、`F5` 自愈全闭环成功、总消耗 `71,255` Tokens），完整量化数据与 5 项高频摩擦点已写入 [DOGFOODING_REPORT.md](file:///d:/Projects/api-pilot/docs/DOGFOODING_REPORT.md)。
+- **Next Task**: `P16-3` 阶段 3A — IM 通知卡片、多级模块树、新手引导、全通道 SSRF 提示与 Playwright 安全网
 - **Blocked**: 无
 
 ## 已完成里程碑记录
+- **[Phase 16 阶段二 `P16-2`（Linux CI 止血全绿 + 真实多域靶标与真实 LLM 实战验证）]**：跨平台白名单校验 `strftime` 修复 Linux CI（`9e03a54`，`ApiPilot CI` `50470449940` 5/5 全绿）；以隔离临时库 + 33 操作多域工单协同靶标 + HAR/cURL/5 类注入故障 + 真实 LLM `deepseek-v4.1-flash` 跑完端到端实战（可执行率 `100%`、健康版误报率 `26.7%`、诊断 `4/5`、`F5` 自愈回滚全闭环、`71,255` Tokens），定位 Fake-IP SSRF 虚耗配额、`env.auth_config` 误伤未授权安全用例、`repair` 耗时 120s 等真问题并写入 [DOGFOODING_REPORT.md](file:///d:/Projects/api-pilot/docs/DOGFOODING_REPORT.md)。
 - **[Phase 16 阶段一 `P16-1`（基线收口、批量 ID/前缀查询与全量拉取止血）]**：存量 98 文件收口为基线原子 Commit `a9e45e8`；零 DB 变更完成 `cases` 的 `ids`/`module_prefix`/`normalize_module_path`（上限 100 对齐 `VARCHAR(100)`，双库 `escape="\\"`）及前端 `SuitesView`/`SuiteCaseSorter`/`ProjectOverviewView` 与 4 处残留下拉分页止血；`scripts/verify.ps1` 全绿（`pytest` `199 passed, 2 skipped`、`vitest` 8 文件 `62 passed`、`vue-tsc && vite build` `8.92s`）及 Alembic 双库离线 SQL 校验通过。
 - **[Phase 13 生产级 P1 问题清零与反假修复深度补强（`ADR-025`）]**：零新增依赖与保持 `V010` Schema 前提下完成工作包 A~E（20 项 P1）、基线对照与反假修复 10 项 P1/7 项 P2 补强；`ruff`（0 报错）、`mypy`（96 files 0 报错）、`pytest`（179 passed，2 条需外部 PG/Redis 服务按设计 skipped，含新增 `test_phase13_anti_fake_fix.py` 10 项全绿）、前端 `eslint` + `vitest`（6 文件 48 passed）+ `vue-tsc`/`vite build` 及 `uv lock --check` 全量通过。
 - **[Phase 12 生产级 P0 阻断项清零专项（`ADR-024`）]**：

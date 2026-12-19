@@ -352,7 +352,7 @@
 - [x] **P16-1: 阶段一 — 基线收口、全量拉取止血与 `ids`/`module_prefix` 查询契约**
   - **Scope**: `src/api_pilot/{schemas/test_case,api/cases}.py`、`frontend/src/api/cases.ts`、`frontend/src/components/suites/SuiteCaseSorter.vue`、`frontend/src/views/{Suites,ProjectOverview,QualityOps,Runs,Cases}View.vue`、`frontend/src/components/cases/CaseFormDrawer.vue`、`tests/test_phase15_ux_workbench.py`、`frontend/src/__tests__/phase15UxHelpers.test.ts`、`docs/SPEC.md`
   - **Acceptance Criteria**: 完成存量基线原子 Commit；后端支持 `ids`（去重上限 200、`INT4` 校验）、`module_prefix`（双库 `escape="\\"`）与 `module` 归一化（`<= 100`）；前端消除 `SuitesView`/`ProjectOverviewView` 无分页全量拉取，其余下拉补 `limit: 500` 安全上限；`scripts/verify.ps1` 与 Alembic 双库离线 SQL 校验全绿并推送 `main`。
-- [ ] **P16-2: 阶段二 — 真实外部业务项目实战验证（Dogfooding，5 工作日）**
+- [x] **P16-2: 阶段二 — 真实外部业务项目实战验证（Dogfooding，5 工作日）**
   - **Scope**: `docs/DOGFOODING_REPORT.md`
   - **Acceptance Criteria**: 在 3 类靶标（标准 REST / 残缺文档 HAR / 故障注入变更）与真实 LLM 下完成端到端闭环，记录 7 项量化指标与 Top 5 摩擦点，阻断级 P0 Bug 清零。
 - [ ] **P16-3: 阶段 3A — IM 通知卡片、多级模块树、新手引导、全通道 SSRF 提示与 Playwright 安全网**
