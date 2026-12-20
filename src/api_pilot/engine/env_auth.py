@@ -6,6 +6,7 @@ import re
 import threading
 from contextlib import nullcontext
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -65,6 +66,7 @@ class _EnvAuthManager:
         self.current_token: str | None = None
         self.last_status_code: int | None = None
         self._initialized = False
+        self._cached_auth_endpoint_key: tuple[str, str, str, int, str] | None = None
 
     @property
     def inject_header(self) -> str:
@@ -82,6 +84,80 @@ class _EnvAuthManager:
     @property
     def refresh_on_401(self) -> bool:
         return bool(self.cfg.get("refresh_on_401", True))
+
+    def _normalize_endpoint_key(
+        self,
+        method: str,
+        raw_path: str,
+        *,
+        context_vars: dict[str, Any] | None = None,
+        global_vars: dict[str, Any] | None = None,
+    ) -> tuple[str, str, str, int, str] | None:
+        """渲染并归一化端点为 (method, scheme, host, port, path)，忽略 query/尾斜杠。"""
+        raw_str = str(raw_path or "").strip()
+        if not raw_str:
+            return None
+        rendered = render_template(
+            raw_str,
+            context_vars=self.context_vars if context_vars is None else context_vars,
+            global_vars=self.global_vars if global_vars is None else global_vars,
+        )
+        rendered_str = "" if rendered is None else str(rendered).strip()
+        if not rendered_str or "{{" in rendered_str:
+            return None
+        try:
+            target_url = _build_target_url(
+                self.base_url,
+                rendered_str,
+                service_urls=self.service_urls,
+            )
+        except ValueError:
+            return None
+        parts = urlsplit(target_url)
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").lower()
+        if not scheme or not host:
+            return None
+        port = parts.port or (443 if scheme == "https" else 80)
+        norm_path = parts.path.rstrip("/") or "/"
+        return str(method or "GET").upper(), scheme, host, port, norm_path
+
+    def _get_auth_endpoint_key(self) -> tuple[str, str, str, int, str] | None:
+        if self._cached_auth_endpoint_key is not None:
+            return self._cached_auth_endpoint_key
+        if not self.enabled:
+            return None
+        auth_type = str(self.cfg.get("type") or "")
+        if auth_type == "oauth2_client_credentials":
+            auth_method = "POST"
+            auth_path = str(self.cfg.get("token_url") or "")
+        elif auth_type == "http_login":
+            auth_method = str(self.cfg.get("method") or "POST")
+            auth_path = str(self.cfg.get("path_or_url") or "/login")
+        else:
+            return None
+        return self._normalize_endpoint_key(auth_method, auth_path)
+
+    def is_auth_endpoint_request(
+        self,
+        request_spec: dict[str, Any] | None,
+        *,
+        context_vars: dict[str, Any] | None = None,
+        global_vars: dict[str, Any] | None = None,
+    ) -> bool:
+        """判定请求是否命中默认登录/令牌端点自身，用于跳过多余鉴权注入与 401 续期。"""
+        if not self.enabled or not isinstance(request_spec, dict):
+            return False
+        auth_key = self._get_auth_endpoint_key()
+        if auth_key is None:
+            return False
+        req_key = self._normalize_endpoint_key(
+            str(request_spec.get("method") or "GET"),
+            str(request_spec.get("path") or ""),
+            context_vars=context_vars,
+            global_vars=global_vars,
+        )
+        return req_key is not None and req_key == auth_key
 
     def _add_sensitive(self, raw_val: str | None) -> None:
         if not raw_val:
@@ -262,6 +338,7 @@ class _EnvAuthManager:
             self._add_sensitive(f"{prefix} {token_val}")
         self.token_epoch += 1
         self._initialized = True
+        self._cached_auth_endpoint_key = self._get_auth_endpoint_key()
         return token_val
 
     def ensure_initial(self) -> str | None:
@@ -305,8 +382,13 @@ class _EnvAuthManager:
         raw_request: dict[str, Any],
         assertions: list[dict[str, Any]],
         poll_cfg: dict[str, Any] | None,
+        *,
+        rendered_request: dict[str, Any] | None = None,
     ) -> bool:
         if not self.enabled or not self.refresh_on_401:
+            return False
+        # 登录/令牌端点自身返回 401 绝不应触发自动续期重放
+        if self.is_auth_endpoint_request(rendered_request or raw_request):
             return False
         # 若用例预期状态码包含 401（如鉴权失败/安全测试），严禁自动刷新掩盖 401
         all_rules = list(assertions)
@@ -401,11 +483,12 @@ class _MultiProfileAuthRegistry:
         return frozenset(names)
 
     def ensure_default_if_needed(self, cases: list[dict[str, Any]]) -> str | None:
-        """仅当本次执行集合确实包含使用默认槽位（auth_profile 为空）的用例时启动期握手。"""
+        """仅当本次执行集合包含使用默认槽位且非登录端点自身的用例时才执行启动期握手。"""
         if not self.default_manager.enabled:
             return None
         uses_default = any(
             not str(c.get("auth_profile") or "").strip()
+            and not self.default_manager.is_auth_endpoint_request(c.get("request"))
             for c in cases
             if isinstance(c, dict)
         )

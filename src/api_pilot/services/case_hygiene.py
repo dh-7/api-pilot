@@ -19,6 +19,10 @@ from typing import Any, Literal
 import jsonschema
 
 from api_pilot.engine.extractor import _normalize_openapi_schema_for_jsonschema
+from api_pilot.engine.http_transport import (
+    _sanitize_http_header_name,
+    _sanitize_http_header_value,
+)
 from api_pilot.models import ApiEndpoint
 from api_pilot.schemas.test_case import (
     AssertionRule,
@@ -524,6 +528,50 @@ def _apply_h5_unauth_header_guard(
     return spec, [warning]
 
 
+def _apply_h6_header_syntax_hygiene(
+    spec: TestCaseSpec,
+) -> tuple[TestCaseSpec, list[HygieneWarning]]:
+    """H6：清洗请求头非法头名、尾随空白、控制字符及非 ASCII 字符，保留空串清除语义。"""
+    raw_headers = spec.request.headers
+    if not raw_headers:
+        return spec, []
+
+    new_headers: dict[str, Any] = {}
+    changed = False
+    for raw_k, raw_v in raw_headers.items():
+        raw_k_str = str(raw_k)
+        clean_k = _sanitize_http_header_name(raw_k)
+        if clean_k is None:
+            changed = True
+            continue
+        raw_v_str = "" if raw_v is None else str(raw_v)
+        if raw_v_str == "":
+            new_headers[clean_k] = ""
+            if clean_k != raw_k_str:
+                changed = True
+            continue
+        clean_v = _sanitize_http_header_value(raw_v_str)
+        # 纯空白头值清洗后保持 ""，以兼容运行期清空默认/自动鉴权头语义
+        new_headers[clean_k] = clean_v
+        if clean_k != raw_k_str or clean_v != raw_v_str:
+            changed = True
+
+    if not changed:
+        return spec, []
+
+    old_td_was_default = is_default_test_data(spec.test_data, spec.request)
+    new_req = spec.request.model_copy(update={"headers": new_headers})
+    spec = _sync_default_test_data(spec, new_req, old_td_was_default)
+    warning = HygieneWarning(
+        rule="H6_header_syntax",
+        case_code=spec.case_code,
+        case_name=spec.name,
+        message="已规范化 request.headers 中的非法头名、首尾空白、控制字符或非 ASCII 字符",
+        auto_fixed=True,
+    )
+    return spec, [warning]
+
+
 def apply_case_hygiene(
     specs: list[TestCaseSpec],
     endpoint: ApiEndpoint | None,
@@ -533,38 +581,51 @@ def apply_case_hygiene(
     mode: HygieneMode = "single",
     inject_header: str = "Authorization",
 ) -> tuple[list[TestCaseSpec], list[HygieneWarning]]:
-    """对生成用例顺序执行 H1~H5 卫生规则，返回处理后的用例与告警清单。"""
-    if not specs or endpoint is None:
+    """对生成用例顺序执行 H1~H6 卫生规则；endpoint 缺失时仍执行 H3/H6/H5。"""
+    if not specs:
         return specs, []
 
-    walk = walk_request_schema(endpoint.request_schema or {})
-    resolved_baseline = (
-        baseline if baseline is not None else build_baseline_request(endpoint, walk=walk)
-    )
-    body_schema = walk.body_schema if isinstance(walk.body_schema, dict) else None
-    raw_props = body_schema.get("properties") if isinstance(body_schema, dict) else None
-    body_props: dict[str, dict[str, Any]] = (
-        {str(k): v for k, v in raw_props.items() if isinstance(v, dict)}
-        if isinstance(raw_props, dict)
-        else {}
-    )
+    if endpoint is not None:
+        walk = walk_request_schema(endpoint.request_schema or {})
+        resolved_baseline = (
+            baseline if baseline is not None else build_baseline_request(endpoint, walk=walk)
+        )
+        body_schema = walk.body_schema if isinstance(walk.body_schema, dict) else None
+        raw_props = body_schema.get("properties") if isinstance(body_schema, dict) else None
+        body_props: dict[str, dict[str, Any]] = (
+            {str(k): v for k, v in raw_props.items() if isinstance(v, dict)}
+            if isinstance(raw_props, dict)
+            else {}
+        )
+    else:
+        resolved_baseline = baseline or {}
+        body_schema = None
+        body_props = {}
 
     cleaned: list[TestCaseSpec] = []
     all_warnings: list[HygieneWarning] = []
     for spec in specs:
         current = spec
-        # H2 先恢复耦合的非法背景字段，再由 H1 对合法背景唯一字段做随机化，避免顺序依赖
-        current, w2 = _apply_h2_single_variable(current, body_schema, resolved_baseline)
-        all_warnings.extend(w2)
+        if endpoint is not None:
+            # H2 先恢复耦合的非法背景字段，再由 H1 对合法背景唯一字段做随机化，避免顺序依赖
+            current, w2 = _apply_h2_single_variable(current, body_schema, resolved_baseline)
+            all_warnings.extend(w2)
 
-        current, w1 = _apply_h1_unique_randomization(current, endpoint, body_props, mode=mode)
-        all_warnings.extend(w1)
+            current, w1 = _apply_h1_unique_randomization(
+                current, endpoint, body_props, mode=mode
+            )
+            all_warnings.extend(w1)
 
         current, w3 = _apply_h3_schema_assertion(current, observation)
         all_warnings.extend(w3)
 
-        current, w4 = _apply_h4_negative_assertions(current, endpoint)
-        all_warnings.extend(w4)
+        if endpoint is not None:
+            current, w4 = _apply_h4_negative_assertions(current, endpoint)
+            all_warnings.extend(w4)
+
+        # H6 先于 H5 执行，确保带脏空白的重复头名被归一化后再做未授权头补全判断
+        current, w6 = _apply_h6_header_syntax_hygiene(current)
+        all_warnings.extend(w6)
 
         current, w5 = _apply_h5_unauth_header_guard(current, inject_header=inject_header)
         all_warnings.extend(w5)

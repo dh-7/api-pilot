@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -530,19 +531,158 @@ def _clean_diagnosis_content(raw_content: str) -> str:
     return diagnosis_text
 
 
+_DIAGNOSIS_TOP_KEYS = frozenset(
+    {
+        "category",
+        "confidence",
+        "is_repairable_by_case_update",
+        "root_cause",
+        "evidence",
+        "suggestion",
+    }
+)
+_TOP_KEY_LOOKAHEAD_RE = re.compile(
+    r'"(' + "|".join(sorted(_DIAGNOSIS_TOP_KEYS)) + r')"\s*:'
+)
+
+
+def _repair_diagnosis_json_syntax(text: str) -> str | None:
+    """字符串/括号感知单遍修复常见 JSON 语法小错（尾随逗号、数组漏闭合 ]、轻微截断）。"""
+    out: list[str] = []
+    stack: list[str] = []
+    in_string = False
+    escape = False
+    n = len(text)
+    i = 0
+
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+
+        # 仅在字符串外部执行语法修复，避免误伤诊断说明文案
+        if ch == '"' and stack == ["{", "["] and _TOP_KEY_LOOKAHEAD_RE.match(text, i):
+            # 识别 "evidence": ["a", "b", "suggestion": "..." 与无逗号紧跟顶层键两种形态
+            j = len(out) - 1
+            while j >= 0 and out[j] in " \t\r\n":
+                j -= 1
+            if j >= 0 and out[j] == ",":
+                out[j] = "]"
+                out.append(", ")
+            else:
+                out.append("], ")
+            stack.pop()
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == ",":
+            # 跳过紧跟在 } 或 ] 前的尾随逗号
+            k = i + 1
+            while k < n and text[k] in " \t\r\n":
+                k += 1
+            if k < n and text[k] in "}]":
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch in "{[":
+            stack.append(ch)
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == "}":
+            if stack == ["{", "["]:
+                out.append("]")
+                stack.pop()
+            if stack and stack[-1] == "{":
+                stack.pop()
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == "]":
+            if stack and stack[-1] == "[":
+                stack.pop()
+            out.append(ch)
+            i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+
+    if in_string:
+        return None
+    while stack:
+        opener = stack.pop()
+        out.append("}" if opener == "{" else "]")
+    candidate = "".join(out)
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError:
+        return None
+    return candidate if isinstance(parsed, dict) else None
+
+
+def _try_parse_diagnosis_dict(raw_content: str) -> tuple[dict[str, Any] | None, str, str | None]:
+    """容错解析诊断 JSON 对象；返回 (dict 或 None, 清洗文本, 语法错误说明或 None)。"""
+    cleaned = _clean_diagnosis_content(raw_content)
+    candidates: list[str] = [cleaned]
+    first_brace = cleaned.find("{")
+    last_brace = cleaned.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        sliced = cleaned[first_brace : last_brace + 1]
+        if sliced != cleaned:
+            candidates.append(sliced)
+
+    last_err: str | None = None
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+        except json.JSONDecodeError as exc:
+            last_err = f"JSON decode error at line {exc.lineno}, column {exc.colno}: {exc.msg}"
+            continue
+        if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+            return parsed[0], cleaned, None
+        if isinstance(parsed, dict):
+            return parsed, cleaned, None
+        return None, cleaned, "JSON root is not an object"
+
+    for cand in candidates:
+        repaired = _repair_diagnosis_json_syntax(cand)
+        if repaired is not None:
+            parsed_repaired = json.loads(repaired)
+            if isinstance(parsed_repaired, dict):
+                return parsed_repaired, repaired, None
+    return None, cleaned, last_err or "Invalid JSON diagnosis output"
+
+
 def _normalize_diagnosis_output(
     raw_content: str,
     *,
     contract_verified_unchanged: bool = False,
 ) -> tuple[str, str]:
     """规范化诊断输出并强制执行 real_bug/非自修类别护栏及契约未变更防误判护栏。"""
-    cleaned = _clean_diagnosis_content(raw_content)
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
-        return cleaned, "indeterminate"
-
-    if not isinstance(parsed, dict):
+    parsed, cleaned, parse_err = _try_parse_diagnosis_dict(raw_content)
+    if parse_err is not None or parsed is None:
         return cleaned, "indeterminate"
 
     raw_cat = parsed.get("category")
@@ -586,6 +726,84 @@ def _normalize_diagnosis_output(
     return json.dumps(parsed, ensure_ascii=False), category
 
 
+async def _complete_and_normalize_diagnosis(
+    db: Session,
+    *,
+    active_client: LLMClient,
+    messages: list[dict[str, str]],
+    llm_config_id: int | None,
+    mock_context: dict[str, Any],
+    operation_type: str,
+    project_id: int | None,
+    user_id: int | None,
+    contract_verified_unchanged: bool,
+) -> tuple[str, str]:
+    """调用 LLM 诊断并执行单次精简 JSON 语法修复重试（仅在语法损坏且非 mock 时触发）。"""
+    completion = await active_client.chat_completion(
+        db,
+        messages,
+        llm_config_id=llm_config_id,
+        mock_context=mock_context,
+        operation_type=operation_type,
+        project_id=project_id,
+        user_id=user_id,
+    )
+    parsed, _cleaned, parse_err = _try_parse_diagnosis_dict(completion.content)
+    if parse_err is None and parsed is not None:
+        return _normalize_diagnosis_output(
+            completion.content,
+            contract_verified_unchanged=contract_verified_unchanged,
+        )
+
+    if completion.mode != "mock":
+        repair_messages = [
+            {
+                "role": "system",
+                "content": (
+                    "你是 JSON 语法修复器。仅修复下方诊断文本的 JSON 语法错误，"
+                    "严禁更改原诊断结论、证据或字段语义；仅输出包含 "
+                    "category、confidence、is_repairable_by_case_update、"
+                    "root_cause、evidence、suggestion 的合法 JSON 对象。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"解析报错：{parse_err}\n"
+                    f"待修复原文：\n{completion.content.strip()[:6000]}"
+                ),
+            },
+        ]
+        try:
+            repaired_completion = await active_client.chat_completion(
+                db,
+                repair_messages,
+                llm_config_id=llm_config_id,
+                operation_type=f"{operation_type}_repair",
+                project_id=project_id,
+                user_id=user_id,
+                max_retries_override=0,
+            )
+            repaired_parsed, _, repaired_err = _try_parse_diagnosis_dict(
+                repaired_completion.content
+            )
+            if repaired_err is None and repaired_parsed is not None:
+                return _normalize_diagnosis_output(
+                    repaired_completion.content,
+                    contract_verified_unchanged=contract_verified_unchanged,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # 修复重试失败（如 429 配额耗尽/502/超时）时保留首轮结果降级，绝不中断诊断流程
+            pass
+
+    return _normalize_diagnosis_output(
+        completion.content,
+        contract_verified_unchanged=contract_verified_unchanged,
+    )
+
+
 async def diagnose_case_result(
     db: Session,
     crid: int,
@@ -620,18 +838,15 @@ async def diagnose_case_result(
             project_id_val = run_row.suite.project_id
 
     active_client = llm_client or LLMClient()
-    completion = await active_client.chat_completion(
+    diagnosis_text, category = await _complete_and_normalize_diagnosis(
         db,
-        messages,
+        active_client=active_client,
+        messages=messages,
         llm_config_id=llm_config_id,
         mock_context=mock_context,
         operation_type="diagnose",
         project_id=project_id_val,
         user_id=user_id,
-    )
-
-    diagnosis_text, category = _normalize_diagnosis_output(
-        completion.content,
         contract_verified_unchanged=context.contract_verified_unchanged,
     )
     case_result.ai_diagnosis = diagnosis_text
@@ -725,19 +940,17 @@ async def diagnose_run_failed_cases(
         async with semaphore:
             try:
                 with item_session_factory() as item_db:
-                    completion = await active_client.chat_completion(
+                    norm_text, cat = await _complete_and_normalize_diagnosis(
                         item_db,
-                        messages,
+                        active_client=active_client,
+                        messages=messages,
                         llm_config_id=llm_config_id,
                         mock_context=mock_context,
                         operation_type="diagnose_batch",
                         project_id=batch_project_id,
                         user_id=user_id,
+                        contract_verified_unchanged=context.contract_verified_unchanged,
                     )
-                norm_text, cat = _normalize_diagnosis_output(
-                    completion.content,
-                    contract_verified_unchanged=context.contract_verified_unchanged,
-                )
                 return case_result, norm_text, cat, None
             except Exception as exc:
                 return case_result, None, None, exc

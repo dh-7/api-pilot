@@ -7,10 +7,11 @@ import binascii
 import http.cookiejar
 import json
 import random
+import re
 import time
 import urllib.request
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 import httpx
 
@@ -26,6 +27,30 @@ _NON_IDEMPOTENT_METHODS = frozenset({"POST", "PATCH"})
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_EXECUTOR_REDIRECTS = 5
 _DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+# RFC 9110 tchar 规则：避免冒号、空白、分隔符与控制字符触发 h11 LocalProtocolError
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def _sanitize_http_header_name(raw_key: Any) -> str | None:
+    """规范化 HTTP 请求头名；不满足 RFC 9110 token 语法时返回 None 予以丢弃。"""
+    cleaned = str(raw_key or "").strip()
+    if not cleaned or not _HEADER_NAME_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _sanitize_http_header_value(raw_val: Any) -> str:
+    """清洗 HTTP 头值：剔除 CR/LF 与控制字符、对非 ASCII 做百分号编码并剥离首尾空白。"""
+    parts: list[str] = []
+    for ch in str(raw_val or ""):
+        code = ord(ch)
+        if code == 0x7F or (code < 0x20 and ch != "\t"):
+            continue
+        if code > 0x7E:
+            parts.append(quote(ch, safe=""))
+        else:
+            parts.append(ch)
+    return "".join(parts).strip(" \t")
 
 
 class _NoStoreCookiePolicy(http.cookiejar.DefaultCookiePolicy):
@@ -129,8 +154,11 @@ def _decode_multipart_file_item(
     key: str,
     raw_val: dict[str, Any],
 ) -> tuple[tuple[str, bytes, str], dict[str, Any]]:
-    filename = str(raw_val.get("filename") or f"{key}.bin")
-    content_type = str(raw_val.get("content_type") or "application/octet-stream")
+    filename = _sanitize_http_header_value(raw_val.get("filename") or f"{key}.bin") or f"{key}.bin"
+    content_type = (
+        _sanitize_http_header_value(raw_val.get("content_type") or "application/octet-stream")
+        or "application/octet-stream"
+    )
     if "content_base64" in raw_val and raw_val["content_base64"] is not None:
         raw_b64 = str(raw_val["content_base64"])
         if len(raw_b64) > _MAX_MULTIPART_B64_CHARS:
@@ -217,16 +245,23 @@ def _merge_request_headers(
         for k, v in default_headers.items():
             if v is None:
                 continue
-            ks = str(k)
+            ks = _sanitize_http_header_name(k)
+            if ks is None:
+                continue
+            vs = _sanitize_http_header_value(v)
+            if not vs:
+                continue
             lk = ks.lower()
             if lk in key_map:
                 merged.pop(key_map[lk], None)
             key_map[lk] = ks
-            merged[ks] = str(v)
+            merged[ks] = vs
 
     if auth_header is not None:
-        ak, av = auth_header
-        if av:
+        ak_raw, av_raw = auth_header
+        ak = _sanitize_http_header_name(ak_raw)
+        av = _sanitize_http_header_value(av_raw) if av_raw else ""
+        if ak is not None and av:
             lak = ak.lower()
             if lak in key_map:
                 merged.pop(key_map[lak], None)
@@ -237,10 +272,13 @@ def _merge_request_headers(
         for k, v in case_headers.items():
             if v is None:
                 continue
-            ks = str(k)
+            ks = _sanitize_http_header_name(k)
+            if ks is None:
+                continue
             lk = ks.lower()
-            if str(v) == "":
-                # 允许用例用空字符串显式清除默认头/自动鉴权头（如测试 401 未授权场景）
+            vs = _sanitize_http_header_value(v)
+            if str(v) == "" or vs == "":
+                # 允许用例用空字符串（或仅含空白/控制字符）显式清除默认头/自动鉴权头
                 old_k = key_map.pop(lk, None)
                 if old_k is not None:
                     merged.pop(old_k, None)
@@ -248,7 +286,7 @@ def _merge_request_headers(
             if lk in key_map:
                 merged.pop(key_map[lk], None)
             key_map[lk] = ks
-            merged[ks] = str(v)
+            merged[ks] = vs
 
     return merged
 
@@ -276,15 +314,25 @@ def _prepare_request_kwargs(
     cookies = dict(rendered_request.get("cookies") or {})
     if cookies:
         # Inject explicit Cookie header directly so client cookie jar remains empty & isolated.
-        cookie_pairs = "; ".join(f"{k}={v}" for k, v in cookies.items())
-        existing_cookie_key = next(
-            (k for k in headers if k.lower() == "cookie"),
-            None,
-        )
-        if existing_cookie_key:
-            headers[existing_cookie_key] = f"{headers[existing_cookie_key]}; {cookie_pairs}"
-        else:
-            headers["Cookie"] = cookie_pairs
+        cookie_parts = []
+        for ck, cv in cookies.items():
+            safe_ck = _sanitize_http_header_value(ck)
+            if not safe_ck:
+                continue
+            safe_cv = _sanitize_http_header_value(cv)
+            cookie_parts.append(f"{safe_ck}={safe_cv}")
+        if cookie_parts:
+            cookie_pairs = "; ".join(cookie_parts)
+            existing_cookie_key = next(
+                (k for k in headers if k.lower() == "cookie"),
+                None,
+            )
+            if existing_cookie_key:
+                headers[existing_cookie_key] = _sanitize_http_header_value(
+                    f"{headers[existing_cookie_key]}; {cookie_pairs}"
+                )
+            else:
+                headers["Cookie"] = _sanitize_http_header_value(cookie_pairs)
 
     request_kwargs: dict[str, Any] = {
         "method": rendered_request["method"],
@@ -714,6 +762,8 @@ __all__ = [
     "_merge_request_headers",
     "_parse_response_cookies",
     "_prepare_request_kwargs",
+    "_sanitize_http_header_name",
+    "_sanitize_http_header_value",
     "_send_bounded_request",
     "_send_with_safe_retry",
 ]

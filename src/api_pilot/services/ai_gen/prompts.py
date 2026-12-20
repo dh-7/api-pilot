@@ -122,6 +122,10 @@ Rules:
   * Check "required" vs "default" in Request Schema before expecting 422 when omitting a field:
     optional or defaulted fields (e.g., OAuth2 password with default "") may return [401, 422]
     rather than strictly 422.
+  * Keep request.headers values RFC-valid ASCII without leading/trailing spaces or CR/LF (e.g.,
+    use "Bearer" or "" for empty bearer probes, and "Bearer ' OR 1=1 --" without trailing space).
+  * For boolean param:type negative tests, use non-coercible values like "not_a_boolean", [],
+    or {} instead of "yes", "no", "true", "false", "1", "0", 0, or 1.
 - Dynamic placeholders supported:
   "{{var_name}}", "{{$random_phone}}", "{{$random_email}}",
   "{{$random_str(length?)}}" (length MUST be in [1, 256]; use literal text if longer),

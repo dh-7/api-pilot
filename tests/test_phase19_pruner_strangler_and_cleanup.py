@@ -615,3 +615,393 @@ def test_ai_diagnoser_extracts_public_identity_without_leaking_secrets(tmp_path:
             assert pw_val not in ctx.env_auth_summary
     finally:
         engine.dispose()
+
+
+def test_http_header_and_case_hygiene_h6_sanitizes_whitespace_crlf_and_non_ascii() -> None:
+    """验证传输层与 H6 清洗头名、尾随空白、CRLF、Cookie、Multipart 及非 ASCII 字符。"""
+    from api_pilot.engine.http_transport import (
+        _decode_multipart_file_item,
+        _merge_request_headers,
+        _prepare_request_kwargs,
+    )
+    from api_pilot.schemas.test_case import AssertionRule, RequestSpec, TestCaseSpec
+    from api_pilot.services.case_hygiene import apply_case_hygiene
+
+    merged = _merge_request_headers(
+        {"Authorization": "Bearer default_tok", "X-Env": "dev\r\nInjected: 1"},
+        {
+            "X:Bad": "drop-me",
+            "X-Trailing": "Bearer ' OR 1=1 -- ",
+            "X-CN": "测试",
+            "X-Clear-Ws": "   ",
+        },
+        auth_header=("Authorization", "Bearer auto_tok "),
+    )
+    assert "X:Bad" not in merged
+    assert merged["Authorization"] == "Bearer auto_tok"
+    assert merged["X-Trailing"] == "Bearer ' OR 1=1 --"
+    assert "\r" not in merged["X-Env"] and "\n" not in merged["X-Env"]
+    merged["X-CN"].encode("ascii")
+    assert "X-Clear-Ws" not in merged
+
+    # 纯空串清除默认鉴权语义不变
+    cleared = _merge_request_headers(
+        {"X-Base": "1"},
+        {"Authorization": ""},
+        auth_header=("Authorization", "Bearer secret"),
+    )
+    assert "Authorization" not in cleared
+    assert cleared["X-Base"] == "1"
+
+    # Cookie 拼接同样清洗尾随空白、CRLF 与非 ASCII
+    _kwargs, actual_req = _prepare_request_kwargs(
+        "http://127.0.0.1:8000",
+        {
+            "method": "GET",
+            "path": "/ping",
+            "headers": {"X-Space": "Bearer   "},
+            "query": {},
+            "json_body": None,
+            "cookies": {"sid": "abc\r\nX:1 ", "note": "中文"},
+        },
+        [],
+    )
+    assert actual_req["headers"]["X-Space"] == "Bearer"
+    actual_req["headers"]["Cookie"].encode("ascii")
+    assert "\r" not in actual_req["headers"]["Cookie"]
+
+    # Multipart filename/content_type 剥离 CRLF
+    file_tuple, meta = _decode_multipart_file_item(
+        "file",
+        {"filename": "a.txt\r\nX:1", "content_type": "text/plain\r\nBad: 1", "content": "ok"},
+    )
+    assert "\r" not in file_tuple[0] and "\n" not in file_tuple[2]
+    assert "\r" not in meta["filename"] and "\n" not in meta["content_type"]
+
+    # apply_case_hygiene 在 endpoint=None 时依然执行 H6 与 H5，且 H6 先清脏头名
+    unauth_spec = TestCaseSpec(
+        case_code="TC_SEC_H6",
+        name="未携带凭据访问受保护接口",
+        case_type="security",
+        request=RequestSpec(
+            method="GET",
+            path="/me",
+            headers={
+                "X:Invalid": "1",
+                "X-Probe": "Bearer ' OR 1=1 -- ",
+                "X-Empty-Bearer": "Bearer   ",
+                "X-Blank": "   ",
+            },
+        ),
+        assertions=[AssertionRule(type="status_code", target="", expected=401)],
+    )
+    cleaned_specs, warnings = apply_case_hygiene([unauth_spec], None, inject_header="Authorization")
+    hdrs = cleaned_specs[0].request.headers
+    assert "X:Invalid" not in hdrs
+    assert hdrs["X-Probe"] == "Bearer ' OR 1=1 --"
+    assert hdrs["X-Empty-Bearer"] == "Bearer"
+    assert hdrs["X-Blank"] == ""
+    assert hdrs["Authorization"] == ""
+    rules = {w.rule for w in warnings}
+    assert "H6_header_syntax" in rules
+    assert "H5_unauth_header_guard" in rules
+
+
+def test_env_auth_skips_auto_inject_and_refresh_on_login_endpoint() -> None:
+    """验证默认自动鉴权跳过登录端点自身注入与 401 续期，且不破坏 auth_registry=None。"""
+    import httpx
+
+    from api_pilot.engine.env_auth import _EnvAuthManager, _MultiProfileAuthRegistry
+    from api_pilot.engine.test_executor import _execute_single_request_core
+
+    seen_auth_headers: list[tuple[str, str, str | None]] = []
+    login_calls = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal login_calls
+        seen_auth_headers.append(
+            (request.method, request.url.path, request.headers.get("authorization"))
+        )
+        if request.url.path == "/token" and request.method == "POST":
+            login_calls += 1
+            ct = request.headers.get("content-type", "")
+            if ct.startswith("application/x-www-form-urlencoded"):
+                body_text = request.content.decode("utf-8")
+                if "password=wrong" in body_text:
+                    return httpx.Response(401, json={"detail": "bad creds"})
+            return httpx.Response(200, json={"access_token": "tok-real"})
+        if request.url.path == "/me":
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        auth_cfg = {
+            "type": "http_login",
+            "method": "POST",
+            "path_or_url": "{{login_path}}",
+            "form_body": {"username": "alice", "password": "ok"},
+            "extract_source": "json",
+            "extract_expr": "$.access_token",
+            "inject_header": "Authorization",
+            "token_prefix": "Bearer",
+            "export_var": "access_token",
+        }
+        mgr = _EnvAuthManager(
+            auth_cfg,
+            client=client,
+            base_url="http://mock.local",
+            service_urls={},
+            global_vars={"login_path": "/token"},
+            context_vars={},
+            sensitive_values=[],
+            allow_private_networks=True,
+            allowed_target_hosts=(),
+            max_response_bytes=1024 * 1024,
+        )
+        assert mgr.is_auth_endpoint_request({"method": "POST", "path": "/token"}) is True
+        assert mgr.is_auth_endpoint_request({"method": "POST", "path": "/token/?a=1"}) is True
+        assert mgr.is_auth_endpoint_request({"method": "GET", "path": "/token"}) is False
+        assert mgr.is_auth_endpoint_request({"method": "GET", "path": "/me"}) is False
+        assert mgr.ensure_initial() is None
+        assert login_calls == 1
+        assert (
+            mgr.should_refresh_for_case(
+                {"method": "POST", "path": "/token"},
+                [{"type": "status_code", "expected": 200}],
+                None,
+            )
+            is False
+        )
+
+        # auth_registry=None 直调：不得抛 UnboundLocalError，登录端点不注入 Authorization 且不续期
+        res_login = _execute_single_request_core(
+            client,
+            "http://mock.local",
+            {
+                "case_id": 1,
+                "case_name": "登录自身",
+                "request": {
+                    "method": "POST",
+                    "path": "/token/",
+                    "form_body": {"username": "alice", "password": "wrong"},
+                },
+                "assertions": [{"type": "status_code", "expected": 200}],
+            },
+            context_vars={},
+            global_vars={"login_path": "/token"},
+            allow_private_networks=True,
+            allowed_target_hosts=(),
+            max_response_bytes=1024 * 1024,
+            auth_manager=mgr,
+            auth_registry=None,
+        )
+        assert res_login["status"] == "failed"
+        assert res_login["actual_request"]["headers"].get("Authorization") is None
+        assert login_calls == 1  # 401 未触发续期
+
+        # 受保护端点正常注入 Authorization
+        res_me = _execute_single_request_core(
+            client,
+            "http://mock.local",
+            {
+                "case_id": 2,
+                "case_name": "受保护",
+                "request": {"method": "GET", "path": "/me"},
+                "assertions": [{"type": "status_code", "expected": 200}],
+            },
+            context_vars={},
+            global_vars={"login_path": "/token"},
+            allow_private_networks=True,
+            allowed_target_hosts=(),
+            max_response_bytes=1024 * 1024,
+            auth_manager=mgr,
+            auth_registry=None,
+        )
+        assert res_me["status"] == "passed"
+        assert seen_auth_headers[-1] == ("GET", "/me", "Bearer tok-real")
+
+        # 仅含登录端点自身用例时，ensure_default_if_needed 不触发额外握手
+        reg = _MultiProfileAuthRegistry(
+            auth_cfg,
+            None,
+            client=client,
+            base_url="http://mock.local",
+            service_urls={},
+            global_vars={"login_path": "/token"},
+            context_vars={},
+            sensitive_values=[],
+            allow_private_networks=True,
+            allowed_target_hosts=(),
+            max_response_bytes=1024 * 1024,
+        )
+        before_calls = login_calls
+        assert (
+            reg.ensure_default_if_needed(
+                [{"request": {"method": "POST", "path": "/token"}, "auth_profile": None}]
+            )
+            is None
+        )
+        assert login_calls == before_calls
+
+
+def test_ai_diagnoser_repairs_broken_json_and_preserves_legacy_compat(tmp_path: Path) -> None:
+    """验证诊断器状态机容错修复、单次精简重试降级及旧格式兼容。"""
+    import asyncio
+    from typing import Any
+
+    from sqlalchemy.orm import sessionmaker
+
+    from api_pilot.core.config import Settings
+    from api_pilot.core.db import create_db_engine, init_db
+    from api_pilot.core.llm_client import LLMClient, LLMCompletionResult, ResolvedLLMConfig
+    from api_pilot.services.ai_diagnoser import (
+        _complete_and_normalize_diagnosis,
+        _normalize_diagnosis_output,
+        _try_parse_diagnosis_dict,
+    )
+
+    # 1. 字符串/括号感知：evidence 漏闭合 ] 且内部含 '"suggestion":' 字样不误伤
+    broken_bracket = (
+        '{"category":"invalid_test_data","confidence":0.82,'
+        '"is_repairable_by_case_update":true,'
+        '"root_cause":"缺少凭据",'
+        '"evidence":["响应包含 \\"suggestion\\": 提示字段", "401 拒绝",'
+        '"suggestion":"改用环境变量",}'
+    )
+    parsed, _cleaned, err = _try_parse_diagnosis_dict(broken_bracket)
+    assert err is None and parsed is not None
+    assert parsed["category"] == "invalid_test_data"
+    assert len(parsed["evidence"]) == 2
+    assert "suggestion" in parsed["evidence"][0]
+
+    # 末项数组漏闭合 ] 紧跟 }
+    broken_tail = '{"category":"real_bug","confidence":0.9,"evidence":["a","b"}'
+    norm_tail, cat_tail = _normalize_diagnosis_output(broken_tail)
+    assert cat_tail == "real_bug"
+    assert json.loads(norm_tail)["is_repairable_by_case_update"] is False
+
+    # 2. 旧格式合法 JSON 但缺 category：保持 indeterminate 且不触发重试
+    legacy_raw = '{"root_cause":"历史说明","evidence":"细节","suggestion":"建议"}'
+    legacy_parsed, _lc, legacy_err = _try_parse_diagnosis_dict(legacy_raw)
+    assert legacy_err is None and legacy_parsed is not None
+    _lt, legacy_cat = _normalize_diagnosis_output(legacy_raw)
+    assert legacy_cat == "indeterminate"
+
+    def _mk_result(content: str, mode: str = "openai_compatible") -> LLMCompletionResult:
+        return LLMCompletionResult(
+            content=content,
+            config=ResolvedLLMConfig(
+                config_id=None,
+                name="spy",
+                provider="spy",
+                base_url="http://127.0.0.1:9999",
+                api_key="",
+                model="spy",
+                timeout_seconds=30,
+                source="env_fallback",
+            ),
+            mode=mode,
+        )
+
+    class _ScriptedClient(LLMClient):
+        def __init__(self, responses: list[LLMCompletionResult | Exception]) -> None:
+            super().__init__(settings=Settings(llm_mode="mock"))
+            self.responses = list(responses)
+            self.calls: list[tuple[list[dict[str, str]], dict[str, Any]]] = []
+
+        async def chat_completion(self, db, messages, **kwargs):  # type: ignore[override]
+            self.calls.append((list(messages), dict(kwargs)))
+            item = self.responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    db_file = tmp_path / "diag_repair.db"
+    engine = create_db_engine(f"sqlite:///{db_file.as_posix()}")
+    init_db(engine)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    try:
+        with factory() as db:
+            # 3. 严重损坏 -> 单次精简重试恢复（原 messages 未被修改）
+            orig_msgs = [{"role": "user", "content": "full context"}]
+            c_ok = _ScriptedClient(
+                [
+                    _mk_result('{"category":"invalid_test_data","evidence":["截断'),
+                    _mk_result(
+                        '{"category":"invalid_test_data","confidence":0.8,'
+                        '"is_repairable_by_case_update":true,'
+                        '"root_cause":"凭据错误","evidence":["401"],"suggestion":"配置密钥"}'
+                    ),
+                ]
+            )
+            _txt, cat = asyncio.run(
+                _complete_and_normalize_diagnosis(
+                    db,
+                    active_client=c_ok,
+                    messages=orig_msgs,
+                    llm_config_id=None,
+                    mock_context={},
+                    operation_type="diagnose",
+                    project_id=None,
+                    user_id=None,
+                    contract_verified_unchanged=False,
+                )
+            )
+            assert cat == "invalid_test_data"
+            assert len(c_ok.calls) == 2
+            assert len(orig_msgs) == 1
+            assert c_ok.calls[1][1].get("max_retries_override") == 0
+
+            # 4. 重试失败抛异常 -> 优雅降级不中断
+            c_fail = _ScriptedClient(
+                [
+                    _mk_result('{"category":"invalid_test_data","evidence":["截断'),
+                    RuntimeError("quota exceeded"),
+                ]
+            )
+            fallback_txt, fallback_cat = asyncio.run(
+                _complete_and_normalize_diagnosis(
+                    db,
+                    active_client=c_fail,
+                    messages=orig_msgs,
+                    llm_config_id=None,
+                    mock_context={},
+                    operation_type="diagnose",
+                    project_id=None,
+                    user_id=None,
+                    contract_verified_unchanged=False,
+                )
+            )
+            assert fallback_cat == "indeterminate"
+            assert "截断" in fallback_txt
+
+            # 5. 旧格式无 category 合法 JSON -> 不触发重试
+            c_legacy = _ScriptedClient([_mk_result(legacy_raw)])
+            _ltxt, lcat = asyncio.run(
+                _complete_and_normalize_diagnosis(
+                    db,
+                    active_client=c_legacy,
+                    messages=orig_msgs,
+                    llm_config_id=None,
+                    mock_context={},
+                    operation_type="diagnose",
+                    project_id=None,
+                    user_id=None,
+                    contract_verified_unchanged=False,
+                )
+            )
+            assert lcat == "indeterminate"
+            assert len(c_legacy.calls) == 1
+    finally:
+        engine.dispose()
+
+
+def test_prompts_include_header_and_boolean_hygiene_rules() -> None:
+    """验证系统提示词包含请求头 ASCII/空白禁令与 boolean 负向非强转选值提示。"""
+    from api_pilot.services.ai_gen.prompts import _SYSTEM_PROMPT
+
+    assert "no leading/trailing" in _SYSTEM_PROMPT.lower() or (
+        "leading/trailing spaces" in _SYSTEM_PROMPT.lower()
+    )
+    assert "not_a_boolean" in _SYSTEM_PROMPT
+    assert '"yes"' in _SYSTEM_PROMPT

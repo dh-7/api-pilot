@@ -379,6 +379,7 @@ def _execute_single_request_core(
     effective_context = {**context_vars, **(row_vars or {})}
     active_sensitive = sensitive_values if sensitive_values is not None else []
     resolved_auth_manager = auth_manager
+    is_named_profile = False
     if auth_registry is not None:
         resolved_auth_manager, profile_err, is_named_profile = auth_registry.resolve_for_case(
             case_payload.get("auth_profile")
@@ -448,6 +449,19 @@ def _execute_single_request_core(
         ]
 
     if isinstance(load_profile, dict) and load_profile:
+        lp_auth_header = (
+            None
+            if (
+                not is_named_profile
+                and auth_manager is not None
+                and auth_manager.is_auth_endpoint_request(
+                    raw_request,
+                    context_vars=effective_context,
+                    global_vars=effective_global_vars,
+                )
+            )
+            else active_auth_header
+        )
         load_metrics, actual_request, sample_resp, duration_ms = asyncio.run(
             _run_concurrent_load(
                 base_url,
@@ -461,7 +475,7 @@ def _execute_single_request_core(
                 verify_tls=verify_tls,
                 service_urls=service_urls,
                 rendered_default_headers=rendered_default_headers,
-                auth_header=active_auth_header,
+                auth_header=lp_auth_header,
             )
         )
         unresolved_vars = list(actual_request.get("unresolved_vars") or [])
@@ -610,6 +624,15 @@ def _execute_single_request_core(
         render_errors=render_errors,
     )
     unresolved_vars = find_unresolved_placeholders(rendered_request)
+    effective_auth_header = (
+        None
+        if (
+            not is_named_profile
+            and auth_manager is not None
+            and auth_manager.is_auth_endpoint_request(rendered_request)
+        )
+        else active_auth_header
+    )
     try:
         request_kwargs, actual_request = _prepare_request_kwargs(
             base_url,
@@ -617,7 +640,7 @@ def _execute_single_request_core(
             unresolved_vars,
             service_urls=service_urls,
             rendered_default_headers=rendered_default_headers,
-            auth_header=active_auth_header,
+            auth_header=effective_auth_header,
         )
     except ValueError as prep_exc:
         err_msg = f"Invalid request specification: {prep_exc}"
@@ -657,6 +680,7 @@ def _execute_single_request_core(
             raw_request,
             assertions,
             poll_cfg if isinstance(poll_cfg, dict) else None,
+            rendered_request=rendered_request,
         )
     )
 
@@ -714,6 +738,12 @@ def _execute_single_request_core(
             )
             new_unresolved = find_unresolved_placeholders(rerendered_req)
             unresolved_vars = new_unresolved
+            if (
+                not is_named_profile
+                and auth_manager is not None
+                and auth_manager.is_auth_endpoint_request(rerendered_req)
+            ):
+                refreshed_header = None
             try:
                 cur_kwargs, cur_actual_req = _prepare_request_kwargs(
                     base_url,
@@ -822,6 +852,12 @@ def _execute_single_request_core(
                     global_vars=effective_global_vars,
                     render_errors=render_errors,
                 )
+                if (
+                    not is_named_profile
+                    and auth_manager is not None
+                    and auth_manager.is_auth_endpoint_request(rendered_request)
+                ):
+                    rep_auth_header = None
                 unresolved_vars = find_unresolved_placeholders(rendered_request)
                 try:
                     request_kwargs, actual_request = _prepare_request_kwargs(
