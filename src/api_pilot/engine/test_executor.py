@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from io import TextIOWrapper
 from pathlib import Path
 from typing import Any
@@ -1853,7 +1853,7 @@ def _execute_run_inner(
                 return agg, local_results
 
             with ThreadPoolExecutor(max_workers=min(parallelism, len(batch))) as pool:
-                futures = [pool.submit(_worker_exec, item) for item in batch]
+                futures = [pool.submit(copy_context().run, _worker_exec, item) for item in batch]
                 for item, fut in zip(batch, futures, strict=True):
                     agg, local_results = fut.result()
                     case_results.extend(local_results)

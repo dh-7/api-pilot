@@ -57,7 +57,7 @@ const typeOptions: SelectOption[] = [
 const dsnPlaceholder = computed(() => {
   switch (activeConfig.value?.type) {
     case 'sqlite':
-      return 'app_readonly.db（禁止使用 :memory:）';
+      return 'sqlite:///path/to/app_readonly.db（禁止使用 :memory:）';
     case 'redis':
       return ['redis://:', '{{redis_pwd}}', '@redis.internal:6379/0'].join('');
     default:
@@ -178,7 +178,9 @@ function patchActive(patch: Partial<DataSourceConfig>): void {
       </NFormItem>
       <NAlert type="info" :show-icon="false" size="small">
         安全要求：PostgreSQL/Redis 密码严禁明文填写，必须使用
-        <code class="mono-text">&#123;&#123;secret_key&#125;&#125;</code> 引用上方敏感变量；SQLite 仅允许只读文件路径（禁止
+        <code class="mono-text">&#123;&#123;secret_key&#125;&#125;</code> 引用上方敏感变量；SQLite DSN 须以
+        <code class="mono-text">sqlite:///</code> 开头且文件须位于
+        <code class="mono-text">DATA_SOURCE_SQLITE_ROOT</code> 允许目录内（禁止
         <code class="mono-text">:memory:</code>）。
       </NAlert>
     </div>

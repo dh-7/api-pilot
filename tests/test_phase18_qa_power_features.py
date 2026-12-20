@@ -701,3 +701,75 @@ async def test_eval_llm_rbac_multi_profile_offline() -> None:
     md = render_eval_markdown_report(report)
     assert "R1_doc_horizontal_idor" in md
     assert "R2_admin_vertical_escalation" in md
+
+
+def test_t18_2_parallel_data_checks_propagates_contextvar(tmp_path: Path) -> None:
+    """验证 parallelism > 1 时线程池子线程通过 copy_context 完整继承 data_checks 运行时上下文。"""
+    import sqlite3
+
+    sqlite_root = tmp_path / "biz_dbs"
+    sqlite_root.mkdir(parents=True, exist_ok=True)
+    biz_db = sqlite_root / "items.db"
+    conn = sqlite3.connect(str(biz_db))
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
+    conn.executemany(
+        "INSERT INTO items (id, val) VALUES (?, ?)",
+        [(i, f"item-{i}") for i in range(1, 7)],
+    )
+    conn.commit()
+    conn.close()
+
+    server, base_url = _start_demo_http_server()
+    try:
+        cases = [
+            {
+                "case_id": i,
+                "case_code": f"TC_PAR_DC_{i}",
+                "name": f"并发 data_check #{i}",
+                "request": {"method": "GET", "path": "/ping"},
+                "assertions": [{"type": "status_code", "target": "", "expected": 200}],
+                "data_checks": [
+                    {
+                        "name": "verify_item",
+                        "source": "biz_sqlite",
+                        "sql": "SELECT id, val FROM items WHERE id = :id",
+                        "params": {"id": i},
+                        "assertions": [
+                            {
+                                "type": "jsonpath_eq",
+                                "target": "$.rows[0].val",
+                                "expected": f"item-{i}",
+                            }
+                        ],
+                    }
+                ],
+            }
+            for i in range(1, 7)
+        ]
+        result = execute_run(
+            {
+                "run_id": 100,
+                "base_url": base_url,
+                "global_vars": {},
+                "allow_private_networks": True,
+                "parallelism": 4,
+                "run_data_checks": True,
+                "data_source_sqlite_root": str(sqlite_root),
+                "data_sources": {
+                    "biz_sqlite": {
+                        "type": "sqlite",
+                        "dsn": f"sqlite:///{biz_db.as_posix()}",
+                        "timeout_seconds": 3.0,
+                    }
+                },
+                "cases": cases,
+            }
+        )
+        assert result["passed"] == 6, result["case_results"]
+        assert result["failed"] == 0
+        for cr in result["case_results"]:
+            assert len(cr["assertion_results"]) >= 2
+            assert all(a["passed"] is True for a in cr["assertion_results"])
+    finally:
+        server.shutdown()
+        server.server_close()
