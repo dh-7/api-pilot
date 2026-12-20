@@ -41,6 +41,28 @@ _STRICT_POSITIVE_RE = re.compile(
     r"|(?:必须|需|须|应)?(?:为)?正数|大于\s*(?:0|零)",
     re.IGNORECASE,
 )
+_STATE_TRANSITION_CONSTRAINT_RE = re.compile(
+    r"\b(?:cannot\s+(?:reopen|revert|transition|be\s+reopened|be\s+modified|change\s+status)"
+    r"|must\s+not\s+(?:reopen|revert|transition)"
+    r"|terminal\s+state"
+    r"|invalid\s+(?:state\s+)?transition"
+    r"|disallowed\s+transition"
+    r"|immutable\s+(?:once|when|after))\b"
+    r"|终态.{0,6}(?:不可|禁止|不允许)"
+    r"|(?:不可|禁止|不允许).{0,6}(?:回退|重开|重新打开|再次流转|状态变更)"
+    r"|已(?:关闭|完成|取消).{0,6}(?:不可|禁止|不允许)",
+    re.IGNORECASE,
+)
+
+
+def _has_state_transition_constraint(endpoint: ApiEndpoint) -> bool:
+    """判定接口 summary/description 是否显式声明了状态机或终态禁止流转约束。"""
+    parts = [
+        str(getattr(endpoint, "summary", None) or "").strip(),
+        str(getattr(endpoint, "description", None) or "").strip(),
+    ]
+    text = " ".join(p for p in parts if p)
+    return bool(text and _STATE_TRANSITION_CONSTRAINT_RE.search(text))
 
 
 def _requires_strict_positive(
@@ -485,8 +507,9 @@ def plan_endpoint_coverage(
                     )
                 )
         elif stype == "string":
+            has_enum = isinstance(schema.get("enum"), list) and bool(schema["enum"])
             has_explicit_len = "minLength" in schema or "maxLength" in schema
-            if has_explicit_len or f.required:
+            if not has_enum and (has_explicit_len or f.required):
                 max_len = schema.get("maxLength")
                 indet_reason: str | None = None
                 if isinstance(max_len, int) and max_len >= _MAX_SAFE_STR_LEN:
@@ -678,6 +701,22 @@ def plan_endpoint_coverage(
             )
         )
 
+    if method in _WRITE_HTTP_METHODS and _has_state_transition_constraint(endpoint):
+        _add_point(
+            PlannedCoveragePoint(
+                key="negative:invalid_state_transition",
+                category="negative",
+                title="非法状态流转/终态回退拦截",
+                description=(
+                    "针对接口文档声明的状态机/终态禁止规则（如已关闭或终态资源不可重开/回退），"
+                    "对已有或基线资源 ID（如 1）发起非法状态变更请求，"
+                    "严格断言拒绝状态码（不含 2xx）"
+                ),
+                expected_statuses=[400, 409, 422],
+                source="contract",
+            )
+        )
+
     # Protocol-level negative probes for JSON request bodies & disallowed HTTP methods
     if walk.body_kind == "json" and isinstance(walk.body_schema, dict) and walk.body_schema:
         _add_point(
@@ -797,7 +836,9 @@ def plan_endpoint_coverage(
                 category="security",
                 title="批量赋值越权探测 (Mass Assignment)",
                 description="向请求体注入 is_admin/role 等特权字段，验证服务端安全忽略或拦截",
-                expected_statuses=[ok_status, *validation_statuses, 403],
+                expected_statuses=list(
+                    dict.fromkeys([ok_status, *validation_statuses, 401, 403, 409])
+                ),
                 source="heuristic",
             )
         )

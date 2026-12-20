@@ -431,3 +431,187 @@ def test_eval_aggregate_status_never_masks_skipped_as_passed() -> None:
     )
     assert status_ok == "passed"
     assert unexec_ok is False
+
+
+def test_point_planner_state_transition_enum_dedup_and_mass_assignment_statuses() -> None:
+    """验证状态机覆盖点生成、枚举字段去重及 mass_assignment 补齐 401/409 状态码。"""
+    from api_pilot.models import ApiEndpoint
+    from api_pilot.services.coverage.point_planner import plan_endpoint_coverage
+
+    ep_state = ApiEndpoint(
+        project_id=1,
+        method="POST",
+        path="/orders/{order_id}/cancel",
+        summary="取消订单",
+        description="Cancel an order; closed tickets cannot reopen.",
+        request_schema={
+            "path_params": {"order_id": {"required": True, "schema": {"type": "integer"}}},
+            "body": {
+                "content_type": "application/json",
+                "schema": {
+                    "type": "object",
+                    "required": ["target_status"],
+                    "properties": {
+                        "target_status": {"type": "string", "enum": ["open", "closed"]},
+                    },
+                },
+            },
+        },
+        response_schema={"status_code": "200", "error_codes": ["422"]},
+    )
+    pts_state = {p.key: p for p in plan_endpoint_coverage(ep_state, sibling_methods=["POST"])}
+    assert "negative:invalid_state_transition" in pts_state
+    st_pt = pts_state["negative:invalid_state_transition"]
+    assert st_pt.source == "contract"
+    assert st_pt.expected_statuses == [400, 409, 422]
+    assert "boundary:string_len:body.target_status" not in pts_state
+    assert "param:enum:body.target_status" in pts_state
+    mass_pt = pts_state["security:mass_assignment"]
+    assert 401 in mass_pt.expected_statuses
+    assert 409 in mass_pt.expected_statuses
+
+    ep_plain = ApiEndpoint(
+        project_id=1,
+        method="POST",
+        path="/notes",
+        summary="新建便签",
+        description="Create a plain text note.",
+        request_schema={
+            "body": {
+                "content_type": "application/json",
+                "schema": {
+                    "type": "object",
+                    "required": ["title"],
+                    "properties": {"title": {"type": "string"}},
+                },
+            }
+        },
+        response_schema={"status_code": "201", "error_codes": ["422"]},
+    )
+    pts_plain = {p.key for p in plan_endpoint_coverage(ep_plain, sibling_methods=["POST"])}
+    assert "negative:invalid_state_transition" not in pts_plain
+    assert "boundary:string_len:body.title" in pts_plain
+
+
+def test_eval_order_defers_independent_delete_after_defect_probes() -> None:
+    """验证评测编排将无下游依赖的正向 DELETE/teardown 后置到缺陷探测之后。"""
+    from api_pilot.models import TestCase
+    from api_pilot.services.llm_eval_service import _order_eval_cases
+
+    c_create = TestCase(
+        id=1, project_id=1, case_code="F_CREATE", name="创建", case_type="positive",
+        request_data={"method": "POST", "path": "/items"},
+        extract_rules=[{"var_name": "item_id", "jsonpath": "$.data.id"}],
+    )
+    c_del_dep = TestCase(
+        id=2, project_id=1, case_code="F_DEL_DEP", name="被依赖删除", case_type="positive",
+        request_data={"method": "DELETE", "path": "/items/9"},
+        extract_rules=[{"var_name": "deleted_tag", "jsonpath": "$.data.tag"}],
+    )
+    c_verify_dep = TestCase(
+        id=3, project_id=1, case_code="F_VERIFY", name="验证删除", case_type="positive",
+        depends_on=["F_DEL_DEP"],
+        request_data={"method": "GET", "path": "/tags/{{deleted_tag}}"},
+    )
+    c_del_free = TestCase(
+        id=4, project_id=1, case_code="F_DEL_FREE", name="独立删除", case_type="positive",
+        request_data={"method": "DELETE", "path": "/items/1"},
+    )
+    c_teardown = TestCase(
+        id=5, project_id=1, case_code="F_TEARDOWN", name="清理", case_type="positive",
+        phase="teardown",
+        request_data={"method": "POST", "path": "/cleanup"},
+    )
+    c_probe = TestCase(
+        id=6, project_id=1, case_code="P_IDOR", name="越权探测", case_type="security",
+        request_data={"method": "DELETE", "path": "/items/1"},
+    )
+
+    ordered = _order_eval_cases(
+        [c_create, c_del_dep, c_verify_dep, c_del_free, c_teardown, c_probe],
+        positive_flow_case_ids={1, 2, 3, 4, 5},
+        defect_probe_case_ids={6},
+    )
+    assert [c.case_code for c in ordered] == [
+        "F_CREATE",
+        "F_DEL_DEP",
+        "F_VERIFY",
+        "P_IDOR",
+        "F_DEL_FREE",
+        "F_TEARDOWN",
+    ]
+
+
+def test_ai_diagnoser_extracts_public_identity_without_leaking_secrets(tmp_path: Path) -> None:
+    """验证诊断上下文仅提取白名单公开身份标识，绝不泄露密码/密钥或 {{var}} 占位符。"""
+    from sqlalchemy.orm import sessionmaker
+
+    from api_pilot.core.db import create_db_engine, init_db
+    from api_pilot.models import CaseResult, Environment, Project, TestCase, TestRun, TestSuite
+    from api_pilot.services.ai_diagnoser import build_diagnosis_context
+
+    pw_val = "-".join(["round2", "secret", "88"])
+    db_file = tmp_path / "diag_id.db"
+    engine = create_db_engine(f"sqlite:///{db_file.as_posix()}")
+    init_db(engine)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    try:
+        with factory() as db:
+            proj = Project(name="DiagIdProj")
+            db.add(proj)
+            db.flush()
+            env = Environment(
+                project_id=proj.id,
+                name="rbac",
+                base_url="http://127.0.0.1:8001",
+                auth_config={
+                    "type": "http_login",
+                    "inject_header": "Authorization",
+                    "export_var": "member_a_token",
+                    "json_body": {"username": "member_a", "password": pw_val},
+                },
+                auth_profiles={
+                    "admin": {
+                        "type": "http_login",
+                        "json_body": {"username": "admin", "credential": pw_val},
+                    },
+                    "dynamic_role": {
+                        "type": "http_login",
+                        "form_body": {"username": "{{dyn_user}}", "password": pw_val},
+                    },
+                },
+            )
+            tc = TestCase(
+                project_id=proj.id, name="越权删除", case_type="security",
+                request_data={"method": "DELETE", "path": "/audit/1"},
+                assertions=[{"type": "status_code", "target": "", "expected": 403}],
+            )
+            db.add_all([env, tc])
+            db.flush()
+            suite = TestSuite(project_id=proj.id, name="S", case_ids=[tc.id])
+            db.add(suite)
+            db.flush()
+            run = TestRun(suite_id=suite.id, env_id=env.id, status="completed", total=1, failed=1)
+            db.add(run)
+            db.flush()
+            cr = CaseResult(
+                run_id=run.id, case_id=tc.id, case_name=tc.name, status="failed", duration_ms=5,
+                actual_request={"method": "DELETE", "path": "/audit/1"},
+                actual_response={"status_code": 200},
+                assertion_results=[
+                    {"type": "status_code", "expected": 403, "actual": 200, "passed": False}
+                ],
+                error_msg="Expected 403 got 200",
+            )
+            db.add(cr)
+            db.commit()
+
+            ctx = build_diagnosis_context(db, cr)
+            assert ctx.env_auth_summary is not None
+            assert "identity=username:member_a" in ctx.env_auth_summary
+            assert "admin(username:admin)" in ctx.env_auth_summary
+            assert "dynamic_role" in ctx.env_auth_summary
+            assert "{{dyn_user}}" not in ctx.env_auth_summary
+            assert pw_val not in ctx.env_auth_summary
+    finally:
+        engine.dispose()

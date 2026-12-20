@@ -147,6 +147,31 @@ class DiagnosisContext:
     env_auth_summary: str | None = None
 
 
+_PUBLIC_IDENTITY_KEYS = ("username", "user", "account", "email", "role", "login_id")
+
+
+def _extract_public_auth_identity(cfg: dict[str, Any]) -> str | None:
+    """仅从登录体白名单字段提取公开身份标识，绝不触碰密码、密钥或模板占位符。"""
+    found: list[str] = []
+    for body_key in ("json_body", "form_body"):
+        body = cfg.get(body_key)
+        if not isinstance(body, dict):
+            continue
+        for id_key in _PUBLIC_IDENTITY_KEYS:
+            if id_key not in body:
+                continue
+            val = body[id_key]
+            if not isinstance(val, str):
+                continue
+            cleaned = val.strip()
+            if not cleaned or "{{" in cleaned or len(cleaned) > 64:
+                continue
+            found.append(f"{id_key}:{cleaned}")
+            if len(found) >= 2:
+                return ", ".join(found)
+    return ", ".join(found) if found else None
+
+
 def _fallback_assertions_from_results(
     assertion_results: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -268,12 +293,21 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
             a_hdr = str(raw_auth.get("inject_header") or "Authorization").strip() or "Authorization"
             a_var = str(raw_auth.get("export_var") or "").strip()
             var_part = f", export_var={a_var}" if a_var else ""
-            summary_parts.append(f"default_auth={a_type}(inject_header={a_hdr}{var_part})")
+            id_text = _extract_public_auth_identity(raw_auth)
+            id_part = f", identity={id_text}" if id_text else ""
+            summary_parts.append(f"default_auth={a_type}(inject_header={a_hdr}{var_part}{id_part})")
         raw_profiles = getattr(env_row, "auth_profiles", None)
         if isinstance(raw_profiles, dict) and raw_profiles:
-            p_names = sorted(str(k).strip() for k in raw_profiles.keys() if str(k).strip())
-            if p_names:
-                summary_parts.append(f"auth_profiles=[{', '.join(p_names)}]")
+            rendered_profiles: list[str] = []
+            for raw_name in sorted(raw_profiles.keys(), key=lambda k: str(k)):
+                p_name = str(raw_name).strip()
+                if not p_name:
+                    continue
+                p_cfg = raw_profiles[raw_name]
+                p_id = _extract_public_auth_identity(p_cfg) if isinstance(p_cfg, dict) else None
+                rendered_profiles.append(f"{p_name}({p_id})" if p_id else p_name)
+            if rendered_profiles:
+                summary_parts.append(f"auth_profiles=[{', '.join(rendered_profiles)}]")
         if summary_parts:
             env_auth_summary = "; ".join(summary_parts)
 

@@ -156,7 +156,8 @@ Rules:
   auto-auth injection cannot silently attach a valid token.
 - Unconstrained path-ID boundary codes: When an OpenAPI numeric path parameter (e.g., id/tid) does
   NOT explicitly declare "minimum"/"maximum", assert compatible status codes such as [400, 404, 422]
-  for zero/negative/non-existent ID boundary probes rather than asserting [200, 422].
+  for zero/negative/non-existent/overflow-integer ID boundary probes rather than asserting
+  [200, 422].
 - Anti-vacuous assertion rule: In "boundary", "negative", and "security" cases targeting behavior
   explicitly forbidden by OpenAPI Summary/Description or business rules (e.g., non-positive values,
   reopening/reverting a terminal state, unauthorized or cross-role access), NEVER include 200/201

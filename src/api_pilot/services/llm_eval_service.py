@@ -121,6 +121,74 @@ def _aggregate_case_results_status(
     return "passed", pairs[0][1], False
 
 
+def _order_eval_cases(
+    all_cases: Sequence[TestCase],
+    positive_flow_case_ids: set[int],
+    defect_probe_case_ids: set[int],
+) -> list[TestCase]:
+    """编排评测用例顺序：先跑非破坏性正向链，再跑缺陷探测，无下游依赖的 DELETE/teardown 后置。"""
+    positive_flow_cases = [tc for tc in all_cases if tc.id in positive_flow_case_ids]
+    probe_cases = [tc for tc in all_cases if tc.id in defect_probe_case_ids]
+
+    depended_codes: set[str] = set()
+    used_vars_by_idx: list[set[str]] = []
+    for tc in positive_flow_cases:
+        deps = getattr(tc, "depends_on", None) or []
+        for dep in deps:
+            if isinstance(dep, str) and dep.strip():
+                depended_codes.add(dep.strip())
+        raw_blob = json.dumps(
+            {
+                "request": getattr(tc, "request_data", None) or {},
+                "assertions": getattr(tc, "assertions", None) or [],
+            },
+            ensure_ascii=False,
+        )
+        found_vars: set[str] = set()
+        start = 0
+        while True:
+            lpos = raw_blob.find("{{", start)
+            if lpos == -1:
+                break
+            rpos = raw_blob.find("}}", lpos + 2)
+            if rpos == -1:
+                break
+            var_name = raw_blob[lpos + 2 : rpos].strip()
+            if var_name and not var_name.startswith("$"):
+                found_vars.add(var_name)
+            start = rpos + 2
+        used_vars_by_idx.append(found_vars)
+
+    leading_positive: list[TestCase] = []
+    deferred_cleanup: list[TestCase] = []
+    for idx, tc in enumerate(positive_flow_cases):
+        req = tc.request_data or {}
+        method = str(req.get("method") or "").upper()
+        phase = str(getattr(tc, "phase", None) or "").strip().lower()
+        is_destructive = method == "DELETE" or phase == "teardown"
+        if not is_destructive:
+            leading_positive.append(tc)
+            continue
+
+        code = str(getattr(tc, "case_code", None) or "").strip()
+        is_code_depended = bool(code and code in depended_codes)
+        extracted_vars = {
+            str(rule.get("var_name") or "").strip()
+            for rule in (getattr(tc, "extract_rules", None) or [])
+            if isinstance(rule, dict) and str(rule.get("var_name") or "").strip()
+        }
+        downstream_vars = set().union(*used_vars_by_idx[idx + 1 :]) if idx + 1 < len(
+            used_vars_by_idx
+        ) else set()
+        is_var_depended = bool(extracted_vars & downstream_vars)
+        if is_code_depended or is_var_depended:
+            leading_positive.append(tc)
+        else:
+            deferred_cleanup.append(tc)
+
+    return leading_positive + probe_cases + deferred_cleanup
+
+
 def _map_case_to_seeded_defect(case_obj: TestCase, *, scenario: str = "ecommerce") -> str | None:
     """将真实检出（修复版通过、缺陷版失败）的用例映射到预埋缺陷编号。"""
     req = case_obj.request_data or {}
@@ -702,11 +770,13 @@ async def _execute_golden_eval_session(
                     flush=True,
                 )
 
-        # 编排执行顺序：先跑串联正向链路，再跑缺陷探测用例
+        # 编排执行顺序：先跑非破坏性正向链，再跑缺陷探测，无下游依赖的 DELETE/teardown 后置防污染
         ep_by_id = {ep.id: ep for ep in summary.endpoints}
-        ordered_cases = [
-            tc for tc in all_cases if tc.id in positive_flow_case_ids
-        ] + [tc for tc in all_cases if tc.id in defect_probe_case_ids]
+        ordered_cases = _order_eval_cases(
+            all_cases,
+            positive_flow_case_ids,
+            defect_probe_case_ids,
+        )
 
         exec_payloads = [
             load_case_execution_payload(
