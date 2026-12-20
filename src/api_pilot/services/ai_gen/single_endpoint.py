@@ -48,6 +48,7 @@ from api_pilot.services.case_storage import (
 from api_pilot.services.coverage_planner import (
     build_baseline_request,
     evaluate_endpoint_coverage,
+    filter_coverage_points_by_strategies,
     format_coverage_plan_for_prompt,
     plan_endpoint_coverage,
     select_fast_coverage_points,
@@ -153,6 +154,22 @@ async def generate_test_cases_for_endpoint(
 
     active_client = llm_client or LLMClient()
     baseline = build_baseline_request(endpoint)
+    has_env_auto_auth = bool(
+        target_env is not None
+        and isinstance(target_env.auth_config, dict)
+        and str(target_env.auth_config.get("type") or "").strip()
+    )
+    if has_env_auto_auth and isinstance(baseline.get("headers"), dict):
+        inject_lower = env_inject_header.lower()
+        baseline["headers"] = {
+            hk: hv
+            for hk, hv in baseline["headers"].items()
+            if not (
+                str(hk).strip().lower() == inject_lower
+                and isinstance(hv, str)
+                and ("{{auth_token}}" in hv or "{{api_key}}" in hv)
+            )
+        }
     planned_points = plan_endpoint_coverage(
         endpoint,
         sibling_methods=sibling_methods,
@@ -173,8 +190,13 @@ async def generate_test_cases_for_endpoint(
             or "performance" in active_strategies
             or "idempotency" in active_strategies
         )
+        filtered_points = (
+            filter_coverage_points_by_strategies(planned_points, active_strategies)
+            if need_checklist
+            else []
+        )
         coverage_plan_text = (
-            format_coverage_plan_for_prompt(planned_points) if need_checklist else None
+            format_coverage_plan_for_prompt(filtered_points) if filtered_points else None
         )
     probe_prompt_text = format_probe_observation_for_prompt(probe_obs)
     messages = build_generation_messages(

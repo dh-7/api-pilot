@@ -21,7 +21,7 @@ from api_pilot.core.llm_client import (
 )
 from api_pilot.core.security import redact_sensitive_payload
 from api_pilot.engine.extractor import find_unresolved_placeholders
-from api_pilot.models import ApiEndpoint, CaseResult, TestCase, TestRun
+from api_pilot.models import ApiEndpoint, CaseResult, Environment, TestCase, TestRun
 from api_pilot.services.runner_service import TestRunNotFoundError
 from api_pilot.specs.schema_utils import prune_schema_for_prompt, serialize_bounded_json
 
@@ -50,6 +50,20 @@ _DIAGNOSIS_SYSTEM_PROMPT = """你是一名资深的后端 API 与 QA 可靠性�
   可能导致非预期的 422/404/400 响应。
 - 当失败属于真实服务端缺陷（"real_bug"）、环境配置问题（"env_issue"）
   或网络故障（"network_error"）时，严禁建议放宽断言或修改测试用例来掩盖问题。
+
+real_bug 与 outdated_case / invalid_test_data 的严格分界铁律：
+- 满足以下三要素时**必须归类为 "real_bug"**（且 is_repairable_by_case_update=false，严禁判为
+  "invalid_test_data" 或 "outdated_case"）：
+  1. actual_request 无未解析的 {{var_name}} 占位符，且无网络/环境故障；
+  2. 接口文档/契约明确禁止该行为（如仅限管理员、仅限资源属主、要求正数/范围约束、
+     终态不可回退或未授权禁止访问）；
+  3. 服务端返回 2xx 业务成功并实质执行了被禁止的读取、修改或删除操作
+     （请结合 "Auth Profile" 与 "Environment Auth Roles" 确认实际发包身份为低权限或匿名）。
+- 显式豁免：
+  * 批量赋值探测附加未知字段后服务端静默忽略（特权字段未生效）返回 2xx → 归为 "outdated_case"；
+  * 用例对文档未声明限制的字段或合法临界值误写 4xx 断言 → 归为 "outdated_case"；
+  * "invalid_test_data" 仅适用于正向用例/前置依赖数据错误、存在未解析占位符或无关背景字段
+    写错导致非预期 4xx 报错的场景。
 
 请将根因严格归类为以下 7 个枚举之一：
 - real_bug: 真实的服务端业务逻辑、参数校验、权限控制或数据一致性缺陷
@@ -129,6 +143,8 @@ class DiagnosisContext:
     recent_history: list[dict[str, Any]] = field(default_factory=list)
     endpoint_description: str | None = None
     contract_verified_unchanged: bool = False
+    auth_profile: str | None = None
+    env_auth_summary: str | None = None
 
 
 def _fallback_assertions_from_results(
@@ -232,6 +248,35 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
     )
 
     recent_history: list[dict[str, Any]] = []
+    auth_profile = (
+        str(getattr(test_case, "auth_profile", None) or "").strip() or None
+        if test_case is not None
+        else None
+    )
+    env_auth_summary: str | None = None
+    run_row = db.get(TestRun, case_result.run_id)
+    env_row = (
+        db.get(Environment, run_row.env_id)
+        if (run_row is not None and run_row.env_id is not None)
+        else None
+    )
+    if env_row is not None:
+        summary_parts: list[str] = []
+        raw_auth = getattr(env_row, "auth_config", None)
+        if isinstance(raw_auth, dict) and str(raw_auth.get("type") or "").strip():
+            a_type = str(raw_auth.get("type") or "").strip()
+            a_hdr = str(raw_auth.get("inject_header") or "Authorization").strip() or "Authorization"
+            a_var = str(raw_auth.get("export_var") or "").strip()
+            var_part = f", export_var={a_var}" if a_var else ""
+            summary_parts.append(f"default_auth={a_type}(inject_header={a_hdr}{var_part})")
+        raw_profiles = getattr(env_row, "auth_profiles", None)
+        if isinstance(raw_profiles, dict) and raw_profiles:
+            p_names = sorted(str(k).strip() for k in raw_profiles.keys() if str(k).strip())
+            if p_names:
+                summary_parts.append(f"auth_profiles=[{', '.join(p_names)}]")
+        if summary_parts:
+            env_auth_summary = "; ".join(summary_parts)
+
     if case_result.case_id is not None:
         hist_rows = list(
             db.scalars(
@@ -285,6 +330,8 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
         recent_history=recent_history,
         endpoint_description=endpoint_description,
         contract_verified_unchanged=contract_verified_unchanged,
+        auth_profile=auth_profile,
+        env_auth_summary=env_auth_summary,
     )
 
 
@@ -317,6 +364,14 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
     unresolved_line = (
         f"- Unresolved Template Variables Detected: {', '.join(str(v) for v in unresolved_vars)}\n"
         if unresolved_vars
+        else ""
+    )
+    auth_profile_line = (
+        f"- Auth Profile: {context.auth_profile or 'default (环境默认鉴权)'}\n"
+    )
+    env_auth_line = (
+        f"- Environment Auth Roles: {context.env_auth_summary}\n"
+        if context.env_auth_summary
         else ""
     )
     drift_line = (
@@ -373,6 +428,8 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         f"- Preconditions: {json.dumps(context.preconditions, ensure_ascii=False)}\n"
         f"- Expected Result Summary: {context.expected_result or '(none)'}\n"
         f"- Execution Status: {context.status} (attempts={context.attempts})\n"
+        f"{auth_profile_line}"
+        f"{env_auth_line}"
         f"{unresolved_line}"
         f"{drift_line}"
         f"- Expected Assertions:\n"

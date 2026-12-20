@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import re
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 from api_pilot.engine.extractor import OMIT_SENTINEL
 from api_pilot.models import ApiEndpoint
@@ -35,6 +35,40 @@ _MAX_SAFE_ARRAY_ITEMS = 256
 _READ_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _WRITE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH"})
 _STANDARD_HTTP_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH")
+_NON_NEGATIVE_RE = re.compile(r"\bnon[-\s]?negative\b|>=\s*0|非负", re.IGNORECASE)
+_STRICT_POSITIVE_RE = re.compile(
+    r"\b(?:strictly\s+positive|positive|greater\s+than\s+(?:0|zero)|>\s*0)\b"
+    r"|(?:必须|需|须|应)?(?:为)?正数|大于\s*(?:0|零)",
+    re.IGNORECASE,
+)
+
+
+def _requires_strict_positive(
+    field: FieldSpec,
+    endpoint: ApiEndpoint,
+    *,
+    numeric_body_query_count: int,
+) -> bool:
+    """判定数值字段是否声明了严格正数语义（显式排除 non-negative / 非负 / >=0）。"""
+    field_desc = str((field.schema or {}).get("description") or "").strip()
+    if field_desc:
+        if _NON_NEGATIVE_RE.search(field_desc):
+            return False
+        if _STRICT_POSITIVE_RE.search(field_desc):
+            return True
+
+    raw_ep_desc = getattr(endpoint, "description", None)
+    ep_desc = raw_ep_desc.strip() if isinstance(raw_ep_desc, str) else ""
+    if not ep_desc or _NON_NEGATIVE_RE.search(ep_desc):
+        return False
+    if not _STRICT_POSITIVE_RE.search(ep_desc):
+        return False
+    if numeric_body_query_count == 1:
+        return True
+    ep_desc_lower = ep_desc.lower()
+    leaf_name = field.path.rsplit(".", 1)[-1].replace("[]", "").lower()
+    tokens = [tok for tok in re.split(r"[_\-\s]+", leaf_name) if len(tok) >= 3]
+    return leaf_name in ep_desc_lower or any(tok in ep_desc_lower for tok in tokens)
 
 
 def _set_nested_path(container: Any, segments: tuple[str, ...], value: Any) -> Any:
@@ -208,6 +242,12 @@ def plan_endpoint_coverage(
 
     walk: SchemaWalkResult = walk_request_schema(req_schema, max_depth=max_depth)
     fields = walk.fields
+    numeric_body_query_count = sum(
+        1
+        for item in fields
+        if item.location in {"body", "query"}
+        and _resolve_schema_type(item.schema) in {"integer", "number"}
+    )
 
     points: list[PlannedCoveragePoint] = [
         PlannedCoveragePoint(
@@ -387,14 +427,28 @@ def plan_endpoint_coverage(
                     )
                 )
             else:
+                non_pos_source: Literal["contract", "heuristic", "advisory"]
+                if loc == "path":
+                    non_pos_statuses = [400, 404, 422]
+                    non_pos_source = "heuristic"
+                elif _requires_strict_positive(
+                    f,
+                    endpoint,
+                    numeric_body_query_count=numeric_body_query_count,
+                ):
+                    non_pos_statuses = validation_statuses
+                    non_pos_source = "contract"
+                else:
+                    non_pos_statuses = [ok_status, *validation_statuses]
+                    non_pos_source = "heuristic"
                 _add_point(
                     PlannedCoveragePoint(
                         key=f"boundary:non_positive:{target_id}",
                         category="boundary",
                         title=f"数值零/负值边界 {target_id}",
                         description=f"测试 {target_id} 为 0 或负数的边界行为",
-                        expected_statuses=[ok_status, *validation_statuses],
-                        source="heuristic",
+                        expected_statuses=non_pos_statuses,
+                        source=non_pos_source,
                     )
                 )
             if "maximum" in schema or "exclusiveMaximum" in schema:
@@ -1047,6 +1101,36 @@ def select_fast_coverage_points(
     return selected
 
 
+def filter_coverage_points_by_strategies(
+    points: Sequence[PlannedCoveragePoint],
+    strategies: Sequence[CaseType],
+) -> list[PlannedCoveragePoint]:
+    """按本次请求的策略集合过滤覆盖率检查点，避免未请求维度挤占 Prompt 配额。"""
+    strategy_set = set(strategies)
+    filtered: list[PlannedCoveragePoint] = []
+    for pt in points:
+        cat = pt.category
+        if cat == "positive":
+            keep = "positive" in strategy_set
+        elif cat == "boundary":
+            keep = "boundary" in strategy_set
+        elif cat in {"negative", "param_validation", "error_code"}:
+            keep = "negative" in strategy_set
+        elif cat == "business":
+            keep = bool(strategy_set & {"positive", "boundary", "negative"})
+        elif cat == "security":
+            keep = "security" in strategy_set
+        elif cat == "performance":
+            keep = "performance" in strategy_set
+        elif cat == "idempotency":
+            keep = "idempotency" in strategy_set
+        else:
+            keep = True
+        if keep:
+            filtered.append(pt)
+    return filtered
+
+
 def format_coverage_plan_for_prompt(points: Sequence[PlannedCoveragePoint]) -> str:
     """Format planned coverage points into a compact prompt section for LLM guidance."""
     lines = ["Derived Contract Coverage Checklist (aim to cover these points):"]
@@ -1069,6 +1153,7 @@ __all__ = [
     "_has_nonempty_2xx_response_schema",
     "_set_nested_path",
     "build_baseline_request",
+    "filter_coverage_points_by_strategies",
     "format_coverage_plan_for_prompt",
     "plan_advisory_points",
     "plan_endpoint_coverage",

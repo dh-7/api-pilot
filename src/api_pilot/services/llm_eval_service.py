@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -96,6 +97,28 @@ def _is_unexecutable_result(item: dict[str, Any]) -> bool:
     if "unresolved template variable" in err_msg:
         return True
     return False
+
+
+def _aggregate_case_results_status(
+    pairs: Sequence[tuple[dict[str, Any], CaseResult | None]],
+    *,
+    has_skip_if: bool = False,
+) -> tuple[str, CaseResult | None, bool]:
+    """聚合单用例结果状态；未配置 skip_if 的 skipped 视为连坐未执行，避免伪装成 passed。"""
+    if not pairs:
+        return "error", None, True
+    for raw_it, cr_it in pairs:
+        if _is_unexecutable_result(raw_it):
+            return str(raw_it.get("status") or "error"), cr_it, True
+    for raw_it, cr_it in pairs:
+        st = str(raw_it.get("status") or "error")
+        if st in {"failed", "error"}:
+            return st, cr_it, False
+    for raw_it, cr_it in pairs:
+        st = str(raw_it.get("status") or "")
+        if st == "skipped":
+            return "skipped", cr_it, not has_skip_if
+    return "passed", pairs[0][1], False
 
 
 def _map_case_to_seeded_defect(case_obj: TestCase, *, scenario: str = "ecommerce") -> str | None:
@@ -773,23 +796,16 @@ async def _execute_golden_eval_session(
         detected_defect_ids: set[str] = set()
         case_diffs: list[dict[str, Any]] = []
 
-        def _aggregate_status(
-            pairs: list[tuple[dict[str, Any], CaseResult | None]],
-        ) -> tuple[str, CaseResult | None, bool]:
-            if not pairs:
-                return "error", None, True
-            for raw_it, cr_it in pairs:
-                if _is_unexecutable_result(raw_it):
-                    return str(raw_it.get("status") or "error"), cr_it, True
-            for raw_it, cr_it in pairs:
-                st = str(raw_it.get("status") or "error")
-                if st in {"failed", "error"}:
-                    return st, cr_it, False
-            return "passed", pairs[0][1], False
-
         for tc in ordered_cases:
-            f_status, f_cr, f_unexec = _aggregate_status(fixed_pairs_by_cid.get(tc.id, []))
-            b_status, b_cr, _b_unexec = _aggregate_status(buggy_pairs_by_cid.get(tc.id, []))
+            has_skip_if = bool(getattr(tc, "skip_if", None))
+            f_status, f_cr, f_unexec = _aggregate_case_results_status(
+                fixed_pairs_by_cid.get(tc.id, []),
+                has_skip_if=has_skip_if,
+            )
+            b_status, b_cr, _b_unexec = _aggregate_case_results_status(
+                buggy_pairs_by_cid.get(tc.id, []),
+                has_skip_if=has_skip_if,
+            )
 
             defect_id: str | None = None
             if f_unexec:

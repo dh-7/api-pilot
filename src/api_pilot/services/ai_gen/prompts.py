@@ -157,6 +157,20 @@ Rules:
 - Unconstrained path-ID boundary codes: When an OpenAPI numeric path parameter (e.g., id/tid) does
   NOT explicitly declare "minimum"/"maximum", assert compatible status codes such as [400, 404, 422]
   for zero/negative/non-existent ID boundary probes rather than asserting [200, 422].
+- Anti-vacuous assertion rule: In "boundary", "negative", and "security" cases targeting behavior
+  explicitly forbidden by OpenAPI Summary/Description or business rules (e.g., non-positive values,
+  reopening/reverting a terminal state, unauthorized or cross-role access), NEVER include 200/201
+  in status_code.expected; assert strictly the rejection codes (e.g., [400, 422], [400, 409, 422],
+  [401, 403], or [403, 404]).
+- Business-rule & state-machine priority: Read Summary/Description carefully and prioritize
+  dedicated high-value boundary/negative/security cases for explicit invariants (positive/range
+  requirements, terminal-state transition bans, owner/admin authorization rules). When probing a
+  path parameter referencing a business resource ID, prefer realistic seed/existing IDs such as 1
+  over spending the entire budget on repetitive malformed-JSON or 415 templates.
+- Environment auto-auth cooperation: When Environment Context indicates "auto_auth=enabled", omit
+  hardcoded Authorization headers on protected cases and NEVER invent undefined {{access_token}}
+  placeholders; do not emit a credential-less phase="setup" login step in chained flows when the
+  environment already handles authentication automatically.
 - Output pure JSON with no trailing prose."""
 
 def format_environment_context(env: Environment | None) -> tuple[str | None, list[str]]:
@@ -188,13 +202,30 @@ def format_environment_context(env: Environment | None) -> tuple[str | None, lis
         all_var_names.append(sk)
         non_secret_items.append(f"{sk}=<secret>")
 
+    raw_auth = getattr(env, "auth_config", None)
+    if isinstance(raw_auth, dict) and str(raw_auth.get("type") or "").strip():
+        auth_type = str(raw_auth.get("type") or "").strip()
+        inject_header = (
+            str(raw_auth.get("inject_header") or "Authorization").strip() or "Authorization"
+        )
+        export_var = str(raw_auth.get("export_var") or "").strip()
+        if export_var and export_var not in all_var_names:
+            all_var_names.append(export_var)
+        export_note = f", export_var={export_var}" if export_var else ""
+        non_secret_items.append(
+            f"auto_auth=enabled(type={auth_type}, inject_header={inject_header}{export_note}; "
+            "受保护接口已由环境自动注入鉴权头，无需手写无凭据登录 setup 步骤或虚构未定义 "
+            "token 变量；测试未授权场景请设置 auth_profile='none' 或置空对应鉴权头)"
+        )
+
     raw_profiles = getattr(env, "auth_profiles", None)
     if isinstance(raw_profiles, dict) and raw_profiles:
         profile_names = sorted(str(k).strip() for k in raw_profiles.keys() if str(k).strip())
         if profile_names:
             non_secret_items.append(
                 f"auth_profiles=[{', '.join(profile_names)}] "
-                "(可用 case.auth_profile 指定身份槽位，'none' 表示不注入鉴权)"
+                "(可用 case.auth_profile 指定身份槽位并由环境自动注入鉴权头，"
+                "勿手写鉴权头或引用未定义 token 变量；'none' 表示不注入鉴权)"
             )
 
     if not non_secret_items:
@@ -490,6 +521,9 @@ def build_flow_generation_messages(
         "- Keep login credentials consistent with the preceding registration step if both exist.\n"
         "- When adding defect probes alongside a DELETE step, place read/auth probes that rely on "
         "an existing {{extracted_id}} BEFORE the DELETE step, or target a literal ID afterwards.\n"
+        "- If Environment Context indicates auto_auth=enabled, chain core business resource steps "
+        "directly without adding a credential-less login phase='setup' step (to avoid setup "
+        "fail-fast skipping downstream cases); use auth_profile for multi-role steps.\n"
         f"{rules_block}"
         f"{roles_block}"
         f"{mode_rules}"
