@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -260,8 +261,50 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _replace_directory_contents_in_place(src_dir: Path, target_dir: Path) -> None:
+    """在独立挂载点（如 Docker Volume）内原地原子替换目录内容并支持失败回滚。"""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_hex(4)
+    backup_name = f".pre-restore.{token}"
+    backup_dir = target_dir / backup_name
+    backup_dir.mkdir()
+    moved_names: list[str] = []
+    created_names: list[str] = []
+    try:
+        for child in list(target_dir.iterdir()):
+            if child.name == backup_name or child.name.startswith(".pre-restore."):
+                continue
+            child.rename(backup_dir / child.name)
+            moved_names.append(child.name)
+        for item in src_dir.iterdir():
+            dest = target_dir / item.name
+            if item.is_dir():
+                shutil.copytree(item, dest)
+            else:
+                shutil.copy2(item, dest)
+            created_names.append(item.name)
+    except Exception:
+        for name in created_names:
+            created_path = target_dir / name
+            if created_path.is_dir():
+                shutil.rmtree(created_path, ignore_errors=True)
+            else:
+                created_path.unlink(missing_ok=True)
+        for name in moved_names:
+            orig_path = backup_dir / name
+            if orig_path.exists():
+                orig_path.rename(target_dir / name)
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        raise
+    else:
+        shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def _replace_directory_atomically(src_dir: Path, target_dir: Path) -> None:
-    """使用同父目录暂存+原子改名替换目录，并在异常时自动回滚旧目录。"""
+    """使用同父目录暂存+原子改名替换目录；挂载点或 EBUSY/EXDEV 自动降级原地替换。"""
+    if target_dir.exists() and os.path.ismount(target_dir):
+        _replace_directory_contents_in_place(src_dir, target_dir)
+        return
     target_dir.parent.mkdir(parents=True, exist_ok=True)
     token = secrets.token_hex(4)
     staging_dir = target_dir.parent / f".{target_dir.name}.restoring.{token}"
@@ -270,8 +313,15 @@ def _replace_directory_atomically(src_dir: Path, target_dir: Path) -> None:
     moved_old = False
     try:
         if target_dir.exists():
-            target_dir.rename(backup_dir)
-            moved_old = True
+            try:
+                target_dir.rename(backup_dir)
+                moved_old = True
+            except OSError as exc:
+                if exc.errno in {errno.EBUSY, errno.EXDEV}:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                    _replace_directory_contents_in_place(src_dir, target_dir)
+                    return
+                raise
         staging_dir.rename(target_dir)
     except Exception:
         if moved_old and backup_dir.exists() and not target_dir.exists():

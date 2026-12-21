@@ -35,10 +35,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# 升级 Debian Bookworm 安全补丁、安装 PostgreSQL 客户端工具并创建非 root 运行用户
+# 升级 Debian Bookworm 安全补丁、安装匹配 PostgreSQL 16 的官方客户端工具（pg_dump/pg_restore 16）并创建非 root 运行用户
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-client && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl gnupg && \
+    install -d /usr/share/postgresql-common/pgdg && \
+    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc && \
+    echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list && \
+    apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-client-16 && \
+    apt-get purge -y --auto-remove curl gnupg && \
     apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/* /root/.cache /tmp/.cache && \
     groupadd --gid 1000 --system apipilot && \

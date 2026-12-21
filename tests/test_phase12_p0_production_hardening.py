@@ -1078,3 +1078,55 @@ async def test_p0_d2_sql_pagination_filters_and_cors_expose_headers(tmp_path: Pa
     finally:
         app.dependency_overrides.clear()
         engine.dispose()
+
+
+def test_replace_directory_atomically_handles_mountpoint_and_ebusy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归验证：目标目录为挂载点或 rename 报 EBUSY 时原地安全替换并清理备份目录。"""
+    import errno
+    import os
+
+    from api_pilot.services.maintenance_service import _replace_directory_atomically
+
+    src = tmp_path / "src_cases"
+    dst = tmp_path / "mount_cases"
+    (src / "sub").mkdir(parents=True)
+    (src / "new.yaml").write_text("case: new\n", encoding="utf-8")
+    (src / "shared.yaml").write_text("case: updated\n", encoding="utf-8")
+    (src / "sub" / "nested.yaml").write_text("case: nested\n", encoding="utf-8")
+
+    # 场景 1：os.path.ismount 返回 True -> 直接原地替换
+    (dst / "old_dir").mkdir(parents=True)
+    (dst / "stale.yaml").write_text("case: stale\n", encoding="utf-8")
+    (dst / "shared.yaml").write_text("case: old\n", encoding="utf-8")
+
+    real_ismount = os.path.ismount
+    monkeypatch.setattr(os.path, "ismount", lambda p: Path(p) == dst or real_ismount(p))
+    _replace_directory_atomically(src, dst)
+    assert (dst / "new.yaml").read_text(encoding="utf-8") == "case: new\n"
+    assert (dst / "shared.yaml").read_text(encoding="utf-8") == "case: updated\n"
+    assert (dst / "sub" / "nested.yaml").read_text(encoding="utf-8") == "case: nested\n"
+    assert not (dst / "stale.yaml").exists()
+    assert not (dst / "old_dir").exists()
+    assert not any(p.name.startswith(".pre-restore.") for p in dst.iterdir())
+
+    # 场景 2：ismount 为 False 但 rename(backup_dir) 抛 EBUSY -> 降级原地替换
+    monkeypatch.setattr(os.path, "ismount", real_ismount)
+    dst2 = tmp_path / "busy_cases"
+    dst2.mkdir()
+    (dst2 / "obsolete.yaml").write_text("old\n", encoding="utf-8")
+    real_rename = Path.rename
+
+    def _busy_rename(self: Path, target: str | os.PathLike[str]) -> Path:
+        if self == dst2:
+            raise OSError(errno.EBUSY, "Device or resource busy")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", _busy_rename)
+    _replace_directory_atomically(src, dst2)
+    assert (dst2 / "new.yaml").read_text(encoding="utf-8") == "case: new\n"
+    assert not (dst2 / "obsolete.yaml").exists()
+    assert not any(p.name.startswith(".pre-restore.") for p in dst2.iterdir())
+    assert not any(".restoring." in p.name for p in tmp_path.iterdir())

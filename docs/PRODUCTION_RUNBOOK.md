@@ -43,7 +43,7 @@
 | `AUTO_MIGRATE_ON_STARTUP` | 多副本必须为 `false` | 交由独立 `migrate` 服务/Job 串行执行 |
 | `APIPILOT_SECRET_KEY` | 独立高熵随机串（禁止默认/占位符） | `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
 | `APIPILOT_ENCRYPTION_KEY` | 与 JWT 密钥分离的独立高熵随机串 | `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
-| `INITIAL_ADMIN_PASSWORD` | 强口令（`>= 8` 位含字母与数字，禁默认/占位符） | 首次登录后强制触发改密（`must_change_password`） |
+| `INITIAL_ADMIN_PASSWORD` | 强口令（`>= 8` 位含字母与数字，禁默认/占位符） | 使用默认密码或管理员重置时强制触发 `must_change_password` 改密；自定义强口令初始化时为 `false` |
 | `METRICS_AUTH_TOKEN` | 非占位符随机 Bearer 令牌 | 供 Prometheus 抓取 `/metrics` |
 | `CORS_ALLOWED_ORIGINS` | 显式 HTTPS 源（禁 `*`） | 例：`https://apipilot.your-org.com` |
 | `ALLOW_PRIVATE_NETWORK_URLS` | 默认 `false`（强安全边界） | 内部靶机走下述 `ALLOWED_TARGET_HOSTS` 白名单 |
@@ -65,13 +65,13 @@
 cp .env.production.example .env.production
 chmod 600 .env.production
 
-# 2. 构建镜像并按依赖健康顺序启动（postgres/redis -> migrate -> api -> worker）
-docker compose up -d --build
+# 2. 构建镜像并按依赖健康顺序启动（--env-file 确保宿主机端口/镜像变量插值与容器内配置一致）
+docker compose --env-file .env.production up -d --build
 
 # 3. 核验服务状态与就绪探针
-docker compose ps
+docker compose --env-file .env.production ps
 curl -fsS http://127.0.0.1:8000/health/ready
-docker compose exec worker api-pilot worker-health --max-age-seconds 60
+docker compose --env-file .env.production exec worker api-pilot worker-health --max-age-seconds 60
 ```
 
 前置 Caddy / Nginx 将 HTTPS 流量反代至 `127.0.0.1:8000`（默认绑定回环地址，防止绕过 TLS 裸暴露），并限制公网访问 `/metrics`。首次登录管理员账号后立即修改默认密码。

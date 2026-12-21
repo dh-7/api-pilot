@@ -62,9 +62,9 @@ spec:
                 - worker-health
                 - --max-age-seconds
                 - "60"
-            initialDelaySeconds: 15
-            periodSeconds: 20
-            timeoutSeconds: 5
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 15
           readinessProbe:
             exec:
               command:
@@ -72,9 +72,9 @@ spec:
                 - worker-health
                 - --max-age-seconds
                 - "60"
-            initialDelaySeconds: 10
-            periodSeconds: 15
-            timeoutSeconds: 5
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 15
           volumeMounts:
             - name: shared-storage
               mountPath: /data
