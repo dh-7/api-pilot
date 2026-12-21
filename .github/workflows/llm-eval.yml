@@ -3,9 +3,23 @@ name: ApiPilot Real LLM Golden Evaluation
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   workflow_dispatch:
     inputs:
+      scenario:
+        description: Evaluation scenario suite
+        type: choice
+        options:
+          - ecommerce
+          - ticketing
+          - rbac
+          - all
+        required: false
+        default: ecommerce
       min_score:
         description: Minimum acceptable overall evaluation score (0.0 ~ 1.0)
         required: false
@@ -16,10 +30,11 @@ on:
 jobs:
   llm-golden-eval:
     name: Real LLM Quality Gate (Target App Golden Benchmark)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
       - name: Install dependencies
@@ -33,11 +48,13 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY || 'sk-mock' }}
         run: |
           uv run api-pilot eval-llm \
+            --scenario "${{ github.event.inputs.scenario || 'ecommerce' }}" \
             --min-score "${{ github.event.inputs.min_score || '0.80' }}" \
-            --report-out reports/llm_eval_report.json
+            --report-out reports/llm_eval_report.json \
+            --report-md reports/llm_eval_report.md
       - name: Upload Evaluation Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: llm-eval-report
-          path: reports/llm_eval_report.json
+          path: reports/

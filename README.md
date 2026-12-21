@@ -42,6 +42,7 @@ docker compose up -d --build
 ```
 - `migrate` 服务自动执行 `alembic upgrade head`；`api` 服务以 `RUN_DISPATCH_MODE=worker` 多 worker 无状态启动；`worker` 服务运行 `api-pilot worker --concurrency 4 --enable-scheduler`。
 - Kubernetes 生产清单模板见 `deploy/k8s/`（含 ConfigMap/Secret 模板、API/Worker Deployment、HPA 与 TLS Ingress）。
+- 完整上线配置、密钥轮转、备份恢复、监控告警与故障排查步骤见 [生产部署与运维 Runbook](docs/PRODUCTION_RUNBOOK.md)。
 
 ### 3. 启动内置电商靶场服务（可选演示/联调）
 ```powershell
