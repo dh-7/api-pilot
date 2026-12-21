@@ -11,11 +11,10 @@ import tempfile
 import time
 import uuid
 from contextlib import suppress
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.core.config import Settings, get_settings
@@ -94,58 +93,17 @@ def claim_next_pending_run(
     lease_seconds: int = 45,
 ) -> int | None:
     """原子抢占一条待执行 TestRun（PostgreSQL 用 SKIP LOCKED，SQLite 用条件 UPDATE）。"""
-    now = utc_now()
-    lease_exp = now + timedelta(seconds=max(10, int(lease_seconds)))
+    from api_pilot.core.async_utils import claim_next_pending_row
 
-    with session_factory() as session:
-        bind = session.get_bind()
-        is_pg = bind is not None and bind.dialect.name == "postgresql"
-        db_now = _db_time(session, now)
-        db_lease = _db_time(session, lease_exp)
-
-        if is_pg:
-            run = session.scalars(
-                select(TestRun)
-                .where(TestRun.status == "pending")
-                .order_by(TestRun.id.asc())
-                .with_for_update(skip_locked=True)
-                .limit(1)
-            ).first()
-            if run is None:
-                return None
-            run.status = "running"
-            run.worker_id = worker_id
-            run.claimed_at = db_now
-            run.heartbeat_at = db_now
-            run.lease_expires_at = db_lease
-            if run.started_at is None:
-                run.started_at = db_now
-            session.commit()
-            return run.id
-
-        candidate_id = session.scalar(
-            select(TestRun.id)
-            .where(TestRun.status == "pending")
-            .order_by(TestRun.id.asc())
-            .limit(1)
-        )
-        if candidate_id is None:
-            return None
-        res = session.execute(
-            update(TestRun)
-            .where(TestRun.id == candidate_id, TestRun.status == "pending")
-            .values(
-                status="running",
-                worker_id=worker_id,
-                claimed_at=db_now,
-                heartbeat_at=db_now,
-                lease_expires_at=db_lease,
-                started_at=db_now,
-            )
-            .execution_options(synchronize_session=False)
-        )
-        session.commit()
-        return int(candidate_id) if int(getattr(res, "rowcount", 0) or 0) == 1 else None
+    return claim_next_pending_row(
+        session_factory,
+        TestRun,
+        worker_id=worker_id,
+        lease_seconds=lease_seconds,
+        min_lease_seconds=10,
+        now=utc_now(),
+        db_time_fn=_db_time,
+    )
 
 
 async def execute_claimed_run(

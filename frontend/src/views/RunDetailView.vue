@@ -25,6 +25,9 @@ import {
 } from 'naive-ui';
 import { ArrowLeft, Download, RefreshCw, RotateCcw, Sparkles, Square } from 'lucide-vue-next';
 import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
+import { useRunPolling } from '@/composables/useRunPolling';
+import { useTablePage } from '@/composables/useTablePage';
 import { listEnvironments } from '@/api/environments';
 import { listLlmConfigs } from '@/api/llmConfigs';
 import {
@@ -58,7 +61,6 @@ import type {
 } from '@/api/types';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import DiagnosisCard from '@/components/runs/DiagnosisCard.vue';
-import { useRunPolling } from '@/composables/useRunPolling';
 import { useAiJobsStore } from '@/stores/aiJobs';
 import { appendSsrfGuidance } from '@/utils/ssrfHint';
 import {
@@ -72,6 +74,7 @@ import {
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
+const { runAction } = useAsyncAction(message);
 const aiJobsStore = useAiJobsStore();
 
 const pid = computed(() => Number(route.params.pid));
@@ -95,10 +98,12 @@ const selectedResult = ref<CaseResultRead | null>(null);
 const detailLoading = ref(false);
 
 const caseResultsPage = ref<CaseResultRead[]>([]);
-const caseResultsTotal = ref(0);
-const caseResultsLoading = ref(false);
-const resultPage = ref(1);
-const resultPageSize = ref(50);
+const {
+  pagination: resultPagination,
+  loading: caseResultsLoading,
+  offset: resultOffset,
+  resetPage: resetResultPage,
+} = useTablePage(50, [20, 50, 100, 200]);
 
 const environments = ref<EnvironmentRead[]>([]);
 const repairProposals = ref<RepairProposalRead[]>([]);
@@ -141,16 +146,13 @@ async function loadRepairAndRevisions(caseId: number | null): Promise<void> {
 async function handleCreateRepairProposal(): Promise<void> {
   const cr = selectedResult.value;
   if (!cr) return;
-  repairLoading.value = true;
-  try {
-    await createRepairProposal(cr.id, { llm_config_id: selectedLlmConfigId.value });
-    message.success('已生成受控 AI 修复提案，请审核 Diff 并执行隔离验证');
-    await loadRepairAndRevisions(cr.case_id);
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    repairLoading.value = false;
-  }
+  await runAction(
+    async () => {
+      await createRepairProposal(cr.id, { llm_config_id: selectedLlmConfigId.value });
+      await loadRepairAndRevisions(cr.case_id);
+    },
+    { loadingRef: repairLoading, successMessage: '已生成受控 AI 修复提案，请审核 Diff 并执行隔离验证' },
+  );
 }
 
 async function handleVerifyProposal(prop: RepairProposalRead): Promise<void> {
@@ -159,62 +161,53 @@ async function handleVerifyProposal(prop: RepairProposalRead): Promise<void> {
     message.warning('请先选择用于隔离验证的目标环境');
     return;
   }
-  repairLoading.value = true;
-  try {
-    const res = await verifyRepairProposal(prop.id, {
-      env_id: targetEnv,
-      replay_prerequisites: replayPrerequisites.value,
-    });
-    if (res.status === 'verified') {
-      message.success('隔离回归验证通过！现在可以人工确认应用');
-    } else {
-      message.warning('隔离验证未通过，请查看验证详情或拒绝该提案');
-    }
-    await loadRepairAndRevisions(prop.case_id);
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    repairLoading.value = false;
-  }
+  await runAction(
+    async () => {
+      const res = await verifyRepairProposal(prop.id, {
+        env_id: targetEnv,
+        replay_prerequisites: replayPrerequisites.value,
+      });
+      if (res.status === 'verified') {
+        message.success('隔离回归验证通过！现在可以人工确认应用');
+      } else {
+        message.warning('隔离验证未通过，请查看验证详情或拒绝该提案');
+      }
+      await loadRepairAndRevisions(prop.case_id);
+    },
+    { loadingRef: repairLoading },
+  );
 }
 
 async function handleApplyProposal(prop: RepairProposalRead): Promise<void> {
-  repairLoading.value = true;
-  try {
-    await applyRepairProposal(prop.id, { operator: 'web-user', note: '已通过前端 Diff 审核并应用' });
-    message.success('修复补丁已应用，原版本已自动归档可随时回滚');
-    await loadRepairAndRevisions(prop.case_id);
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    repairLoading.value = false;
-  }
+  await runAction(
+    async () => {
+      await applyRepairProposal(prop.id, { operator: 'web-user', note: '已通过前端 Diff 审核并应用' });
+      await loadRepairAndRevisions(prop.case_id);
+    },
+    { loadingRef: repairLoading, successMessage: '修复补丁已应用，原版本已自动归档可随时回滚' },
+  );
 }
 
 async function handleRejectProposal(prop: RepairProposalRead): Promise<void> {
-  repairLoading.value = true;
-  try {
-    await rejectRepairProposal(prop.id, { operator: 'web-user', reason: '人工审核拒绝' });
-    message.info('已拒绝该修复提案');
-    await loadRepairAndRevisions(prop.case_id);
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    repairLoading.value = false;
-  }
+  await runAction(
+    async () => {
+      await rejectRepairProposal(prop.id, { operator: 'web-user', reason: '人工审核拒绝' });
+      message.info('已拒绝该修复提案');
+      await loadRepairAndRevisions(prop.case_id);
+    },
+    { loadingRef: repairLoading },
+  );
 }
 
 async function handleRollbackRevision(rev: CaseRevisionRead): Promise<void> {
-  repairLoading.value = true;
-  try {
-    const res = await rollbackCaseToVersion(rev.case_id, rev.version);
-    message.success(`已回滚至 v${res.restored_from_version}（新版本号 v${res.new_version}）`);
-    await loadRepairAndRevisions(rev.case_id);
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    repairLoading.value = false;
-  }
+  await runAction(
+    async () => {
+      const res = await rollbackCaseToVersion(rev.case_id, rev.version);
+      message.success(`已回滚至 v${res.restored_from_version}（新版本号 v${res.new_version}）`);
+      await loadRepairAndRevisions(rev.case_id);
+    },
+    { loadingRef: repairLoading },
+  );
 }
 
 function buildStatusQueryParam(): string | undefined {
@@ -226,39 +219,33 @@ function buildStatusQueryParam(): string | undefined {
 async function loadCaseResultsPage(): Promise<void> {
   if (!Number.isInteger(rid.value) || rid.value <= 0) {
     caseResultsPage.value = [];
-    caseResultsTotal.value = 0;
+    resultPagination.itemCount = 0;
     return;
   }
-  caseResultsLoading.value = true;
-  try {
-    const res = await listRunCaseResults(rid.value, {
-      status: buildStatusQueryParam(),
-      includePayload: false,
-      limit: resultPageSize.value,
-      offset: (resultPage.value - 1) * resultPageSize.value,
-    });
-    caseResultsPage.value = res.items;
-    caseResultsTotal.value = res.total;
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    caseResultsLoading.value = false;
-  }
+  await runAction(
+    async () => {
+      const res = await listRunCaseResults(rid.value, {
+        status: buildStatusQueryParam(),
+        includePayload: false,
+        limit: resultPagination.pageSize,
+        offset: resultOffset(),
+      });
+      caseResultsPage.value = res.items;
+      resultPagination.itemCount = res.total;
+    },
+    { loadingRef: caseResultsLoading },
+  );
 }
 
 const paginationConfig = computed(() => ({
-  page: resultPage.value,
-  pageSize: resultPageSize.value,
-  itemCount: caseResultsTotal.value,
-  showSizePicker: true,
-  pageSizes: [20, 50, 100, 200],
+  ...resultPagination,
   onChange: (page: number) => {
-    resultPage.value = page;
+    resultPagination.page = page;
     void loadCaseResultsPage();
   },
   onUpdatePageSize: (size: number) => {
-    resultPageSize.value = size;
-    resultPage.value = 1;
+    resultPagination.pageSize = size;
+    resetResultPage();
     void loadCaseResultsPage();
   },
 }));
@@ -300,7 +287,7 @@ const failedCaseCount = computed<number>(() => runDetail.value?.failed ?? 0);
 
 const skippedCaseCount = computed<number>(() => runDetail.value?.skipped ?? 0);
 
-const totalCaseCount = computed<number>(() => runDetail.value?.total ?? caseResultsTotal.value);
+const totalCaseCount = computed<number>(() => runDetail.value?.total ?? resultPagination.itemCount);
 
 const canRerunIncomplete = computed<boolean>(() => {
   if (isPolling.value || !runDetail.value) return false;
@@ -323,96 +310,73 @@ async function loadComparison(): Promise<void> {
 }
 
 async function handleRerunIncomplete(): Promise<void> {
-  rerunning.value = true;
-  try {
-    const res = await rerunIncompleteRun(rid.value);
-    message.success(`已创建增量重跑批次 #${res.run_id}`);
-    void router.push(`/projects/${pid.value}/runs/${res.run_id}`);
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    rerunning.value = false;
-  }
+  await runAction(
+    async () => {
+      const res = await rerunIncompleteRun(rid.value);
+      message.success(`已创建增量重跑批次 #${res.run_id}`);
+      void router.push(`/projects/${pid.value}/runs/${res.run_id}`);
+    },
+    { loadingRef: rerunning },
+  );
 }
 
 async function handleCancelRun(): Promise<void> {
-  cancelling.value = true;
-  try {
-    await cancelRun(rid.value);
-    await refetch();
-    message.success('已中止当前测试运行');
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    cancelling.value = false;
-  }
+  await runAction(
+    async () => {
+      await cancelRun(rid.value);
+      await refetch();
+    },
+    { loadingRef: cancelling, successMessage: '已中止当前测试运行' },
+  );
 }
 
 async function handleBatchDiagnose(): Promise<void> {
-  batchDiagnosing.value = true;
-  try {
-    const job = await diagnoseRunFailedCasesAsync(rid.value, {
-      llm_config_id: selectedLlmConfigId.value,
-      force: false,
-    });
-    aiJobsStore.upsertJob(job);
-    aiJobsStore.openDrawer();
-    message.success(`已提交异步批量诊断任务 #${job.id}，可在右侧任务中心查看实时进度`);
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    batchDiagnosing.value = false;
-  }
+  await runAction(
+    async () => {
+      const job = await diagnoseRunFailedCasesAsync(rid.value, {
+        llm_config_id: selectedLlmConfigId.value,
+        force: false,
+      });
+      aiJobsStore.upsertJob(job);
+      aiJobsStore.openDrawer();
+      message.success(`已提交异步批量诊断任务 #${job.id}，可在右侧任务中心查看实时进度`);
+    },
+    { loadingRef: batchDiagnosing },
+  );
 }
 
-async function handleExportJunit(): Promise<void> {
-  exportingReport.value = 'junit';
-  try {
-    const xml = await fetchRunJunitXml(rid.value);
-    downloadTextFile(`run_${rid.value}_junit.xml`, xml, 'application/xml;charset=utf-8');
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    exportingReport.value = null;
-  }
+async function exportReport(kind: 'junit' | 'html'): Promise<void> {
+  exportingReport.value = kind;
+  await runAction(async () => {
+    const isJunit = kind === 'junit';
+    const content = isJunit ? await fetchRunJunitXml(rid.value) : await fetchRunHtmlReport(rid.value);
+    downloadTextFile(
+      isJunit ? `run_${rid.value}_junit.xml` : `run_${rid.value}_report.html`,
+      content,
+      isJunit ? 'application/xml;charset=utf-8' : 'text/html;charset=utf-8',
+    );
+  });
+  exportingReport.value = null;
 }
 
-async function handleExportHtml(): Promise<void> {
-  exportingReport.value = 'html';
-  try {
-    const htmlDoc = await fetchRunHtmlReport(rid.value);
-    downloadTextFile(`run_${rid.value}_report.html`, htmlDoc, 'text/html;charset=utf-8');
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    exportingReport.value = null;
-  }
-}
+const handleExportJunit = () => exportReport('junit');
+const handleExportHtml = () => exportReport('html');
 
 async function handleDiagnose(cr: CaseResultRead): Promise<void> {
   diagnosingId.value = cr.id;
-  try {
-    const updated = await diagnoseCaseResult(cr.id, {
-      llm_config_id: selectedLlmConfigId.value,
-    });
-    if (selectedResult.value?.id === cr.id) {
-      selectedResult.value = updated;
-    }
-    caseResultsPage.value = caseResultsPage.value.map((item) =>
-      item.id === cr.id
-        ? {
-            ...updated,
-            actual_request: item.actual_request,
-            actual_response: item.actual_response,
-          }
-        : item,
-    );
-    message.success('AI 根因诊断已完成并持久化');
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    diagnosingId.value = null;
-  }
+  await runAction(
+    async () => {
+      const updated = await diagnoseCaseResult(cr.id, { llm_config_id: selectedLlmConfigId.value });
+      if (selectedResult.value?.id === cr.id) selectedResult.value = updated;
+      caseResultsPage.value = caseResultsPage.value.map((item) =>
+        item.id === cr.id
+          ? { ...updated, actual_request: item.actual_request, actual_response: item.actual_response }
+          : item,
+      );
+    },
+    { successMessage: 'AI 根因诊断已完成并持久化' },
+  );
+  diagnosingId.value = null;
 }
 
 async function openResultDrawer(row: CaseResultRead): Promise<void> {
@@ -421,21 +385,14 @@ async function openResultDrawer(row: CaseResultRead): Promise<void> {
   drawerVisible.value = true;
   verifyEnvId.value = runDetail.value?.env_id ?? environments.value[0]?.id ?? null;
   detailLoading.value = true;
-  try {
+  await runAction(async () => {
     const [full] = await Promise.all([
       getCaseResultDetail(row.id),
       loadRepairAndRevisions(row.case_id),
     ]);
-    if (selectedResultId.value === row.id) {
-      selectedResult.value = full;
-    }
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    if (selectedResultId.value === row.id) {
-      detailLoading.value = false;
-    }
-  }
+    if (selectedResultId.value === row.id) selectedResult.value = full;
+  });
+  if (selectedResultId.value === row.id) detailLoading.value = false;
 }
 
 const resultColumns = computed<DataTableColumns<CaseResultRead>>(() => [
@@ -533,7 +490,7 @@ watch(
     const newRid = newVals[0];
     const oldRid = oldVals?.[0] ?? 0;
     if (newRid !== oldRid) {
-      resultPage.value = 1;
+      resetResultPage();
     }
     if (runDetail.value) {
       void loadCaseResultsPage();
@@ -562,7 +519,7 @@ watch(
 );
 
 watch(statusFilter, () => {
-  resultPage.value = 1;
+  resetResultPage();
   void loadCaseResultsPage();
 });
 

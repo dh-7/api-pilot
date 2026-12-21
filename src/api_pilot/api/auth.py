@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
     get_current_principal,
+    get_or_404,
     require_project_access,
     require_superadmin,
 )
@@ -488,9 +489,7 @@ def update_user(
     principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
 ) -> User:
     """Update a user's attributes or reset password (superadmin only)."""
-    user = db.get(User, uid)
-    if user is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"User {uid} not found")
+    user = get_or_404(db, User, uid, "User")
 
     updates = payload.model_dump(exclude_unset=True)
     will_lose_superadmin = (
@@ -542,9 +541,7 @@ def delete_user(
     principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
 ) -> DeleteResponse:
     """Delete a user account (superadmin only; protects self and last active superadmin)."""
-    user = db.get(User, uid)
-    if user is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"User {uid} not found")
+    user = get_or_404(db, User, uid, "User")
     if principal.user_id is not None and principal.user_id == uid:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -665,6 +662,21 @@ def add_project_member(
     return _serialize_member(member, target_user)
 
 
+def _get_member_or_404(db: Session, project_id: int, user_id: int) -> ProjectMember:
+    member = db.scalars(
+        select(ProjectMember).where(
+            ProjectMember.project_id == project_id,
+            ProjectMember.user_id == user_id,
+        )
+    ).first()
+    if member is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"User {user_id} is not a member of project {project_id}",
+        )
+    return member
+
+
 @router.put("/projects/{pid}/members/{uid}", response_model=ProjectMemberRead)
 def update_project_member(
     pid: int,
@@ -676,20 +688,8 @@ def update_project_member(
 ) -> ProjectMemberRead:
     """Update an existing project member's role (project admin only)."""
     require_project_access(db, principal, pid, min_role="admin")
-    member = db.scalars(
-        select(ProjectMember).where(
-            ProjectMember.project_id == pid,
-            ProjectMember.user_id == uid,
-        )
-    ).first()
-    if member is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"User {uid} is not a member of project {pid}",
-        )
-    target_user = db.get(User, uid)
-    if target_user is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"User {uid} not found")
+    member = _get_member_or_404(db, pid, uid)
+    target_user = get_or_404(db, User, uid, "User")
     member.role = payload.role
     role_levels_str: dict[str, int] = {str(k): v for k, v in ROLE_LEVELS.items()}
     new_level = role_levels_str.get(payload.role, 1)
@@ -736,17 +736,7 @@ def remove_project_member(
 ) -> DeleteResponse:
     """Remove a user from a project (project admin only)."""
     require_project_access(db, principal, pid, min_role="admin")
-    member = db.scalars(
-        select(ProjectMember).where(
-            ProjectMember.project_id == pid,
-            ProjectMember.user_id == uid,
-        )
-    ).first()
-    if member is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"User {uid} is not a member of project {pid}",
-        )
+    member = _get_member_or_404(db, pid, uid)
     member_id = member.id
     del_tokens_res = db.execute(
         delete(ApiToken).where(

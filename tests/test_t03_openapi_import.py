@@ -2,7 +2,6 @@
 
 import json
 from collections.abc import AsyncIterator, Iterator
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -11,7 +10,7 @@ from httpx import ASGITransport
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from api_pilot.core.db import create_db_engine, get_db, init_db
+from api_pilot.core.db import get_db
 from api_pilot.main import app
 from api_pilot.models import ApiEndpoint
 from api_pilot.specs import (
@@ -22,32 +21,6 @@ from api_pilot.specs import (
     parse_openapi_yaml,
 )
 from target_app.main import app as target_app
-
-
-@pytest.fixture
-def db_engine(tmp_path: Path) -> Iterator[Engine]:
-    """Create an isolated file-backed SQLite engine in tmp_path."""
-    db_file = tmp_path / "test_t03_api_pilot.db"
-    test_engine = create_db_engine(f"sqlite:///{db_file}")
-    init_db(test_engine)
-    yield test_engine
-    test_engine.dispose()
-
-
-@pytest.fixture
-def db_session(db_engine: Engine) -> Iterator[Session]:
-    """Provide a SQLAlchemy session bound to the isolated test engine."""
-    testing_session_local = sessionmaker(
-        bind=db_engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-    session = testing_session_local()
-    try:
-        yield session
-    finally:
-        session.close()
 
 
 @pytest.fixture

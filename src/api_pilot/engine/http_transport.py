@@ -22,7 +22,6 @@ from api_pilot.core.security import (
     validate_outbound_url,
 )
 
-_MAX_TEXT_PREVIEW = 4000
 _NON_IDEMPOTENT_METHODS = frozenset({"POST", "PATCH"})
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_EXECUTOR_REDIRECTS = 5
@@ -131,10 +130,7 @@ def _build_target_url(
 
 
 _MAX_MULTIPART_B64_CHARS = 14_000_000
-_MAX_DDT_ROWS = 1000
-_MAX_DDT_LOAD_ROWS = 5
 _MAX_PERSISTED_JSON_CHARS = 512 * 1024
-_MAX_REPEAT_RESPONSES_STORED = 20
 
 
 def _bound_persisted_json(response_json: Any, resp_text_full: str) -> Any:
@@ -389,6 +385,51 @@ def _prepare_request_kwargs(
     return request_kwargs, actual_request
 
 
+def _advance_redirect(
+    status_code: int,
+    location: str | None,
+    current_url: str,
+    current_kwargs: dict[str, Any],
+    *,
+    allow_private_networks: bool,
+    allowed_target_hosts: tuple[str, ...],
+) -> tuple[bool, str, bool]:
+    """校验重定向目标 URL，剥离跨源敏感头与 Cookie，并按 301/302/303 语义降级为 GET。"""
+    if status_code not in _REDIRECT_STATUSES or not location:
+        return False, current_url, False
+    next_url = validate_outbound_url(
+        urljoin(current_url, location.strip()),
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_target_hosts,
+    )
+    crossed = not is_same_origin(current_url, next_url)
+    if crossed:
+        if isinstance(current_kwargs.get("headers"), dict):
+            current_kwargs["headers"] = strip_cross_origin_headers(current_kwargs["headers"])
+        current_kwargs.pop("cookies", None)
+    current_kwargs["url"] = next_url
+    current_kwargs.pop("params", None)
+    if status_code in {301, 302, 303} and str(
+        current_kwargs.get("method", "GET")
+    ).upper() not in {"GET", "HEAD"}:
+        current_kwargs["method"] = "GET"
+        for body_key in ("json", "data", "files", "content"):
+            current_kwargs.pop(body_key, None)
+    return True, next_url, crossed
+
+
+def _append_bounded_chunk(
+    chunks: list[bytes], total: int, chunk: bytes, max_response_bytes: int
+) -> int:
+    total += len(chunk)
+    if total > max_response_bytes:
+        raise ValueError(
+            f"Response body exceeded maximum allowed size of {max_response_bytes} bytes"
+        )
+    chunks.append(chunk)
+    return total
+
+
 async def _async_send_bounded_request(
     async_client: httpx.AsyncClient,
     request_kwargs: dict[str, Any],
@@ -408,107 +449,50 @@ async def _async_send_bounded_request(
     crossed_origin = False
 
     for _hop in range(_MAX_EXECUTOR_REDIRECTS + 1):
-        if crossed_origin:
-            async with httpx.AsyncClient(
+        isolated_cm = (
+            httpx.AsyncClient(
                 transport=_AsyncBorrowedTransport(async_client._transport),
                 follow_redirects=False,
                 timeout=async_client.timeout,
-            ) as isolated_async:
-                _disable_cookie_persistence(isolated_async)
-                async with isolated_async.stream(
-                    follow_redirects=False,
-                    **current_kwargs,
-                ) as resp:
-                    if resp.status_code in _REDIRECT_STATUSES:
-                        location = resp.headers.get("location")
-                        if location:
-                            next_url = validate_outbound_url(
-                                urljoin(current_url, location.strip()),
-                                allow_private_networks=allow_private_networks,
-                                allowed_hosts=allowed_target_hosts,
-                            )
-                            if not is_same_origin(current_url, next_url):
-                                if isinstance(current_kwargs.get("headers"), dict):
-                                    current_kwargs["headers"] = strip_cross_origin_headers(
-                                        current_kwargs["headers"]
-                                    )
-                                current_kwargs.pop("cookies", None)
-                            current_url = next_url
-                            current_kwargs["url"] = next_url
-                            current_kwargs.pop("params", None)
-                            if resp.status_code in {301, 302, 303} and str(
-                                current_kwargs.get("method", "GET")
-                            ).upper() not in {"GET", "HEAD"}:
-                                current_kwargs["method"] = "GET"
-                                current_kwargs.pop("json", None)
-                                current_kwargs.pop("data", None)
-                                current_kwargs.pop("files", None)
-                                current_kwargs.pop("content", None)
-                            continue
-
-                    chunks_iso: list[bytes] = []
-                    total_iso = 0
+            )
+            if crossed_origin
+            else None
+        )
+        if isolated_cm is not None:
+            async with isolated_cm as active:
+                _disable_cookie_persistence(active)
+                async with active.stream(follow_redirects=False, **current_kwargs) as resp:
+                    jumped, current_url, _ = _advance_redirect(
+                        resp.status_code, resp.headers.get("location"), current_url,
+                        current_kwargs, allow_private_networks=allow_private_networks,
+                        allowed_target_hosts=allowed_target_hosts,
+                    )
+                    if jumped:
+                        continue
+                    chunks: list[bytes] = []
+                    total = 0
                     async for chunk in resp.aiter_bytes():
-                        total_iso += len(chunk)
-                        if total_iso > max_response_bytes:
-                            raise ValueError(
-                                f"Response body exceeded maximum allowed size of "
-                                f"{max_response_bytes} bytes"
-                            )
-                        chunks_iso.append(chunk)
+                        total = _append_bounded_chunk(chunks, total, chunk, max_response_bytes)
                     return httpx.Response(
-                        status_code=resp.status_code,
-                        headers=resp.headers,
-                        content=b"".join(chunks_iso),
-                        request=resp.request,
+                        status_code=resp.status_code, headers=resp.headers,
+                        content=b"".join(chunks), request=resp.request,
                     )
-
-        async with async_client.stream(
-            follow_redirects=False,
-            **current_kwargs,
-        ) as resp:
-            if resp.status_code in _REDIRECT_STATUSES:
-                location = resp.headers.get("location")
-                if location:
-                    next_url = validate_outbound_url(
-                        urljoin(current_url, location.strip()),
-                        allow_private_networks=allow_private_networks,
-                        allowed_hosts=allowed_target_hosts,
-                    )
-                    if not is_same_origin(current_url, next_url):
-                        if isinstance(current_kwargs.get("headers"), dict):
-                            current_kwargs["headers"] = strip_cross_origin_headers(
-                                current_kwargs["headers"]
-                            )
-                        current_kwargs.pop("cookies", None)
-                        crossed_origin = True
-                    current_url = next_url
-                    current_kwargs["url"] = next_url
-                    current_kwargs.pop("params", None)
-                    if resp.status_code in {301, 302, 303} and str(
-                        current_kwargs.get("method", "GET")
-                    ).upper() not in {"GET", "HEAD"}:
-                        current_kwargs["method"] = "GET"
-                        current_kwargs.pop("json", None)
-                        current_kwargs.pop("data", None)
-                        current_kwargs.pop("files", None)
-                        current_kwargs.pop("content", None)
-                    continue
-
-            chunks: list[bytes] = []
+        async with async_client.stream(follow_redirects=False, **current_kwargs) as resp:
+            jumped, current_url, newly_crossed = _advance_redirect(
+                resp.status_code, resp.headers.get("location"), current_url, current_kwargs,
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+            )
+            if jumped:
+                crossed_origin = crossed_origin or newly_crossed
+                continue
+            chunks = []
             total = 0
             async for chunk in resp.aiter_bytes():
-                total += len(chunk)
-                if total > max_response_bytes:
-                    raise ValueError(
-                        f"Response body exceeded maximum allowed size of {max_response_bytes} bytes"
-                    )
-                chunks.append(chunk)
+                total = _append_bounded_chunk(chunks, total, chunk, max_response_bytes)
             return httpx.Response(
-                status_code=resp.status_code,
-                headers=resp.headers,
-                content=b"".join(chunks),
-                request=resp.request,
+                status_code=resp.status_code, headers=resp.headers,
+                content=b"".join(chunks), request=resp.request,
             )
 
     raise SSRFBlockedError(
@@ -536,108 +520,46 @@ def _send_bounded_request(
     crossed_origin = False
 
     for _hop in range(_MAX_EXECUTOR_REDIRECTS + 1):
+        # 跨源跳转借用独立传输建临时空 CookieJar 客户端，隔离 Cookie 且保留原站 persist_cookies
         if crossed_origin:
-            # 跨源跳转借用独立传输建临时空 CookieJar 客户端，隔离 Cookie 且保留原站 persist_cookies
             with httpx.Client(
                 transport=_BorrowedTransport(client._transport),
                 follow_redirects=False,
                 timeout=client.timeout,
-            ) as isolated_sync:
-                _disable_cookie_persistence(isolated_sync)
-                with isolated_sync.stream(
-                    follow_redirects=False,
-                    **current_kwargs,
-                ) as resp:
-                    if resp.status_code in _REDIRECT_STATUSES:
-                        location = resp.headers.get("location")
-                        if location:
-                            next_url = validate_outbound_url(
-                                urljoin(current_url, location.strip()),
-                                allow_private_networks=allow_private_networks,
-                                allowed_hosts=allowed_target_hosts,
-                            )
-                            if not is_same_origin(current_url, next_url):
-                                if isinstance(current_kwargs.get("headers"), dict):
-                                    current_kwargs["headers"] = strip_cross_origin_headers(
-                                        current_kwargs["headers"]
-                                    )
-                                current_kwargs.pop("cookies", None)
-                            current_url = next_url
-                            current_kwargs["url"] = next_url
-                            current_kwargs.pop("params", None)
-                            if resp.status_code in {301, 302, 303} and str(
-                                current_kwargs.get("method", "GET")
-                            ).upper() not in {"GET", "HEAD"}:
-                                current_kwargs["method"] = "GET"
-                                current_kwargs.pop("json", None)
-                                current_kwargs.pop("data", None)
-                                current_kwargs.pop("files", None)
-                                current_kwargs.pop("content", None)
-                            continue
-
-                    chunks_iso: list[bytes] = []
-                    total_iso = 0
+            ) as active:
+                _disable_cookie_persistence(active)
+                with active.stream(follow_redirects=False, **current_kwargs) as resp:
+                    jumped, current_url, _ = _advance_redirect(
+                        resp.status_code, resp.headers.get("location"), current_url,
+                        current_kwargs, allow_private_networks=allow_private_networks,
+                        allowed_target_hosts=allowed_target_hosts,
+                    )
+                    if jumped:
+                        continue
+                    chunks: list[bytes] = []
+                    total = 0
                     for chunk in resp.iter_bytes():
-                        total_iso += len(chunk)
-                        if total_iso > max_response_bytes:
-                            raise ValueError(
-                                f"Response body exceeded maximum allowed size of "
-                                f"{max_response_bytes} bytes"
-                            )
-                        chunks_iso.append(chunk)
+                        total = _append_bounded_chunk(chunks, total, chunk, max_response_bytes)
                     return httpx.Response(
-                        status_code=resp.status_code,
-                        headers=resp.headers,
-                        content=b"".join(chunks_iso),
-                        request=resp.request,
+                        status_code=resp.status_code, headers=resp.headers,
+                        content=b"".join(chunks), request=resp.request,
                     )
-
-        with client.stream(
-            follow_redirects=False,
-            **current_kwargs,
-        ) as resp:
-            if resp.status_code in _REDIRECT_STATUSES:
-                location = resp.headers.get("location")
-                if location:
-                    next_url = validate_outbound_url(
-                        urljoin(current_url, location.strip()),
-                        allow_private_networks=allow_private_networks,
-                        allowed_hosts=allowed_target_hosts,
-                    )
-                    if not is_same_origin(current_url, next_url):
-                        if isinstance(current_kwargs.get("headers"), dict):
-                            current_kwargs["headers"] = strip_cross_origin_headers(
-                                current_kwargs["headers"]
-                            )
-                        current_kwargs.pop("cookies", None)
-                        crossed_origin = True
-                    current_url = next_url
-                    current_kwargs["url"] = next_url
-                    current_kwargs.pop("params", None)
-                    if resp.status_code in {301, 302, 303} and str(
-                        current_kwargs.get("method", "GET")
-                    ).upper() not in {"GET", "HEAD"}:
-                        current_kwargs["method"] = "GET"
-                        current_kwargs.pop("json", None)
-                        current_kwargs.pop("data", None)
-                        current_kwargs.pop("files", None)
-                        current_kwargs.pop("content", None)
-                    continue
-
-            chunks: list[bytes] = []
+        with client.stream(follow_redirects=False, **current_kwargs) as resp:
+            jumped, current_url, newly_crossed = _advance_redirect(
+                resp.status_code, resp.headers.get("location"), current_url, current_kwargs,
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+            )
+            if jumped:
+                crossed_origin = crossed_origin or newly_crossed
+                continue
+            chunks = []
             total = 0
             for chunk in resp.iter_bytes():
-                total += len(chunk)
-                if total > max_response_bytes:
-                    raise ValueError(
-                        f"Response body exceeded maximum allowed size of {max_response_bytes} bytes"
-                    )
-                chunks.append(chunk)
+                total = _append_bounded_chunk(chunks, total, chunk, max_response_bytes)
             return httpx.Response(
-                status_code=resp.status_code,
-                headers=resp.headers,
-                content=b"".join(chunks),
-                request=resp.request,
+                status_code=resp.status_code, headers=resp.headers,
+                content=b"".join(chunks), request=resp.request,
             )
 
     raise SSRFBlockedError(
@@ -749,7 +671,6 @@ __all__ = [
     "_BorrowedTransport",
     "_DEFAULT_MAX_RESPONSE_BYTES",
     "_MAX_EXECUTOR_REDIRECTS",
-    "_MAX_TEXT_PREVIEW",
     "_NON_IDEMPOTENT_METHODS",
     "_NoStoreCookiePolicy",
     "_REDIRECT_STATUSES",

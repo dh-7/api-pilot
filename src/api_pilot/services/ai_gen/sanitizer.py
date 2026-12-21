@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +19,16 @@ from api_pilot.schemas.test_case import (
     dump_request_spec,
     validate_strict_eight_elements,
 )
-from api_pilot.services.ai_gen.models import AIGenerationError, FailedCaseItem
+from api_pilot.services.ai_gen.models import (
+    _PRIORITY_RANK,
+    _TEMPLATE_VAR_RE,
+    AIGenerationError,
+    CancelCheck,
+    FailedCaseItem,
+    ProgressCallback,
+    _notify_progress,
+    _raise_if_cancelled,
+)
 from api_pilot.services.ai_gen.prompts import (
     build_partial_repair_prompt,
     build_repair_prompt,
@@ -151,25 +159,6 @@ def parse_and_validate_cases(
         raise ValueError("TestCaseSpec validation failed: " + " | ".join(errors))
     return validated
 
-ProgressCallback = Callable[[str, str], Awaitable[None]]
-CancelCheck = Callable[[], bool]
-
-_PRIORITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
-_TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
-
-
-def _raise_if_cancelled(cancel_check: CancelCheck | None) -> None:
-    if cancel_check is not None and cancel_check():
-        raise asyncio.CancelledError("AI generation cancelled by user")
-
-
-async def _notify_progress(
-    progress_callback: ProgressCallback | None,
-    stage: str,
-    message: str,
-) -> None:
-    if progress_callback is not None:
-        await progress_callback(stage, message)
 
 def enforce_single_endpoint_case_budget(
     specs: list[TestCaseSpec],

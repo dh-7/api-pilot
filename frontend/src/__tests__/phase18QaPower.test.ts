@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { stubSessionStorage } from './setupHelpers';
 import useRunPollingSource from '@/composables/useRunPolling.ts?raw';
 import {
   applySourceDataToFormState,
@@ -18,19 +19,7 @@ import {
 
 describe('Phase 18 QA 核心能力前端单测', () => {
   beforeEach(() => {
-    const store = new Map<string, string>();
-    vi.stubGlobal('sessionStorage', {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, v: string) => {
-        store.set(k, v);
-      },
-      removeItem: (k: string) => {
-        store.delete(k);
-      },
-      clear: () => {
-        store.clear();
-      },
-    });
+    stubSessionStorage();
   });
   it('caseFormCodec 读写往返零丢失保留 auth_profile 与 data_checks', () => {
     const form = createEmptyCaseFormState();

@@ -12,35 +12,7 @@ import {
 } from '@/api/client';
 import { useAuthStore } from '@/stores/auth';
 
-function stubWindowStorage(initial: Record<string, string> = {}) {
-  const store = new Map<string, string>(Object.entries(initial));
-  const dispatched: string[] = [];
-  vi.stubGlobal('window', {
-    localStorage: {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, v: string) => {
-        store.set(k, v);
-      },
-      removeItem: (k: string) => {
-        store.delete(k);
-      },
-    },
-    dispatchEvent: (ev: { type: string }) => {
-      dispatched.push(ev.type);
-      return true;
-    },
-  });
-  vi.stubGlobal(
-    'CustomEvent',
-    class {
-      type: string;
-      constructor(type: string) {
-        this.type = type;
-      }
-    },
-  );
-  return { store, dispatched };
-}
+import { stubWindowStorage } from './setupHelpers';
 
 describe('apiClient 401 guard resilience & auth logout sequencing', () => {
   afterEach(() => {

@@ -9,7 +9,6 @@ import os
 import subprocess
 import sys
 import time
-import weakref
 from contextlib import AbstractAsyncContextManager, nullcontext, suppress
 from pathlib import Path
 from typing import Any
@@ -18,6 +17,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from api_pilot.core.async_utils import LoopSemaphoreCache
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.core.security import (
@@ -59,23 +59,13 @@ from api_pilot.services.runner.subprocess_exec import (
 EXECUTOR_PATH = Path(__file__).resolve().parent.parent.parent / "engine" / "test_executor.py"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 _SUBPROCESS_TIMEOUT_SECONDS = 120.0
-_loop_semaphores: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop,
-    tuple[int, asyncio.Semaphore],
-] = weakref.WeakKeyDictionary()
+_run_semaphores = LoopSemaphoreCache()
 logger = logging.getLogger(__name__)
 
 
 def _get_run_semaphore(max_concurrent_runs: int) -> asyncio.Semaphore:
     """Return an event-loop-scoped semaphore matching the configured concurrency limit."""
-    limit = max(1, int(max_concurrent_runs))
-    loop = asyncio.get_running_loop()
-    cached = _loop_semaphores.get(loop)
-    if cached is not None and cached[0] == limit:
-        return cached[1]
-    sem = asyncio.Semaphore(limit)
-    _loop_semaphores[loop] = (limit, sem)
-    return sem
+    return _run_semaphores.get(max_concurrent_runs)
 
 
 _active_runs: dict[int, _ActiveRunHandle] = {}

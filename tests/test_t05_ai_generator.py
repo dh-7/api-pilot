@@ -4,24 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
-import threading
-import time
-from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
-import uvicorn
-from httpx import ASGITransport
-from sqlalchemy import Engine, select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from api_pilot.api.endpoints import get_llm_client
-from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import create_db_engine, get_db, init_db
+from api_pilot.core.config import Settings
 from api_pilot.core.llm_client import (
     LLMClient,
     LLMConfigNotFoundError,
@@ -38,108 +31,6 @@ from api_pilot.services.ai_generator import (
     build_generation_messages,
 )
 from target_app.main import app as target_app
-from target_app.main import reset_state as reset_target_state
-
-
-@pytest.fixture
-def db_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
-    """Create an isolated file-backed SQLite engine in tmp_path."""
-    monkeypatch.setenv("CASES_DIR", str(tmp_path / "cases"))
-    get_settings.cache_clear()
-    db_file = tmp_path / "test_t05_api_pilot.db"
-    test_engine = create_db_engine(f"sqlite:///{db_file}")
-    init_db(test_engine)
-    yield test_engine
-    test_engine.dispose()
-    get_settings.cache_clear()
-
-
-@pytest.fixture
-def db_session(db_engine: Engine) -> Iterator[Session]:
-    """Provide a SQLAlchemy session bound to the isolated test engine."""
-    testing_session_local = sessionmaker(
-        bind=db_engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-    session = testing_session_local()
-    try:
-        yield session
-    finally:
-        session.close()
-
-
-@pytest.fixture
-async def client(
-    db_engine: Engine,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> AsyncIterator[httpx.AsyncClient]:
-    """Provide an AsyncClient wired to isolated DB, cwd, mock LLM, and tmp_path RUNS_DIR."""
-    runs_dir = tmp_path / "runs"
-    cases_dir = tmp_path / "cases"
-    isolated_cwd = tmp_path / "cwd"
-    isolated_cwd.mkdir(parents=True, exist_ok=True)
-    monkeypatch.chdir(isolated_cwd)
-    monkeypatch.setenv("RUNS_DIR", str(runs_dir))
-    monkeypatch.setenv("CASES_DIR", str(cases_dir))
-    monkeypatch.setenv("LLM_MODE", "mock")
-    get_settings.cache_clear()
-
-    testing_session_local = sessionmaker(
-        bind=db_engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-
-    def _override_get_db() -> Iterator[Session]:
-        db = testing_session_local()
-        try:
-            yield db
-        finally:
-            db.close()
-
-    def _override_get_settings() -> Settings:
-        return Settings(runs_dir=str(runs_dir), cases_dir=str(cases_dir), llm_mode="mock")
-
-    app.dependency_overrides[get_db] = _override_get_db
-    app.dependency_overrides[get_settings] = _override_get_settings
-    try:
-        transport = ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
-            yield async_client
-    finally:
-        app.dependency_overrides.clear()
-        get_settings.cache_clear()
-
-
-@pytest.fixture
-def live_target_base_url() -> Iterator[str]:
-    """Start target_app on a free local port in a background thread for T04 runner verification."""
-    reset_target_state()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-
-    config = uvicorn.Config(target_app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-    thread.start()
-
-    deadline = time.monotonic() + 5.0
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert server.started, "target_app uvicorn server failed to start in time"
-
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
-        sock.close()
-        reset_target_state()
 
 
 def _seed_project_and_endpoint(db_session: Session) -> ApiEndpoint:

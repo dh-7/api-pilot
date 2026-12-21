@@ -23,6 +23,8 @@ import {
 } from 'naive-ui';
 import { Download, Play, Plus, RefreshCw, Upload } from 'lucide-vue-next';
 import { listCasesByIds } from '@/api/cases';
+import { useAsyncAction } from '@/composables/useAsyncAction';
+import { useTablePage } from '@/composables/useTablePage';
 import { extractApiErrorMessage } from '@/api/client';
 import { listEnvironments } from '@/api/environments';
 import {
@@ -39,7 +41,7 @@ import {
 import type { EnvironmentRead, TestCaseRead, TestSuiteRead } from '@/api/types';
 import SuiteCaseSorter from '@/components/suites/SuiteCaseSorter.vue';
 import { useProjectStore } from '@/stores/project';
-import { downloadTextFile, formatDateTime } from '@/utils/format';
+import { downloadBlobFile, downloadTextFile, formatDateTime } from '@/utils/format';
 
 const route = useRoute();
 const router = useRouter();
@@ -47,7 +49,6 @@ const message = useMessage();
 const projectStore = useProjectStore();
 
 const pid = computed(() => Number(route.params.pid));
-const loading = ref(false);
 const suites = ref<TestSuiteRead[]>([]);
 const setupSuites = ref<TestSuiteRead[]>([]);
 const setupSuitesLoading = ref(false);
@@ -56,14 +57,8 @@ const referencedCasesMap = ref<Record<number, TestCaseRead>>({});
 const hydratingCaseIds = ref(false);
 const environments = ref<EnvironmentRead[]>([]);
 
-const pagination = reactive({
-  page: 1,
-  pageSize: 20,
-  itemCount: 0,
-  showSizePicker: true,
-  pageSizes: [20, 50, 100],
-  prefix: ({ itemCount }: { itemCount?: number }) => `共 ${itemCount ?? 0} 条`,
-});
+const { pagination, loading, offset, bindHandlers } = useTablePage();
+const { runAction } = useAsyncAction(message);
 
 const modalVisible = ref(false);
 const saving = ref(false);
@@ -180,61 +175,36 @@ function invalidateSetupSuitesCache(): void {
 }
 
 async function loadSuitesPageOnly(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) {
-    return;
-  }
-  loading.value = true;
-  try {
-    const suiteRes = await listSuitesPaged(pid.value, {
-      limit: pagination.pageSize,
-      offset: (pagination.page - 1) * pagination.pageSize,
-    });
-    suites.value = suiteRes.items;
-    pagination.itemCount = suiteRes.total;
-    const pageCaseIds = suiteRes.items.flatMap((s) => s.case_ids);
-    await hydrateCaseIds(pageCaseIds);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    loading.value = false;
-  }
+  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
+  await runAction(
+    async () => {
+      const suiteRes = await listSuitesPaged(pid.value, { limit: pagination.pageSize, offset: offset() });
+      suites.value = suiteRes.items;
+      pagination.itemCount = suiteRes.total;
+      await hydrateCaseIds(suiteRes.items.flatMap((s) => s.case_ids));
+    },
+    { loadingRef: loading },
+  );
 }
 
 async function loadAll(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) {
-    return;
-  }
-  loading.value = true;
-  try {
-    const [suiteRes, envRes] = await Promise.all([
-      listSuitesPaged(pid.value, {
-        limit: pagination.pageSize,
-        offset: (pagination.page - 1) * pagination.pageSize,
-      }),
-      listEnvironments(pid.value),
-    ]);
-    suites.value = suiteRes.items;
-    pagination.itemCount = suiteRes.total;
-    environments.value = envRes;
-    const pageCaseIds = suiteRes.items.flatMap((s) => s.case_ids);
-    await hydrateCaseIds(pageCaseIds);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    loading.value = false;
-  }
+  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
+  await runAction(
+    async () => {
+      const [suiteRes, envRes] = await Promise.all([
+        listSuitesPaged(pid.value, { limit: pagination.pageSize, offset: offset() }),
+        listEnvironments(pid.value),
+      ]);
+      suites.value = suiteRes.items;
+      pagination.itemCount = suiteRes.total;
+      environments.value = envRes;
+      await hydrateCaseIds(suiteRes.items.flatMap((s) => s.case_ids));
+    },
+    { loadingRef: loading },
+  );
 }
 
-function handlePageChange(page: number): void {
-  pagination.page = page;
-  void loadSuitesPageOnly();
-}
-
-function handlePageSizeChange(pageSize: number): void {
-  pagination.pageSize = pageSize;
-  pagination.page = 1;
-  void loadSuitesPageOnly();
-}
+const { handlePageChange, handlePageSizeChange } = bindHandlers(loadSuitesPageOnly);
 
 function openCreateModal(): void {
   editingSuiteId.value = null;
@@ -296,32 +266,23 @@ async function handleSaveSuite(): Promise<void> {
 }
 
 async function handleDeleteSuite(row: TestSuiteRead): Promise<void> {
-  try {
+  await runAction(async () => {
     await deleteSuite(row.id);
-    message.success(`已删除测试集「${row.name}」`);
     if (suites.value.length <= 1 && pagination.page > 1) {
       pagination.page -= 1;
     }
     invalidateSetupSuitesCache();
     await loadAll();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  }, { successMessage: `已删除测试集「${row.name}」` });
 }
 
 async function handleExportSuitePytest(row: TestSuiteRead): Promise<void> {
-  try {
-    const blob = await exportSuitePytest(row.id, projectStore.activeEnvId);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `suite_${row.id}_pytest.zip`;
-    a.click();
-    URL.revokeObjectURL(url);
-    message.success(`已导出套件「${row.name}」独立 Pytest 代码包`);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  await runAction(async () => {
+    downloadBlobFile(
+      `suite_${row.id}_pytest.zip`,
+      await exportSuitePytest(row.id, projectStore.activeEnvId),
+    );
+  }, { successMessage: `已导出套件「${row.name}」独立 Pytest 代码包` });
 }
 
 function openRunModal(row: TestSuiteRead): void {
@@ -336,30 +297,24 @@ async function handleTriggerRun(): Promise<void> {
     message.warning('请选择目标执行环境');
     return;
   }
-  runningSuite.value = true;
-  try {
-    const res = await runSuite(targetRunSuite.value.id, {
-      env_id: selectedEnvId.value,
-      include_draft: includeDraft.value,
-    });
-    message.success(`已提交执行批次 #${res.run_id}`);
-    runModalVisible.value = false;
-    void router.push(`/projects/${pid.value}/runs/${res.run_id}`);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    runningSuite.value = false;
-  }
+  await runAction(
+    async () => {
+      const res = await runSuite(targetRunSuite.value!.id, {
+        env_id: selectedEnvId.value!,
+        include_draft: includeDraft.value,
+      });
+      message.success(`已提交执行批次 #${res.run_id}`);
+      runModalVisible.value = false;
+      void router.push(`/projects/${pid.value}/runs/${res.run_id}`);
+    },
+    { loadingRef: runningSuite },
+  );
 }
 
 async function handleExportSuitesYaml(): Promise<void> {
-  try {
-    const yamlText = await exportSuitesYaml(pid.value);
-    downloadTextFile(`project_${pid.value}_suites.yaml`, yamlText);
-    message.success('已导出 suites.yaml');
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  await runAction(async () => {
+    downloadTextFile(`project_${pid.value}_suites.yaml`, await exportSuitesYaml(pid.value));
+  }, { successMessage: '已导出 suites.yaml' });
 }
 
 async function handleImportSuitesYaml(options: UploadCustomRequestOptions): Promise<void> {
@@ -368,16 +323,15 @@ async function handleImportSuitesYaml(options: UploadCustomRequestOptions): Prom
     options.onError();
     return;
   }
-  try {
+  const ok = await runAction(async () => {
     const res = await importSuitesYaml(pid.value, file);
     message.success(`测试集导入完成：新增 ${res.created}、更新 ${res.updated}`);
     invalidateSetupSuitesCache();
     await loadAll();
     options.onFinish();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-    options.onError();
-  }
+    return true;
+  });
+  if (!ok) options.onError();
 }
 
 const columns = computed<DataTableColumns<TestSuiteRead>>(() => [

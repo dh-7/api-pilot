@@ -2,13 +2,15 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Body, Depends, Request, status
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
     enforce_llm_rate_limit_async,
     get_current_principal,
     get_llm_client,
+    get_or_404,
+    map_domain_errors,
     require_project_access,
 )
 from api_pilot.core.config import Settings, get_settings
@@ -46,13 +48,20 @@ from api_pilot.services.case_storage import resolve_cases_dir
 
 router = APIRouter(tags=["repairs"])
 
+_REPAIR_ERRORS: dict[type[BaseException], int] = {
+    LLMQuotaExceededError: status.HTTP_429_TOO_MANY_REQUESTS,
+    RepairNotFoundError: status.HTTP_404_NOT_FOUND,
+    LLMConfigNotFoundError: status.HTTP_404_NOT_FOUND,
+    RepairNotAllowedError: status.HTTP_400_BAD_REQUEST,
+}
+_VERIFY_REPAIR_ERRORS: dict[type[BaseException], int] = {
+    **_REPAIR_ERRORS,
+    RuntimeError: status.HTTP_500_INTERNAL_SERVER_ERROR,
+}
+
 
 def _assert_case_access(
-    db: Session,
-    principal: AuthPrincipal,
-    case_id: int,
-    *,
-    min_role: ProjectRole = "viewer",
+    db: Session, principal: AuthPrincipal, case_id: int, *, min_role: ProjectRole = "viewer"
 ) -> int | None:
     tc = db.get(TestCase, case_id)
     if tc is not None:
@@ -90,29 +99,11 @@ async def create_repair_proposal(
         db.rollback()
     await enforce_llm_rate_limit_async(request, principal, settings)
     req = payload or CreateRepairProposalRequest()
-    try:
+    with map_domain_errors(_REPAIR_ERRORS, dynamic_status_types=(LLMClientError,)):
         return await generate_repair_proposal(
-            db,
-            crid,
-            llm_config_id=req.llm_config_id,
-            llm_client=llm_client,
-            cases_dir=resolve_cases_dir(settings),
-            user_id=principal.user_id,
+            db, crid, llm_config_id=req.llm_config_id, llm_client=llm_client,
+            cases_dir=resolve_cases_dir(settings), user_id=principal.user_id,
         )
-    except LLMQuotaExceededError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=str(exc),
-        ) from exc
-    except (RepairNotFoundError, LLMConfigNotFoundError) as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except RepairNotAllowedError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except LLMClientError as exc:
-        raise HTTPException(
-            status_code=getattr(exc, "status_code", status.HTTP_502_BAD_GATEWAY),
-            detail=str(exc),
-        ) from exc
 
 
 @router.get("/cases/{cid}/repair-proposals", response_model=list[RepairProposalRead])
@@ -123,10 +114,8 @@ def get_case_repair_proposals(
 ) -> list[CaseRepairProposal]:
     """查询指定测试用例的修复提案列表（viewer+）。"""
     _assert_case_access(db, principal, cid, min_role="viewer")
-    try:
+    with map_domain_errors(_VERIFY_REPAIR_ERRORS):
         return list_case_repair_proposals(db, cid)
-    except RepairNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
 @router.get("/repair-proposals/{pid}", response_model=RepairProposalRead)
@@ -136,12 +125,7 @@ def get_repair_proposal(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> CaseRepairProposal:
     """查询单条修复提案详情（viewer+）。"""
-    proposal = db.get(CaseRepairProposal, pid)
-    if proposal is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Repair proposal {pid} not found",
-        )
+    proposal = get_or_404(db, CaseRepairProposal, pid, "Repair proposal")
     _assert_case_access(db, principal, proposal.case_id, min_role="viewer")
     return proposal
 
@@ -158,25 +142,12 @@ async def verify_repair_proposal_route(
     proposal = db.get(CaseRepairProposal, pid)
     if proposal is not None:
         _assert_case_access(db, principal, proposal.case_id, min_role="maintainer")
-    try:
+    with map_domain_errors(_VERIFY_REPAIR_ERRORS):
         return await verify_repair_proposal(
-            db,
-            pid,
-            env_id=payload.env_id,
-            override_vars=payload.override_vars,
+            db, pid, env_id=payload.env_id, override_vars=payload.override_vars,
             replay_prerequisites=payload.replay_prerequisites,
-            cases_dir=resolve_cases_dir(settings),
-            settings=settings,
+            cases_dir=resolve_cases_dir(settings), settings=settings,
         )
-    except RepairNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except RepairNotAllowedError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=str(exc),
-        ) from exc
 
 
 @router.post("/repair-proposals/{pid}/apply", response_model=RepairProposalRead)
@@ -192,33 +163,19 @@ def apply_repair_proposal_route(
     proposal = db.get(CaseRepairProposal, pid)
     project_id = (
         _assert_case_access(db, principal, proposal.case_id, min_role="maintainer")
-        if proposal is not None
-        else None
+        if proposal is not None else None
     )
     req = payload or ApplyRepairProposalRequest()
     operator = req.operator if req.operator and req.operator != "user" else principal.username
-    try:
+    with map_domain_errors(_VERIFY_REPAIR_ERRORS):
         applied = apply_repair_proposal(
-            db,
-            pid,
-            force=req.force,
-            operator=operator,
-            operator_user_id=principal.user_id,
-            note=req.note,
+            db, pid, force=req.force, operator=operator,
+            operator_user_id=principal.user_id, note=req.note,
             cases_dir=resolve_cases_dir(settings),
         )
-    except RepairNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except RepairNotAllowedError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-
     record_audit_log(
-        db,
-        action="repair.apply",
-        resource_type="repair_proposal",
-        resource_id=applied.id,
-        project_id=project_id,
-        principal=principal,
+        db, action="repair.apply", resource_type="repair_proposal",
+        resource_id=applied.id, project_id=project_id, principal=principal,
         detail={"case_id": applied.case_id, "force": req.force, "note": req.note},
         request=request,
     )
@@ -237,32 +194,16 @@ def reject_repair_proposal_route(
     proposal = db.get(CaseRepairProposal, pid)
     project_id = (
         _assert_case_access(db, principal, proposal.case_id, min_role="maintainer")
-        if proposal is not None
-        else None
+        if proposal is not None else None
     )
     req = payload or RejectRepairProposalRequest()
     operator = req.operator if req.operator and req.operator != "user" else principal.username
-    try:
-        rejected = reject_repair_proposal(
-            db,
-            pid,
-            reason=req.reason,
-            operator=operator,
-        )
-    except RepairNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except RepairNotAllowedError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-
+    with map_domain_errors(_VERIFY_REPAIR_ERRORS):
+        rejected = reject_repair_proposal(db, pid, reason=req.reason, operator=operator)
     record_audit_log(
-        db,
-        action="repair.reject",
-        resource_type="repair_proposal",
-        resource_id=rejected.id,
-        project_id=project_id,
-        principal=principal,
-        detail={"case_id": rejected.case_id, "reason": req.reason},
-        request=request,
+        db, action="repair.reject", resource_type="repair_proposal",
+        resource_id=rejected.id, project_id=project_id, principal=principal,
+        detail={"case_id": rejected.case_id, "reason": req.reason}, request=request,
     )
     return rejected
 
@@ -275,10 +216,8 @@ def get_case_revisions(
 ) -> list[CaseRevision]:
     """查询测试用例的全部历史版本快照（viewer+）。"""
     _assert_case_access(db, principal, cid, min_role="viewer")
-    try:
+    with map_domain_errors(_VERIFY_REPAIR_ERRORS):
         return list_case_revisions(db, cid)
-    except RepairNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
 @router.post("/cases/{cid}/rollback/{version}", response_model=RollbackCaseResponse)
@@ -292,31 +231,17 @@ def rollback_case_route(
 ) -> RollbackCaseResponse:
     """一键回滚测试用例到指定历史版本（maintainer+ 并写入审计日志）。"""
     project_id = _assert_case_access(db, principal, cid, min_role="maintainer")
-    try:
+    with map_domain_errors(_VERIFY_REPAIR_ERRORS):
         tc, new_rev = rollback_case_to_version(
-            db,
-            cid,
-            version,
-            cases_dir=resolve_cases_dir(settings),
+            db, cid, version, cases_dir=resolve_cases_dir(settings)
         )
-    except RepairNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except RepairNotAllowedError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-
     record_audit_log(
-        db,
-        action="case.rollback",
-        resource_type="test_case",
-        resource_id=tc.id,
-        project_id=project_id,
-        principal=principal,
+        db, action="case.rollback", resource_type="test_case",
+        resource_id=tc.id, project_id=project_id, principal=principal,
         detail={"restored_from_version": version, "new_version": tc.version},
         request=request,
     )
     return RollbackCaseResponse(
-        case_id=tc.id,
-        restored_from_version=version,
-        new_version=tc.version,
+        case_id=tc.id, restored_from_version=version, new_version=tc.version,
         revision=CaseRevisionRead.model_validate(new_rev),
     )

@@ -25,7 +25,7 @@ from api_pilot.core.migrations import MIGRATIONS, get_migration_status
 from api_pilot.core.observability import configure_logging
 from api_pilot.core.security import parse_csv_list, safe_load_yaml_bounded
 from api_pilot.engine.test_executor import execute_run
-from api_pilot.models import ApiEndpoint, CaseResult, Environment, TestRun, TestSuite
+from api_pilot.models import CaseResult, Environment, TestRun, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.schemas.test_case import dump_extract_rule, dump_request_spec
 from api_pilot.services.ai_diagnoser import diagnose_run_failed_cases
@@ -33,7 +33,6 @@ from api_pilot.services.case_storage import (
     CaseYamlError,
     _parse_dataset_rows,
     import_legacy_cases_directory,
-    load_case_execution_payload,
     load_case_spec_from_yaml,
 )
 from api_pilot.services.llm_eval_service import (
@@ -51,7 +50,8 @@ from api_pilot.services.report_exporter import (
     export_run_html_report,
     export_run_junit_xml,
 )
-from api_pilot.services.runner_service import expand_suite_execution_cases
+from api_pilot.services.runner.context_builder import build_run_execution_context
+from api_pilot.services.runner_service import SuiteRunValidationError
 from api_pilot.services.worker_service import resolve_worker_health_file, run_worker_loop
 
 # 统一退出码规范：0 全通过 | 1 用例失败/异常 | 2 参数/配置/文件错误 | 3 超时/中止
@@ -132,6 +132,12 @@ def _execute_run_with_timeout(
         return loaded
 
 
+def _write_text_file(path_str: str, content: str) -> None:
+    target = Path(path_str)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+
+
 def _write_optional_outputs(
     *,
     summary: dict[str, Any],
@@ -141,23 +147,13 @@ def _write_optional_outputs(
     json_out: str | None,
 ) -> None:
     if junit_out:
-        junit_path = Path(junit_out)
-        junit_path.parent.mkdir(parents=True, exist_ok=True)
-        junit_path.write_text(export_run_junit_xml(summary, case_results), encoding="utf-8")
+        _write_text_file(junit_out, export_run_junit_xml(summary, case_results))
     if html_out:
-        html_path = Path(html_out)
-        html_path.parent.mkdir(parents=True, exist_ok=True)
-        html_path.write_text(export_run_html_report(summary, case_results), encoding="utf-8")
+        _write_text_file(html_out, export_run_html_report(summary, case_results))
     if json_out:
-        json_path = Path(json_out)
-        json_path.parent.mkdir(parents=True, exist_ok=True)
-        json_path.write_text(
-            json.dumps(
-                {**summary, "case_results": case_results},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+        _write_text_file(
+            json_out,
+            json.dumps({**summary, "case_results": case_results}, ensure_ascii=False, indent=2),
         )
 
 
@@ -224,41 +220,20 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
     try:
         with session_factory() as db:
             suite, env = _resolve_suite_and_env_db(db, args)
-            ordered_cases, phase_overrides = expand_suite_execution_cases(db, suite)
-            if not ordered_cases:
-                print("Error: suite contains no test cases", file=sys.stderr)
-                return EXIT_CONFIG_ERROR
-
-            ep_ids = {tc.endpoint_id for tc in ordered_cases if tc.endpoint_id is not None}
-            schemas_by_ep: dict[int, dict[str, Any]] = {}
-            if ep_ids:
-                eps = list(db.scalars(select(ApiEndpoint).where(ApiEndpoint.id.in_(ep_ids))).all())
-                schemas_by_ep = {
-                    ep.id: dict(ep.response_schema or {}) for ep in eps if ep.response_schema
-                }
-
-            include_draft = bool(getattr(args, "include_draft", False))
-            execution_cases = []
-            for tc in ordered_cases:
-                item = load_case_execution_payload(
-                    tc,
-                    db=db,
-                    cases_dir=cases_dir,
-                    endpoint_response_schema=(
-                        schemas_by_ep.get(tc.endpoint_id) if tc.endpoint_id is not None else None
-                    ),
-                )
-                if tc.id in phase_overrides:
-                    item["phase"] = phase_overrides[tc.id]
-                r_status = getattr(tc, "review_status", "approved") or "approved"
-                if r_status == "rejected":
-                    item["pre_skip_reason"] = "Skipped: case review_status is 'rejected'"
-                elif not include_draft and r_status != "approved":
-                    item["pre_skip_reason"] = (
-                        f"Skipped: case review_status is '{r_status}' (requires approval)"
-                    )
-                execution_cases.append(item)
-
+            input_payload, _, _, _ = build_run_execution_context(
+                db,
+                suite,
+                env,
+                run_id=0,
+                cases_dir=cases_dir,
+                mask_request_headers=settings.mask_request_headers,
+                allow_private_network_urls=settings.allow_private_network_urls,
+                allow_draft=bool(getattr(args, "include_draft", False)),
+                settings=settings,
+                base_url_override=args.base_url,
+                extra_global_vars=cli_vars,
+            )
+            execution_cases = input_payload["cases"]
             run = TestRun(
                 suite_id=suite.id,
                 env_id=env.id,
@@ -273,48 +248,10 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
             db.add(run)
             db.commit()
             db.refresh(run)
-
-            effective_base_url = (args.base_url or env.base_url).strip()
-            decrypted_secrets = env.decrypted_secret_vars
-            secret_keys = sorted(decrypted_secrets.keys())
-            merged_global_vars = {**dict(env.effective_global_vars or {}), **cli_vars}
-            persist_cookies = bool(getattr(suite, "persist_cookies", False))
-            parallelism = (
-                1
-                if persist_cookies
-                else max(1, min(20, int(getattr(suite, "parallelism", 1) or 1)))
-            )
-            auth_cfg = getattr(env, "auth_config", None)
-            auth_profiles = getattr(env, "auth_profiles", None)
-            data_sources = getattr(env, "data_sources", None)
+            input_payload["run_id"] = run.id
             try:
                 result_payload = _execute_run_with_timeout(
-                    {
-                        "run_id": run.id,
-                        "base_url": effective_base_url,
-                        "global_vars": merged_global_vars,
-                        "secret_keys": secret_keys,
-                        "sensitive_values": [v for v in decrypted_secrets.values() if v],
-                        "mask_request_headers": settings.mask_request_headers,
-                        "allow_private_network_urls": settings.allow_private_network_urls,
-                        "allowed_target_hosts": list(
-                            parse_csv_list(settings.allowed_target_hosts)
-                        ),
-                        "max_response_bytes": settings.max_executor_response_bytes,
-                        "parallelism": parallelism,
-                        "persist_cookies": persist_cookies,
-                        "verify_tls": bool(getattr(env, "verify_tls", True)),
-                        "default_headers": dict(getattr(env, "default_headers", None) or {}),
-                        "service_urls": dict(getattr(env, "service_urls", None) or {}),
-                        "auth_config": dict(auth_cfg) if isinstance(auth_cfg, dict) else None,
-                        "auth_profiles": (
-                            dict(auth_profiles) if isinstance(auth_profiles, dict) else {}
-                        ),
-                        "data_sources": (
-                            dict(data_sources) if isinstance(data_sources, dict) else {}
-                        ),
-                        "cases": execution_cases,
-                    },
+                    input_payload,
                     timeout_seconds=getattr(args, "timeout", None),
                 )
             except RunTimeoutError as exc:
@@ -380,7 +317,7 @@ def _cmd_run_db(args: argparse.Namespace) -> int:
                 f"duration_ms={run.duration_ms}"
             )
             return EXIT_SUCCESS if run.failed == 0 else EXIT_TEST_FAILED
-    except (ValueError, LookupError, CaseYamlError) as exc:
+    except (ValueError, LookupError, CaseYamlError, SuiteRunValidationError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_CONFIG_ERROR
     except RuntimeError as exc:

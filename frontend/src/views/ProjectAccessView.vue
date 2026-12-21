@@ -36,7 +36,7 @@ import {
   updateProjectMemberRole,
   upsertProjectMember,
 } from '@/api/auth';
-import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
 import type {
   ApiTokenRead,
   AuditLogRead,
@@ -49,6 +49,8 @@ import { formatDateTime } from '@/utils/format';
 
 const route = useRoute();
 const message = useMessage();
+const loading = ref(false);
+const { runAction } = useAsyncAction(message);
 
 const pid = computed(() => Number(route.params.pid));
 const activeTab = ref('members');
@@ -57,7 +59,6 @@ const members = ref<ProjectMemberRead[]>([]);
 const tokens = ref<ApiTokenRead[]>([]);
 const auditLogs = ref<AuditLogRead[]>([]);
 const llmUsage = ref<ProjectLLMUsageSummary | null>(null);
-const loading = ref(false);
 
 const memberModalOpen = ref(false);
 const memberForm = reactive<{ username: string; role: ProjectRole }>({
@@ -87,26 +88,24 @@ function roleTagType(role: string): 'error' | 'info' | 'default' {
 
 async function loadAll(): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) return;
-  loading.value = true;
-  try {
-    const [mRes, aRes, uRes] = await Promise.all([
-      listProjectMembers(pid.value),
-      listProjectAuditLogs(pid.value, 100),
-      fetchProjectLlmUsage(pid.value, 30),
-    ]);
-    members.value = mRes;
-    auditLogs.value = aRes;
-    llmUsage.value = uRes;
-    try {
-      tokens.value = await listProjectTokens(pid.value);
-    } catch {
-      tokens.value = [];
-    }
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    loading.value = false;
-  }
+  await runAction(
+    async () => {
+      const [mRes, aRes, uRes] = await Promise.all([
+        listProjectMembers(pid.value),
+        listProjectAuditLogs(pid.value, 100),
+        fetchProjectLlmUsage(pid.value, 30),
+      ]);
+      members.value = mRes;
+      auditLogs.value = aRes;
+      llmUsage.value = uRes;
+      try {
+        tokens.value = await listProjectTokens(pid.value);
+      } catch {
+        tokens.value = [];
+      }
+    },
+    { loadingRef: loading },
+  );
 }
 
 async function handleAddMember(): Promise<void> {
@@ -114,38 +113,38 @@ async function handleAddMember(): Promise<void> {
     message.warning('请输入用户名');
     return;
   }
-  try {
-    await upsertProjectMember(pid.value, {
-      username: memberForm.username.trim(),
-      role: memberForm.role,
-    });
-    message.success('成员权限已更新');
-    memberModalOpen.value = false;
-    memberForm.username = '';
-    await loadAll();
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  }
+  await runAction(
+    async () => {
+      await upsertProjectMember(pid.value, {
+        username: memberForm.username.trim(),
+        role: memberForm.role,
+      });
+      memberModalOpen.value = false;
+      memberForm.username = '';
+      await loadAll();
+    },
+    { successMessage: '成员权限已更新' },
+  );
 }
 
 async function handleChangeMemberRole(userId: number, role: ProjectRole): Promise<void> {
-  try {
-    await updateProjectMemberRole(pid.value, userId, role);
-    message.success('角色已更新');
-    await loadAll();
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  }
+  await runAction(
+    async () => {
+      await updateProjectMemberRole(pid.value, userId, role);
+      await loadAll();
+    },
+    { successMessage: '角色已更新' },
+  );
 }
 
 async function handleRemoveMember(userId: number): Promise<void> {
-  try {
-    await removeProjectMember(pid.value, userId);
-    message.success('已移除项目成员');
-    await loadAll();
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  }
+  await runAction(
+    async () => {
+      await removeProjectMember(pid.value, userId);
+      await loadAll();
+    },
+    { successMessage: '已移除项目成员' },
+  );
 }
 
 async function handleCreateToken(): Promise<void> {
@@ -153,30 +152,30 @@ async function handleCreateToken(): Promise<void> {
     message.warning('请输入 Token 名称');
     return;
   }
-  try {
-    const issued = await createProjectToken(pid.value, {
-      name: tokenForm.name.trim(),
-      role: tokenForm.role,
-      expires_in_days: tokenForm.expires_in_days,
-    });
-    newlyIssuedToken.value = issued.raw_token;
-    tokenForm.name = '';
-    tokenModalOpen.value = false;
-    message.success('API Token 已签发，请立即妥善保存');
-    await loadAll();
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  }
+  await runAction(
+    async () => {
+      const issued = await createProjectToken(pid.value, {
+        name: tokenForm.name.trim(),
+        role: tokenForm.role,
+        expires_in_days: tokenForm.expires_in_days,
+      });
+      newlyIssuedToken.value = issued.raw_token;
+      tokenForm.name = '';
+      tokenModalOpen.value = false;
+      await loadAll();
+    },
+    { successMessage: 'API Token 已签发，请立即妥善保存' },
+  );
 }
 
 async function handleRevokeToken(tid: number): Promise<void> {
-  try {
-    await revokeProjectToken(pid.value, tid);
-    message.success('API Token 已吊销');
-    await loadAll();
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  }
+  await runAction(
+    async () => {
+      await revokeProjectToken(pid.value, tid);
+      await loadAll();
+    },
+    { successMessage: 'API Token 已吊销' },
+  );
 }
 
 async function copyToken(): Promise<void> {

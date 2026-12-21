@@ -10,6 +10,8 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import (
     enforce_notify_test_rate_limit_async,
     get_current_principal,
+    get_or_404,
+    map_domain_errors,
     require_project_access,
 )
 from api_pilot.core.config import Settings, get_settings
@@ -214,21 +216,13 @@ def create_project_schedule(
 ) -> RegressionSchedule:
     """创建项目下的定时回归任务（maintainer+）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
-    try:
+    with map_domain_errors({ScheduleValidationError: status.HTTP_400_BAD_REQUEST}):
         sched = create_schedule(
-            db,
-            project_id=pid,
-            name=payload.name,
-            suite_id=payload.suite_id,
-            env_id=payload.env_id,
-            cron_expr=payload.cron_expr,
-            timezone=payload.timezone,
-            enabled=payload.enabled,
-            notify_webhook_url=payload.notify_webhook_url,
+            db, project_id=pid, name=payload.name, suite_id=payload.suite_id,
+            env_id=payload.env_id, cron_expr=payload.cron_expr, timezone=payload.timezone,
+            enabled=payload.enabled, notify_webhook_url=payload.notify_webhook_url,
             settings=settings,
         )
-    except ScheduleValidationError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     record_audit_log(
         db,
         action="schedule.create",
@@ -255,24 +249,16 @@ def update_project_schedule(
     if existing is not None:
         require_project_access(db, principal, existing.project_id, min_role="maintainer")
     fields_set = payload.model_fields_set
-    try:
+    with map_domain_errors({
+        ScheduleNotFoundError: status.HTTP_404_NOT_FOUND,
+        ScheduleValidationError: status.HTTP_400_BAD_REQUEST,
+    }):
         return update_schedule(
-            db,
-            sid,
-            name=payload.name,
-            suite_id=payload.suite_id,
-            env_id=payload.env_id,
-            cron_expr=payload.cron_expr,
-            timezone=payload.timezone,
-            enabled=payload.enabled,
+            db, sid, name=payload.name, suite_id=payload.suite_id, env_id=payload.env_id,
+            cron_expr=payload.cron_expr, timezone=payload.timezone, enabled=payload.enabled,
             notify_webhook_url=payload.notify_webhook_url,
-            update_webhook="notify_webhook_url" in fields_set,
-            settings=settings,
+            update_webhook="notify_webhook_url" in fields_set, settings=settings,
         )
-    except ScheduleNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except ScheduleValidationError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
 @router.delete("/schedules/{sid}", response_model=DeleteResponse)
@@ -283,12 +269,7 @@ def delete_project_schedule(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> DeleteResponse:
     """删除定时回归任务（maintainer+）。"""
-    sched = db.get(RegressionSchedule, sid)
-    if sched is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Regression schedule {sid} not found",
-        )
+    sched = get_or_404(db, RegressionSchedule, sid, "Regression schedule")
     require_project_access(db, principal, sched.project_id, min_role="maintainer")
     project_id = sched.project_id
     sched_name = sched.name
@@ -322,12 +303,12 @@ async def trigger_schedule_immediately(
     sched = db.get(RegressionSchedule, sid)
     if sched is not None:
         require_project_access(db, principal, sched.project_id, min_role="maintainer")
-    try:
+    with map_domain_errors({
+        ScheduleNotFoundError: status.HTTP_404_NOT_FOUND,
+        ScheduleValidationError: status.HTTP_400_BAD_REQUEST,
+        SuiteRunValidationError: status.HTTP_400_BAD_REQUEST,
+    }):
         run = await trigger_schedule_now_async(db, sid, settings=settings)
-    except ScheduleNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except (ScheduleValidationError, SuiteRunValidationError) as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     return TestSuiteRunResponse(
         run_id=run.id,

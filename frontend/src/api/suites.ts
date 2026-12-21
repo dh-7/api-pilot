@@ -1,7 +1,6 @@
-import { apiClient, parseTotalCountHeader } from './client';
+import { deleteJson, getJson, getPaged, postJson, postUpload, putJson } from './client';
 import type {
   DeleteResponse,
-  PaginatedResult,
   TestSuiteCreate,
   TestSuiteRead,
   TestSuiteRunRequest,
@@ -10,76 +9,33 @@ import type {
   TestSuiteYamlImportResult,
 } from './types';
 
-export async function listSuites(pid: number): Promise<TestSuiteRead[]> {
-  const { data } = await apiClient.get<TestSuiteRead[]>(`/api/v1/projects/${pid}/suites`);
-  return data;
-}
-
-export async function listSuitesPaged(
-  pid: number,
-  options: { limit: number; offset: number },
-): Promise<PaginatedResult<TestSuiteRead>> {
-  const resp = await apiClient.get<TestSuiteRead[]>(`/api/v1/projects/${pid}/suites`, {
-    params: { limit: options.limit, offset: options.offset },
+export const listSuitesPaged = (pid: number, options: { limit: number; offset: number }) =>
+  getPaged<TestSuiteRead>(`/api/v1/projects/${pid}/suites`, {
+    limit: options.limit,
+    offset: options.offset,
   });
-  return {
-    items: resp.data,
-    total: parseTotalCountHeader(resp.headers, resp.data.length),
-  };
-}
 
-export async function getSuite(sid: number): Promise<TestSuiteRead> {
-  const { data } = await apiClient.get<TestSuiteRead>(`/api/v1/suites/${sid}`);
-  return data;
-}
+export const getSuite = (sid: number) => getJson<TestSuiteRead>(`/api/v1/suites/${sid}`);
 
-export async function createSuite(pid: number, payload: TestSuiteCreate): Promise<TestSuiteRead> {
-  const { data } = await apiClient.post<TestSuiteRead>(`/api/v1/projects/${pid}/suites`, payload);
-  return data;
-}
+export const createSuite = (pid: number, payload: TestSuiteCreate) =>
+  postJson<TestSuiteRead>(`/api/v1/projects/${pid}/suites`, payload);
 
-export async function updateSuite(sid: number, payload: TestSuiteUpdate): Promise<TestSuiteRead> {
-  const { data } = await apiClient.put<TestSuiteRead>(`/api/v1/suites/${sid}`, payload);
-  return data;
-}
+export const updateSuite = (sid: number, payload: TestSuiteUpdate) =>
+  putJson<TestSuiteRead>(`/api/v1/suites/${sid}`, payload);
 
-export async function deleteSuite(sid: number): Promise<DeleteResponse> {
-  const { data } = await apiClient.delete<DeleteResponse>(`/api/v1/suites/${sid}`);
-  return data;
-}
+export const deleteSuite = (sid: number) => deleteJson<DeleteResponse>(`/api/v1/suites/${sid}`);
 
-export async function exportSuitesYaml(pid: number): Promise<string> {
-  const { data } = await apiClient.get<string>(`/api/v1/projects/${pid}/suites/export-yaml`, {
-    responseType: 'text',
-  });
-  return data;
-}
+export const exportSuitesYaml = (pid: number) =>
+  getJson<string>(`/api/v1/projects/${pid}/suites/export-yaml`, { responseType: 'text' });
 
-export async function importSuitesYaml(
-  pid: number,
-  file: File,
-): Promise<TestSuiteYamlImportResult> {
-  const formData = new FormData();
-  formData.append('file', file);
-  const { data } = await apiClient.post<TestSuiteYamlImportResult>(
-    `/api/v1/projects/${pid}/suites/import-yaml`,
-    formData,
-  );
-  return data;
-}
+export const importSuitesYaml = (pid: number, file: File) =>
+  postUpload<TestSuiteYamlImportResult>(`/api/v1/projects/${pid}/suites/import-yaml`, file);
 
-export async function runSuite(
-  sid: number,
-  payload: TestSuiteRunRequest,
-): Promise<TestSuiteRunResponse> {
-  const { data } = await apiClient.post<TestSuiteRunResponse>(`/api/v1/suites/${sid}/run`, payload);
-  return data;
-}
+export const runSuite = (sid: number, payload: TestSuiteRunRequest) =>
+  postJson<TestSuiteRunResponse>(`/api/v1/suites/${sid}/run`, payload);
 
-export async function exportSuitePytest(sid: number, envId?: number | null): Promise<Blob> {
-  const { data } = await apiClient.get<Blob>(`/api/v1/suites/${sid}/export-pytest`, {
+export const exportSuitePytest = (sid: number, envId?: number | null) =>
+  getJson<Blob>(`/api/v1/suites/${sid}/export-pytest`, {
     params: envId ? { env_id: envId } : undefined,
     responseType: 'blob',
   });
-  return data;
-}

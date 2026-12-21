@@ -148,17 +148,3 @@ const secondaryCollapseTitle = computed(() => {
     </NCollapse>
   </NForm>
 </template>
-
-<style scoped>
-.grid-3 {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
-
-@media (max-width: 768px) {
-  .grid-3 {
-    grid-template-columns: 1fr;
-  }
-}
-</style>

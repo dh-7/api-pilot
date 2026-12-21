@@ -1,4 +1,4 @@
-import { apiClient } from './client';
+import { deleteJson, getJson, postJson, putJson } from './client';
 import type {
   DeleteResponse,
   ScheduleCreate,
@@ -9,49 +9,20 @@ import type {
   TestSuiteRunResponse,
 } from './types';
 
-export async function listProjectSchedules(pid: number): Promise<ScheduleRead[]> {
-  const { data } = await apiClient.get<ScheduleRead[]>(`/api/v1/projects/${pid}/schedules`);
-  return data;
-}
+export const listProjectSchedules = (pid: number) =>
+  getJson<ScheduleRead[]>(`/api/v1/projects/${pid}/schedules`);
 
-export async function createProjectSchedule(
-  pid: number,
-  payload: ScheduleCreate,
-): Promise<ScheduleRead> {
-  const { data } = await apiClient.post<ScheduleRead>(
-    `/api/v1/projects/${pid}/schedules`,
-    payload,
-  );
-  return data;
-}
+export const createProjectSchedule = (pid: number, payload: ScheduleCreate) =>
+  postJson<ScheduleRead>(`/api/v1/projects/${pid}/schedules`, payload);
 
-export async function updateProjectSchedule(
-  sid: number,
-  payload: ScheduleUpdate,
-): Promise<ScheduleRead> {
-  const { data } = await apiClient.put<ScheduleRead>(`/api/v1/schedules/${sid}`, payload);
-  return data;
-}
+export const updateProjectSchedule = (sid: number, payload: ScheduleUpdate) =>
+  putJson<ScheduleRead>(`/api/v1/schedules/${sid}`, payload);
 
-export async function deleteProjectSchedule(sid: number): Promise<DeleteResponse> {
-  const { data } = await apiClient.delete<DeleteResponse>(`/api/v1/schedules/${sid}`);
-  return data;
-}
+export const deleteProjectSchedule = (sid: number) =>
+  deleteJson<DeleteResponse>(`/api/v1/schedules/${sid}`);
 
-export async function triggerScheduleNow(sid: number): Promise<TestSuiteRunResponse> {
-  const { data } = await apiClient.post<TestSuiteRunResponse>(
-    `/api/v1/schedules/${sid}/trigger-now`,
-  );
-  return data;
-}
+export const triggerScheduleNow = (sid: number) =>
+  postJson<TestSuiteRunResponse>(`/api/v1/schedules/${sid}/trigger-now`);
 
-export async function testScheduleNotify(
-  pid: number,
-  payload: ScheduleNotifyTestRequest,
-): Promise<ScheduleNotifyTestResponse> {
-  const { data } = await apiClient.post<ScheduleNotifyTestResponse>(
-    `/api/v1/projects/${pid}/schedules/test-notify`,
-    payload,
-  );
-  return data;
-}
+export const testScheduleNotify = (pid: number, payload: ScheduleNotifyTestRequest) =>
+  postJson<ScheduleNotifyTestResponse>(`/api/v1/projects/${pid}/schedules/test-notify`, payload);

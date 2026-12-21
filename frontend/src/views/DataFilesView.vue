@@ -20,7 +20,7 @@ import {
   type UploadCustomRequestOptions,
 } from 'naive-ui';
 import { Download, Plus, RefreshCw, Save, Trash2, Upload } from 'lucide-vue-next';
-import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
 import {
   deleteDataFile,
   exportDataFile,
@@ -31,9 +31,11 @@ import {
 } from '@/api/dataFiles';
 import type { DataFileRead, DataFileSummary } from '@/api/types';
 import DdtGridEditor from '@/components/common/DdtGridEditor.vue';
+import { downloadBlobFile } from '@/utils/format';
 
 const route = useRoute();
 const message = useMessage();
+const { runAction } = useAsyncAction(message);
 
 const pid = computed(() => Number(route.params.pid));
 const listLoading = ref(false);
@@ -49,66 +51,53 @@ const createModalVisible = ref(false);
 const newFilename = ref('orders.yaml');
 
 async function loadFiles(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) {
-    return;
-  }
-  listLoading.value = true;
-  try {
-    files.value = await listDataFiles(pid.value);
-    if (selectedFilename.value) {
-      const stillExists = files.value.some((f) => f.filename === selectedFilename.value);
-      if (!stillExists) {
+  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
+  await runAction(
+    async () => {
+      files.value = await listDataFiles(pid.value);
+      if (selectedFilename.value && !files.value.some((f) => f.filename === selectedFilename.value)) {
         selectedFilename.value = null;
         currentFile.value = null;
         rowsData.value = [];
       }
-    }
-    if (!selectedFilename.value && files.value.length > 0) {
-      await selectFile(files.value[0].filename);
-    }
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    listLoading.value = false;
-  }
+      if (!selectedFilename.value && files.value.length > 0) {
+        await selectFile(files.value[0].filename);
+      }
+    },
+    { loadingRef: listLoading },
+  );
 }
 
 async function selectFile(filename: string): Promise<void> {
   selectedFilename.value = filename;
-  detailLoading.value = true;
-  try {
-    const detail = await getDataFile(pid.value, filename);
-    currentFile.value = detail;
-    rowsData.value = detail.rows.map((row) => ({ ...row }));
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    detailLoading.value = false;
-  }
+  await runAction(
+    async () => {
+      const detail = await getDataFile(pid.value, filename);
+      currentFile.value = detail;
+      rowsData.value = detail.rows.map((row) => ({ ...row }));
+    },
+    { loadingRef: detailLoading },
+  );
 }
 
 async function handleSaveRows(): Promise<void> {
-  if (!selectedFilename.value) {
-    return;
-  }
+  if (!selectedFilename.value) return;
   if (rowsData.value.length === 0) {
     message.warning('数据文件至少需要保留 1 行数据');
     return;
   }
-  saving.value = true;
-  try {
-    const saved = await upsertDataFile(pid.value, selectedFilename.value, {
-      rows: rowsData.value,
-    });
-    currentFile.value = saved;
-    rowsData.value = saved.rows.map((row) => ({ ...row }));
-    message.success(`已保存 ${saved.data_file}（${saved.row_count} 行）`);
-    await loadFiles();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    saving.value = false;
-  }
+  await runAction(
+    async () => {
+      const saved = await upsertDataFile(pid.value, selectedFilename.value!, {
+        rows: rowsData.value,
+      });
+      currentFile.value = saved;
+      rowsData.value = saved.rows.map((row) => ({ ...row }));
+      message.success(`已保存 ${saved.data_file}（${saved.row_count} 行）`);
+      await loadFiles();
+    },
+    { loadingRef: saving },
+  );
 }
 
 async function handleCreateFile(): Promise<void> {
@@ -117,32 +106,24 @@ async function handleCreateFile(): Promise<void> {
     message.warning('文件名必须以 .yaml 或 .yml 结尾');
     return;
   }
-  try {
-    await upsertDataFile(pid.value, cleanName, {
-      rows: [{ case_label: 'sample_row_1', value: 1 }],
-    });
-    message.success(`已创建 data/${cleanName}`);
+  await runAction(async () => {
+    await upsertDataFile(pid.value, cleanName, { rows: [{ case_label: 'sample_row_1', value: 1 }] });
     createModalVisible.value = false;
     await loadFiles();
     await selectFile(cleanName);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  }, { successMessage: `已创建 data/${cleanName}` });
 }
 
 async function handleDeleteFile(filename: string): Promise<void> {
-  try {
+  await runAction(async () => {
     await deleteDataFile(pid.value, filename);
-    message.success(`已删除 data/${filename}`);
     if (selectedFilename.value === filename) {
       selectedFilename.value = null;
       currentFile.value = null;
       rowsData.value = [];
     }
     await loadFiles();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  }, { successMessage: `已删除 data/${filename}` });
 }
 
 const exportFormatOptions: DropdownOption[] = [
@@ -157,34 +138,26 @@ async function handleImportTabular(options: UploadCustomRequestOptions): Promise
     options.onError();
     return;
   }
-  try {
+  const ok = await runAction(async () => {
     const saved = await importDataFile(pid.value, file);
     message.success(`已导入 ${saved.data_file}（${saved.row_count} 行）`);
     await loadFiles();
     await selectFile(saved.filename);
     options.onFinish();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-    options.onError();
-  }
+    return true;
+  });
+  if (!ok) options.onError();
 }
 
 async function handleExportFormat(key: string): Promise<void> {
   if (!selectedFilename.value) return;
   const fmt = key as 'yaml' | 'csv' | 'xlsx';
-  try {
-    const blob = await exportDataFile(pid.value, selectedFilename.value, fmt);
-    const stem = selectedFilename.value.replace(/\.(yaml|yml)$/i, '');
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${stem}.${fmt}`;
-    a.click();
-    URL.revokeObjectURL(url);
+  await runAction(async () => {
+    const blob = await exportDataFile(pid.value, selectedFilename.value!, fmt);
+    const stem = selectedFilename.value!.replace(/\.(yaml|yml)$/i, '');
+    downloadBlobFile(`${stem}.${fmt}`, blob);
     message.success(`已导出 ${stem}.${fmt}`);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  });
 }
 
 watch(pid, () => {

@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import socket
-import threading
-import time
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,14 +10,14 @@ from typing import Any
 
 import httpx
 import pytest
-import uvicorn
 from fastapi import FastAPI
+from helpers import start_uvicorn_server
 from httpx import ASGITransport
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import create_db_engine, get_db, init_db
+from api_pilot.core.db import get_db
 from api_pilot.main import app as api_app
 from api_pilot.models import CaseResult, RegressionSchedule, TestRun
 from api_pilot.models.base import utc_now
@@ -40,35 +37,8 @@ def _create_phase_f_target() -> FastAPI:
 
 @pytest.fixture
 def phase_f_server() -> Iterator[str]:
-    srv_app = _create_phase_f_target()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    server = uvicorn.Server(
-        uvicorn.Config(srv_app, host="127.0.0.1", port=port, log_level="warning")
-    )
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 5.0
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert server.started
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
-        sock.close()
-
-
-@pytest.fixture
-def db_engine(tmp_path: Path) -> Iterator[Engine]:
-    db_file = tmp_path / "phase_f.db"
-    eng = create_db_engine(f"sqlite:///{db_file}")
-    init_db(eng)
-    yield eng
-    eng.dispose()
-
+    with start_uvicorn_server(_create_phase_f_target()) as base_url:
+        yield base_url
 
 @pytest.fixture
 async def client(

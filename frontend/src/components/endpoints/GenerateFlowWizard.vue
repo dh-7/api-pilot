@@ -562,12 +562,6 @@ async function handleSavePreview(): Promise<void> {
   gap: 14px;
 }
 
-.grid-2 {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
-}
-
 .ep-row {
   display: flex;
   align-items: center;
@@ -597,8 +591,7 @@ async function handleSavePreview(): Promise<void> {
 }
 
 @media (max-width: 768px) {
-  .step-grid,
-  .grid-2 {
+  .step-grid {
     grid-template-columns: 1fr;
   }
 }

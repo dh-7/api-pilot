@@ -20,7 +20,7 @@ import {
   type SelectOption,
 } from 'naive-ui';
 import { Check, Copy, RefreshCw, ShieldOff } from 'lucide-vue-next';
-import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
 import {
   createMockStub,
   deleteMockStub,
@@ -44,6 +44,7 @@ const emit = defineEmits<{
 }>();
 
 const message = useMessage();
+const { runAction } = useAsyncAction(message);
 
 const mockLoading = ref(false);
 const mockSaving = ref(false);
@@ -69,14 +70,9 @@ const mockForm = reactive({
 
 async function loadMockStubsData(): Promise<void> {
   if (!Number.isInteger(props.projectId) || props.projectId <= 0) return;
-  mockLoading.value = true;
-  try {
+  await runAction(async () => {
     mockStubs.value = await listMockStubs(props.projectId);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    mockLoading.value = false;
-  }
+  }, { loadingRef: mockLoading });
   try {
     mockTokenInfo.value = await getProjectMockToken(props.projectId);
   } catch {
@@ -85,40 +81,35 @@ async function loadMockStubsData(): Promise<void> {
 }
 
 async function handleRotateToken(): Promise<void> {
-  tokenOperating.value = true;
-  try {
-    const res = await rotateProjectMockToken(props.projectId);
-    newlyIssuedToken.value = res.mock_token;
-    mockTokenCopied.value = false;
-    mockTokenInfo.value = {
-      project_id: res.project_id,
-      has_active_token: true,
-      token_prefix: res.token_prefix,
-      created_at: res.created_at,
-      last_used_at: null,
-      header_name: res.header_name,
-      anonymous_allowed: res.anonymous_allowed,
-    };
-    message.success('已签发新的 Mock 网关令牌，请立即复制保存（仅本次明文显示）');
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    tokenOperating.value = false;
-  }
+  await runAction(
+    async () => {
+      const res = await rotateProjectMockToken(props.projectId);
+      newlyIssuedToken.value = res.mock_token;
+      mockTokenCopied.value = false;
+      mockTokenInfo.value = {
+        project_id: res.project_id,
+        has_active_token: true,
+        token_prefix: res.token_prefix,
+        created_at: res.created_at,
+        last_used_at: null,
+        header_name: res.header_name,
+        anonymous_allowed: res.anonymous_allowed,
+      };
+    },
+    {
+      loadingRef: tokenOperating,
+      successMessage: '已签发新的 Mock 网关令牌，请立即复制保存（仅本次明文显示）',
+    },
+  );
 }
 
 async function handleRevokeToken(): Promise<void> {
-  tokenOperating.value = true;
-  try {
+  await runAction(async () => {
     await revokeProjectMockToken(props.projectId);
     newlyIssuedToken.value = null;
     await loadMockStubsData();
     message.info('已吊销当前项目的 Mock 网关令牌');
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    tokenOperating.value = false;
-  }
+  }, { loadingRef: tokenOperating });
 }
 
 async function copyIssuedToken(): Promise<void> {
@@ -148,44 +139,39 @@ async function handleCreateMockStub(): Promise<void> {
       parsedBody = mockForm.responseBodyRaw;
     }
   }
-  mockSaving.value = true;
-  try {
-    await createMockStub(props.projectId, {
-      name: mockForm.name.trim(),
-      method: mockForm.method,
-      path_pattern: mockForm.path_pattern.trim(),
-      status_code: mockForm.status_code,
-      delay_ms: mockForm.delay_ms,
-      enabled: true,
-      response_body: parsedBody,
-    });
-    message.success('Mock 桩规则已创建');
-    mockForm.name = '';
-    await loadMockStubsData();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    mockSaving.value = false;
-  }
+  await runAction(
+    async () => {
+      await createMockStub(props.projectId, {
+        name: mockForm.name.trim(),
+        method: mockForm.method,
+        path_pattern: mockForm.path_pattern.trim(),
+        status_code: mockForm.status_code,
+        delay_ms: mockForm.delay_ms,
+        enabled: true,
+        response_body: parsedBody,
+      });
+      mockForm.name = '';
+      await loadMockStubsData();
+    },
+    { loadingRef: mockSaving, successMessage: 'Mock 桩规则已创建' },
+  );
 }
 
 async function handleToggleMockStub(row: MockStubRead, enabled: boolean): Promise<void> {
-  try {
+  await runAction(async () => {
     await updateMockStub(props.projectId, row.id, { enabled });
     await loadMockStubsData();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  });
 }
 
 async function handleDeleteMockStub(stubId: number): Promise<void> {
-  try {
-    await deleteMockStub(props.projectId, stubId);
-    message.success('已删除 Mock 规则');
-    await loadMockStubsData();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  await runAction(
+    async () => {
+      await deleteMockStub(props.projectId, stubId);
+      await loadMockStubsData();
+    },
+    { successMessage: '已删除 Mock 规则' },
+  );
 }
 
 watch(

@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import (
     enforce_debug_rate_limit_async,
     get_current_principal,
+    map_domain_errors,
     require_project_access,
 )
 from api_pilot.core.config import Settings, get_settings
@@ -112,7 +113,7 @@ def _validate_env_urls_payload(
     """校验环境及多服务映射 URL（防云元数据 SSRF，允许私网配置在执行器阶段强拦截）。"""
     clean_base: str | None = None
     clean_services: dict[str, str] | None = None
-    try:
+    with map_domain_errors({SSRFBlockedError: status.HTTP_400_BAD_REQUEST}):
         if base_url is not None:
             clean_base = validate_static_outbound_url(base_url, allow_private_networks=True)
         if service_urls is not None:
@@ -124,11 +125,6 @@ def _validate_env_urls_payload(
         if isinstance(auth_profiles, dict):
             for prof_cfg in auth_profiles.values():
                 _validate_single_auth_urls(prof_cfg)
-    except SSRFBlockedError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
     return clean_base, clean_services
 
 
@@ -224,18 +220,10 @@ def import_project_environments_yaml(
     """Import environments from an uploaded YAML file (maintainer+)."""
     require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
-    try:
+    with map_domain_errors({PortableYamlError: status.HTTP_400_BAD_REQUEST}):
         created, updated, envs = import_environments_yaml(
-            db,
-            pid,
-            raw_bytes,
-            cases_dir=resolve_cases_dir(settings),
+            db, pid, raw_bytes, cases_dir=resolve_cases_dir(settings)
         )
-    except PortableYamlError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
     return EnvironmentYamlImportResult(
         project_id=pid,
@@ -260,18 +248,12 @@ async def test_project_environment_auth(
     require_project_access(db, principal, pid, min_role="maintainer")
     await enforce_debug_rate_limit_async(request, principal, settings)
     response.headers["Cache-Control"] = "no-store"
-    try:
+    with map_domain_errors(
+        {DebugResourceNotFoundError: status.HTTP_404_NOT_FOUND},
+        dynamic_status_types=(DebugValidationError,),
+        default_status=status.HTTP_400_BAD_REQUEST,
+    ):
         return await test_environment_auth(db, pid, payload, settings=settings)
-    except DebugResourceNotFoundError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
-    except DebugValidationError as exc:
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail=str(exc),
-        ) from exc
 
 
 @router.put("/{eid}", response_model=EnvironmentRead)

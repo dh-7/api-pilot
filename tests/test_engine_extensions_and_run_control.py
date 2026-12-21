@@ -5,27 +5,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import socket
-import threading
 import time
-from collections.abc import AsyncIterator, Iterator
-from pathlib import Path
+from collections.abc import Iterator
 from typing import Annotated, Any
 
 import httpx
 import pytest
-import uvicorn
 from fastapi import FastAPI, File, Form, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
-from httpx import ASGITransport
+from helpers import start_uvicorn_server
 from pydantic import ValidationError
-from sqlalchemy import Engine
-from sqlalchemy.orm import Session, sessionmaker
 
-from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.engine import evaluate_assertions, execute_run
-from api_pilot.main import app
 from api_pilot.schemas import RequestSpec, TestCaseSpec
 
 
@@ -108,94 +99,8 @@ def _build_echo_test_app() -> FastAPI:
 @pytest.fixture(scope="module")
 def echo_server_url() -> Iterator[str]:
     """Run the Stage 1 echo FastAPI app on a free localhost port."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-
-    config = uvicorn.Config(
-        _build_echo_test_app(),
-        host="127.0.0.1",
-        port=port,
-        log_level="warning",
-    )
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-
-    base_url = f"http://127.0.0.1:{port}"
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline:
-        try:
-            resp = httpx.get(f"{base_url}/metrics", timeout=1.0)
-            if resp.status_code == 200:
-                break
-        except httpx.HTTPError:
-            time.sleep(0.05)
-    else:
-        server.should_exit = True
-        thread.join(timeout=2.0)
-        raise RuntimeError("Echo server failed to start")
-
-    yield base_url
-    server.should_exit = True
-    thread.join(timeout=5.0)
-
-
-@pytest.fixture
-def db_engine(tmp_path: Path) -> Iterator[Engine]:
-    """Create an isolated SQLite engine in tmp_path."""
-    db_file = tmp_path / "test_stage1.db"
-    test_engine = create_db_engine(f"sqlite:///{db_file}")
-    init_db(test_engine)
-    yield test_engine
-    test_engine.dispose()
-
-
-@pytest.fixture
-async def client(
-    db_engine: Engine,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> AsyncIterator[httpx.AsyncClient]:
-    """Provide an AsyncClient wired to isolated DB, isolated cwd, and tmp_path dirs."""
-    runs_dir = tmp_path / "runs"
-    cases_dir = tmp_path / "cases"
-    isolated_cwd = tmp_path / "cwd"
-    isolated_cwd.mkdir(parents=True, exist_ok=True)
-    monkeypatch.chdir(isolated_cwd)
-    monkeypatch.setenv("RUNS_DIR", str(runs_dir))
-    monkeypatch.setenv("CASES_DIR", str(cases_dir))
-    monkeypatch.setenv("LLM_MODE", "mock")
-    get_settings.cache_clear()
-
-    testing_session_local = sessionmaker(
-        bind=db_engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-
-    def _override_get_db() -> Iterator[Session]:
-        db = testing_session_local()
-        try:
-            yield db
-        finally:
-            db.close()
-
-    def _override_get_settings() -> Settings:
-        return Settings(runs_dir=str(runs_dir), cases_dir=str(cases_dir), llm_mode="mock")
-
-    app.dependency_overrides[get_db] = _override_get_db
-    app.dependency_overrides[get_settings] = _override_get_settings
-    try:
-        transport = ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
-            yield ac
-    finally:
-        app.dependency_overrides.clear()
-        get_settings.cache_clear()
-
+    with start_uvicorn_server(_build_echo_test_app()) as base_url:
+        yield base_url
 
 def test_request_spec_rejects_multiple_body_modes() -> None:
     """RequestSpec must reject setting more than one of json_body/form_body/multipart_body."""

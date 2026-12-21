@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
@@ -194,13 +195,9 @@ def update_schedule(
     return sched
 
 
-def trigger_schedule_now(
-    db: Session,
-    schedule_id: int,
-    *,
-    settings: Settings | None = None,
-) -> TestRun:
-    """手工立即触发一次指定的定时回归任务。"""
+def _prepare_schedule_trigger(
+    db: Session, schedule_id: int, settings: Settings | None
+) -> tuple[RegressionSchedule, TestSuite, Environment, Settings, dict[str, Any]]:
     sched = db.get(RegressionSchedule, schedule_id)
     if sched is None:
         raise ScheduleNotFoundError(f"Regression schedule {schedule_id} not found")
@@ -208,76 +205,49 @@ def trigger_schedule_now(
     env = db.get(Environment, sched.env_id)
     if suite is None or env is None:
         raise ScheduleValidationError("Schedule references missing suite or environment")
-
-    active_settings = settings or get_settings()
-    run = create_and_schedule_suite_run(
-        db,
-        suite,
-        env,
-        runs_dir=Path(active_settings.runs_dir),
-        cases_dir=resolve_cases_dir(active_settings),
-        callback_url=sched.notify_webhook_url,
-        callback_meta={
-            "trigger_source": "schedule",
-            "schedule_id": sched.id,
-            "schedule_name": sched.name,
+    active = settings or get_settings()
+    run_kw: dict[str, Any] = {
+        "runs_dir": Path(active.runs_dir),
+        "cases_dir": resolve_cases_dir(active),
+        "callback_url": sched.notify_webhook_url,
+        "callback_meta": {
+            "trigger_source": "schedule", "schedule_id": sched.id, "schedule_name": sched.name
         },
-        max_concurrent_runs=active_settings.max_concurrent_runs,
-        mask_request_headers=active_settings.mask_request_headers,
-        allow_private_network_urls=active_settings.allow_private_network_urls,
-        trigger_source="schedule",
-        schedule_id=sched.id,
-        allow_draft=False,
-        settings=active_settings,
-    )
+        "max_concurrent_runs": active.max_concurrent_runs,
+        "mask_request_headers": active.mask_request_headers,
+        "allow_private_network_urls": active.allow_private_network_urls,
+        "trigger_source": "schedule",
+        "schedule_id": sched.id,
+        "allow_draft": False,
+        "settings": active,
+    }
+    return sched, suite, env, active, run_kw
+
+
+def _record_schedule_triggered(db: Session, sched: RegressionSchedule, run: TestRun) -> TestRun:
     sched.last_run_id = run.id
     sched.last_triggered_at = utc_now()
     db.add(sched)
     db.commit()
     return run
+
+
+def trigger_schedule_now(
+    db: Session, schedule_id: int, *, settings: Settings | None = None
+) -> TestRun:
+    """手工立即触发一次指定的定时回归任务。"""
+    sched, suite, env, _active, run_kw = _prepare_schedule_trigger(db, schedule_id, settings)
+    run = create_and_schedule_suite_run(db, suite, env, **run_kw)
+    return _record_schedule_triggered(db, sched, run)
 
 
 async def trigger_schedule_now_async(
-    db: Session,
-    schedule_id: int,
-    *,
-    settings: Settings | None = None,
+    db: Session, schedule_id: int, *, settings: Settings | None = None
 ) -> TestRun:
     """异步路由专用的手工立即触发定时回归入口。"""
-    sched = db.get(RegressionSchedule, schedule_id)
-    if sched is None:
-        raise ScheduleNotFoundError(f"Regression schedule {schedule_id} not found")
-    suite = db.get(TestSuite, sched.suite_id)
-    env = db.get(Environment, sched.env_id)
-    if suite is None or env is None:
-        raise ScheduleValidationError("Schedule references missing suite or environment")
-
-    active_settings = settings or get_settings()
-    run = await create_and_schedule_suite_run_async(
-        db,
-        suite,
-        env,
-        runs_dir=Path(active_settings.runs_dir),
-        cases_dir=resolve_cases_dir(active_settings),
-        callback_url=sched.notify_webhook_url,
-        callback_meta={
-            "trigger_source": "schedule",
-            "schedule_id": sched.id,
-            "schedule_name": sched.name,
-        },
-        max_concurrent_runs=active_settings.max_concurrent_runs,
-        mask_request_headers=active_settings.mask_request_headers,
-        allow_private_network_urls=active_settings.allow_private_network_urls,
-        trigger_source="schedule",
-        schedule_id=sched.id,
-        allow_draft=False,
-        settings=active_settings,
-    )
-    sched.last_run_id = run.id
-    sched.last_triggered_at = utc_now()
-    db.add(sched)
-    db.commit()
-    return run
+    sched, suite, env, _active, run_kw = _prepare_schedule_trigger(db, schedule_id, settings)
+    run = await create_and_schedule_suite_run_async(db, suite, env, **run_kw)
+    return _record_schedule_triggered(db, sched, run)
 
 
 def dispatch_due_schedules(

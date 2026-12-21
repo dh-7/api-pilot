@@ -6,8 +6,7 @@ from api_pilot.api.admin import router as admin_router
 from api_pilot.api.ai_jobs import router as ai_jobs_router
 from api_pilot.api.auth import router as auth_router
 from api_pilot.api.cases import router as cases_router
-from api_pilot.api.endpoints import endpoint_actions_router
-from api_pilot.api.endpoints import router as endpoints_router
+from api_pilot.api.endpoints import endpoint_actions_router, router as endpoints_router
 from api_pilot.api.environments import router as environments_router
 from api_pilot.api.llm_configs import router as llm_configs_router
 from api_pilot.api.mocks import router as mocks_router

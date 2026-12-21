@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 import pytest
+from helpers import init_isolated_db, make_test_settings, override_app_env
 from openai import BadRequestError
 from sqlalchemy import inspect, select, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -59,55 +60,38 @@ from api_pilot.services.runner_service import _db_time
 
 
 def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
-    db_file = tmp_path / "phase11.db"
-    base: dict[str, Any] = {
-        "database_url": f"sqlite:///{db_file.as_posix()}",
-        "runs_dir": str(tmp_path / "runs"),
-        "cases_dir": str(tmp_path / "cases"),
-        "backups_dir": str(tmp_path / "backups"),
-        "llm_mode": "mock",
-        "allow_private_network_urls": True,
-        "auth_enabled": False,
-        "apipilot_secret_key": "test-phase11-secret-key-at-least-32-bytes-long",
-        "rate_limit_login_per_minute": 100,
-        "rate_limit_llm_per_minute": 100,
-        "max_concurrent_ai_jobs": 2,
-        "ai_batch_endpoint_concurrency": 2,
-        "ai_batch_max_endpoints": 20,
-        "ai_project_max_active_jobs": 10,
-        "ai_job_lease_seconds": 60,
-        "ai_job_heartbeat_interval_seconds": 5.0,
-    }
-    base.update(overrides)
-    return Settings(**base)
+    return make_test_settings(
+        tmp_path,
+        "phase11.db",
+        {
+            "allow_private_network_urls": True,
+            "auth_enabled": False,
+            "apipilot_secret_key": "test-phase11-secret-key-at-least-32-bytes-long",
+            "rate_limit_login_per_minute": 100,
+            "rate_limit_llm_per_minute": 100,
+            "max_concurrent_ai_jobs": 2,
+            "ai_batch_endpoint_concurrency": 2,
+            "ai_batch_max_endpoints": 20,
+            "ai_project_max_active_jobs": 10,
+            "ai_job_lease_seconds": 60,
+            "ai_job_heartbeat_interval_seconds": 5.0,
+        },
+        **overrides,
+    )
 
 
 @pytest.fixture
 def isolated_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Session], Path]]:
     reset_coordinator()
-    reset_coordinator()
     settings = _make_settings(tmp_path)
-    engine = create_db_engine(settings.database_url)
-    init_db(engine)
-    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
-
-    def _override_db() -> Iterator[Session]:
-        session = factory()
+    engine, factory = init_isolated_db(settings)
+    with override_app_env(settings, factory):
+        app.dependency_overrides[get_llm_client] = lambda: LLMClient(settings=settings)
         try:
-            yield session
+            yield settings, factory, tmp_path
         finally:
-            session.close()
-
-    app.dependency_overrides[get_db] = _override_db
-    app.dependency_overrides[get_settings] = lambda: settings
-    app.dependency_overrides[get_llm_client] = lambda: LLMClient(settings=settings)
-    try:
-        yield settings, factory, tmp_path
-    finally:
-        app.dependency_overrides.clear()
-        reset_coordinator()
-        reset_coordinator()
-        engine.dispose()
+            reset_coordinator()
+            engine.dispose()
 
 
 @pytest.fixture

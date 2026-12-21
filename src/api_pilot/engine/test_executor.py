@@ -43,9 +43,6 @@ from api_pilot.engine.extractor import (  # noqa: E402
 )
 
 _MAX_TEXT_PREVIEW = 4000
-_NON_IDEMPOTENT_METHODS = frozenset({"POST", "PATCH"})
-_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_MAX_EXECUTOR_REDIRECTS = 5
 _DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 _DATA_CHECK_RUNTIME_VAR: ContextVar[dict[str, Any] | None] = ContextVar(
     "apipilot_data_check_runtime",
@@ -54,7 +51,6 @@ _DATA_CHECK_RUNTIME_VAR: ContextVar[dict[str, Any] | None] = ContextVar(
 _MAX_DDT_ROWS = 1000
 _MAX_DDT_LOAD_ROWS = 5
 _MAX_REPEAT_RESPONSES_STORED = 20
-
 
 from api_pilot.engine.env_auth import _EnvAuthManager, _MultiProfileAuthRegistry  # noqa: E402
 from api_pilot.engine.http_transport import (  # noqa: E402
@@ -65,13 +61,7 @@ from api_pilot.engine.http_transport import (  # noqa: E402
     _prepare_request_kwargs,
     _send_with_safe_retry,
 )
-
-
-def _percentile(sorted_values: list[float], pct: float) -> float:
-    """Compute a linear-interpolated percentile (delegated to engine.load_runner)."""
-    from api_pilot.engine.load_runner import percentile
-
-    return percentile(sorted_values, pct)
+from api_pilot.engine.load_runner import percentile as _percentile  # noqa: E402, F401
 
 
 def _finalize_case_outcome(
@@ -380,35 +370,51 @@ def _execute_single_request_core(
     active_sensitive = sensitive_values if sensitive_values is not None else []
     resolved_auth_manager = auth_manager
     is_named_profile = False
-    if auth_registry is not None:
-        resolved_auth_manager, profile_err, is_named_profile = auth_registry.resolve_for_case(
-            case_payload.get("auth_profile")
-        )
-        if profile_err is not None:
-            safe_prof_err = redact_sensitive_payload(
-                profile_err,
-                tuple(active_sensitive),
-                mask_sensitive_keys=True,
+    def _build_error_result(
+        err_msg: str,
+        *,
+        duration_ms: int = 0,
+        actual_req: dict[str, Any] | None = None,
+        actual_resp: dict[str, Any] | None = None,
+        attempts: int = 1,
+        cov_points: list[str] | None = None,
+        mask_keys: bool = False,
+    ) -> dict[str, Any]:
+        snap_sens = _snapshot_sensitive()
+        safe_req = (
+            sanitize_request_snapshot(
+                actual_req, mask_headers=mask_request_headers, sensitive_values=snap_sens
             )
-            return {
-                "case_id": case_id,
-                "case_name": case_name,
-                "status": "error",
-                "duration_ms": 0,
-                "actual_request": {},
-                "actual_response": {},
-                "assertion_results": [],
-                "coverage_points": list(case_payload.get("coverage_points") or []),
-                "attempts": 1,
-                "dataset_row_index": dataset_row_index,
-                "error_msg": str(safe_prof_err),
-            }
-        if is_named_profile and resolved_auth_manager is not None:
-            _, prof_tok, _ = resolved_auth_manager.get_auth_snapshot()
-            if prof_tok:
-                # 仅合并入本用例私有上下文副本，严禁覆盖全局共享 context_vars
-                effective_context[resolved_auth_manager.export_var] = prof_tok
-    auth_manager = resolved_auth_manager
+            if actual_req is not None
+            else {}
+        )
+        safe_resp = (
+            redact_sensitive_payload(actual_resp, snap_sens)
+            if snap_sens and actual_resp
+            else (actual_resp or {})
+        )
+        safe_err = (
+            redact_sensitive_payload(err_msg, snap_sens, mask_sensitive_keys=mask_keys)
+            if (snap_sens or mask_keys)
+            else err_msg
+        )
+        return {
+            "case_id": case_id,
+            "case_name": case_name,
+            "status": "error",
+            "duration_ms": duration_ms,
+            "actual_request": safe_req,
+            "actual_response": safe_resp,
+            "assertion_results": [],
+            "coverage_points": (
+                cov_points
+                if cov_points is not None
+                else list(case_payload.get("coverage_points") or [])
+            ),
+            "attempts": attempts,
+            "dataset_row_index": dataset_row_index,
+            "error_msg": str(safe_err),
+        }
 
     def _snapshot_sensitive() -> tuple[str, ...]:
         if not active_sensitive:
@@ -423,6 +429,167 @@ def _execute_single_request_core(
             for item in new_vals:
                 if item and item not in sensitive_values:
                     sensitive_values.append(item)
+
+    def _evaluate_and_pack_response(
+        *,
+        resp_obj: httpx.Response | None,
+        actual_req: dict[str, Any],
+        duration_ms: int,
+        unresolved: list[str],
+        attempts: int,
+        cov_points: list[str],
+        base_errors: list[str] | None = None,
+        load_metrics: dict[str, Any] | None = None,
+        extra_resp_fields: dict[str, Any] | None = None,
+        repeat_statuses_val: list[int] | None = None,
+        repeat_json_val: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        resp_json: Any = None
+        resp_headers: dict[str, str] = {}
+        resp_cookies: dict[str, str] = {}
+        resp_status = 0
+        resp_text_full = ""
+        resp_bytes_raw = b""
+        resp_sha256: str | None = None
+        resp_byte_len: int | None = None
+        if resp_obj is not None:
+            resp_status = (
+                int(load_metrics.get("dominant_status") or resp_obj.status_code)
+                if load_metrics is not None
+                else resp_obj.status_code
+            )
+            resp_headers = dict(resp_obj.headers)
+            resp_cookies = _parse_response_cookies(resp_obj)
+            resp_bytes_raw = resp_obj.content
+            resp_byte_len = len(resp_bytes_raw)
+            resp_sha256 = hashlib.sha256(resp_bytes_raw).hexdigest()
+            resp_text_full = resp_obj.text
+            try:
+                resp_json = resp_obj.json()
+            except ValueError:
+                resp_json = None
+
+        extraction_errors: list[str] = []
+        local_sens: list[str] = []
+        extracted = extract_variables(
+            resp_json,
+            extract_rules,
+            context_vars,
+            response_headers=resp_headers,
+            response_cookies=resp_cookies,
+            response_text=resp_text_full,
+            response_bytes=resp_bytes_raw,
+            response_sha256=resp_sha256,
+            response_byte_length=resp_byte_len,
+            extraction_errors=extraction_errors,
+            sensitive_values=local_sens,
+        )
+        _record_sensitive(local_sens)
+
+        actual_resp: dict[str, Any] = {
+            "status_code": resp_status,
+            "headers": sanitize_response_headers_snapshot(
+                resp_headers, mask_headers=mask_request_headers
+            ),
+            "json": _bound_persisted_json(resp_json, resp_text_full),
+            "text": resp_text_full[:_MAX_TEXT_PREVIEW],
+            "duration_ms": duration_ms,
+        }
+        if load_metrics is not None:
+            actual_resp["load_metrics"] = load_metrics
+        if resp_byte_len is not None:
+            actual_resp["byte_length"] = resp_byte_len
+        if resp_sha256 is not None:
+            actual_resp["sha256"] = resp_sha256
+        if extra_resp_fields:
+            actual_resp.update(extra_resp_fields)
+
+        assert_results = evaluate_assertions(
+            assertions,
+            status_code=resp_status,
+            response_json=resp_json,
+            duration_ms=duration_ms,
+            response_headers=resp_headers,
+            response_text=resp_text_full,
+            response_byte_length=resp_byte_len,
+            response_sha256=resp_sha256,
+            endpoint_response_schema=(
+                endpoint_response_schema if isinstance(endpoint_response_schema, dict) else None
+            ),
+            context_vars=effective_context,
+            global_vars=effective_global_vars,
+            load_metrics=load_metrics,
+            repeat_statuses=repeat_statuses_val,
+            repeat_responses_json=repeat_json_val,
+        )
+        extra_errs = [*(base_errors or ()), *extraction_errors]
+        data_check_rules = list(case_payload.get("data_checks") or [])
+        dc_runtime = _DATA_CHECK_RUNTIME_VAR.get() or {}
+        if data_check_rules and dc_runtime.get("enabled", True):
+            dc_assertions, dc_errs = run_data_checks(
+                data_check_rules,
+                data_sources,
+                context_vars=effective_context,
+                global_vars=effective_global_vars,
+                sensitive_values=_snapshot_sensitive(),
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+                sqlite_root=str(dc_runtime.get("sqlite_root") or ""),
+                platform_db_path=dc_runtime.get("platform_db_path"),
+            )
+            assert_results.extend(dc_assertions)
+            extra_errs.extend(dc_errs)
+
+        all_passed, error_msg = _finalize_case_outcome(
+            assert_results, unresolved, extra_errors=extra_errs
+        )
+        snap_sens = _snapshot_sensitive()
+        result: dict[str, Any] = {
+            "case_id": case_id,
+            "case_name": case_name,
+            "status": "passed" if all_passed else "failed",
+            "duration_ms": duration_ms,
+            "actual_request": sanitize_request_snapshot(
+                actual_req, mask_headers=mask_request_headers, sensitive_values=snap_sens
+            ),
+            "actual_response": (
+                redact_sensitive_payload(actual_resp, snap_sens) if snap_sens else actual_resp
+            ),
+            "assertion_results": (
+                redact_sensitive_payload(assert_results, snap_sens) if snap_sens else assert_results
+            ),
+            "coverage_points": cov_points,
+            "attempts": attempts,
+            "dataset_row_index": dataset_row_index,
+            "error_msg": (
+                redact_sensitive_payload(error_msg, snap_sens)
+                if snap_sens and error_msg is not None
+                else error_msg
+            ),
+        }
+        if include_extracted_vars:
+            result["extracted_vars"] = _build_debug_extracted_preview(
+                extracted,
+                extract_rules,
+                snap_sensitive=snap_sens,
+                secret_keys=secret_keys,
+                auth_export_var=auth_export_var,
+                auth_export_vars=auth_export_vars,
+            )
+        return result
+
+    if auth_registry is not None:
+        resolved_auth_manager, profile_err, is_named_profile = auth_registry.resolve_for_case(
+            case_payload.get("auth_profile")
+        )
+        if profile_err is not None:
+            return _build_error_result(profile_err, mask_keys=True)
+        if is_named_profile and resolved_auth_manager is not None:
+            _, prof_tok, _ = resolved_auth_manager.get_auth_snapshot()
+            if prof_tok:
+                # 仅合并入本用例私有上下文副本，严禁覆盖全局共享 context_vars
+                effective_context[resolved_auth_manager.export_var] = prof_tok
+    auth_manager = resolved_auth_manager
 
     rendered_default_headers: dict[str, str] = {}
     if default_headers:
@@ -478,143 +645,15 @@ def _execute_single_request_core(
                 auth_header=lp_auth_header,
             )
         )
-        unresolved_vars = list(actual_request.get("unresolved_vars") or [])
-        response_json: Any = None
-        response_headers: dict[str, str] = {}
-        response_cookies: dict[str, str] = {}
-        resp_status = 0
-        resp_text_full = ""
-        resp_text_preview = ""
-        resp_bytes_raw = b""
-        resp_sha256: str | None = None
-        resp_byte_len: int | None = None
-        if sample_resp is not None:
-            resp_status = int(load_metrics.get("dominant_status") or sample_resp.status_code)
-            response_headers = dict(sample_resp.headers)
-            response_cookies = _parse_response_cookies(sample_resp)
-            resp_bytes_raw = sample_resp.content
-            resp_byte_len = len(resp_bytes_raw)
-            resp_sha256 = hashlib.sha256(resp_bytes_raw).hexdigest()
-            resp_text_full = sample_resp.text
-            resp_text_preview = resp_text_full[:_MAX_TEXT_PREVIEW]
-            try:
-                response_json = sample_resp.json()
-            except ValueError:
-                response_json = None
-
-        extraction_errors: list[str] = []
-        local_sens: list[str] = []
-        lp_extracted = extract_variables(
-            response_json,
-            extract_rules,
-            context_vars,
-            response_headers=response_headers,
-            response_cookies=response_cookies,
-            response_text=resp_text_full,
-            response_bytes=resp_bytes_raw,
-            response_sha256=resp_sha256,
-            response_byte_length=resp_byte_len,
-            extraction_errors=extraction_errors,
-            sensitive_values=local_sens,
-        )
-        _record_sensitive(local_sens)
-
-        actual_response: dict[str, Any] = {
-            "status_code": resp_status,
-            "headers": sanitize_response_headers_snapshot(
-                response_headers,
-                mask_headers=mask_request_headers,
-            ),
-            "json": _bound_persisted_json(response_json, resp_text_full),
-            "text": resp_text_preview,
-            "duration_ms": duration_ms,
-            "load_metrics": load_metrics,
-        }
-        if resp_byte_len is not None:
-            actual_response["byte_length"] = resp_byte_len
-        if resp_sha256 is not None:
-            actual_response["sha256"] = resp_sha256
-        assertion_results = evaluate_assertions(
-            assertions,
-            status_code=resp_status,
-            response_json=response_json,
+        return _evaluate_and_pack_response(
+            resp_obj=sample_resp,
+            actual_req=actual_request,
             duration_ms=duration_ms,
-            response_headers=response_headers,
-            response_text=resp_text_full,
-            response_byte_length=resp_byte_len,
-            response_sha256=resp_sha256,
-            endpoint_response_schema=(
-                endpoint_response_schema if isinstance(endpoint_response_schema, dict) else None
-            ),
-            context_vars=effective_context,
-            global_vars=effective_global_vars,
+            unresolved=list(actual_request.get("unresolved_vars") or []),
+            attempts=1,
+            cov_points=effective_coverage_points,
             load_metrics=load_metrics,
         )
-        dc_extra_errors = list(extraction_errors)
-        data_check_rules = list(case_payload.get("data_checks") or [])
-        dc_runtime = _DATA_CHECK_RUNTIME_VAR.get() or {}
-        if data_check_rules and dc_runtime.get("enabled", True):
-            dc_assertions, dc_errs = run_data_checks(
-                data_check_rules,
-                data_sources,
-                context_vars=effective_context,
-                global_vars=effective_global_vars,
-                sensitive_values=_snapshot_sensitive(),
-                allow_private_networks=allow_private_networks,
-                allowed_target_hosts=allowed_target_hosts,
-                sqlite_root=str(dc_runtime.get("sqlite_root") or ""),
-                platform_db_path=dc_runtime.get("platform_db_path"),
-            )
-            assertion_results.extend(dc_assertions)
-            dc_extra_errors.extend(dc_errs)
-        all_passed, error_msg = _finalize_case_outcome(
-            assertion_results,
-            unresolved_vars,
-            extra_errors=dc_extra_errors,
-        )
-        snap_sensitive = _snapshot_sensitive()
-        safe_response = (
-            redact_sensitive_payload(actual_response, snap_sensitive)
-            if snap_sensitive
-            else actual_response
-        )
-        safe_assertions = (
-            redact_sensitive_payload(assertion_results, snap_sensitive)
-            if snap_sensitive
-            else assertion_results
-        )
-        safe_error_msg = (
-            redact_sensitive_payload(error_msg, snap_sensitive)
-            if snap_sensitive and error_msg is not None
-            else error_msg
-        )
-        lp_result: dict[str, Any] = {
-            "case_id": case_id,
-            "case_name": case_name,
-            "status": "passed" if all_passed else "failed",
-            "duration_ms": duration_ms,
-            "actual_request": sanitize_request_snapshot(
-                actual_request,
-                mask_headers=mask_request_headers,
-                sensitive_values=snap_sensitive,
-            ),
-            "actual_response": safe_response,
-            "assertion_results": safe_assertions,
-            "coverage_points": effective_coverage_points,
-            "attempts": 1,
-            "dataset_row_index": dataset_row_index,
-            "error_msg": safe_error_msg,
-        }
-        if include_extracted_vars:
-            lp_result["extracted_vars"] = _build_debug_extracted_preview(
-                lp_extracted,
-                extract_rules,
-                snap_sensitive=snap_sensitive,
-                secret_keys=secret_keys,
-                auth_export_var=auth_export_var,
-                auth_export_vars=auth_export_vars,
-            )
-        return lp_result
 
     render_errors: list[str] = []
     rendered_request = render_request_spec(
@@ -643,29 +682,11 @@ def _execute_single_request_core(
             auth_header=effective_auth_header,
         )
     except ValueError as prep_exc:
-        err_msg = f"Invalid request specification: {prep_exc}"
-        snap_sensitive = _snapshot_sensitive()
-        return {
-            "case_id": case_id,
-            "case_name": case_name,
-            "status": "error",
-            "duration_ms": 0,
-            "actual_request": sanitize_request_snapshot(
-                dict(rendered_request),
-                mask_headers=mask_request_headers,
-                sensitive_values=snap_sensitive,
-            ),
-            "actual_response": {},
-            "assertion_results": [],
-            "coverage_points": effective_coverage_points,
-            "attempts": 1,
-            "dataset_row_index": dataset_row_index,
-            "error_msg": (
-                redact_sensitive_payload(err_msg, snap_sensitive)
-                if snap_sensitive
-                else err_msg
-            ),
-        }
+        return _build_error_result(
+            f"Invalid request specification: {prep_exc}",
+            actual_req=dict(rendered_request),
+            cov_points=effective_coverage_points,
+        )
     delay_before_ms = rendered_request.get("delay_before_ms")
     if isinstance(delay_before_ms, (int, float)) and delay_before_ms > 0:
         time.sleep(float(delay_before_ms) / 1000.0)
@@ -899,186 +920,50 @@ def _execute_single_request_core(
     duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
 
     if req_exc is not None or response is None:
-        snap_sensitive = _snapshot_sensitive()
         raw_err_response = (
-            {
-                "attempts": total_attempts or 1,
-                "attempt_history": attempt_history,
-            }
+            {"attempts": total_attempts or 1, "attempt_history": attempt_history}
             if total_attempts > 1 or retry_blocked_reason
             else {}
         )
-        raw_err_msg = f"HTTP request failed: {req_exc}"
-        return {
-            "case_id": case_id,
-            "case_name": case_name,
-            "status": "error",
-            "duration_ms": duration_ms,
-            "actual_request": sanitize_request_snapshot(
-                actual_request,
-                mask_headers=mask_request_headers,
-                sensitive_values=snap_sensitive,
-            ),
-            "actual_response": (
-                redact_sensitive_payload(raw_err_response, snap_sensitive)
-                if snap_sensitive and raw_err_response
-                else raw_err_response
-            ),
-            "assertion_results": [],
-            "coverage_points": effective_coverage_points,
-            "attempts": total_attempts or 1,
-            "dataset_row_index": dataset_row_index,
-            "error_msg": (
-                redact_sensitive_payload(raw_err_msg, snap_sensitive)
-                if snap_sensitive
-                else raw_err_msg
-            ),
-        }
+        return _build_error_result(
+            f"HTTP request failed: {req_exc}",
+            duration_ms=duration_ms,
+            actual_req=actual_request,
+            actual_resp=raw_err_response,
+            attempts=total_attempts or 1,
+            cov_points=effective_coverage_points,
+        )
 
-    response_json = None
-    try:
-        response_json = response.json()
-    except ValueError:
-        response_json = None
-
-    response_headers = dict(response.headers)
-    response_cookies = _parse_response_cookies(response)
-    resp_bytes_raw = response.content
-    resp_byte_len = len(resp_bytes_raw)
-    resp_sha256 = hashlib.sha256(resp_bytes_raw).hexdigest()
-    resp_text_full = response.text
-    actual_response = {
-        "status_code": response.status_code,
-        "headers": sanitize_response_headers_snapshot(
-            response_headers,
-            mask_headers=mask_request_headers,
-        ),
-        "json": _bound_persisted_json(response_json, resp_text_full),
-        "text": resp_text_full[:_MAX_TEXT_PREVIEW],
-        "duration_ms": duration_ms,
-        "byte_length": resp_byte_len,
-        "sha256": resp_sha256,
-    }
+    extra_resp_fields: dict[str, Any] = {}
     if repeat_count > 1:
-        actual_response["repeat_count"] = repeat_count
-        actual_response["repeat_statuses"] = repeat_statuses
+        extra_resp_fields.update({"repeat_count": repeat_count, "repeat_statuses": repeat_statuses})
     if total_attempts > 1:
-        actual_response["attempts"] = total_attempts
-        actual_response["attempt_history"] = attempt_history
+        extra_resp_fields.update({"attempts": total_attempts, "attempt_history": attempt_history})
     if retry_blocked_reason:
-        actual_response["retry_blocked_reason"] = retry_blocked_reason
+        extra_resp_fields["retry_blocked_reason"] = retry_blocked_reason
     if isinstance(poll_cfg, dict) and poll_cfg.get("until_assertions"):
-        actual_response["poll_attempts"] = total_attempts
-        actual_response["poll_timed_out"] = poll_timed_out
+        extra_resp_fields.update(
+            {"poll_attempts": total_attempts, "poll_timed_out": poll_timed_out}
+        )
 
-    extraction_errors = []
-    local_sens_main: list[str] = []
-    step_extracted = extract_variables(
-        response_json,
-        extract_rules,
-        context_vars,
-        response_headers=response_headers,
-        response_cookies=response_cookies,
-        response_text=resp_text_full,
-        response_bytes=resp_bytes_raw,
-        response_sha256=resp_sha256,
-        response_byte_length=resp_byte_len,
-        extraction_errors=extraction_errors,
-        sensitive_values=local_sens_main,
-    )
-    _record_sensitive(local_sens_main)
-
-    assertion_results = evaluate_assertions(
-        assertions,
-        status_code=response.status_code,
-        response_json=response_json,
-        duration_ms=duration_ms,
-        response_headers=response_headers,
-        response_text=resp_text_full,
-        response_byte_length=resp_byte_len,
-        response_sha256=resp_sha256,
-        endpoint_response_schema=(
-            endpoint_response_schema if isinstance(endpoint_response_schema, dict) else None
-        ),
-        context_vars=effective_context,
-        global_vars=effective_global_vars,
-        repeat_statuses=repeat_statuses,
-        repeat_responses_json=repeat_responses_json,
-    )
-
-    extra_errors = [*render_errors, *extraction_errors]
+    base_errors = list(render_errors)
     if poll_timed_out and isinstance(poll_cfg, dict):
-        extra_errors.append(
+        base_errors.append(
             f"poll_until timed out after {poll_cfg.get('timeout_ms')}ms ({total_attempts} attempts)"
         )
 
-    data_check_rules = list(case_payload.get("data_checks") or [])
-    dc_runtime = _DATA_CHECK_RUNTIME_VAR.get() or {}
-    if data_check_rules and dc_runtime.get("enabled", True):
-        dc_assertions, dc_errs = run_data_checks(
-            data_check_rules,
-            data_sources,
-            context_vars=effective_context,
-            global_vars=effective_global_vars,
-            sensitive_values=_snapshot_sensitive(),
-            allow_private_networks=allow_private_networks,
-            allowed_target_hosts=allowed_target_hosts,
-            sqlite_root=str(dc_runtime.get("sqlite_root") or ""),
-            platform_db_path=dc_runtime.get("platform_db_path"),
-        )
-        assertion_results.extend(dc_assertions)
-        extra_errors.extend(dc_errs)
-
-    all_passed, error_msg = _finalize_case_outcome(
-        assertion_results,
-        unresolved_vars,
-        extra_errors=extra_errors,
+    return _evaluate_and_pack_response(
+        resp_obj=response,
+        actual_req=actual_request,
+        duration_ms=duration_ms,
+        unresolved=unresolved_vars,
+        attempts=total_attempts or 1,
+        cov_points=effective_coverage_points,
+        base_errors=base_errors,
+        extra_resp_fields=extra_resp_fields,
+        repeat_statuses_val=repeat_statuses,
+        repeat_json_val=repeat_responses_json,
     )
-
-    snap_sensitive = _snapshot_sensitive()
-    safe_response = (
-        redact_sensitive_payload(actual_response, snap_sensitive)
-        if snap_sensitive
-        else actual_response
-    )
-    safe_assertions = (
-        redact_sensitive_payload(assertion_results, snap_sensitive)
-        if snap_sensitive
-        else assertion_results
-    )
-    safe_error_msg = (
-        redact_sensitive_payload(error_msg, snap_sensitive)
-        if snap_sensitive and error_msg is not None
-        else error_msg
-    )
-
-    core_result: dict[str, Any] = {
-        "case_id": case_id,
-        "case_name": case_name,
-        "status": "passed" if all_passed else "failed",
-        "duration_ms": duration_ms,
-        "actual_request": sanitize_request_snapshot(
-            actual_request,
-            mask_headers=mask_request_headers,
-            sensitive_values=snap_sensitive,
-        ),
-        "actual_response": safe_response,
-        "assertion_results": safe_assertions,
-        "coverage_points": effective_coverage_points,
-        "attempts": total_attempts or 1,
-        "dataset_row_index": dataset_row_index,
-        "error_msg": safe_error_msg,
-    }
-    if include_extracted_vars:
-        core_result["extracted_vars"] = _build_debug_extracted_preview(
-            step_extracted,
-            extract_rules,
-            snap_sensitive=snap_sensitive,
-            secret_keys=secret_keys,
-            auth_export_var=auth_export_var,
-            auth_export_vars=auth_export_vars,
-        )
-    return core_result
 
 
 def execute_single_case(

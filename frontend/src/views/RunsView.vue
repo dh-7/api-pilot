@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref, watch } from 'vue';
+import { computed, h, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NButton,
@@ -10,7 +10,8 @@ import {
   type DataTableColumns,
 } from 'naive-ui';
 import { RefreshCw } from 'lucide-vue-next';
-import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
+import { useTablePage } from '@/composables/useTablePage';
 import { listEnvironments } from '@/api/environments';
 import { listProjectRunsPaged } from '@/api/runs';
 import { listSuitesPaged } from '@/api/suites';
@@ -22,19 +23,12 @@ const router = useRouter();
 const message = useMessage();
 
 const pid = computed(() => Number(route.params.pid));
-const loading = ref(false);
 const runs = ref<TestRunRead[]>([]);
 const suites = ref<TestSuiteRead[]>([]);
 const environments = ref<EnvironmentRead[]>([]);
 
-const pagination = reactive({
-  page: 1,
-  pageSize: 20,
-  itemCount: 0,
-  showSizePicker: true,
-  pageSizes: [20, 50, 100],
-  prefix: ({ itemCount }: { itemCount?: number }) => `共 ${itemCount ?? 0} 条`,
-});
+const { pagination, loading, offset, bindHandlers } = useTablePage();
+const { runAction } = useAsyncAction(message);
 
 const suiteMap = computed<Record<number, string>>(() => {
   const map: Record<number, string> = {};
@@ -49,40 +43,24 @@ const envMap = computed<Record<number, string>>(() => {
 });
 
 async function loadRuns(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) {
-    return;
-  }
-  loading.value = true;
-  try {
-    const [runRes, suiteRes, envRes] = await Promise.all([
-      listProjectRunsPaged(pid.value, {
-        limit: pagination.pageSize,
-        offset: (pagination.page - 1) * pagination.pageSize,
-      }),
-      listSuitesPaged(pid.value, { limit: 500, offset: 0 }),
-      listEnvironments(pid.value),
-    ]);
-    runs.value = runRes.items;
-    pagination.itemCount = runRes.total;
-    suites.value = suiteRes.items;
-    environments.value = envRes;
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    loading.value = false;
-  }
+  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
+  await runAction(
+    async () => {
+      const [runRes, suiteRes, envRes] = await Promise.all([
+        listProjectRunsPaged(pid.value, { limit: pagination.pageSize, offset: offset() }),
+        listSuitesPaged(pid.value, { limit: 500, offset: 0 }),
+        listEnvironments(pid.value),
+      ]);
+      runs.value = runRes.items;
+      pagination.itemCount = runRes.total;
+      suites.value = suiteRes.items;
+      environments.value = envRes;
+    },
+    { loadingRef: loading },
+  );
 }
 
-function handlePageChange(page: number): void {
-  pagination.page = page;
-  void loadRuns();
-}
-
-function handlePageSizeChange(pageSize: number): void {
-  pagination.pageSize = pageSize;
-  pagination.page = 1;
-  void loadRuns();
-}
+const { handlePageChange, handlePageSizeChange } = bindHandlers(loadRuns);
 
 const columns = computed<DataTableColumns<TestRunRead>>(() => [
   {

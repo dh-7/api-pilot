@@ -19,7 +19,7 @@ import {
 } from 'naive-ui';
 import { Ban, CheckCircle2, ExternalLink, RefreshCw, Sparkles } from 'lucide-vue-next';
 import { createCase } from '@/api/cases';
-import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
 import type {
   AiGenerationJobRead,
   AiJobStage,
@@ -32,6 +32,7 @@ import { formatDateTime } from '@/utils/format';
 
 const router = useRouter();
 const message = useMessage();
+const { runAction } = useAsyncAction(message);
 const aiJobsStore = useAiJobsStore();
 
 const cancellingIds = ref<Record<number, boolean>>({});
@@ -115,14 +116,11 @@ function groupWarnings(warnings: QualityWarningInfo[] | undefined) {
 
 async function handleCancel(job: AiGenerationJobRead): Promise<void> {
   cancellingIds.value[job.id] = true;
-  try {
+  await runAction(async () => {
     await aiJobsStore.cancelJob(job.id);
     message.info(`已发送取消指令：任务 #${job.id}`);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    cancellingIds.value[job.id] = false;
-  }
+  });
+  cancellingIds.value[job.id] = false;
 }
 
 async function handleSavePreviewSpecs(job: AiGenerationJobRead): Promise<void> {
@@ -131,7 +129,7 @@ async function handleSavePreviewSpecs(job: AiGenerationJobRead): Promise<void> {
   const rawEpId = job.request_payload?.endpoint_id;
   const endpointId = typeof rawEpId === 'number' ? rawEpId : null;
   savingPreviewIds.value[job.id] = true;
-  try {
+  await runAction(async () => {
     for (const spec of specs) {
       await createCase(job.project_id, {
         ...spec,
@@ -141,11 +139,8 @@ async function handleSavePreviewSpecs(job: AiGenerationJobRead): Promise<void> {
     }
     savedPreviewJobIds.value[job.id] = true;
     message.success(`已将 ${specs.length} 条预览用例保存为草稿`);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    savingPreviewIds.value[job.id] = false;
-  }
+  });
+  savingPreviewIds.value[job.id] = false;
 }
 
 function goToCases(job: AiGenerationJobRead): void {

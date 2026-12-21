@@ -19,13 +19,12 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import Request
+from helpers import init_isolated_db, make_test_settings, override_app_env
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
-from api_pilot.cli import EXIT_SUCCESS
-from api_pilot.cli import main as cli_main
+from api_pilot.cli import EXIT_SUCCESS, main as cli_main
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.core.llm_client import LLMClient, LLMInvocationError
 from api_pilot.core.observability import metrics_registry
 from api_pilot.core.redis_coord import reset_coordinator
@@ -37,7 +36,7 @@ from api_pilot.core.security import (
 from api_pilot.engine.test_executor import execute_run
 from api_pilot.main import app, validate_production_baseline
 from api_pilot.models import AuditLog, Environment, LLMConfig, LLMUsageLog
-from api_pilot.services.auth_service import ensure_initial_admin, get_client_ip
+from api_pilot.services.auth_service import get_client_ip
 from api_pilot.services.maintenance_service import (
     create_online_backup,
     restore_from_backup,
@@ -49,23 +48,20 @@ from api_pilot.services.scheduler_service import MaintenanceTicker
 
 
 def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
-    db_file = tmp_path / "phase7.db"
-    base: dict[str, Any] = {
-        "database_url": f"sqlite:///{db_file.as_posix()}",
-        "runs_dir": str(tmp_path / "runs"),
-        "cases_dir": str(tmp_path / "cases"),
-        "backups_dir": str(tmp_path / "backups"),
-        "llm_mode": "mock",
-        "auth_enabled": True,
-        "apipilot_secret_key": "phase7-jwt-signing-secret-key-at-least-32-bytes",
-        "apipilot_encryption_key": "phase7-aes-encryption-secret-key-at-least-32-bytes",
-        "metrics_auth_token": "phase7-metrics-token-secret",
-        "rate_limit_login_per_minute": 50,
-        "rate_limit_llm_per_minute": 50,
-        "llm_daily_token_quota": 0,
-    }
-    base.update(overrides)
-    return Settings(**base)
+    return make_test_settings(
+        tmp_path,
+        "phase7.db",
+        {
+            "auth_enabled": True,
+            "apipilot_secret_key": "phase7-jwt-signing-secret-key-at-least-32-bytes",
+            "apipilot_encryption_key": "phase7-aes-encryption-secret-key-at-least-32-bytes",
+            "metrics_auth_token": "phase7-metrics-token-secret",
+            "rate_limit_login_per_minute": 50,
+            "rate_limit_llm_per_minute": 50,
+            "llm_daily_token_quota": 0,
+        },
+        **overrides,
+    )
 
 
 @pytest.fixture
@@ -73,30 +69,14 @@ def p7_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Session], Pa
     reset_coordinator()
     metrics_registry.reset()
     settings = _make_settings(tmp_path)
-    db_engine = create_db_engine(settings.database_url)
-    init_db(db_engine)
-    factory = sessionmaker(
-        bind=db_engine, autocommit=False, autoflush=False, expire_on_commit=False
-    )
-    with factory() as db:
-        ensure_initial_admin(db, settings=settings)
-
-    def _override_db() -> Iterator[Session]:
-        session = factory()
+    db_engine, factory = init_isolated_db(settings, with_admin=True)
+    with override_app_env(settings, factory):
         try:
-            yield session
+            yield settings, factory, tmp_path
         finally:
-            session.close()
-
-    app.dependency_overrides[get_db] = _override_db
-    app.dependency_overrides[get_settings] = lambda: settings
-    try:
-        yield settings, factory, tmp_path
-    finally:
-        app.dependency_overrides.clear()
-        reset_coordinator()
-        metrics_registry.reset()
-        db_engine.dispose()
+            reset_coordinator()
+            metrics_registry.reset()
+            db_engine.dispose()
 
 
 @pytest.fixture

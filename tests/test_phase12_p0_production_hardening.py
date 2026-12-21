@@ -5,11 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
-import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -22,6 +20,7 @@ import redis
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse
+from helpers import make_test_settings, start_uvicorn_server
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -79,45 +78,22 @@ from api_pilot.services.worker_service import reap_expired_leases
 
 
 def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
-    db_file = tmp_path / "phase12.db"
-    base: dict[str, Any] = {
-        "database_url": f"sqlite:///{db_file.as_posix()}",
-        "runs_dir": str(tmp_path / "runs"),
-        "cases_dir": str(tmp_path / "cases"),
-        "backups_dir": str(tmp_path / "backups"),
-        "llm_mode": "mock",
-        "redis_url": "",
-        "auth_enabled": True,
-        "allow_private_network_urls": True,
-        "apipilot_secret_key": "phase12-test-secret-key-at-least-32-bytes",
-        "rate_limit_login_per_minute": 50,
-        "rate_limit_llm_per_minute": 50,
-    }
-    base.update(overrides)
-    return Settings(**base)
+    return make_test_settings(
+        tmp_path,
+        "phase12.db",
+        {
+            "redis_url": "",
+            "auth_enabled": True,
+            "allow_private_network_urls": True,
+            "apipilot_secret_key": "phase12-test-secret-key-at-least-32-bytes",
+            "rate_limit_login_per_minute": 50,
+            "rate_limit_llm_per_minute": 50,
+        },
+        **overrides,
+    )
 
 
-@contextmanager
-def _temp_http_server(target_app: FastAPI) -> Iterator[str]:
-    import uvicorn
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = int(sock.getsockname()[1])
-    sock.close()
-
-    config = uvicorn.Config(target_app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 5.0
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.02)
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
+_temp_http_server = start_uvicorn_server
 
 
 async def _login_user(

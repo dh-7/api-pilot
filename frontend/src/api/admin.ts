@@ -1,4 +1,4 @@
-import { apiClient } from '@/api/client';
+import { deleteJson, getJson, postJson, putJson } from '@/api/client';
 import type {
   AuditLogRead,
   BackupRecordRead,
@@ -9,23 +9,17 @@ import type {
   UserRead,
 } from '@/api/types';
 
-export async function listUsers(): Promise<UserRead[]> {
-  const { data } = await apiClient.get<UserRead[]>('/api/v1/users');
-  return data;
-}
+export const listUsers = () => getJson<UserRead[]>('/api/v1/users');
 
-export async function createUser(payload: {
+export const createUser = (payload: {
   username: string;
   email?: string | null;
   password: string;
   is_superadmin?: boolean;
   is_active?: boolean;
-}): Promise<UserRead> {
-  const { data } = await apiClient.post<UserRead>('/api/v1/users', payload);
-  return data;
-}
+}) => postJson<UserRead>('/api/v1/users', payload);
 
-export async function updateUser(
+export const updateUser = (
   uid: number,
   payload: {
     email?: string | null;
@@ -33,60 +27,24 @@ export async function updateUser(
     is_superadmin?: boolean;
     is_active?: boolean;
   },
-): Promise<UserRead> {
-  const { data } = await apiClient.put<UserRead>(`/api/v1/users/${uid}`, payload);
-  return data;
-}
+) => putJson<UserRead>(`/api/v1/users/${uid}`, payload);
 
-export async function deleteUser(uid: number): Promise<DeleteResponse> {
-  const { data } = await apiClient.delete<DeleteResponse>(`/api/v1/users/${uid}`);
-  return data;
-}
+export const deleteUser = (uid: number) => deleteJson<DeleteResponse>(`/api/v1/users/${uid}`);
 
-export async function fetchMigrationStatus(): Promise<MigrationStatusResponse> {
-  const { data } = await apiClient.get<MigrationStatusResponse>('/api/v1/admin/migrations');
-  return data;
-}
+export const fetchMigrationStatus = () => getJson<MigrationStatusResponse>('/api/v1/admin/migrations');
 
-export async function listBackups(): Promise<BackupRecordRead[]> {
-  const { data } = await apiClient.get<BackupRecordRead[]>('/api/v1/admin/backups');
-  return data;
-}
+export const listBackups = () => getJson<BackupRecordRead[]>('/api/v1/admin/backups');
 
-export async function createBackup(): Promise<BackupRecordRead> {
-  const { data } = await apiClient.post<BackupRecordRead>('/api/v1/admin/backups');
-  return data;
-}
+export const createBackup = () => postJson<BackupRecordRead>('/api/v1/admin/backups');
 
-export async function downloadBackupBlob(filename: string): Promise<Blob> {
-  const { data } = await apiClient.get<Blob>(
-    `/api/v1/admin/backups/${encodeURIComponent(filename)}`,
-    { responseType: 'blob' },
-  );
-  return data;
-}
+export const downloadBackupBlob = (filename: string) =>
+  getJson<Blob>(`/api/v1/admin/backups/${encodeURIComponent(filename)}`, { responseType: 'blob' });
 
-export async function runRetentionCleanup(payload?: {
-  max_days?: number;
-  max_runs_per_suite?: number;
-}): Promise<RetentionCleanupResponse> {
-  const { data } = await apiClient.post<RetentionCleanupResponse>(
-    '/api/v1/admin/retention/cleanup',
-    payload ?? {},
-  );
-  return data;
-}
+export const runRetentionCleanup = (payload?: { max_days?: number; max_runs_per_suite?: number }) =>
+  postJson<RetentionCleanupResponse>('/api/v1/admin/retention/cleanup', payload ?? {});
 
-export async function listPlatformAuditLogs(limit = 100): Promise<AuditLogRead[]> {
-  const { data } = await apiClient.get<AuditLogRead[]>('/api/v1/admin/audit-logs', {
-    params: { limit },
-  });
-  return data;
-}
+export const listPlatformAuditLogs = (limit = 100) =>
+  getJson<AuditLogRead[]>('/api/v1/admin/audit-logs', { params: { limit } });
 
-export async function fetchPlatformLlmUsage(days = 30): Promise<ProjectLLMUsageSummary> {
-  const { data } = await apiClient.get<ProjectLLMUsageSummary>('/api/v1/admin/llm-usage', {
-    params: { days },
-  });
-  return data;
-}
+export const fetchPlatformLlmUsage = (days = 30) =>
+  getJson<ProjectLLMUsageSummary>('/api/v1/admin/llm-usage', { params: { days } });

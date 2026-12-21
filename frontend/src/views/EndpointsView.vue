@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref, watch } from 'vue';
+import { computed, h, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NButton,
@@ -18,6 +18,8 @@ import {
   type UploadCustomRequestOptions,
 } from 'naive-ui';
 import { GitBranch, Layers, Link2, RefreshCw, Server, ShieldCheck, Upload } from 'lucide-vue-next';
+import { useAsyncAction } from '@/composables/useAsyncAction';
+import { useTablePage } from '@/composables/useTablePage';
 import { extractApiErrorMessage } from '@/api/client';
 import {
   getEndpointCoveragePreview,
@@ -58,7 +60,6 @@ const message = useMessage();
 const projectStore = useProjectStore();
 
 const pid = computed(() => Number(route.params.pid));
-const loading = ref(false);
 const importing = ref(false);
 const endpoints = ref<EndpointRead[]>([]);
 const wizardEndpoints = ref<EndpointRead[]>([]);
@@ -66,14 +67,8 @@ const checkedRowKeys = ref<number[]>([]);
 const llmConfigs = ref<LLMConfigRead[]>([]);
 const environments = ref<EnvironmentRead[]>([]);
 
-const pagination = reactive({
-  page: 1,
-  pageSize: 20,
-  itemCount: 0,
-  showSizePicker: true,
-  pageSizes: [20, 50, 100],
-  prefix: ({ itemCount }: { itemCount?: number }) => `共 ${itemCount ?? 0} 条`,
-});
+const { pagination, loading, offset, bindHandlers } = useTablePage();
+const { runAction } = useAsyncAction(message);
 
 const filterMethod = ref<string | null>(null);
 const filterTag = ref('');
@@ -123,27 +118,23 @@ const envOptions = computed<SelectOption[]>(() =>
 );
 
 async function loadEndpointsData(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) {
-    return;
-  }
-  loading.value = true;
-  try {
-    const res = await listEndpointsPaged(pid.value, {
-      method: filterMethod.value ?? undefined,
-      tag: filterTag.value || undefined,
-      keyword: filterKeyword.value || undefined,
-      limit: pagination.pageSize,
-      offset: (pagination.page - 1) * pagination.pageSize,
-    });
-    endpoints.value = res.items;
-    pagination.itemCount = res.total;
-    const validIds = new Set(endpoints.value.map((e) => e.id));
-    checkedRowKeys.value = checkedRowKeys.value.filter((id) => validIds.has(id));
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    loading.value = false;
-  }
+  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
+  await runAction(
+    async () => {
+      const res = await listEndpointsPaged(pid.value, {
+        method: filterMethod.value ?? undefined,
+        tag: filterTag.value || undefined,
+        keyword: filterKeyword.value || undefined,
+        limit: pagination.pageSize,
+        offset: offset(),
+      });
+      endpoints.value = res.items;
+      pagination.itemCount = res.total;
+      const validIds = new Set(endpoints.value.map((e) => e.id));
+      checkedRowKeys.value = checkedRowKeys.value.filter((id) => validIds.has(id));
+    },
+    { loadingRef: loading },
+  );
 }
 
 function handleFilterSearch(): void {
@@ -151,16 +142,7 @@ function handleFilterSearch(): void {
   void loadEndpointsData();
 }
 
-function handlePageChange(page: number): void {
-  pagination.page = page;
-  void loadEndpointsData();
-}
-
-function handlePageSizeChange(pageSize: number): void {
-  pagination.pageSize = pageSize;
-  pagination.page = 1;
-  void loadEndpointsData();
-}
+const { handlePageChange, handlePageSizeChange } = bindHandlers(loadEndpointsData);
 
 async function openFlowWizard(): Promise<void> {
   wizardEndpoints.value = endpoints.value;
@@ -525,17 +507,3 @@ onMounted(() => {
     />
   </NSpace>
 </template>
-
-<style scoped>
-.grid-2 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-@media (max-width: 640px) {
-  .grid-2 {
-    grid-template-columns: 1fr;
-  }
-}
-</style>

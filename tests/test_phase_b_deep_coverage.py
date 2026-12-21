@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
-import pytest
-from sqlalchemy import Engine
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
-from api_pilot.core.db import create_db_engine, init_db
 from api_pilot.models import (
     ApiEndpoint,
     CaseResult,
@@ -29,20 +24,6 @@ from api_pilot.services.coverage_planner import (
 from api_pilot.services.pairwise import generate_pairwise_combinations
 from api_pilot.specs import parse_openapi_dict
 from api_pilot.specs.schema_walker import walk_request_schema
-
-
-@pytest.fixture
-def db_session(tmp_path: Path) -> Iterator[Session]:
-    db_file = tmp_path / "test_phase_b.db"
-    engine: Engine = create_db_engine(f"sqlite:///{db_file}")
-    init_db(engine)
-    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
-    session = factory()
-    try:
-        yield session
-    finally:
-        session.close()
-        engine.dispose()
 
 
 def test_deep_schema_walker_nested_arrays_combinators_and_cycles() -> None:

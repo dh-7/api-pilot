@@ -18,6 +18,7 @@ import type {
   TestCaseCreate,
   TestCaseRead,
 } from '@/api/types';
+import { formatAssertionTypeLabel, formatCaseTypeLabel } from '@/utils/format';
 import {
   clonePlainJson,
   formatExpectedForInput,
@@ -67,29 +68,19 @@ export interface CaseFormState {
   is_ai_generated: boolean;
 }
 
-export const CASE_TYPE_OPTIONS: SelectOption[] = [
-  { label: '正向', value: 'positive' },
-  { label: '边界', value: 'boundary' },
-  { label: '异常', value: 'negative' },
-  { label: '安全', value: 'security' },
-  { label: '性能', value: 'performance' },
-  { label: '幂等', value: 'idempotency' },
-];
+const toOptions = (values: string[], labelFn: (v: string) => string = (v) => v): SelectOption[] =>
+  values.map((v) => ({ label: labelFn(v), value: v }));
 
-export const PRIORITY_OPTIONS: SelectOption[] = ['P0', 'P1', 'P2', 'P3'].map((p) => ({
-  label: p,
-  value: p,
-}));
+export const CASE_TYPE_OPTIONS: SelectOption[] = toOptions(
+  ['positive', 'boundary', 'negative', 'security', 'performance', 'idempotency'],
+  formatCaseTypeLabel,
+);
 
-export const METHOD_OPTIONS: SelectOption[] = [
-  'GET',
-  'POST',
-  'PUT',
-  'DELETE',
-  'PATCH',
-  'HEAD',
-  'OPTIONS',
-].map((m) => ({ label: m, value: m }));
+export const PRIORITY_OPTIONS: SelectOption[] = toOptions(['P0', 'P1', 'P2', 'P3']);
+
+export const METHOD_OPTIONS: SelectOption[] = toOptions([
+  'GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS',
+]);
 
 export const PHASE_OPTIONS: SelectOption[] = [
   { label: '主测试 (main)', value: 'main' },
@@ -119,68 +110,33 @@ export const EXTRACT_MATCH_MODE_OPTIONS: SelectOption[] = [
   { label: 'last (末个)', value: 'last' },
 ];
 
-/** 32 类断言按高频程度与语义分 4 组，降低下拉选择时的视觉噪声。 */
+const mkGroup = (key: string, label: string, types: AssertionType[]): SelectGroupOption => ({
+  type: 'group',
+  label: `${label} (${types.length})`,
+  key,
+  children: toOptions(types, formatAssertionTypeLabel),
+});
+
+/** 32 类断言按高频程度与语义分 4 组，标签统一复用 format.ts 字典。 */
 export const ASSERTION_TYPE_GROUPS: SelectGroupOption[] = [
-  {
-    type: 'group',
-    label: '常用 (6)',
-    key: 'common',
-    children: [
-      { label: '状态码校验 (status_code)', value: 'status_code' },
-      { label: 'JSONPath 等于 (jsonpath_eq)', value: 'jsonpath_eq' },
-      { label: 'JSONPath 不等于 (jsonpath_ne)', value: 'jsonpath_ne' },
-      { label: 'JSONPath 包含 (jsonpath_contains)', value: 'jsonpath_contains' },
-      { label: 'JSONPath 存在性 (jsonpath_exists)', value: 'jsonpath_exists' },
-      { label: '响应耗时上限 (response_time_lt)', value: 'response_time_lt' },
-    ],
-  },
-  {
-    type: 'group',
-    label: '结构、列表与响应头 (10)',
-    key: 'structure_and_headers',
-    children: [
-      { label: 'JSON Schema 契约 (json_schema)', value: 'json_schema' },
-      { label: '列表全部等于 (jsonpath_all_eq)', value: 'jsonpath_all_eq' },
-      { label: '列表任一等于 (jsonpath_any_eq)', value: 'jsonpath_any_eq' },
-      { label: '集合长度等于 (jsonpath_len_eq)', value: 'jsonpath_len_eq' },
-      { label: '集合长度 >= (jsonpath_len_gte)', value: 'jsonpath_len_gte' },
-      { label: '集合长度 <= (jsonpath_len_lte)', value: 'jsonpath_len_lte' },
-      { label: 'JSON 类型校验 (jsonpath_type)', value: 'jsonpath_type' },
-      { label: '响应头等于 (header_eq)', value: 'header_eq' },
-      { label: '响应头存在性 (header_exists)', value: 'header_exists' },
-      { label: '响应头包含 (header_contains)', value: 'header_contains' },
-    ],
-  },
-  {
-    type: 'group',
-    label: '数值、正则与内容 (9)',
-    key: 'numeric_and_content',
-    children: [
-      { label: '数值大于 (jsonpath_gt)', value: 'jsonpath_gt' },
-      { label: '数值大于等于 (jsonpath_gte)', value: 'jsonpath_gte' },
-      { label: '数值小于 (jsonpath_lt)', value: 'jsonpath_lt' },
-      { label: '数值小于等于 (jsonpath_lte)', value: 'jsonpath_lte' },
-      { label: 'JSONPath 正则 (jsonpath_regex)', value: 'jsonpath_regex' },
-      { label: '响应体包含关键字 (body_contains)', value: 'body_contains' },
-      { label: '响应体不含敏感词 (body_not_contains)', value: 'body_not_contains' },
-      { label: '文件 SHA-256 (binary_sha256_eq)', value: 'binary_sha256_eq' },
-      { label: '文件大小下限 (binary_size_gte)', value: 'binary_size_gte' },
-    ],
-  },
-  {
-    type: 'group',
-    label: '安全、并发与重放 (7)',
-    key: 'perf_and_replay',
-    children: [
-      { label: '并发 P95 耗时上限 (p95_latency_lt)', value: 'p95_latency_lt' },
-      { label: '并发 P99 耗时上限 (p99_latency_lt)', value: 'p99_latency_lt' },
-      { label: '并发错误率上限 (error_rate_lt)', value: 'error_rate_lt' },
-      { label: '吞吐量 RPS 下限 (rps_gt)', value: 'rps_gt' },
-      { label: '并发成功数上限 (success_count_lte)', value: 'success_count_lte' },
-      { label: '重放状态码序列 (repeat_statuses_eq)', value: 'repeat_statuses_eq' },
-      { label: '重放结果一致性 (repeat_consistent_jsonpath)', value: 'repeat_consistent_jsonpath' },
-    ],
-  },
+  mkGroup('common', '常用', [
+    'status_code', 'jsonpath_eq', 'jsonpath_ne', 'jsonpath_contains',
+    'jsonpath_exists', 'response_time_lt',
+  ]),
+  mkGroup('structure_and_headers', '结构、列表与响应头', [
+    'json_schema', 'jsonpath_all_eq', 'jsonpath_any_eq', 'jsonpath_len_eq',
+    'jsonpath_len_gte', 'jsonpath_len_lte', 'jsonpath_type', 'header_eq',
+    'header_exists', 'header_contains',
+  ]),
+  mkGroup('numeric_and_content', '数值、正则与内容', [
+    'jsonpath_gt', 'jsonpath_gte', 'jsonpath_lt', 'jsonpath_lte',
+    'jsonpath_regex', 'body_contains', 'body_not_contains', 'binary_sha256_eq',
+    'binary_size_gte',
+  ]),
+  mkGroup('perf_and_replay', '安全、并发与重放', [
+    'p95_latency_lt', 'p99_latency_lt', 'error_rate_lt', 'rps_gt',
+    'success_count_lte', 'repeat_statuses_eq', 'repeat_consistent_jsonpath',
+  ]),
 ];
 
 let nextAssertionUid = 1;

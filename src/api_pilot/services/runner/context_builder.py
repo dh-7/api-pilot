@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from pathlib import Path
 from typing import Any
@@ -25,15 +24,7 @@ from api_pilot.services.runner.finalize import (
     SuiteRunValidationError,
 )
 
-EXECUTOR_PATH = Path(__file__).resolve().parent.parent / "engine" / "test_executor.py"
 SRC_ROOT = Path(__file__).resolve().parent.parent.parent
-PROJECT_ROOT = SRC_ROOT.parent
-
-_SUBPROCESS_TIMEOUT_SECONDS = 120.0
-_TERMINAL_RUN_STATUSES = frozenset(
-    {"completed", "failed", "cancelled", "timed_out", "interrupted"}
-)
-_background_tasks: set[asyncio.Task[None]] = set()
 logger = logging.getLogger(__name__)
 
 def build_planned_items(execution_cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -176,6 +167,8 @@ def build_run_execution_context(
     allow_draft: bool = True,
     case_id_filter: list[int] | None = None,
     settings: Settings | None = None,
+    base_url_override: str | None = None,
+    extra_global_vars: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], tuple[str, ...]]:
     """从数据库唯一事实源构建执行载荷（内存明文载荷 + 磁盘脱敏快照 + 计划项清单）。"""
     ordered_cases, phase_overrides = expand_suite_execution_cases(db, suite)
@@ -235,7 +228,12 @@ def build_run_execution_context(
     runtime_settings = settings or get_settings()
     decrypted_secrets = env.decrypted_secret_vars
     secret_keys_tuple = tuple(sorted(decrypted_secrets.keys()))
-    effective_global = env.effective_global_vars
+    effective_global = (
+        {**dict(env.effective_global_vars or {}), **extra_global_vars}
+        if extra_global_vars
+        else env.effective_global_vars
+    )
+    effective_base_url = (base_url_override or env.base_url).strip()
     persist_cookies = bool(getattr(suite, "persist_cookies", False))
     parallelism = (
         1
@@ -253,7 +251,7 @@ def build_run_execution_context(
         "run_id": run_id,
         "suite_id": suite.id,
         "env_id": env.id,
-        "base_url": env.base_url,
+        "base_url": effective_base_url,
         "global_vars": effective_global,
         "secret_keys": list(secret_keys_tuple),
         "sensitive_values": [v for v in decrypted_secrets.values() if v],

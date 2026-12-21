@@ -27,7 +27,7 @@ import {
 } from 'naive-ui';
 import { BellRing, Pencil, Play, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
 import { getProjectFlakyCases, getProjectTrends } from '@/api/analytics';
-import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
 import { listEnvironments } from '@/api/environments';
 import {
   createProjectSchedule,
@@ -53,10 +53,11 @@ import { formatDateTime } from '@/utils/format';
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
+const loading = ref(false);
+const { runAction } = useAsyncAction(message);
 const projectStore = useProjectStore();
 
 const pid = computed(() => Number(route.params.pid));
-const loading = ref(false);
 const schedules = ref<ScheduleRead[]>([]);
 const suites = ref<TestSuiteRead[]>([]);
 const environments = ref<EnvironmentRead[]>([]);
@@ -169,24 +170,22 @@ async function handleTestNotify(): Promise<void> {
     message.warning('请先填写结果通知 Webhook URL');
     return;
   }
-  testingNotify.value = true;
-  try {
-    const payload = url
-      ? { webhook_url: syncNotifyFragment(url, notifyOnlyOnFail.value) }
-      : { schedule_id: editingScheduleId.value };
-    const res = await testScheduleNotify(pid.value, payload);
-    if (res.ok) {
-      message.success(`测试通知已送达（渠道：${res.channel}，HTTP ${res.http_status ?? 200}）`);
-    } else {
-      message.error(
-        `测试通知失败（渠道：${res.channel}，错误码：${res.provider_code ?? '-'}）：${res.error_summary ?? '未知错误'}`,
-      );
-    }
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    testingNotify.value = false;
-  }
+  await runAction(
+    async () => {
+      const payload = url
+        ? { webhook_url: syncNotifyFragment(url, notifyOnlyOnFail.value) }
+        : { schedule_id: editingScheduleId.value };
+      const res = await testScheduleNotify(pid.value, payload);
+      if (res.ok) {
+        message.success(`测试通知已送达（渠道：${res.channel}，HTTP ${res.http_status ?? 200}）`);
+      } else {
+        message.error(
+          `测试通知失败（渠道：${res.channel}，错误码：${res.provider_code ?? '-'}）：${res.error_summary ?? '未知错误'}`,
+        );
+      }
+    },
+    { loadingRef: testingNotify },
+  );
 }
 
 const timezoneOptions: SelectOption[] = [
@@ -212,25 +211,23 @@ const envOptions = computed<SelectOption[]>(() =>
 
 async function loadAll(): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) return;
-  loading.value = true;
-  try {
-    const [schedRes, suiteRes, envRes, trendRes, flakyRes] = await Promise.all([
-      listProjectSchedules(pid.value),
-      listSuitesPaged(pid.value, { limit: 500, offset: 0 }),
-      listEnvironments(pid.value),
-      getProjectTrends(pid.value, { days: trendDays.value }),
-      getProjectFlakyCases(pid.value),
-    ]);
-    schedules.value = schedRes;
-    suites.value = suiteRes.items;
-    environments.value = envRes;
-    trends.value = trendRes;
-    flaky.value = flakyRes;
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    loading.value = false;
-  }
+  await runAction(
+    async () => {
+      const [schedRes, suiteRes, envRes, trendRes, flakyRes] = await Promise.all([
+        listProjectSchedules(pid.value),
+        listSuitesPaged(pid.value, { limit: 500, offset: 0 }),
+        listEnvironments(pid.value),
+        getProjectTrends(pid.value, { days: trendDays.value }),
+        getProjectFlakyCases(pid.value),
+      ]);
+      schedules.value = schedRes;
+      suites.value = suiteRes.items;
+      environments.value = envRes;
+      trends.value = trendRes;
+      flaky.value = flakyRes;
+    },
+    { loadingRef: loading },
+  );
 }
 
 async function handleSaveSchedule(): Promise<void> {
@@ -238,71 +235,59 @@ async function handleSaveSchedule(): Promise<void> {
     message.warning('请完整填写任务名称、测试集与运行环境');
     return;
   }
-  const finalWebhook = form.notify_webhook_url.trim()
-    ? syncNotifyFragment(form.notify_webhook_url, notifyOnlyOnFail.value)
-    : null;
-  saving.value = true;
-  try {
-    if (editingScheduleId.value !== null) {
-      await updateProjectSchedule(editingScheduleId.value, {
-        name: form.name.trim(),
-        suite_id: form.suite_id,
-        env_id: form.env_id,
-        cron_expr: form.cron_expr.trim(),
-        timezone: form.timezone.trim() || 'UTC',
-        enabled: form.enabled,
-        notify_webhook_url: finalWebhook,
-      });
-      message.success('定时回归任务已更新');
-    } else {
-      await createProjectSchedule(pid.value, {
-        name: form.name.trim(),
-        suite_id: form.suite_id,
-        env_id: form.env_id,
-        cron_expr: form.cron_expr.trim(),
-        timezone: form.timezone.trim() || 'UTC',
-        enabled: form.enabled,
-        notify_webhook_url: finalWebhook,
-      });
-      message.success('定时回归任务已创建');
-    }
-    modalVisible.value = false;
-    await loadAll();
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    saving.value = false;
-  }
+  const payload = {
+    name: form.name.trim(),
+    suite_id: form.suite_id,
+    env_id: form.env_id,
+    cron_expr: form.cron_expr.trim(),
+    timezone: form.timezone.trim() || 'UTC',
+    enabled: form.enabled,
+    notify_webhook_url: form.notify_webhook_url.trim()
+      ? syncNotifyFragment(form.notify_webhook_url, notifyOnlyOnFail.value)
+      : null,
+  };
+  await runAction(
+    async () => {
+      if (editingScheduleId.value !== null) {
+        await updateProjectSchedule(editingScheduleId.value, payload);
+        message.success('定时回归任务已更新');
+      } else {
+        await createProjectSchedule(pid.value, payload);
+        message.success('定时回归任务已创建');
+      }
+      modalVisible.value = false;
+      await loadAll();
+    },
+    { loadingRef: saving },
+  );
 }
 
 async function handleToggleSchedule(row: ScheduleRead, enabled: boolean): Promise<void> {
-  try {
-    await updateProjectSchedule(row.id, { enabled });
-    message.success(enabled ? '已启用定时任务' : '已暂停定时任务');
-    await loadAll();
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  }
+  await runAction(
+    async () => {
+      await updateProjectSchedule(row.id, { enabled });
+      await loadAll();
+    },
+    { successMessage: enabled ? '已启用定时任务' : '已暂停定时任务' },
+  );
 }
 
 async function handleTriggerNow(row: ScheduleRead): Promise<void> {
-  try {
+  await runAction(async () => {
     const res = await triggerScheduleNow(row.id);
     message.success(`已触发回归 Run #${res.run_id}`);
     void router.push(`/projects/${pid.value}/runs/${res.run_id}`);
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  }
+  });
 }
 
 async function handleDeleteSchedule(sid: number): Promise<void> {
-  try {
-    await deleteProjectSchedule(sid);
-    message.success('定时任务已删除');
-    await loadAll();
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  }
+  await runAction(
+    async () => {
+      await deleteProjectSchedule(sid);
+      await loadAll();
+    },
+    { successMessage: '定时任务已删除' },
+  );
 }
 
 const scheduleColumns = computed<DataTableColumns<ScheduleRead>>(() => [

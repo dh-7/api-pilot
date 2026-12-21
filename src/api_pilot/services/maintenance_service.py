@@ -226,12 +226,6 @@ def _rotate_backup_archives(target_backups_dir: Path, max_keep: int) -> None:
         stale.unlink(missing_ok=True)
 
 
-def _pg_cli_url(database_url: str) -> str:
-    """将 SQLAlchemy postgresql+psycopg:// 转换为不含明文密码的 postgresql://。"""
-    safe_url, _env = _build_pg_cli_args_and_env(database_url)
-    return safe_url
-
-
 def _build_pg_cli_args_and_env(database_url: str) -> tuple[str, dict[str, str]]:
     """剥离连接串密码并经由 PGPASSWORD 环境变量传给 pg_dump/pg_restore，防止命令行泄露。"""
     normalized = normalize_database_url(database_url)

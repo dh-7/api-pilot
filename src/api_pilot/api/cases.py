@@ -15,13 +15,14 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlalchemy import case as sql_case
-from sqlalchemy import func, or_, select
+from sqlalchemy import case as sql_case, func, or_, select
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
     enforce_debug_rate_limit_async,
     get_current_principal,
+    get_or_404,
+    map_domain_errors,
     require_project_access,
 )
 from api_pilot.core.config import Settings, get_settings
@@ -91,15 +92,31 @@ from api_pilot.services.tabular_ddt import (
 router = APIRouter(tags=["cases"])
 
 
+_CASE_ERRORS: dict[type[BaseException], int] = {
+    CaseYamlError: status.HTTP_400_BAD_REQUEST,
+    TabularDdtError: status.HTTP_400_BAD_REQUEST,
+}
+
+
 def _get_case_or_404(db: Session, case_id: int) -> TestCase:
     """Fetch a test case by ID or raise HTTP 404."""
-    test_case = db.get(TestCase, case_id)
-    if test_case is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test case {case_id} not found",
+    return get_or_404(db, TestCase, case_id, "Test case")
+
+
+def _read_data_file_rows(
+    db: Session, pid: int, filename: str, settings: Settings
+) -> list[dict[str, Any]]:
+    try:
+        return read_project_data_file(
+            pid, filename, db=db, cases_dir=resolve_cases_dir(settings)
         )
-    return test_case
+    except CaseYamlError as exc:
+        code = (
+            status.HTTP_404_NOT_FOUND
+            if "not found" in str(exc).lower()
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
 
 
 def _validate_endpoint_ownership(db: Session, project_id: int, endpoint_id: int) -> None:
@@ -295,6 +312,33 @@ def list_cases(
     return cases
 
 
+def _fetch_project_cases_by_ids(
+    db: Session,
+    project_id: int,
+    case_ids: list[int],
+    *,
+    preserve_order: bool = False,
+) -> tuple[list[int], list[TestCase]]:
+    """去重批量查询并强校验用例全部归属于目标项目，缺失则抛 HTTP 404。"""
+    unique_ids = list(dict.fromkeys(case_ids))
+    rows = list(
+        db.scalars(
+            select(TestCase).where(TestCase.project_id == project_id, TestCase.id.in_(unique_ids))
+        ).all()
+    )
+    if len(rows) != len(unique_ids):
+        found_ids = {r.id for r in rows}
+        missing = [cid for cid in unique_ids if cid not in found_ids]
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Test case(s) {missing} not found in project {project_id}",
+        )
+    if preserve_order:
+        by_id = {tc.id: tc for tc in rows}
+        return unique_ids, [by_id[cid] for cid in unique_ids]
+    return unique_ids, rows
+
+
 @router.post(
     "/projects/{pid}/cases/batch-review",
     response_model=TestCaseBatchReviewResponse,
@@ -308,19 +352,7 @@ def batch_review_cases(
 ) -> TestCaseBatchReviewResponse:
     """批量审批或驳回测试用例（需项目 maintainer+ 权限并写入审计日志）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
-    unique_ids = list(dict.fromkeys(payload.case_ids))
-    rows = list(
-        db.scalars(
-            select(TestCase).where(TestCase.project_id == pid, TestCase.id.in_(unique_ids))
-        ).all()
-    )
-    if len(rows) != len(unique_ids):
-        found_ids = {r.id for r in rows}
-        missing = [cid for cid in unique_ids if cid not in found_ids]
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test case(s) {missing} not found in project {pid}",
-        )
+    unique_ids, rows = _fetch_project_cases_by_ids(db, pid, payload.case_ids)
 
     now = utc_now()
     for tc in rows:
@@ -364,19 +396,7 @@ def batch_delete_cases(
 ) -> TestCaseBatchDeleteResponse:
     """批量删除测试用例并加行锁清理同项目套件中的失效引用（maintainer+）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
-    unique_ids = list(dict.fromkeys(payload.case_ids))
-    rows = list(
-        db.scalars(
-            select(TestCase).where(TestCase.project_id == pid, TestCase.id.in_(unique_ids))
-        ).all()
-    )
-    if len(rows) != len(unique_ids):
-        found_ids = {r.id for r in rows}
-        missing = [cid for cid in unique_ids if cid not in found_ids]
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test case(s) {missing} not found in project {pid}",
-        )
+    unique_ids, rows = _fetch_project_cases_by_ids(db, pid, payload.case_ids)
 
     deleted_set = set(unique_ids)
     yaml_paths = [tc.yaml_path for tc in rows]
@@ -436,19 +456,7 @@ def batch_update_cases(
     """批量修改模块/优先级/角色槽位/公共请求头，自动补齐基线与更新后版本快照（maintainer+）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
     updates = payload.model_dump(exclude_unset=True)
-    unique_ids = list(dict.fromkeys(payload.case_ids))
-    rows = list(
-        db.scalars(
-            select(TestCase).where(TestCase.project_id == pid, TestCase.id.in_(unique_ids))
-        ).all()
-    )
-    if len(rows) != len(unique_ids):
-        found_ids = {r.id for r in rows}
-        missing = [cid for cid in unique_ids if cid not in found_ids]
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test case(s) {missing} not found in project {pid}",
-        )
+    unique_ids, rows = _fetch_project_cases_by_ids(db, pid, payload.case_ids)
 
     remove_lower = {k.strip().lower() for k in (payload.remove_header_keys or []) if k.strip()}
     add_headers = {
@@ -536,20 +544,9 @@ def export_selected_cases_pytest(
 ) -> Response:
     """将选中的测试用例打包导出为独立可执行 pytest + httpx ZIP（viewer+，上限 200 条）。"""
     require_project_access(db, principal, pid, min_role="viewer")
-    unique_ids = list(dict.fromkeys(payload.case_ids))
-    found = {
-        tc.id: tc
-        for tc in db.scalars(
-            select(TestCase).where(TestCase.project_id == pid, TestCase.id.in_(unique_ids))
-        ).all()
-    }
-    if len(found) != len(unique_ids):
-        missing = [cid for cid in unique_ids if cid not in found]
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test case(s) {missing} not found in project {pid}",
-        )
-    ordered_cases = [found[cid] for cid in unique_ids]
+    _, ordered_cases = _fetch_project_cases_by_ids(
+        db, pid, payload.case_ids, preserve_order=True
+    )
     env_obj: Environment | None = None
     if payload.env_id is not None:
         env_obj = db.get(Environment, payload.env_id)
@@ -933,13 +930,8 @@ def list_data_files(
 ) -> list[DataFileSummary]:
     """List DDT YAML data files under a project's data/ directory (viewer+)."""
     require_project_access(db, principal, pid, min_role="viewer")
-    try:
+    with map_domain_errors(_CASE_ERRORS):
         items = list_project_data_files(pid, db=db, cases_dir=resolve_cases_dir(settings))
-    except CaseYamlError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
     return [DataFileSummary.model_validate(item) for item in items]
 
 
@@ -957,28 +949,12 @@ async def import_data_file(
     require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     upload_name = file.filename or "dataset.yaml"
-    try:
+    with map_domain_errors(_CASE_ERRORS):
         rows = parse_tabular_ddt_bytes(raw_bytes, upload_name, sheet_name=sheet_name)
-    except TabularDdtError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
-
-    resolved_name = normalize_ddt_target_filename(target_filename or upload_name)
-    try:
+        resolved_name = normalize_ddt_target_filename(target_filename or upload_name)
         saved = save_project_data_file(
-            pid,
-            resolved_name,
-            rows,
-            db=db,
-            cases_dir=resolve_cases_dir(settings),
+            pid, resolved_name, rows, db=db, cases_dir=resolve_cases_dir(settings)
         )
-    except CaseYamlError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
     return DataFileRead.model_validate(saved)
 
 
@@ -993,24 +969,9 @@ def export_data_file(
 ) -> Response:
     """导出项目 DDT 数据文件为 yaml / csv / xlsx（CSV 与 Excel 自动防公式注入，viewer+）。"""
     require_project_access(db, principal, pid, min_role="viewer")
-    try:
-        rows = read_project_data_file(
-            pid,
-            filename,
-            db=db,
-            cases_dir=resolve_cases_dir(settings),
-        )
-    except CaseYamlError as exc:
-        code = (
-            status.HTTP_404_NOT_FOUND
-            if "not found" in str(exc).lower()
-            else status.HTTP_400_BAD_REQUEST
-        )
-        raise HTTPException(status_code=code, detail=str(exc)) from exc
+    rows = _read_data_file_rows(db, pid, filename, settings)
     content, media_type, dl_name = export_ddt_rows(
-        rows,
-        fmt=format,  # type: ignore[arg-type]
-        base_name=filename,
+        rows, fmt=format, base_name=filename  # type: ignore[arg-type]
     )
     return Response(
         content=content,
@@ -1029,25 +990,9 @@ def get_data_file(
 ) -> DataFileRead:
     """Read rows of a project's DDT YAML data file (viewer+)."""
     require_project_access(db, principal, pid, min_role="viewer")
-    try:
-        rows = read_project_data_file(
-            pid,
-            filename,
-            db=db,
-            cases_dir=resolve_cases_dir(settings),
-        )
-    except CaseYamlError as exc:
-        code = (
-            status.HTTP_404_NOT_FOUND
-            if "not found" in str(exc).lower()
-            else status.HTTP_400_BAD_REQUEST
-        )
-        raise HTTPException(status_code=code, detail=str(exc)) from exc
+    rows = _read_data_file_rows(db, pid, filename, settings)
     return DataFileRead(
-        filename=filename,
-        data_file=f"data/{filename}",
-        row_count=len(rows),
-        rows=rows,
+        filename=filename, data_file=f"data/{filename}", row_count=len(rows), rows=rows
     )
 
 
@@ -1062,19 +1007,10 @@ def upsert_data_file(
 ) -> DataFileRead:
     """Create or replace a project's DDT YAML data file (maintainer+)."""
     require_project_access(db, principal, pid, min_role="maintainer")
-    try:
+    with map_domain_errors(_CASE_ERRORS):
         saved = save_project_data_file(
-            pid,
-            filename,
-            payload.rows,
-            db=db,
-            cases_dir=resolve_cases_dir(settings),
+            pid, filename, payload.rows, db=db, cases_dir=resolve_cases_dir(settings)
         )
-    except CaseYamlError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
     return DataFileRead.model_validate(saved)
 
 
@@ -1088,18 +1024,10 @@ def remove_data_file(
 ) -> dict[str, Any]:
     """Delete a project's DDT YAML data file (maintainer+)."""
     require_project_access(db, principal, pid, min_role="maintainer")
-    try:
+    with map_domain_errors(_CASE_ERRORS):
         deleted = delete_project_data_file(
-            pid,
-            filename,
-            db=db,
-            cases_dir=resolve_cases_dir(settings),
+            pid, filename, db=db, cases_dir=resolve_cases_dir(settings)
         )
-    except CaseYamlError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

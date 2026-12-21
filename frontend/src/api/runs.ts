@@ -1,48 +1,30 @@
-import { apiClient, parseTotalCountHeader } from './client';
+import { getJson, getPaged, postJson } from './client';
 import type {
   AiGenerationJobRead,
   CaseResultRead,
   DiagnoseFailedRequest,
   DiagnoseRequest,
-  PaginatedResult,
-  RunBatchDiagnoseResponse,
   RunComparisonRead,
   TestRunDetailRead,
   TestRunRead,
   TestSuiteRunResponse,
 } from './types';
 
-export async function listProjectRuns(pid: number): Promise<TestRunRead[]> {
-  const { data } = await apiClient.get<TestRunRead[]>(`/api/v1/projects/${pid}/runs`);
-  return data;
-}
-
-export async function listProjectRunsPaged(
-  pid: number,
-  options: { limit: number; offset: number },
-): Promise<PaginatedResult<TestRunRead>> {
-  const resp = await apiClient.get<TestRunRead[]>(`/api/v1/projects/${pid}/runs`, {
-    params: { limit: options.limit, offset: options.offset },
+export const listProjectRunsPaged = (pid: number, options: { limit: number; offset: number }) =>
+  getPaged<TestRunRead>(`/api/v1/projects/${pid}/runs`, {
+    limit: options.limit,
+    offset: options.offset,
   });
-  return {
-    items: resp.data,
-    total: parseTotalCountHeader(resp.headers, resp.data.length),
-  };
-}
 
-export async function getRunDetail(
-  rid: number,
-  options: { includeResults?: boolean } = {},
-): Promise<TestRunDetailRead> {
-  const params =
-    options.includeResults === undefined
-      ? undefined
-      : { include_results: options.includeResults };
-  const { data } = await apiClient.get<TestRunDetailRead>(`/api/v1/runs/${rid}`, { params });
-  return data;
-}
+export const getRunDetail = (rid: number, options: { includeResults?: boolean } = {}) =>
+  getJson<TestRunDetailRead>(`/api/v1/runs/${rid}`, {
+    params:
+      options.includeResults === undefined
+        ? undefined
+        : { include_results: options.includeResults },
+  });
 
-export async function listRunCaseResults(
+export const listRunCaseResults = (
   rid: number,
   options: {
     status?: string;
@@ -52,94 +34,40 @@ export async function listRunCaseResults(
     limit?: number;
     offset?: number;
   } = {},
-): Promise<PaginatedResult<CaseResultRead>> {
-  const resp = await apiClient.get<CaseResultRead[]>(`/api/v1/runs/${rid}/case-results`, {
-    params: {
-      status: options.status || undefined,
-      diagnosis_category: options.diagnosisCategory || undefined,
-      keyword: options.keyword || undefined,
-      include_payload: options.includePayload ?? false,
-      limit: options.limit ?? 50,
-      offset: options.offset ?? 0,
-    },
+) =>
+  getPaged<CaseResultRead>(`/api/v1/runs/${rid}/case-results`, {
+    status: options.status || undefined,
+    diagnosis_category: options.diagnosisCategory || undefined,
+    keyword: options.keyword || undefined,
+    include_payload: options.includePayload ?? false,
+    limit: options.limit ?? 50,
+    offset: options.offset ?? 0,
   });
-  return {
-    items: resp.data,
-    total: parseTotalCountHeader(resp.headers, resp.data.length),
-  };
-}
 
-export async function getCaseResultDetail(crid: number): Promise<CaseResultRead> {
-  const { data } = await apiClient.get<CaseResultRead>(`/api/v1/case-results/${crid}`);
-  return data;
-}
+export const getCaseResultDetail = (crid: number) =>
+  getJson<CaseResultRead>(`/api/v1/case-results/${crid}`);
 
-export async function cancelRun(rid: number): Promise<TestRunRead> {
-  const { data } = await apiClient.post<TestRunRead>(`/api/v1/runs/${rid}/cancel`);
-  return data;
-}
+export const cancelRun = (rid: number) => postJson<TestRunRead>(`/api/v1/runs/${rid}/cancel`);
 
-export async function rerunIncompleteRun(rid: number): Promise<TestSuiteRunResponse> {
-  const { data } = await apiClient.post<TestSuiteRunResponse>(
-    `/api/v1/runs/${rid}/rerun-incomplete`,
-  );
-  return data;
-}
+export const rerunIncompleteRun = (rid: number) =>
+  postJson<TestSuiteRunResponse>(`/api/v1/runs/${rid}/rerun-incomplete`);
 
-export async function compareRun(rid: number, baseRunId?: number): Promise<RunComparisonRead> {
-  const params = baseRunId ? { base_run_id: baseRunId } : undefined;
-  const { data } = await apiClient.get<RunComparisonRead>(`/api/v1/runs/${rid}/compare`, {
-    params,
+export const compareRun = (rid: number, baseRunId?: number) =>
+  getJson<RunComparisonRead>(`/api/v1/runs/${rid}/compare`, {
+    params: baseRunId ? { base_run_id: baseRunId } : undefined,
   });
-  return data;
-}
 
-export async function diagnoseCaseResult(
-  crid: number,
-  payload: DiagnoseRequest = {},
-): Promise<CaseResultRead> {
-  const { data } = await apiClient.post<CaseResultRead>(
-    `/api/v1/case-results/${crid}/diagnose`,
-    payload,
-    { timeout: 120000 },
-  );
-  return data;
-}
+export const diagnoseCaseResult = (crid: number, payload: DiagnoseRequest = {}) =>
+  postJson<CaseResultRead>(`/api/v1/case-results/${crid}/diagnose`, payload, { timeout: 120000 });
 
-export async function diagnoseRunFailedCases(
-  rid: number,
-  payload: DiagnoseFailedRequest = {},
-): Promise<RunBatchDiagnoseResponse> {
-  const { data } = await apiClient.post<RunBatchDiagnoseResponse>(
-    `/api/v1/runs/${rid}/diagnose-failed`,
-    payload,
-    { timeout: 180000 },
-  );
-  return data;
-}
+export const diagnoseRunFailedCasesAsync = (rid: number, payload: DiagnoseFailedRequest = {}) =>
+  postJson<AiGenerationJobRead>(`/api/v1/runs/${rid}/diagnose-failed/async`, payload);
 
-export async function diagnoseRunFailedCasesAsync(
-  rid: number,
-  payload: DiagnoseFailedRequest = {},
-): Promise<AiGenerationJobRead> {
-  const { data } = await apiClient.post<AiGenerationJobRead>(
-    `/api/v1/runs/${rid}/diagnose-failed/async`,
-    payload,
-  );
-  return data;
-}
+export const fetchRunJunitXml = (rid: number) =>
+  getJson<string>(`/api/v1/runs/${rid}/report/junit`, { responseType: 'text' });
 
-export async function fetchRunJunitXml(rid: number): Promise<string> {
-  const { data } = await apiClient.get<string>(`/api/v1/runs/${rid}/report/junit`, {
-    responseType: 'text',
-  });
-  return data;
-}
-
-export async function fetchRunHtmlReport(rid: number): Promise<string> {
-  const { data } = await apiClient.get<string>(`/api/v1/runs/${rid}/report/html`, {
+export const fetchRunHtmlReport = (rid: number) =>
+  getJson<string>(`/api/v1/runs/${rid}/report/html`, {
     params: { download: true },
     responseType: 'text',
   });
-  return data;
-}

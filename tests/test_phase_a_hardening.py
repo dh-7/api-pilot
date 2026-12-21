@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import socket
-import threading
 import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -12,15 +10,15 @@ from typing import Any
 
 import httpx
 import pytest
-import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
+from helpers import start_uvicorn_server
 from httpx import ASGITransport
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import create_db_engine, get_db, init_db
+from api_pilot.core.db import get_db
 from api_pilot.core.security import (
     SSRFBlockedError,
     mask_sensitive_value,
@@ -55,37 +53,8 @@ def _build_phase_a_helper_app() -> FastAPI:
 
 @pytest.fixture(scope="module")
 def helper_server_url() -> Iterator[str]:
-    helper_app = _build_phase_a_helper_app()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-
-    config = uvicorn.Config(helper_app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-    thread.start()
-
-    deadline = time.monotonic() + 5.0
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert server.started
-
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
-        sock.close()
-
-
-@pytest.fixture
-def db_engine(tmp_path: Path) -> Iterator[Engine]:
-    db_file = tmp_path / "test_phase_a.db"
-    test_engine = create_db_engine(f"sqlite:///{db_file}")
-    init_db(test_engine)
-    yield test_engine
-    test_engine.dispose()
-
+    with start_uvicorn_server(_build_phase_a_helper_app()) as base_url:
+        yield base_url
 
 def _make_client_factory(
     db_engine: Engine,

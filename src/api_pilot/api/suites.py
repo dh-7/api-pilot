@@ -18,7 +18,12 @@ from fastapi import (
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from api_pilot.api.deps import get_current_principal, require_project_access
+from api_pilot.api.deps import (
+    get_current_principal,
+    get_or_404,
+    map_domain_errors,
+    require_project_access,
+)
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.security import read_upload_bytes_limited
@@ -50,13 +55,17 @@ router = APIRouter(tags=["suites"])
 
 def _get_suite_or_404(db: Session, suite_id: int) -> TestSuite:
     """Fetch a test suite by ID or raise HTTP 404."""
-    suite = db.get(TestSuite, suite_id)
-    if suite is None:
+    return get_or_404(db, TestSuite, suite_id, "Test suite")
+
+
+def _get_env_in_project_or_404(db: Session, project_id: int, env_id: int) -> Environment:
+    env = db.get(Environment, env_id)
+    if env is None or env.project_id != project_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test suite {suite_id} not found",
+            detail=f"Environment {env_id} not found in project {project_id}",
         )
-    return suite
+    return env
 
 
 def _validate_suite_case_ids(db: Session, project_id: int, case_ids: list[int]) -> None:
@@ -126,18 +135,10 @@ def create_suite(
     """Create a new ordered test suite and sync suites.yaml (maintainer+)."""
     require_project_access(db, principal, pid, min_role="maintainer")
     _validate_suite_case_ids(db, pid, payload.case_ids)
-    try:
+    with map_domain_errors({ValueError: status.HTTP_400_BAD_REQUEST}):
         validate_suite_setup_chain(
-            db,
-            project_id=pid,
-            suite_id=None,
-            setup_suite_id=payload.setup_suite_id,
+            db, project_id=pid, suite_id=None, setup_suite_id=payload.setup_suite_id
         )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
     suite = TestSuite(
         project_id=pid,
@@ -184,18 +185,10 @@ def import_project_suites_yaml(
     """Import test suites from YAML (maintainer+)."""
     require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
-    try:
+    with map_domain_errors({PortableYamlError: status.HTTP_400_BAD_REQUEST}):
         created, updated, suites = import_suites_yaml(
-            db,
-            pid,
-            raw_bytes,
-            cases_dir=resolve_cases_dir(settings),
+            db, pid, raw_bytes, cases_dir=resolve_cases_dir(settings)
         )
-    except PortableYamlError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
     return TestSuiteYamlImportResult(
         project_id=pid,
@@ -242,18 +235,13 @@ def update_suite(
     if "timeout_seconds" in updates:
         suite.timeout_seconds = payload.timeout_seconds
     if "setup_suite_id" in updates:
-        try:
+        with map_domain_errors({ValueError: status.HTTP_400_BAD_REQUEST}):
             validate_suite_setup_chain(
                 db,
                 project_id=suite.project_id,
                 suite_id=suite.id,
                 setup_suite_id=payload.setup_suite_id,
             )
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=str(exc),
-            ) from exc
         suite.setup_suite_id = payload.setup_suite_id
     if "persist_cookies" in updates and payload.persist_cookies is not None:
         suite.persist_cookies = bool(payload.persist_cookies)
@@ -309,16 +297,11 @@ async def run_suite(
     """Schedule asynchronous Pytest execution of a test suite against an env (maintainer+)."""
     suite = _get_suite_or_404(db, sid)
     require_project_access(db, principal, suite.project_id, min_role="maintainer")
-    env = db.get(Environment, payload.env_id)
-    if env is None or env.project_id != suite.project_id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Environment {payload.env_id} not found in project {suite.project_id}",
-        )
+    env = _get_env_in_project_or_404(db, suite.project_id, payload.env_id)
 
     runs_dir = _resolve_runs_dir(settings)
     cases_dir = resolve_cases_dir(settings)
-    try:
+    with map_domain_errors({SuiteRunValidationError: status.HTTP_400_BAD_REQUEST}):
         test_run = await create_and_schedule_suite_run_async(
             db,
             suite,
@@ -331,11 +314,6 @@ async def run_suite(
             allow_draft=payload.include_draft,
             settings=settings,
         )
-    except SuiteRunValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
     record_audit_log(
         db,
@@ -366,14 +344,9 @@ def export_suite_pytest(
     """按 setup_suite 拓扑展开套件并导出独立可执行 pytest + httpx ZIP 包（viewer+）。"""
     suite = _get_suite_or_404(db, sid)
     require_project_access(db, principal, suite.project_id, min_role="viewer")
-    env_obj: Environment | None = None
-    if env_id is not None:
-        env_obj = db.get(Environment, env_id)
-        if env_obj is None or env_obj.project_id != suite.project_id:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Environment {env_id} not found in project {suite.project_id}",
-            )
+    env_obj = (
+        _get_env_in_project_or_404(db, suite.project_id, env_id) if env_id is not None else None
+    )
     zip_bytes, filename = export_suite_as_pytest_zip(
         db,
         suite,

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { useWindowWidth } from '@/composables/useWindowWidth';
 import * as jsYaml from 'js-yaml';
 import {
   NAlert, NButton, NDrawer, NDrawerContent, NRadioButton, NRadioGroup,
@@ -83,7 +84,7 @@ const debugOverrideVars = ref<Record<string, unknown>>({});
 const debugRowIndex = ref<number>(0);
 
 // 脏检查与响应式宽度
-const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280);
+const windowWidth = useWindowWidth();
 const initialFormSnapshot = ref('');
 const skipDirtyConfirmOnce = ref(false);
 
@@ -100,10 +101,6 @@ const {
   propDataFiles: () => props.dataFiles,
   prereqCaseIds,
 });
-
-function onWindowResize(): void {
-  windowWidth.value = window.innerWidth;
-}
 
 const isWideWorkbench = computed(() => windowWidth.value >= 1100);
 watch(isWideWorkbench, (wide) => {
@@ -441,12 +438,10 @@ watch(
 );
 
 onMounted(() => {
-  window.addEventListener('resize', onWindowResize);
   window.addEventListener('keydown', handleKeydown);
 });
 onBeforeUnmount(() => {
   if (focusTimer) clearTimeout(focusTimer);
-  window.removeEventListener('resize', onWindowResize);
   window.removeEventListener('keydown', handleKeydown);
 });
 </script>

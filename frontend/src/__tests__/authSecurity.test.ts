@@ -10,6 +10,7 @@ import {
 } from '@/api/client';
 import { exchangeOidcCode, getOidcAuthorizeUrl } from '@/api/auth';
 import { useAuthStore } from '@/stores/auth';
+import { stubWindowStorage } from './setupHelpers';
 
 describe('auth & api client security baseline', () => {
   afterEach(() => {
@@ -34,29 +35,7 @@ describe('auth & api client security baseline', () => {
   });
 
   it('clears stored token and dispatches apipilot:unauthorized on 401 responses', async () => {
-    const store = new Map<string, string>([[AUTH_TOKEN_STORAGE_KEY, 'jwt-old-1']]);
-    const dispatched: string[] = [];
-    vi.stubGlobal('window', {
-      localStorage: {
-        getItem: (k: string) => store.get(k) ?? null,
-        setItem: (k: string, v: string) => {
-          store.set(k, v);
-        },
-        removeItem: (k: string) => {
-          store.delete(k);
-        },
-      },
-      dispatchEvent: (ev: { type: string }) => {
-        dispatched.push(ev.type);
-        return true;
-      },
-    });
-    vi.stubGlobal('CustomEvent', class {
-      type: string;
-      constructor(type: string) {
-        this.type = type;
-      }
-    });
+    const { store, dispatched } = stubWindowStorage({ [AUTH_TOKEN_STORAGE_KEY]: 'jwt-old-1' });
 
     const adapterSpy = vi.fn().mockRejectedValue({
       isAxiosError: true,

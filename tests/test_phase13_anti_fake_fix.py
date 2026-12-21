@@ -12,10 +12,10 @@ from typing import Any
 import httpx
 import pytest
 import yaml
+from helpers import init_isolated_db, make_test_settings, override_app_env
 from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.core.config import Settings
-from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.core.llm_client import (
     LLMClient,
     LLMInvocationError,
@@ -32,55 +32,39 @@ from api_pilot.main import app, validate_production_baseline
 from api_pilot.models import User
 from api_pilot.services import auth_service as auth_service_mod
 from api_pilot.services.ai_diagnoser import DiagnosisContext, build_diagnosis_messages
-from api_pilot.services.auth_service import ensure_initial_admin
 
 
 def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
-    data: dict[str, Any] = {
-        "database_url": f"sqlite:///{(tmp_path / 'anti_fake.db').as_posix()}",
-        "runs_dir": str(tmp_path / "runs"),
-        "cases_dir": str(tmp_path / "cases"),
-        "backups_dir": str(tmp_path / "backups"),
-        "llm_mode": "mock",
-        "redis_url": "",
-        "auth_enabled": True,
-        "allow_private_network_urls": True,
-        "apipilot_secret_key": "anti-fake-secret-key-at-least-32-bytes",
-        "apipilot_encryption_key": "anti-fake-encrypt-key-at-least-32-bytes",
-        "initial_admin_username": "admin",
-        "initial_admin_password": "AdminPassword123!",
-        "trusted_proxy_ips": "127.0.0.1/32",
-    }
-    data.update(overrides)
-    return Settings(**data)
+    return make_test_settings(
+        tmp_path,
+        "anti_fake.db",
+        {
+            "redis_url": "",
+            "auth_enabled": True,
+            "allow_private_network_urls": True,
+            "apipilot_secret_key": "anti-fake-secret-key-at-least-32-bytes",
+            "apipilot_encryption_key": "anti-fake-encrypt-key-at-least-32-bytes",
+            "initial_admin_username": "admin",
+            "initial_admin_password": "AdminPassword123!",
+            "trusted_proxy_ips": "127.0.0.1/32",
+        },
+        **overrides,
+    )
 
 
 @pytest.fixture()
 def af_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Session], Path]]:
     settings = _make_settings(tmp_path)
-    engine = create_db_engine(settings.database_url)
-    init_db(engine)
-    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
-    with factory() as db:
-        ensure_initial_admin(db, settings=settings)
-
-    def _override_db() -> Iterator[Session]:
-        with factory() as db:
-            yield db
-
-    app.dependency_overrides[get_db] = _override_db
-    from api_pilot.core.config import get_settings
-
-    app.dependency_overrides[get_settings] = lambda: settings
-    reset_coordinator()
-    reset_llm_circuit_breakers()
-    try:
-        yield settings, factory, tmp_path
-    finally:
-        app.dependency_overrides.clear()
+    engine, factory = init_isolated_db(settings, with_admin=True)
+    with override_app_env(settings, factory):
         reset_coordinator()
         reset_llm_circuit_breakers()
-        engine.dispose()
+        try:
+            yield settings, factory, tmp_path
+        finally:
+            reset_coordinator()
+            reset_llm_circuit_breakers()
+            engine.dispose()
 
 
 async def _login(client: httpx.AsyncClient, username: str, password: str) -> str:

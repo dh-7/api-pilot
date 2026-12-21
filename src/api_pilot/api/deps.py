@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Annotated
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Annotated, Any
 
-from fastapi import Depends, Header, HTTPException, Request, status
+from fastapi import Depends, Header, HTTPException, Request, Response, status
+from sqlalchemy import Select, func, select
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
@@ -23,15 +26,68 @@ from api_pilot.services.auth_service import (
 )
 
 
-def get_project_or_404(db: Session, project_id: int) -> Project:
-    """Fetch a Project by primary key or raise HTTP 404."""
-    project = db.get(Project, project_id)
-    if project is None:
+def escape_like(value: str) -> str:
+    """转义 LIKE 通配符，防止用户输入触发意外模糊匹配。"""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def get_or_404[T](db: Session, model: type[T], obj_id: int, label: str) -> T:
+    """按主键读取 ORM 对象，不存在时抛出标准 HTTP 404。"""
+    obj = db.get(model, obj_id)
+    if obj is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Project {project_id} not found",
+            detail=f"{label} {obj_id} not found",
         )
-    return project
+    return obj
+
+
+def paginate_scalars[T](
+    db: Session,
+    stmt: Select[tuple[T]] | Any,
+    response: Response,
+    *,
+    limit: int,
+    offset: int,
+) -> list[T]:
+    """统一执行 count + 分页查询并写入 X-Total-Count 响应头。"""
+    total = int(db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0)
+    response.headers["X-Total-Count"] = str(total)
+    return list(db.scalars(stmt.limit(limit).offset(offset)).all())
+
+
+@contextmanager
+def map_domain_errors(
+    mapping: dict[type[BaseException], int],
+    *,
+    dynamic_status_types: tuple[type[BaseException], ...] = (),
+    default_status: int = status.HTTP_502_BAD_GATEWAY,
+) -> Iterator[None]:
+    """将领域异常统一映射为 HTTPException，消除路由层重复 try...except 瀑布。"""
+    try:
+        yield
+    except HTTPException:
+        raise
+    except Exception as exc:
+        mro = type(exc).__mro__
+        # 按 MRO 最具体子类优先匹配（同类同时存在时显式 mapping 优先于 dynamic_status_types）
+        best_rank: int | None = None
+        best_code: int | None = None
+        for exc_cls, code in mapping.items():
+            if isinstance(exc, exc_cls):
+                rank = mro.index(exc_cls)
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    best_code = code
+        for exc_cls in dynamic_status_types:
+            if isinstance(exc, exc_cls):
+                rank = mro.index(exc_cls)
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    best_code = getattr(exc, "status_code", default_status)
+        if best_code is not None:
+            raise HTTPException(status_code=best_code, detail=str(exc)) from exc
+        raise
 
 
 def get_llm_client(settings: Annotated[Settings, Depends(get_settings)]) -> LLMClient:
@@ -119,83 +175,64 @@ def require_project_access(
     return assert_project_role(db, principal, project_id, min_role=min_role)
 
 
-def enforce_llm_rate_limit(
+def _enforce_dual_rate_limit(
     request: Request,
     principal: AuthPrincipal,
     settings: Settings,
+    *,
+    bucket: str,
+    limit: int,
 ) -> None:
-    """双维度（操作主体 + 客户端 IP）限流 LLM 接口，防换出口 IP 放大配额。"""
-    proxies = parse_csv_list(settings.trusted_proxy_ips)
-    client_ip = get_client_ip(request, trusted_proxies=proxies) or "local"
-    limit = int(settings.rate_limit_llm_per_minute)
+    """双维度（操作主体 + 客户端 IP）限流，防换出口 IP 放大配额。"""
+    client_ip = (
+        get_client_ip(request, trusted_proxies=parse_csv_list(settings.trusted_proxy_ips))
+        or "local"
+    )
     coord = get_coordinator(settings)
     actor_id = principal.user_id if principal.user_id is not None else principal.username
-    actor_key = f"actor:{actor_id}"
-    coord.check_rate_limit("llm", actor_key, limit_per_minute=limit)
-    coord.check_rate_limit("llm_ip", f"ip:{client_ip}", limit_per_minute=max(limit * 2, limit))
+    coord.check_rate_limit(bucket, f"actor:{actor_id}", limit_per_minute=limit)
+    coord.check_rate_limit(
+        f"{bucket}_ip", f"ip:{client_ip}", limit_per_minute=max(limit * 2, limit)
+    )
+
+
+def enforce_llm_rate_limit(request: Request, principal: AuthPrincipal, settings: Settings) -> None:
+    _enforce_dual_rate_limit(
+        request, principal, settings, bucket="llm", limit=int(settings.rate_limit_llm_per_minute)
+    )
 
 
 async def enforce_llm_rate_limit_async(
-    request: Request,
-    principal: AuthPrincipal,
-    settings: Settings,
+    request: Request, principal: AuthPrincipal, settings: Settings
 ) -> None:
-    """在异步路由中通过工作线程执行同步限流检查，避免阻塞 FastAPI 事件循环。"""
     await asyncio.to_thread(enforce_llm_rate_limit, request, principal, settings)
 
 
 def enforce_debug_rate_limit(
-    request: Request,
-    principal: AuthPrincipal,
-    settings: Settings,
+    request: Request, principal: AuthPrincipal, settings: Settings
 ) -> None:
-    """双维度（操作主体 + 客户端 IP）限流即时调试与鉴权自检接口，防止子进程风暴。"""
-    proxies = parse_csv_list(settings.trusted_proxy_ips)
-    client_ip = get_client_ip(request, trusted_proxies=proxies) or "local"
-    limit = int(settings.rate_limit_debug_per_minute)
-    coord = get_coordinator(settings)
-    actor_id = principal.user_id if principal.user_id is not None else principal.username
-    actor_key = f"actor:{actor_id}"
-    coord.check_rate_limit("debug_exec", actor_key, limit_per_minute=limit)
-    coord.check_rate_limit(
-        "debug_exec_ip",
-        f"ip:{client_ip}",
-        limit_per_minute=max(limit * 2, limit),
+    _enforce_dual_rate_limit(
+        request, principal, settings,
+        bucket="debug_exec", limit=int(settings.rate_limit_debug_per_minute),
     )
 
 
 async def enforce_debug_rate_limit_async(
-    request: Request,
-    principal: AuthPrincipal,
-    settings: Settings,
+    request: Request, principal: AuthPrincipal, settings: Settings
 ) -> None:
-    """在异步调试路由中通过工作线程执行同步限流检查，避免阻塞事件循环。"""
     await asyncio.to_thread(enforce_debug_rate_limit, request, principal, settings)
 
 
 def enforce_notify_test_rate_limit(
-    request: Request,
-    principal: AuthPrincipal,
-    settings: Settings,
+    request: Request, principal: AuthPrincipal, settings: Settings
 ) -> None:
-    """独立低频限流测试通知接口（默认 10 次/分），防机器人刷群与官方限流封禁。"""
-    proxies = parse_csv_list(settings.trusted_proxy_ips)
-    client_ip = get_client_ip(request, trusted_proxies=proxies) or "local"
-    limit = int(settings.rate_limit_notify_test_per_minute)
-    coord = get_coordinator(settings)
-    actor_id = principal.user_id if principal.user_id is not None else principal.username
-    coord.check_rate_limit("notify_test", f"actor:{actor_id}", limit_per_minute=limit)
-    coord.check_rate_limit(
-        "notify_test_ip",
-        f"ip:{client_ip}",
-        limit_per_minute=max(limit * 2, limit),
+    _enforce_dual_rate_limit(
+        request, principal, settings,
+        bucket="notify_test", limit=int(settings.rate_limit_notify_test_per_minute),
     )
 
 
 async def enforce_notify_test_rate_limit_async(
-    request: Request,
-    principal: AuthPrincipal,
-    settings: Settings,
+    request: Request, principal: AuthPrincipal, settings: Settings
 ) -> None:
-    """在异步路由中执行独立测试通知限流检查，避免阻塞事件循环。"""
     await asyncio.to_thread(enforce_notify_test_rate_limit, request, principal, settings)

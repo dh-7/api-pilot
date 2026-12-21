@@ -1,4 +1,4 @@
-import { apiClient } from './client';
+import { deleteJson, getJson, postJson, postUpload, putJson } from './client';
 import type {
   DeleteResponse,
   EnvironmentAuthTestRequest,
@@ -9,73 +9,28 @@ import type {
   EnvironmentYamlImportResult,
 } from './types';
 
-export async function listEnvironments(pid: number): Promise<EnvironmentRead[]> {
-  const { data } = await apiClient.get<EnvironmentRead[]>(`/api/v1/projects/${pid}/environments`);
-  return data;
-}
+export const listEnvironments = (pid: number) =>
+  getJson<EnvironmentRead[]>(`/api/v1/projects/${pid}/environments`);
 
-export async function createEnvironment(
-  pid: number,
-  payload: EnvironmentCreate,
-): Promise<EnvironmentRead> {
-  const { data } = await apiClient.post<EnvironmentRead>(
-    `/api/v1/projects/${pid}/environments`,
-    payload,
-  );
-  return data;
-}
+export const createEnvironment = (pid: number, payload: EnvironmentCreate) =>
+  postJson<EnvironmentRead>(`/api/v1/projects/${pid}/environments`, payload);
 
-export async function updateEnvironment(
-  pid: number,
-  eid: number,
-  payload: EnvironmentUpdate,
-): Promise<EnvironmentRead> {
-  const { data } = await apiClient.put<EnvironmentRead>(
-    `/api/v1/projects/${pid}/environments/${eid}`,
-    payload,
-  );
-  return data;
-}
+export const updateEnvironment = (pid: number, eid: number, payload: EnvironmentUpdate) =>
+  putJson<EnvironmentRead>(`/api/v1/projects/${pid}/environments/${eid}`, payload);
 
-export async function deleteEnvironment(pid: number, eid: number): Promise<DeleteResponse> {
-  const { data } = await apiClient.delete<DeleteResponse>(
-    `/api/v1/projects/${pid}/environments/${eid}`,
-  );
-  return data;
-}
+export const deleteEnvironment = (pid: number, eid: number) =>
+  deleteJson<DeleteResponse>(`/api/v1/projects/${pid}/environments/${eid}`);
 
-export async function exportEnvironmentsYaml(pid: number, maskSecrets = false): Promise<string> {
-  const { data } = await apiClient.get<string>(
-    `/api/v1/projects/${pid}/environments/export-yaml`,
-    {
-      params: { mask_secrets: maskSecrets },
-      responseType: 'text',
-    },
-  );
-  return data;
-}
+export const exportEnvironmentsYaml = (pid: number, maskSecrets = false) =>
+  getJson<string>(`/api/v1/projects/${pid}/environments/export-yaml`, {
+    params: { mask_secrets: maskSecrets },
+    responseType: 'text',
+  });
 
-export async function importEnvironmentsYaml(
-  pid: number,
-  file: File,
-): Promise<EnvironmentYamlImportResult> {
-  const formData = new FormData();
-  formData.append('file', file);
-  const { data } = await apiClient.post<EnvironmentYamlImportResult>(
-    `/api/v1/projects/${pid}/environments/import-yaml`,
-    formData,
-  );
-  return data;
-}
+export const importEnvironmentsYaml = (pid: number, file: File) =>
+  postUpload<EnvironmentYamlImportResult>(`/api/v1/projects/${pid}/environments/import-yaml`, file);
 
-export async function testEnvironmentAuth(
-  pid: number,
-  payload: EnvironmentAuthTestRequest,
-): Promise<EnvironmentAuthTestResponse> {
-  const { data } = await apiClient.post<EnvironmentAuthTestResponse>(
-    `/api/v1/projects/${pid}/environments/test-auth`,
-    payload,
-    { timeout: 65000 },
-  );
-  return data;
-}
+export const testEnvironmentAuth = (pid: number, payload: EnvironmentAuthTestRequest) =>
+  postJson<EnvironmentAuthTestResponse>(`/api/v1/projects/${pid}/environments/test-auth`, payload, {
+    timeout: 65000,
+  });

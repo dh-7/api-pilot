@@ -5,38 +5,33 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
-from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from helpers import make_test_settings, setup_test_app
 from sqlalchemy.orm import Session, sessionmaker
 
-from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import create_db_engine, get_db, init_db
-from api_pilot.core.observability import metrics_registry
+from api_pilot.core.config import Settings
 from api_pilot.core.redis_coord import reset_coordinator
 from api_pilot.core.security import hash_password
 from api_pilot.main import app
 from api_pilot.models import ApiEndpoint, ProjectMember, User
-from api_pilot.services.auth_service import create_access_token, ensure_initial_admin
+from api_pilot.services.auth_service import create_access_token
 from api_pilot.services.debug_service import build_sanitized_curl_command
 
 
 def _make_settings(tmp_path: Path, *, auth_enabled: bool = False) -> Settings:
-    db_path = (tmp_path / "phase15.db").as_posix()
-    return Settings(
+    return make_test_settings(
+        tmp_path,
+        "phase15.db",
         app_env="dev",
-        database_url=f"sqlite:///{db_path}",
-        llm_mode="mock",
         secret_key="phase15-secret-key-at-least-32-bytes-long",
         auth_enabled=auth_enabled,
         allow_private_network_urls=True,
         rate_limit_debug_per_minute=20,
-        cases_dir=str(tmp_path / "cases"),
-        runs_dir=str(tmp_path / "runs"),
     )
 
 
@@ -45,32 +40,7 @@ def _setup_test_app(
     *,
     auth_enabled: bool = False,
 ) -> tuple[Settings, sessionmaker[Session], TestClient, Any]:
-    reset_coordinator()
-    metrics_registry.reset()
-    reset_coordinator()
-    settings = _make_settings(tmp_path, auth_enabled=auth_enabled)
-    engine = create_db_engine(settings.database_url)
-    init_db(engine)
-    factory = sessionmaker(
-        bind=engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-    with factory() as db:
-        ensure_initial_admin(db, settings=settings)
-
-    def _override_db() -> Iterator[Session]:
-        sess = factory()
-        try:
-            yield sess
-        finally:
-            sess.close()
-
-    app.dependency_overrides[get_db] = _override_db
-    app.dependency_overrides[get_settings] = lambda: settings
-    client = TestClient(app)
-    return settings, factory, client, engine
+    return setup_test_app(_make_settings(tmp_path, auth_enabled=auth_enabled))
 
 
 class _LocalUxMockServer:

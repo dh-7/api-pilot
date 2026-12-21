@@ -1,5 +1,6 @@
-import axios, { type AxiosError } from 'axios';
+import axios, { type AxiosError, type AxiosRequestConfig } from 'axios';
 import { appendSsrfGuidance } from '@/utils/ssrfHint';
+import type { PaginatedResult } from './types';
 
 export const AUTH_TOKEN_STORAGE_KEY = 'apipilot_access_token';
 
@@ -115,3 +116,43 @@ apiClient.interceptors.response.use(
     return Promise.reject(new ApiClientError(message, status));
   },
 );
+
+export const getJson = <T>(url: string, config?: AxiosRequestConfig): Promise<T> =>
+  (config === undefined ? apiClient.get<T>(url) : apiClient.get<T>(url, config)).then((r) => r.data);
+
+export const postJson = <T>(url: string, body?: unknown, config?: AxiosRequestConfig): Promise<T> =>
+  (config === undefined
+    ? body === undefined
+      ? apiClient.post<T>(url)
+      : apiClient.post<T>(url, body)
+    : apiClient.post<T>(url, body, config)
+  ).then((r) => r.data);
+
+export const putJson = <T>(url: string, body?: unknown, config?: AxiosRequestConfig): Promise<T> =>
+  (config === undefined ? apiClient.put<T>(url, body) : apiClient.put<T>(url, body, config)).then(
+    (r) => r.data,
+  );
+
+export const deleteJson = <T>(url: string, config?: AxiosRequestConfig): Promise<T> =>
+  (config === undefined ? apiClient.delete<T>(url) : apiClient.delete<T>(url, config)).then(
+    (r) => r.data,
+  );
+
+export const postUpload = <T>(
+  url: string,
+  file: File,
+  config?: AxiosRequestConfig,
+  fieldName = 'file',
+): Promise<T> => {
+  const formData = new FormData();
+  formData.append(fieldName, file);
+  return postJson<T>(url, formData, config);
+};
+
+export async function getPaged<T>(
+  url: string,
+  params?: Record<string, unknown>,
+): Promise<PaginatedResult<T>> {
+  const resp = await apiClient.get<T[]>(url, { params });
+  return { items: resp.data, total: parseTotalCountHeader(resp.headers, resp.data.length) };
+}

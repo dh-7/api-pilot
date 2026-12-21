@@ -10,22 +10,7 @@ import {
 } from '@/composables/useGlobalErrorBoundary';
 import { useAppStore } from '@/stores/app';
 import { useProjectStore } from '@/stores/project';
-
-function stubWindowStorage(initial: Record<string, string> = {}) {
-  const store = new Map<string, string>(Object.entries(initial));
-  vi.stubGlobal('window', {
-    localStorage: {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, v: string) => {
-        store.set(k, v);
-      },
-      removeItem: (k: string) => {
-        store.delete(k);
-      },
-    },
-  });
-  return store;
-}
+import { stubWindowStorage } from './setupHelpers';
 
 describe('useGlobalErrorBoundary, useAppStore & useProjectStore', () => {
   afterEach(() => {
@@ -75,7 +60,7 @@ describe('useGlobalErrorBoundary, useAppStore & useProjectStore', () => {
   });
 
   it('persists theme and sidebar collapse state in useAppStore', () => {
-    const store = stubWindowStorage({ apipilot_theme_dark: 'true' });
+    const { store } = stubWindowStorage({ apipilot_theme_dark: 'true' });
     setActivePinia(createPinia());
     const appStore = useAppStore();
 
@@ -108,7 +93,7 @@ describe('useGlobalErrorBoundary, useAppStore & useProjectStore', () => {
   });
 
   it('switches and clears activeProjectId with storage persistence in useProjectStore', () => {
-    const store = stubWindowStorage({ apipilot_active_project_id: '7' });
+    const { store } = stubWindowStorage({ apipilot_active_project_id: '7' });
     setActivePinia(createPinia());
     const projectStore = useProjectStore();
 
@@ -148,7 +133,7 @@ describe('useGlobalErrorBoundary, useAppStore & useProjectStore', () => {
   });
 
   it('clears stale activeProjectId from localStorage when missing in loaded projects', async () => {
-    const store = stubWindowStorage({ apipilot_active_project_id: '99' });
+    const { store } = stubWindowStorage({ apipilot_active_project_id: '99' });
     setActivePinia(createPinia());
     const projectStore = useProjectStore();
     expect(projectStore.activeProjectId).toBe(99);

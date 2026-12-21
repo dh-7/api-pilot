@@ -1,6 +1,5 @@
 import { createApp } from 'vue';
 import { createPinia } from 'pinia';
-import { VueQueryPlugin } from '@tanstack/vue-query';
 import App from './App.vue';
 import { router } from './router';
 import { captureGlobalError } from './composables/useGlobalErrorBoundary';
@@ -20,6 +19,5 @@ if (typeof window !== 'undefined') {
 
 app.use(createPinia());
 app.use(router);
-app.use(VueQueryPlugin);
 
 app.mount('#app');

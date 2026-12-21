@@ -20,7 +20,7 @@ import {
   type UploadCustomRequestOptions,
 } from 'naive-ui';
 import { Download, Plus, RefreshCw, Upload } from 'lucide-vue-next';
-import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
 import {
   createEnvironment,
   deleteEnvironment,
@@ -41,10 +41,11 @@ const RESERVED_AUTH_PROFILES = new Set(['default', 'none']);
 
 const route = useRoute();
 const message = useMessage();
+const loading = ref(false);
+const { runAction } = useAsyncAction(message);
 const projectStore = useProjectStore();
 
 const pid = computed(() => Number(route.params.pid));
-const loading = ref(false);
 const environments = ref<EnvironmentRead[]>([]);
 
 const modalVisible = ref(false);
@@ -86,17 +87,13 @@ const stringServiceUrls = computed<Record<string, string>>(() =>
 const isEditMode = computed(() => editingEnvId.value !== null);
 
 async function loadEnvironments(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) {
-    return;
-  }
-  loading.value = true;
-  try {
-    environments.value = await listEnvironments(pid.value);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    loading.value = false;
-  }
+  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
+  await runAction(
+    async () => {
+      environments.value = await listEnvironments(pid.value);
+    },
+    { loadingRef: loading },
+  );
 }
 
 function openCreateModal(): void {
@@ -229,64 +226,50 @@ async function handleSave(): Promise<void> {
     Object.entries(form.service_urls).map(([k, v]) => [k, String(v ?? '')]),
   );
 
-  saving.value = true;
-  try {
-    if (isEditMode.value && editingEnvId.value !== null) {
-      await updateEnvironment(pid.value, editingEnvId.value, {
-        name: form.name.trim(),
-        base_url: form.base_url.trim(),
-        global_vars: form.global_vars,
-        secret_vars: Object.fromEntries(Object.entries(form.secret_vars).map(([k, v]) => [k, String(v ?? '')])),
-        default_headers: stringHeaders,
-        verify_tls: form.verify_tls,
-        service_urls: stringServices,
-        auth_config: parsedAuthConfig,
-        auth_profiles: serializedProfiles,
-        data_sources: serializedDataSources,
-      });
-      message.success('环境已更新');
-    } else {
-      await createEnvironment(pid.value, {
-        name: form.name.trim(),
-        base_url: form.base_url.trim(),
-        global_vars: form.global_vars,
-        secret_vars: Object.fromEntries(Object.entries(form.secret_vars).map(([k, v]) => [k, String(v ?? '')])),
-        default_headers: stringHeaders,
-        verify_tls: form.verify_tls,
-        service_urls: stringServices,
-        auth_config: parsedAuthConfig,
-        auth_profiles: serializedProfiles,
-        data_sources: serializedDataSources,
-      });
-      message.success('环境已创建');
-    }
-    modalVisible.value = false;
-    await Promise.all([loadEnvironments(), projectStore.loadProjectEnvironments(pid.value)]);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    saving.value = false;
-  }
+  const payload = {
+    name: form.name.trim(),
+    base_url: form.base_url.trim(),
+    global_vars: form.global_vars,
+    secret_vars: Object.fromEntries(
+      Object.entries(form.secret_vars).map(([k, v]) => [k, String(v ?? '')]),
+    ),
+    default_headers: stringHeaders,
+    verify_tls: form.verify_tls,
+    service_urls: stringServices,
+    auth_config: parsedAuthConfig,
+    auth_profiles: serializedProfiles,
+    data_sources: serializedDataSources,
+  };
+  await runAction(
+    async () => {
+      if (isEditMode.value && editingEnvId.value !== null) {
+        await updateEnvironment(pid.value, editingEnvId.value, payload);
+        message.success('环境已更新');
+      } else {
+        await createEnvironment(pid.value, payload);
+        message.success('环境已创建');
+      }
+      modalVisible.value = false;
+      await Promise.all([loadEnvironments(), projectStore.loadProjectEnvironments(pid.value)]);
+    },
+    { loadingRef: saving },
+  );
 }
 
 async function handleDelete(row: EnvironmentRead): Promise<void> {
-  try {
+  await runAction(async () => {
     await deleteEnvironment(pid.value, row.id);
-    message.success(`已删除环境「${row.name}」`);
     await Promise.all([loadEnvironments(), projectStore.loadProjectEnvironments(pid.value)]);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  }, { successMessage: `已删除环境「${row.name}」` });
 }
 
 async function handleExportYaml(): Promise<void> {
-  try {
-    const yamlText = await exportEnvironmentsYaml(pid.value, maskSecrets.value);
-    downloadTextFile(`project_${pid.value}_environments.yaml`, yamlText);
-    message.success('已导出 environments.yaml');
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  await runAction(async () => {
+    downloadTextFile(
+      `project_${pid.value}_environments.yaml`,
+      await exportEnvironmentsYaml(pid.value, maskSecrets.value),
+    );
+  }, { successMessage: '已导出 environments.yaml' });
 }
 
 async function handleImportYaml(options: UploadCustomRequestOptions): Promise<void> {
@@ -295,15 +278,14 @@ async function handleImportYaml(options: UploadCustomRequestOptions): Promise<vo
     options.onError();
     return;
   }
-  try {
+  const ok = await runAction(async () => {
     const res = await importEnvironmentsYaml(pid.value, file);
     message.success(`环境 YAML 导入完成：新增 ${res.created}、更新 ${res.updated}`);
     await Promise.all([loadEnvironments(), projectStore.loadProjectEnvironments(pid.value)]);
     options.onFinish();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-    options.onError();
-  }
+    return true;
+  });
+  if (!ok) options.onError();
 }
 
 const columns = computed<DataTableColumns<EnvironmentRead>>(() => [

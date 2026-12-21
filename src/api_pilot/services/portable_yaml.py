@@ -96,12 +96,7 @@ def _has_template_ref(val: Any) -> bool:
 
 
 def _mask_global_vars(global_vars: dict[str, Any], *, mask_secrets: bool) -> dict[str, Any]:
-    if not mask_secrets:
-        return dict(global_vars)
-    return {
-        key: ("***" if _SECRET_KEY_RE.search(str(key)) and not _has_template_ref(val) else val)
-        for key, val in global_vars.items()
-    }
+    return dict(_mask_sensitive_mapping(global_vars, mask_secrets=mask_secrets))
 
 
 def _mask_sensitive_mapping(
@@ -149,9 +144,7 @@ def _mask_sensitive_mapping(
 
 def _mask_dsn_userinfo(raw_dsn: str) -> str:
     """脱敏数据源 DSN 中的 user:password@ 凭据片段，防止导出 YAML 泄露。"""
-    import re as _re
-
-    return _re.sub(r"://([^:/?#\s]+):([^@/?#\s]+)@", r"://\1:***@", raw_dsn)
+    return re.sub(r"://([^:/?#\s]+):([^@/?#\s]+)@", r"://\1:***@", raw_dsn)
 
 
 def _validate_single_auth_urls_static(auth_config: dict[str, Any] | None) -> None:

@@ -8,8 +8,12 @@ from sqlalchemy.orm import Session, selectinload
 
 from api_pilot.api.deps import (
     enforce_llm_rate_limit_async,
+    escape_like as _escape_like,
     get_current_principal,
     get_llm_client,
+    get_or_404,
+    map_domain_errors,
+    paginate_scalars,
     require_project_access,
 )
 from api_pilot.core.config import Settings, get_settings
@@ -66,6 +70,22 @@ from api_pilot.services.report_exporter import build_run_comparison
 router = APIRouter(tags=["runs"])
 
 
+_RUN_ERRORS: dict[type[BaseException], int] = {
+    LLMQuotaExceededError: status.HTTP_429_TOO_MANY_REQUESTS,
+    AiJobActiveLimitError: status.HTTP_429_TOO_MANY_REQUESTS,
+    AiJobConflictError: status.HTTP_409_CONFLICT,
+    TestRunNotFoundError: status.HTTP_404_NOT_FOUND,
+    CaseResultNotFoundError: status.HTTP_404_NOT_FOUND,
+    AiJobResourceNotFoundError: status.HTTP_404_NOT_FOUND,
+    LLMConfigNotFoundError: status.HTTP_404_NOT_FOUND,
+    InvalidRunCancelStateError: status.HTTP_400_BAD_REQUEST,
+    SuiteRunValidationError: status.HTTP_400_BAD_REQUEST,
+    RunNotDiagnosableStateError: status.HTTP_400_BAD_REQUEST,
+    InvalidCaseDiagnosisStateError: status.HTTP_400_BAD_REQUEST,
+    AiJobValidationError: status.HTTP_400_BAD_REQUEST,
+}
+
+
 def _assert_run_project_access(
     db: Session,
     principal: AuthPrincipal,
@@ -76,10 +96,6 @@ def _assert_run_project_access(
     suite = db.get(TestSuite, run.suite_id)
     if suite is not None:
         require_project_access(db, principal, suite.project_id, min_role=min_role)
-
-
-def _escape_like(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 @router.get("/runs/{rid}", response_model=TestRunDetailRead)
@@ -250,18 +266,8 @@ def get_case_result_detail(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> CaseResult:
     """Fetch full request/response snapshot and diagnosis for one CaseResult (viewer+)."""
-    cr = db.get(CaseResult, crid)
-    if cr is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Case result {crid} not found",
-        )
-    run_row = db.get(TestRun, cr.run_id)
-    if run_row is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test run {cr.run_id} not found",
-        )
+    cr = get_or_404(db, CaseResult, crid, "Case result")
+    run_row = get_or_404(db, TestRun, cr.run_id, "Test run")
     _assert_run_project_access(db, principal, run_row, min_role="viewer")
     return cr
 
@@ -277,27 +283,13 @@ def list_project_runs(
 ) -> list[TestRun]:
     """List historical test runs for a project ordered by run ID descending (viewer+)."""
     require_project_access(db, principal, pid, min_role="viewer")
-    total_count = int(
-        db.scalar(
-            select(func.count(TestRun.id))
-            .join(TestSuite, TestRun.suite_id == TestSuite.id)
-            .where(TestSuite.project_id == pid)
-        )
-        or 0
-    )
-    response.headers["X-Total-Count"] = str(total_count)
-
     stmt = (
         select(TestRun)
         .join(TestSuite, TestRun.suite_id == TestSuite.id)
         .where(TestSuite.project_id == pid)
         .order_by(TestRun.id.desc())
     )
-    if offset > 0:
-        stmt = stmt.offset(offset)
-    if limit is not None:
-        stmt = stmt.limit(limit)
-    return list(db.scalars(stmt).all())
+    return paginate_scalars(db, stmt, response, limit=limit or 500, offset=offset)
 
 
 @router.get("/projects/{pid}/analytics/trends", response_model=ProjectTrendsReport)
@@ -337,18 +329,8 @@ def cancel_run(
     test_run = db.get(TestRun, rid)
     if test_run is not None:
         _assert_run_project_access(db, principal, test_run, min_role="maintainer")
-    try:
+    with map_domain_errors(_RUN_ERRORS):
         return cancel_suite_run(db, rid, settings=settings)
-    except TestRunNotFoundError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
-    except InvalidRunCancelStateError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
 
 @router.post(
@@ -481,35 +463,11 @@ async def diagnose_run_failed(
         db.rollback()
     await enforce_llm_rate_limit_async(request, principal, settings)
     req = payload or DiagnoseFailedRequest()
-    try:
+    with map_domain_errors(_RUN_ERRORS, dynamic_status_types=(LLMClientError,)):
         result = await diagnose_run_failed_cases(
-            db,
-            rid,
-            llm_config_id=req.llm_config_id,
-            force=req.force,
-            llm_client=llm_client,
-            user_id=principal.user_id,
+            db, rid, llm_config_id=req.llm_config_id, force=req.force,
+            llm_client=llm_client, user_id=principal.user_id,
         )
-    except LLMQuotaExceededError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=str(exc),
-        ) from exc
-    except (TestRunNotFoundError, LLMConfigNotFoundError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
-    except RunNotDiagnosableStateError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
-    except LLMClientError as exc:
-        raise HTTPException(
-            status_code=getattr(exc, "status_code", status.HTTP_502_BAD_GATEWAY),
-            detail=str(exc),
-        ) from exc
 
     return RunBatchDiagnoseResponse(
         run_id=result.run_id,
@@ -536,57 +494,17 @@ async def diagnose_run_failed_async(
     payload: Annotated[DiagnoseFailedRequest | None, Body()] = None,
 ) -> Any:
     """异步提交批量失败用例 AI 根因诊断任务（maintainer+，返回 202）。"""
-    test_run = db.get(TestRun, rid)
-    if test_run is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test run {rid} not found",
-        )
-    suite = db.get(TestSuite, test_run.suite_id)
-    if suite is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test suite {test_run.suite_id} not found",
-        )
+    test_run = get_or_404(db, TestRun, rid, "Test run")
+    suite = get_or_404(db, TestSuite, test_run.suite_id, "Test suite")
     require_project_access(db, principal, suite.project_id, min_role="maintainer")
     await enforce_llm_rate_limit_async(request, principal, settings)
     req = payload or DiagnoseFailedRequest()
-    try:
+    with map_domain_errors(_RUN_ERRORS):
         return submit_diagnose_run_job(
-            db,
-            run_id=rid,
-            project_id=suite.project_id,
-            llm_config_id=req.llm_config_id,
-            force=req.force,
-            created_by=principal.user_id,
-            settings=settings,
-            llm_client=llm_client,
+            db, run_id=rid, project_id=suite.project_id, llm_config_id=req.llm_config_id,
+            force=req.force, created_by=principal.user_id,
+            settings=settings, llm_client=llm_client,
         )
-    except LLMQuotaExceededError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=str(exc),
-        ) from exc
-    except AiJobActiveLimitError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=str(exc),
-        ) from exc
-    except AiJobConflictError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(exc),
-        ) from exc
-    except (AiJobResourceNotFoundError, LLMConfigNotFoundError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
-    except AiJobValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
 
 def _load_finished_run_for_report(
@@ -744,31 +662,8 @@ async def diagnose_case(
         db.rollback()
     await enforce_llm_rate_limit_async(request, principal, settings)
     req = payload or DiagnoseRequest()
-    try:
+    with map_domain_errors(_RUN_ERRORS, dynamic_status_types=(LLMClientError,)):
         return await diagnose_case_result(
-            db,
-            crid,
-            llm_config_id=req.llm_config_id,
-            llm_client=llm_client,
-            user_id=principal.user_id,
+            db, crid, llm_config_id=req.llm_config_id,
+            llm_client=llm_client, user_id=principal.user_id,
         )
-    except LLMQuotaExceededError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=str(exc),
-        ) from exc
-    except (CaseResultNotFoundError, LLMConfigNotFoundError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
-    except InvalidCaseDiagnosisStateError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
-    except LLMClientError as exc:
-        raise HTTPException(
-            status_code=getattr(exc, "status_code", status.HTTP_502_BAD_GATEWAY),
-            detail=str(exc),
-        ) from exc

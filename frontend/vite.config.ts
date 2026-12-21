@@ -14,7 +14,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          'vue-vendor': ['vue', 'vue-router', 'pinia', '@tanstack/vue-query', 'axios'],
+          'vue-vendor': ['vue', 'vue-router', 'pinia', 'axios'],
           'naive-ui': ['naive-ui'],
           codemirror: [
             'codemirror',

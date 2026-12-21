@@ -4,16 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
-import threading
-import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-import uvicorn
 from httpx import ASGITransport
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -22,7 +18,6 @@ from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.main import app
 from target_app.main import app as target_app
-from target_app.main import reset_state as reset_target_state
 
 
 @pytest.fixture
@@ -78,33 +73,6 @@ async def e2e_client(
     finally:
         app.dependency_overrides.clear()
         get_settings.cache_clear()
-
-
-@pytest.fixture
-def live_target_base_url() -> Iterator[str]:
-    """Start target_app on a free local port in a background thread for subprocess runs."""
-    reset_target_state()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-
-    config = uvicorn.Config(target_app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-    thread.start()
-
-    deadline = time.monotonic() + 5.0
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert server.started, "target_app uvicorn server failed to start in time"
-
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
-        sock.close()
-        reset_target_state()
 
 
 async def test_e2e_full_offline_pipeline(

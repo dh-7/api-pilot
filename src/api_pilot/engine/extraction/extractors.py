@@ -9,15 +9,11 @@ from urllib.parse import unquote
 
 from jsonpath_ng.ext import parse as parse_jsonpath
 
-from api_pilot.engine.extraction.templates import _is_unsafe_regex_pattern
-
-_EXACT_PLACEHOLDER_RE = re.compile(r"^\{\{\s*(.+?)\s*\}\}$", re.DOTALL)
-_INLINE_PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
-_PATH_PARAM_RE = re.compile(r"(?<!\{)\{([^{}]+?)\}(?!\})")
-OMIT_SENTINEL = "__APIPILOT_OMIT__"
-_MAX_RENDERED_STRING_CHARS = 1_048_576
-_MAX_REGEX_EXPRESSION_LEN = 500
-_MAX_REGEX_INPUT_CHARS = 65_536
+from api_pilot.engine.extraction.templates import (
+    _MAX_REGEX_EXPRESSION_LEN,
+    _MAX_REGEX_INPUT_CHARS,
+    _is_unsafe_regex_pattern,
+)
 
 
 def _parse_content_disposition_filename(headers_lower: dict[str, str]) -> str | None:

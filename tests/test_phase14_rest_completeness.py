@@ -22,6 +22,7 @@ from alembic.config import Config as AlembicConfig
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi.testclient import TestClient
+from helpers import make_test_settings, setup_test_app
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import inspect, select, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -49,53 +50,24 @@ from api_pilot.models import CaseResult, MockStub, TestRun, TestSuite
 from api_pilot.schemas import TestCaseSpec
 from api_pilot.services import oidc_service
 from api_pilot.services.ai_repairer import RepairNotAllowedError, validate_no_assertion_weakening
-from api_pilot.services.auth_service import ensure_initial_admin
 from api_pilot.services.cron_utils import next_run_time, validate_timezone
 
 
 def _make_settings(tmp_path: Path) -> Settings:
-    db_path = (tmp_path / "phase14.db").as_posix()
-    return Settings(
+    return make_test_settings(
+        tmp_path,
+        "phase14.db",
         app_env="dev",
-        database_url=f"sqlite:///{db_path}",
-        llm_mode="mock",
         secret_key="phase14-secret-key-at-least-32-bytes-long",
         auth_enabled=False,
         allow_private_network_urls=True,
-        cases_dir=str(tmp_path / "cases"),
-        runs_dir=str(tmp_path / "runs"),
     )
 
 
 def _setup_test_app(
     tmp_path: Path,
 ) -> tuple[Settings, sessionmaker[Session], TestClient, Any]:
-    reset_coordinator()
-    metrics_registry.reset()
-    reset_coordinator()
-    settings = _make_settings(tmp_path)
-    engine = create_db_engine(settings.database_url)
-    init_db(engine)
-    factory = sessionmaker(
-        bind=engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-    with factory() as db:
-        ensure_initial_admin(db, settings=settings)
-
-    def _override_db() -> Iterator[Session]:
-        sess = factory()
-        try:
-            yield sess
-        finally:
-            sess.close()
-
-    app.dependency_overrides[get_db] = _override_db
-    app.dependency_overrides[get_settings] = lambda: settings
-    client = TestClient(app)
-    return settings, factory, client, engine
+    return setup_test_app(_make_settings(tmp_path))
 
 
 def test_wp1_v010_to_v011_migration_and_offline_sql(

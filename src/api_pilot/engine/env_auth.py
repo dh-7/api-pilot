@@ -178,10 +178,6 @@ class _EnvAuthManager:
         with self._lock:
             return self.token_epoch, self.current_token, self._build_auth_header_locked()
 
-    def current_auth_header(self) -> tuple[str, str] | None:
-        with self._lock:
-            return self._build_auth_header_locked()
-
     def _perform_handshake(self) -> str:
         auth_type = str(self.cfg.get("type") or "")
         with httpx.Client(

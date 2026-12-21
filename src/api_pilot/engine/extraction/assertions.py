@@ -12,15 +12,12 @@ from jsonpath_ng.ext import parse as parse_jsonpath
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
-from api_pilot.engine.extraction.templates import _is_unsafe_regex_pattern, render_template
-
-_EXACT_PLACEHOLDER_RE = re.compile(r"^\{\{\s*(.+?)\s*\}\}$", re.DOTALL)
-_INLINE_PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
-_PATH_PARAM_RE = re.compile(r"(?<!\{)\{([^{}]+?)\}(?!\})")
-OMIT_SENTINEL = "__APIPILOT_OMIT__"
-_MAX_RENDERED_STRING_CHARS = 1_048_576
-_MAX_REGEX_EXPRESSION_LEN = 500
-_MAX_REGEX_INPUT_CHARS = 65_536
+from api_pilot.engine.extraction.templates import (
+    _MAX_REGEX_EXPRESSION_LEN,
+    _MAX_REGEX_INPUT_CHARS,
+    _is_unsafe_regex_pattern,
+    render_template,
+)
 
 
 def _json_values_equal(actual: Any, expected: Any) -> bool:
@@ -147,6 +144,55 @@ def _resolve_json_schema_for_assertion(
     return None, "Endpoint response_schema contains no JSON Schema definition"
 
 
+_NUM_OPS: dict[str, tuple[Any, str]] = {
+    "eq": (lambda a, b: a == b, "equal to"),
+    "gt": (lambda a, b: a > b, "greater than"),
+    "gte": (lambda a, b: a >= b, "greater than or equal to"),
+    "lt": (lambda a, b: a < b, "less than"),
+    "lte": (lambda a, b: a <= b, "less than or equal to"),
+}
+_LOAD_METRIC_MAP: dict[str, tuple[str, str]] = {
+    "p95_latency_lt": ("p95_ms", "lt"),
+    "p99_latency_lt": ("p99_ms", "lt"),
+    "error_rate_lt": ("error_rate", "lt"),
+    "rps_gt": ("rps", "gt"),
+    "success_count_lte": ("success_count", "lte"),
+}
+_TYPE_NAME_MAP = {
+    bool: "boolean", int: "integer", float: "number",
+    str: "string", list: "array", dict: "object",
+}
+_ALLOWED_JSON_TYPES = frozenset(
+    {"string", "integer", "number", "boolean", "array", "object", "null", "not_null"}
+)
+
+
+def _match_status_code(got: int, expected: Any, *, strict_list: bool = False) -> bool:
+    if isinstance(expected, list):
+        allowed: list[int] = []
+        for item in expected:
+            if not isinstance(item, bool) and isinstance(item, (int, float, str)):
+                try:
+                    allowed.append(int(item))
+                except (TypeError, ValueError):
+                    if strict_list:
+                        return False
+                    continue
+        return bool(allowed) and got in allowed
+    if isinstance(expected, bool) or not isinstance(expected, (int, float, str)):
+        return False
+    try:
+        return got == int(expected)
+    except (TypeError, ValueError):
+        return False
+
+
+def _body_text(response_text: str | None, response_json: Any) -> str:
+    if response_text is not None:
+        return response_text
+    return json.dumps(response_json, ensure_ascii=False) if response_json is not None else ""
+
+
 def evaluate_assertions(
     assertions: list[dict[str, Any]],
     *,
@@ -176,66 +222,43 @@ def evaluate_assertions(
         raw_target = str(rule.get("target", ""))
         raw_expected = rule.get("expected")
         if should_render:
-            target = str(
-                render_template(
-                    raw_target,
-                    context_vars=context_vars,
-                    global_vars=global_vars,
-                )
-            )
+            target = str(render_template(
+                raw_target, context_vars=context_vars, global_vars=global_vars
+            ))
             expected = render_template(
-                raw_expected,
-                context_vars=context_vars,
-                global_vars=global_vars,
+                raw_expected, context_vars=context_vars, global_vars=global_vars
             )
         else:
-            target = raw_target
-            expected = raw_expected
+            target, expected = raw_target, raw_expected
         actual: Any = None
         passed = False
         error: str | None = None
 
         if assertion_type == "status_code":
             actual = status_code
-            normalized_expected: Any = expected
+            norm_exp: Any = expected
             if isinstance(expected, str) and expected.strip().startswith("["):
                 try:
                     parsed_codes = json.loads(expected)
                     if isinstance(parsed_codes, list):
-                        normalized_expected = parsed_codes
+                        norm_exp = parsed_codes
                 except ValueError:
                     pass
-
-            if isinstance(normalized_expected, list):
-                allowed_codes: list[int] = []
-                for item in normalized_expected:
-                    if not isinstance(item, bool) and isinstance(item, (int, float, str)):
-                        try:
-                            allowed_codes.append(int(item))
-                        except (TypeError, ValueError):
-                            continue
-                passed = bool(allowed_codes) and status_code in allowed_codes
-            elif isinstance(normalized_expected, bool) or not isinstance(
-                normalized_expected, (int, float, str)
-            ):
-                passed = False
-            else:
-                try:
-                    passed = status_code == int(normalized_expected)
-                except (TypeError, ValueError):
-                    passed = False
+            passed = _match_status_code(status_code, norm_exp)
             if not passed:
                 error = f"Expected status_code {expected!r}, got {actual}"
 
-        elif assertion_type == "jsonpath_eq":
+        elif assertion_type in {"jsonpath_eq", "jsonpath_ne"}:
             matched, value, lookup_err = _evaluate_jsonpath_target(response_json, target)
             if not matched:
                 error = lookup_err
             else:
                 actual = value
-                passed = _json_values_equal(actual, expected)
+                is_eq = _json_values_equal(actual, expected)
+                passed = is_eq if assertion_type == "jsonpath_eq" else not is_eq
                 if not passed:
-                    error = f"JSONPath '{target}' expected {expected!r}, got {actual!r}"
+                    lbl = "expected" if assertion_type == "jsonpath_eq" else "expected not equal to"
+                    error = f"JSONPath '{target}' {lbl} {expected!r}, got {actual!r}"
 
         elif assertion_type == "jsonpath_contains":
             matched, value, lookup_err = _evaluate_jsonpath_target(response_json, target)
@@ -248,15 +271,12 @@ def evaluate_assertions(
                 elif isinstance(actual, (list, tuple, set)):
                     passed = any(_json_values_equal(item, expected) for item in actual)
                 elif isinstance(actual, dict):
-                    if isinstance(expected, dict):
-                        passed = all(
-                            k in actual and _json_values_equal(actual[k], v)
-                            for k, v in expected.items()
-                        )
-                    else:
-                        passed = expected in actual
+                    passed = (
+                        all(k in actual and _json_values_equal(actual[k], v)
+                            for k, v in expected.items())
+                        if isinstance(expected, dict) else expected in actual
+                    )
                 else:
-                    passed = False
                     error = (
                         f"JSONPath '{target}' value of type {type(actual).__name__} "
                         "does not support contains check"
@@ -265,216 +285,126 @@ def evaluate_assertions(
                     error = f"JSONPath '{target}' value {actual!r} does not contain {expected!r}"
 
         elif assertion_type == "jsonpath_exists":
-            expected_bool = True if expected is None else bool(expected)
+            exp_bool = True if expected is None else bool(expected)
             if response_json is None:
-                actual = False
-                passed = actual is expected_bool
+                actual, passed = False, not exp_bool
                 if not passed:
                     error = "Response body is not valid JSON"
             elif not target:
-                actual = False
-                passed = False
-                error = "Assertion target JSONPath is empty"
+                actual, error = False, "Assertion target JSONPath is empty"
             else:
                 try:
-                    expr = parse_jsonpath(target)
-                    matches = expr.find(response_json)
-                    actual = bool(matches)
-                    passed = actual is expected_bool
+                    actual = bool(parse_jsonpath(target).find(response_json))
+                    passed = actual is exp_bool
                     if not passed:
-                        error = (
-                            f"JSONPath '{target}' existence expected {expected_bool}, "
-                            f"got {actual}"
-                        )
+                        error = f"JSONPath '{target}' existence expected {exp_bool}, got {actual}"
                 except Exception as exc:
-                    actual = False
-                    passed = False
-                    error = f"Invalid JSONPath '{target}': {exc}"
+                    actual, error = False, f"Invalid JSONPath '{target}': {exc}"
 
         elif assertion_type == "response_time_lt":
             actual = duration_ms
             if isinstance(expected, bool) or not isinstance(expected, (int, float, str)):
-                passed = False
                 error = f"Invalid response_time_lt threshold: {expected!r}"
             else:
                 try:
-                    threshold = float(expected)
-                    passed = float(duration_ms) < threshold
+                    passed = float(duration_ms) < float(expected)
                     if not passed:
-                        error = (
-                            f"Response time {duration_ms}ms was not less than "
-                            f"{expected}ms"
-                        )
+                        error = f"Response time {duration_ms}ms was not less than {expected}ms"
                 except (TypeError, ValueError):
-                    passed = False
                     error = f"Invalid response_time_lt threshold: {expected!r}"
 
         elif assertion_type == "json_schema":
             schema_obj, schema_err = _resolve_json_schema_for_assertion(
-                expected,
-                status_code,
-                endpoint_response_schema,
+                expected, status_code, endpoint_response_schema
             )
             if schema_err is not None or schema_obj is None:
-                passed = False
                 error = schema_err or "Missing JSON Schema"
             else:
+                target_data: Any = None
                 if target.strip() and target.strip() != "$":
                     matched, value, lookup_err = _evaluate_jsonpath_target(response_json, target)
                     if not matched:
-                        passed = False
                         error = lookup_err
-                        target_data: Any = None
                     else:
                         target_data = value
                 elif response_json is None:
-                    passed = False
                     error = "Response body is not valid JSON"
-                    target_data = None
                 else:
                     target_data = response_json
-
                 if error is None:
                     actual = target_data
                     try:
                         Draft202012Validator.check_schema(schema_obj)
-                        validator = Draft202012Validator(schema_obj)
                         schema_errors = sorted(
-                            validator.iter_errors(target_data),
+                            Draft202012Validator(schema_obj).iter_errors(target_data),
                             key=lambda err: list(err.path),
                         )
                     except SchemaError as exc:
-                        passed = False
                         error = f"Invalid JSON Schema definition: {exc.message}"
                     else:
                         if not schema_errors:
                             passed = True
                         else:
                             first_err = schema_errors[0]
-                            err_path = ".".join(str(part) for part in first_err.path) or "$"
-                            passed = False
-                            error = (
-                                f"JSON Schema mismatch at '{err_path}': {first_err.message}"
-                            )
+                            err_path = ".".join(str(p) for p in first_err.path) or "$"
+                            error = f"JSON Schema mismatch at '{err_path}': {first_err.message}"
 
-        elif assertion_type == "header_eq":
+        elif assertion_type in {"header_eq", "header_exists", "header_contains"}:
             header_name = target.strip()
             if not header_name:
-                passed = False
                 error = "Assertion target header name is empty"
-            else:
-                lookup_key = header_name.lower()
-                if lookup_key not in headers_lower:
-                    actual = None
-                    passed = False
-                    error = f"Response header '{header_name}' not found"
-                else:
-                    actual = headers_lower[lookup_key]
-                    expected_str = "" if expected is None else str(expected)
-                    passed = actual == expected_str
-                    if not passed:
-                        error = (
-                            f"Header '{header_name}' expected {expected_str!r}, got {actual!r}"
-                        )
-
-        elif assertion_type == "header_exists":
-            header_name = target.strip()
-            expected_bool = True if expected is None else bool(expected)
-            if not header_name:
-                passed = False
-                error = "Assertion target header name is empty"
-            else:
-                exists = header_name.lower() in headers_lower
-                actual = exists
-                passed = exists is expected_bool
+            elif assertion_type == "header_exists":
+                exp_bool = True if expected is None else bool(expected)
+                actual = header_name.lower() in headers_lower
+                passed = actual is exp_bool
                 if not passed:
-                    error = (
-                        f"Header '{header_name}' existence expected {expected_bool}, got {exists}"
-                    )
-
-        elif assertion_type == "header_contains":
-            header_name = target.strip()
-            if not header_name:
-                passed = False
-                error = "Assertion target header name is empty"
+                    error = f"Header '{header_name}' existence expected {exp_bool}, got {actual}"
+            elif header_name.lower() not in headers_lower:
+                error = f"Response header '{header_name}' not found"
             else:
-                lookup_key = header_name.lower()
-                if lookup_key not in headers_lower:
-                    actual = None
-                    passed = False
-                    error = f"Response header '{header_name}' not found"
+                actual = headers_lower[header_name.lower()]
+                exp_s = "" if expected is None else str(expected)
+                if assertion_type == "header_eq":
+                    passed = actual == exp_s
+                    if not passed:
+                        error = f"Header '{header_name}' expected {exp_s!r}, got {actual!r}"
                 else:
-                    actual = headers_lower[lookup_key]
-                    needle = "" if expected is None else str(expected)
-                    passed = needle.lower() in actual.lower()
+                    passed = exp_s.lower() in actual.lower()
                     if not passed:
                         error = (
-                            f"Header '{header_name}' value {actual!r} "
-                            f"does not contain {needle!r}"
+                            f"Header '{header_name}' value {actual!r} does not contain {exp_s!r}"
                         )
 
         elif assertion_type == "body_not_contains":
-            effective_text = (
-                response_text
-                if response_text is not None
-                else (
-                    json.dumps(response_json, ensure_ascii=False)
-                    if response_json is not None
-                    else ""
-                )
-            )
+            eff_text = _body_text(response_text, response_json)
             if isinstance(expected, list):
                 needles = [str(item) for item in expected if item is not None and str(item)]
             elif expected is not None and str(expected):
                 needles = [str(expected)]
             else:
                 needles = []
-
             if not needles:
-                passed = False
                 error = "body_not_contains requires non-empty forbidden substring(s)"
             else:
-                lowered_body = effective_text.lower()
-                matched_forbidden = [n for n in needles if n.lower() in lowered_body]
-                actual = matched_forbidden
-                passed = len(matched_forbidden) == 0
+                lowered = eff_text.lower()
+                actual = [n for n in needles if n.lower() in lowered]
+                passed = not actual
                 if not passed:
                     error = (
                         "Response body contains forbidden leak/error pattern(s): "
-                        + ", ".join(repr(x) for x in matched_forbidden)
+                        + ", ".join(repr(x) for x in actual)
                     )
 
         elif assertion_type == "body_contains":
-            effective_text = (
-                response_text
-                if response_text is not None
-                else (
-                    json.dumps(response_json, ensure_ascii=False)
-                    if response_json is not None
-                    else ""
-                )
-            )
+            eff_text = _body_text(response_text, response_json)
             needle = "" if expected is None else str(expected)
             if not needle:
-                passed = False
                 error = "body_contains requires a non-empty expected substring"
             else:
-                actual = effective_text[:500]
-                passed = needle in effective_text
+                actual = eff_text[:500]
+                passed = needle in eff_text
                 if not passed:
                     error = f"Response body does not contain {needle!r}"
-
-        elif assertion_type == "jsonpath_ne":
-            matched, value, lookup_err = _evaluate_jsonpath_target(response_json, target)
-            if not matched:
-                error = lookup_err
-            else:
-                actual = value
-                passed = not _json_values_equal(actual, expected)
-                if not passed:
-                    error = (
-                        f"JSONPath '{target}' expected not equal to {expected!r}, got {actual!r}"
-                    )
 
         elif assertion_type in {"jsonpath_all_eq", "jsonpath_any_eq"}:
             if response_json is None:
@@ -483,29 +413,24 @@ def evaluate_assertions(
                 error = "Assertion target JSONPath is empty"
             else:
                 try:
-                    expr = parse_jsonpath(target)
-                    matches = expr.find(response_json)
+                    values = [m.value for m in parse_jsonpath(target).find(response_json)]
                 except Exception as exc:
                     error = f"Invalid JSONPath '{target}': {exc}"
                 else:
-                    values = [m.value for m in matches]
                     actual = values
                     if not values:
-                        passed = False
                         error = f"JSONPath '{target}' matched no elements"
-                    elif assertion_type == "jsonpath_all_eq":
-                        passed = all(_json_values_equal(v, expected) for v in values)
-                        if not passed:
-                            error = (
-                                f"JSONPath '{target}' expected all elements == {expected!r}, "
-                                f"got {values!r}"
-                            )
                     else:
-                        passed = any(_json_values_equal(v, expected) for v in values)
+                        fn = all if assertion_type == "jsonpath_all_eq" else any
+                        passed = fn(_json_values_equal(v, expected) for v in values)
                         if not passed:
+                            desc = (
+                                "all elements" if assertion_type == "jsonpath_all_eq"
+                                else "at least one element"
+                            )
                             error = (
-                                f"JSONPath '{target}' expected at least one element == "
-                                f"{expected!r}, got {values!r}"
+                                f"JSONPath '{target}' expected {desc} == {expected!r}, "
+                                f"got {values!r}"
                             )
 
         elif assertion_type in {"jsonpath_len_eq", "jsonpath_len_gte", "jsonpath_len_lte"}:
@@ -514,33 +439,18 @@ def evaluate_assertions(
                 error = lookup_err
             elif not isinstance(value, (list, dict, str)):
                 actual = type(value).__name__
-                passed = False
-                error = (
-                    f"JSONPath '{target}' value of type {type(value).__name__} "
-                    "has no length"
-                )
+                error = f"JSONPath '{target}' value of type {actual} has no length"
             else:
-                length_val = len(value)
-                actual = length_val
-                expected_num = _as_finite_number(expected)
-                if expected_num is None or not expected_num.is_integer():
-                    passed = False
+                actual = len(value)
+                exp_num = _as_finite_number(expected)
+                if exp_num is None or not exp_num.is_integer():
                     error = f"Invalid integer length threshold {expected!r} for {assertion_type}"
                 else:
-                    exp_int = int(expected_num)
-                    if assertion_type == "jsonpath_len_eq":
-                        passed = length_val == exp_int
-                        op_txt = "equal to"
-                    elif assertion_type == "jsonpath_len_gte":
-                        passed = length_val >= exp_int
-                        op_txt = "at least"
-                    else:
-                        passed = length_val <= exp_int
-                        op_txt = "at most"
+                    op_fn, op_txt = _NUM_OPS[assertion_type.removeprefix("jsonpath_len_")]
+                    passed = op_fn(actual, int(exp_num))
                     if not passed:
                         error = (
-                            f"JSONPath '{target}' length {length_val} was not "
-                            f"{op_txt} {exp_int}"
+                            f"JSONPath '{target}' length {actual} was not {op_txt} {int(exp_num)}"
                         )
 
         elif assertion_type == "jsonpath_regex":
@@ -551,18 +461,12 @@ def evaluate_assertions(
                 pattern = "" if expected is None else str(expected)
                 actual = value
                 if not pattern:
-                    passed = False
                     error = "jsonpath_regex requires a non-empty regex pattern"
                 elif len(pattern) > _MAX_REGEX_EXPRESSION_LEN:
-                    passed = False
-                    error = (
-                        f"Regex pattern exceeds max length ({_MAX_REGEX_EXPRESSION_LEN})"
-                    )
+                    error = f"Regex pattern exceeds max length ({_MAX_REGEX_EXPRESSION_LEN})"
                 elif _is_unsafe_regex_pattern(pattern):
-                    passed = False
                     error = "Rejected regex with unsafe nested quantifiers"
                 elif not isinstance(value, str):
-                    passed = False
                     error = (
                         f"JSONPath '{target}' value of type {type(value).__name__} "
                         "cannot match regex"
@@ -576,7 +480,6 @@ def evaluate_assertions(
                                 f"did not match regex {pattern!r}"
                             )
                     except re.error as exc:
-                        passed = False
                         error = f"Invalid regex '{pattern}': {exc}"
 
         elif assertion_type == "jsonpath_type":
@@ -584,191 +487,110 @@ def evaluate_assertions(
             if not matched:
                 error = lookup_err
             else:
-                expected_type = str(expected or "").strip().lower()
-                if value is None:
-                    actual_type = "null"
-                elif isinstance(value, bool):
-                    actual_type = "boolean"
-                elif isinstance(value, int):
-                    actual_type = "integer"
-                elif isinstance(value, float):
-                    actual_type = "number"
-                elif isinstance(value, str):
-                    actual_type = "string"
-                elif isinstance(value, list):
-                    actual_type = "array"
-                elif isinstance(value, dict):
-                    actual_type = "object"
-                else:
-                    actual_type = type(value).__name__
-                actual = actual_type
-                allowed_types = {
-                    "string",
-                    "integer",
-                    "number",
-                    "boolean",
-                    "array",
-                    "object",
-                    "null",
-                    "not_null",
-                }
-                if expected_type not in allowed_types:
-                    passed = False
+                exp_type = str(expected or "").strip().lower()
+                actual = (
+                    "null" if value is None
+                    else _TYPE_NAME_MAP.get(type(value), type(value).__name__)
+                )
+                if exp_type not in _ALLOWED_JSON_TYPES:
                     error = f"Unsupported jsonpath_type expected value: {expected!r}"
-                elif expected_type == "not_null":
-                    passed = value is not None
-                elif expected_type == "number":
-                    passed = actual_type in {"integer", "number"}
                 else:
-                    passed = actual_type == expected_type
-                if not passed and error is None:
-                    error = (
-                        f"JSONPath '{target}' expected type '{expected_type}', "
-                        f"got '{actual_type}'"
+                    passed = (
+                        value is not None if exp_type == "not_null"
+                        else (actual in {"integer", "number"} if exp_type == "number"
+                              else actual == exp_type)
                     )
+                    if not passed:
+                        error = f"JSONPath '{target}' expected type '{exp_type}', got '{actual}'"
 
         elif assertion_type == "binary_sha256_eq":
-            expected_hex = str(expected or "").strip().lower()
-            actual_hex = (
-                response_sha256.lower()
-                if response_sha256 is not None
-                else (
-                    hashlib.sha256(response_text.encode("utf-8")).hexdigest()
-                    if response_text is not None
-                    else ""
-                )
+            exp_hex = str(expected or "").strip().lower()
+            actual = (
+                response_sha256.lower() if response_sha256 is not None
+                else (hashlib.sha256(response_text.encode("utf-8")).hexdigest()
+                      if response_text is not None else "")
             )
-            actual = actual_hex
-            if not expected_hex:
-                passed = False
+            if not exp_hex:
                 error = "binary_sha256_eq requires an expected SHA-256 hex digest"
             else:
-                passed = actual_hex == expected_hex
+                passed = actual == exp_hex
                 if not passed:
-                    error = f"Binary SHA-256 expected {expected_hex!r}, got {actual_hex!r}"
+                    error = f"Binary SHA-256 expected {exp_hex!r}, got {actual!r}"
 
         elif assertion_type == "binary_size_gte":
-            effective_size = (
-                response_byte_length
-                if response_byte_length is not None
+            actual = (
+                response_byte_length if response_byte_length is not None
                 else (len(response_text.encode("utf-8")) if response_text is not None else 0)
             )
-            actual = effective_size
-            expected_num = _as_finite_number(expected)
-            if expected_num is None or expected_num < 0:
-                passed = False
+            exp_num = _as_finite_number(expected)
+            if exp_num is None or exp_num < 0:
                 error = f"Invalid binary_size_gte threshold: {expected!r}"
             else:
-                passed = float(effective_size) >= expected_num
+                passed = float(actual) >= exp_num
                 if not passed:
-                    error = (
-                        f"Response byte size {effective_size} was less than {expected!r}"
-                    )
+                    error = f"Response byte size {actual} was less than {expected!r}"
 
         elif assertion_type == "repeat_statuses_eq":
             statuses = list(repeat_statuses or [])
             actual = statuses
             if len(statuses) < 2:
-                passed = False
                 error = "repeat_statuses_eq requires repeat >= 2 execution"
             elif not isinstance(expected, list) or len(expected) != len(statuses):
-                passed = False
                 error = (
-                    f"repeat_statuses_eq expected sequence length {len(statuses)}, "
-                    f"got {expected!r}"
+                    f"repeat_statuses_eq expected sequence length {len(statuses)}, got {expected!r}"
                 )
             else:
-                mismatch_idx: int | None = None
-                for idx, (got_code, exp_item) in enumerate(zip(statuses, expected, strict=True)):
-                    if isinstance(exp_item, list):
-                        try:
-                            allowed = [
-                                int(c)
-                                for c in exp_item
-                                if not isinstance(c, bool) and isinstance(c, (int, float, str))
-                            ]
-                            ok = got_code in allowed
-                        except (TypeError, ValueError):
-                            ok = False
-                    elif not isinstance(exp_item, bool) and isinstance(
-                        exp_item, (int, float, str)
-                    ):
-                        try:
-                            ok = got_code == int(exp_item)
-                        except (TypeError, ValueError):
-                            ok = False
-                    else:
-                        ok = False
-                    if not ok:
-                        mismatch_idx = idx
-                        break
-                passed = mismatch_idx is None
-                if not passed and mismatch_idx is not None:
+                bad_idx = next(
+                    (i for i, (g, e) in enumerate(zip(statuses, expected, strict=True))
+                     if not _match_status_code(g, e, strict_list=True)),
+                    None,
+                )
+                passed = bad_idx is None
+                if bad_idx is not None:
                     error = (
-                        f"Repeat attempt #{mismatch_idx + 1} expected status "
-                        f"{expected[mismatch_idx]!r}, got {statuses[mismatch_idx]}"
+                        f"Repeat attempt #{bad_idx + 1} expected status "
+                        f"{expected[bad_idx]!r}, got {statuses[bad_idx]}"
                     )
 
         elif assertion_type == "repeat_consistent_jsonpath":
             statuses = list(repeat_statuses or [])
             resp_jsons = list(repeat_responses_json or [])
             if len(statuses) < 2 or len(resp_jsons) < 2:
-                passed = False
                 error = "repeat_consistent_jsonpath requires repeat >= 2 execution"
             elif not target.strip():
-                passed = False
                 error = "Assertion target JSONPath is empty"
             else:
                 ok_indices = [i for i, code in enumerate(statuses) if 200 <= code < 300]
                 if not ok_indices:
                     actual = statuses
-                    passed = False
                     error = (
                         "repeat_consistent_jsonpath found no 2xx responses across repeat: "
                         f"{statuses!r}"
                     )
                 else:
-                    extracted_vals: list[Any] = []
-                    extract_err: str | None = None
+                    vals: list[Any] = []
+                    ext_err: str | None = None
                     for idx in ok_indices:
                         rj = resp_jsons[idx] if idx < len(resp_jsons) else None
                         matched, val, lookup_err = _evaluate_jsonpath_target(rj, target)
                         if not matched:
-                            extract_err = f"Repeat #{idx + 1}: {lookup_err}"
+                            ext_err = f"Repeat #{idx + 1}: {lookup_err}"
                             break
-                        extracted_vals.append(val)
-                    actual = extracted_vals
-                    if extract_err is not None:
-                        passed = False
-                        error = extract_err
+                        vals.append(val)
+                    actual = vals
+                    if ext_err is not None:
+                        error = ext_err
                     elif len(ok_indices) >= 2:
-                        first_val = extracted_vals[0]
-                        all_equal = all(
-                            _json_values_equal(first_val, item) for item in extracted_vals[1:]
-                        )
-                        passed = all_equal
+                        passed = all(_json_values_equal(vals[0], item) for item in vals[1:])
                         if not passed:
-                            error = (
-                                f"Repeat responses for '{target}' were inconsistent: "
-                                f"{extracted_vals!r}"
-                            )
+                            error = f"Repeat responses for '{target}' were inconsistent: {vals!r}"
                     else:
-                        # Single 2xx (typically attempt #1) + subsequent conflict rejections
-                        non_ok_statuses = [
-                            code for i, code in enumerate(statuses) if i not in ok_indices
-                        ]
-                        strict_mode = str(expected or "").strip().lower() == "strict"
-                        if strict_mode:
-                            passed = False
-                            error = (
-                                f"Strict repeat consistency expected all 2xx, got {statuses!r}"
-                            )
-                        elif ok_indices[0] == 0 and all(
-                            c in {400, 409, 422} for c in non_ok_statuses
-                        ):
+                        non_ok = [c for i, c in enumerate(statuses) if i not in ok_indices]
+                        if str(expected or "").strip().lower() == "strict":
+                            error = f"Strict repeat consistency expected all 2xx, got {statuses!r}"
+                        elif ok_indices[0] == 0 and all(c in {400, 409, 422} for c in non_ok):
                             passed = True
                         else:
-                            passed = False
                             error = (
                                 "Repeat responses did not stay consistent or reject duplicates "
                                 f"cleanly: {statuses!r}"
@@ -780,93 +602,45 @@ def evaluate_assertions(
                 error = lookup_err
             else:
                 actual = value
-                actual_num = _as_finite_number(value)
-                expected_num = _as_finite_number(expected)
-                if actual_num is None:
-                    passed = False
+                a_num, e_num = _as_finite_number(value), _as_finite_number(expected)
+                if a_num is None:
                     error = (
                         f"JSONPath '{target}' value {value!r} is not a finite number "
                         f"for {assertion_type}"
                     )
-                elif expected_num is None:
-                    passed = False
+                elif e_num is None:
                     error = f"Invalid numeric threshold {expected!r} for {assertion_type}"
                 else:
-                    if assertion_type == "jsonpath_gt":
-                        passed = actual_num > expected_num
-                        op_desc = "greater than"
-                    elif assertion_type == "jsonpath_gte":
-                        passed = actual_num >= expected_num
-                        op_desc = "greater than or equal to"
-                    elif assertion_type == "jsonpath_lt":
-                        passed = actual_num < expected_num
-                        op_desc = "less than"
-                    else:
-                        passed = actual_num <= expected_num
-                        op_desc = "less than or equal to"
+                    op_fn, op_desc = _NUM_OPS[assertion_type.removeprefix("jsonpath_")]
+                    passed = op_fn(a_num, e_num)
                     if not passed:
                         error = (
-                            f"JSONPath '{target}' value {actual!r} was not {op_desc} "
-                            f"{expected!r}"
+                            f"JSONPath '{target}' value {actual!r} was not {op_desc} {expected!r}"
                         )
 
-        elif assertion_type in {
-            "p95_latency_lt",
-            "p99_latency_lt",
-            "error_rate_lt",
-            "rps_gt",
-            "success_count_lte",
-        }:
+        elif assertion_type in _LOAD_METRIC_MAP:
             metrics = load_metrics if isinstance(load_metrics, dict) else {}
-            metric_key_map = {
-                "p95_latency_lt": ("p95_ms", "lt"),
-                "p99_latency_lt": ("p99_ms", "lt"),
-                "error_rate_lt": ("error_rate", "lt"),
-                "rps_gt": ("rps", "gt"),
-                "success_count_lte": ("success_count", "lte"),
-            }
-            metric_key, op = metric_key_map[assertion_type]
-            if not metrics or metric_key not in metrics:
-                actual = None
-                passed = False
+            metric_key, op = _LOAD_METRIC_MAP[assertion_type]
+            if metric_key not in metrics:
                 error = f"Load metric '{metric_key}' not available (requires load_profile)"
             else:
                 actual = metrics[metric_key]
-                actual_num = _as_finite_number(actual)
-                expected_num = _as_finite_number(expected)
-                if actual_num is None or expected_num is None:
-                    passed = False
+                a_num, e_num = _as_finite_number(actual), _as_finite_number(expected)
+                if a_num is None or e_num is None:
                     error = (
                         f"Invalid numeric values for {assertion_type}: "
                         f"actual={actual!r}, expected={expected!r}"
                     )
-                elif op == "lt":
-                    passed = actual_num < expected_num
-                    if not passed:
-                        error = f"{metric_key}={actual_num} was not less than {expected_num}"
-                elif op == "gt":
-                    passed = actual_num > expected_num
-                    if not passed:
-                        error = f"{metric_key}={actual_num} was not greater than {expected_num}"
                 else:
-                    passed = actual_num <= expected_num
+                    op_fn, op_desc = _NUM_OPS[op]
+                    passed = op_fn(a_num, e_num)
                     if not passed:
-                        error = (
-                            f"{metric_key}={actual_num} exceeded maximum allowed {expected_num}"
-                        )
-
+                        error = f"{metric_key}={a_num} was not {op_desc} {e_num}"
         else:
             error = f"Unsupported assertion type: {assertion_type}"
 
-        results.append(
-            {
-                "type": assertion_type,
-                "target": target,
-                "expected": expected,
-                "actual": actual,
-                "passed": passed,
-                "error": error,
-            }
-        )
-
+        results.append({
+            "type": assertion_type, "target": target, "expected": expected,
+            "actual": actual, "passed": passed, "error": error,
+        })
     return results

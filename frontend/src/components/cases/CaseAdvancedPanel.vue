@@ -507,24 +507,6 @@ function removePollAssertion(idx: number): void {
 </template>
 
 <style scoped>
-.grid-2 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.grid-3 {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.grid-4 {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
 .poll-rule-row {
   display: grid;
   grid-template-columns: 185px 1fr 1fr auto;
@@ -533,9 +515,6 @@ function removePollAssertion(idx: number): void {
 }
 
 @media (max-width: 768px) {
-  .grid-2,
-  .grid-3,
-  .grid-4,
   .poll-rule-row {
     grid-template-columns: 1fr;
   }

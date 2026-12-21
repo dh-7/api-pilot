@@ -20,7 +20,7 @@ import {
   type SelectOption,
 } from 'naive-ui';
 import { Layers, Sparkles } from 'lucide-vue-next';
-import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
 import type {
   CaseType,
   CoverageLevel,
@@ -50,6 +50,7 @@ const emit = defineEmits<{
 }>();
 
 const message = useMessage();
+const { runAction } = useAsyncAction(message);
 const aiJobsStore = useAiJobsStore();
 
 const STANDARD_STRATEGIES: CaseType[] = ['positive', 'boundary', 'negative', 'security'];
@@ -159,39 +160,37 @@ async function handleGenerateCases(): Promise<void> {
     message.warning('请至少选择一种生成策略');
     return;
   }
-  generating.value = true;
-  try {
-    const job = await aiJobsStore.submitEndpointJob(props.targetEndpoint.id, {
-      strategies: genForm.strategies,
-      available_vars: genForm.available_vars,
-      coverage_level: genForm.coverage_level,
-      max_cases: genForm.max_cases,
-      use_ddt_matrix: genForm.use_ddt_matrix,
-      ...(genForm.customLoadEnabled
-        ? {
-            load_profile: {
-              concurrency: genForm.loadConcurrency,
-              total_requests: genForm.loadTotalRequests,
-              timeout_seconds: 15.0,
-            },
-          }
-        : {}),
-      business_rules: genForm.business_rules,
-      role_matrix: genForm.role_matrix,
-      env_id: genForm.env_id,
-      probe: genForm.env_id !== null ? genForm.probe : false,
-      probe_unsafe_methods:
-        genForm.env_id !== null && genForm.probe ? genForm.probe_unsafe_methods : false,
-      llm_config_id: genForm.llm_config_id,
-      save: genForm.save,
-    });
-    message.success(`已提交异步生成任务 #${job.id}，可在任务中心实时查看进度`);
-    emit('update:showSingle', false);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    generating.value = false;
-  }
+  await runAction(
+    async () => {
+      const job = await aiJobsStore.submitEndpointJob(props.targetEndpoint!.id, {
+        strategies: genForm.strategies,
+        available_vars: genForm.available_vars,
+        coverage_level: genForm.coverage_level,
+        max_cases: genForm.max_cases,
+        use_ddt_matrix: genForm.use_ddt_matrix,
+        ...(genForm.customLoadEnabled
+          ? {
+              load_profile: {
+                concurrency: genForm.loadConcurrency,
+                total_requests: genForm.loadTotalRequests,
+                timeout_seconds: 15.0,
+              },
+            }
+          : {}),
+        business_rules: genForm.business_rules,
+        role_matrix: genForm.role_matrix,
+        env_id: genForm.env_id,
+        probe: genForm.env_id !== null ? genForm.probe : false,
+        probe_unsafe_methods:
+          genForm.env_id !== null && genForm.probe ? genForm.probe_unsafe_methods : false,
+        llm_config_id: genForm.llm_config_id,
+        save: genForm.save,
+      });
+      message.success(`已提交异步生成任务 #${job.id}，可在任务中心实时查看进度`);
+      emit('update:showSingle', false);
+    },
+    { loadingRef: generating },
+  );
 }
 
 async function handleBatchGenerateCases(): Promise<void> {
@@ -203,34 +202,32 @@ async function handleBatchGenerateCases(): Promise<void> {
     message.warning('请至少选择一种生成策略');
     return;
   }
-  batchGenerating.value = true;
-  try {
-    const job = await aiJobsStore.submitBatchJob(props.projectId, {
-      endpoint_ids: [...props.selectedEndpointIds],
-      strategies: batchForm.strategies,
-      coverage_level: batchForm.coverage_level,
-      max_cases: batchForm.max_cases,
-      use_ddt_matrix: batchForm.use_ddt_matrix,
-      env_id: batchForm.env_id,
-      probe: batchForm.env_id !== null ? batchForm.probe : false,
-      probe_unsafe_methods:
-        batchForm.env_id !== null && batchForm.probe ? batchForm.probe_unsafe_methods : false,
-      llm_config_id: batchForm.llm_config_id,
-      save: batchForm.save,
-      concurrency: batchForm.concurrency,
-      create_suite: batchForm.save ? batchForm.create_suite : false,
-      suite_name: batchForm.suite_name.trim() || null,
-    });
-    message.success(
-      `已提交批量生成任务 #${job.id}（共 ${props.selectedEndpointIds.length} 个接口）`,
-    );
-    emit('update:showBatch', false);
-    emit('batch-submitted');
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    batchGenerating.value = false;
-  }
+  await runAction(
+    async () => {
+      const job = await aiJobsStore.submitBatchJob(props.projectId, {
+        endpoint_ids: [...props.selectedEndpointIds],
+        strategies: batchForm.strategies,
+        coverage_level: batchForm.coverage_level,
+        max_cases: batchForm.max_cases,
+        use_ddt_matrix: batchForm.use_ddt_matrix,
+        env_id: batchForm.env_id,
+        probe: batchForm.env_id !== null ? batchForm.probe : false,
+        probe_unsafe_methods:
+          batchForm.env_id !== null && batchForm.probe ? batchForm.probe_unsafe_methods : false,
+        llm_config_id: batchForm.llm_config_id,
+        save: batchForm.save,
+        concurrency: batchForm.concurrency,
+        create_suite: batchForm.save ? batchForm.create_suite : false,
+        suite_name: batchForm.suite_name.trim() || null,
+      });
+      message.success(
+        `已提交批量生成任务 #${job.id}（共 ${props.selectedEndpointIds.length} 个接口）`,
+      );
+      emit('update:showBatch', false);
+      emit('batch-submitted');
+    },
+    { loadingRef: batchGenerating },
+  );
 }
 </script>
 

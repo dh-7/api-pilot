@@ -170,10 +170,3 @@ const emit = defineEmits<{
     </NDrawerContent>
   </NDrawer>
 </template>
-
-<style scoped>
-.compact-list {
-  margin: 0;
-  padding-left: 18px;
-}
-</style>

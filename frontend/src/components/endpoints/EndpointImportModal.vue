@@ -17,7 +17,7 @@ import {
   type UploadCustomRequestOptions,
 } from 'naive-ui';
 import { Upload } from 'lucide-vue-next';
-import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
 import {
   diffOpenApiUrl,
   importCurlCommand,
@@ -40,6 +40,7 @@ const emit = defineEmits<{
 }>();
 
 const message = useMessage();
+const { runAction } = useAsyncAction(message);
 const activeTab = ref<'url' | 'curl' | 'postman' | 'har'>('url');
 
 const urlForm = reactive({
@@ -89,15 +90,10 @@ async function handleDiffOpenApiUrl(): Promise<void> {
     message.warning('请输入 Swagger / OpenAPI URL');
     return;
   }
-  urlDiffLoading.value = true;
   diffPreview.value = null;
-  try {
+  await runAction(async () => {
     diffPreview.value = await diffOpenApiUrl(props.projectId, { url: urlForm.url.trim() });
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    urlDiffLoading.value = false;
-  }
+  }, { loadingRef: urlDiffLoading });
 }
 
 async function handleImportOpenApiUrl(): Promise<void> {
@@ -105,8 +101,7 @@ async function handleImportOpenApiUrl(): Promise<void> {
     message.warning('请输入 Swagger / OpenAPI URL');
     return;
   }
-  urlImporting.value = true;
-  try {
+  await runAction(async () => {
     const res = await importOpenApiUrl(props.projectId, {
       url: urlForm.url.trim(),
       sync_deprecated: urlForm.sync_deprecated,
@@ -118,11 +113,7 @@ async function handleImportOpenApiUrl(): Promise<void> {
     diffPreview.value = null;
     emit('update:show', false);
     emit('imported');
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    urlImporting.value = false;
-  }
+  }, { loadingRef: urlImporting });
 }
 
 async function handleImportCurl(): Promise<void> {
@@ -130,8 +121,7 @@ async function handleImportCurl(): Promise<void> {
     message.warning('请粘贴 cURL 命令');
     return;
   }
-  curlImporting.value = true;
-  try {
+  await runAction(async () => {
     const res = await importCurlCommand(props.projectId, {
       command: curlForm.command,
       case_name: curlForm.case_name.trim() || null,
@@ -143,11 +133,7 @@ async function handleImportCurl(): Promise<void> {
     curlForm.case_name = '';
     emit('update:show', false);
     emit('imported');
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    curlImporting.value = false;
-  }
+  }, { loadingRef: curlImporting });
 }
 
 async function handlePostmanUpload(options: UploadCustomRequestOptions): Promise<void> {
@@ -156,8 +142,7 @@ async function handlePostmanUpload(options: UploadCustomRequestOptions): Promise
     options.onError();
     return;
   }
-  postmanImporting.value = true;
-  try {
+  const ok = await runAction(async () => {
     const res = await importPostmanCollection(props.projectId, file, {
       create_endpoints: postmanOptions.create_endpoints,
       create_suite: postmanOptions.create_suite,
@@ -169,12 +154,9 @@ async function handlePostmanUpload(options: UploadCustomRequestOptions): Promise
     emit('update:show', false);
     emit('imported');
     options.onFinish();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-    options.onError();
-  } finally {
-    postmanImporting.value = false;
-  }
+    return true;
+  }, { loadingRef: postmanImporting });
+  if (!ok) options.onError();
 }
 
 async function handleHarUpload(options: UploadCustomRequestOptions): Promise<void> {
@@ -183,8 +165,7 @@ async function handleHarUpload(options: UploadCustomRequestOptions): Promise<voi
     options.onError();
     return;
   }
-  harImporting.value = true;
-  try {
+  const ok = await runAction(async () => {
     const res = await importHarArchive(props.projectId, file, {
       host_filter: harOptions.host_filter.trim() || undefined,
       path_prefix: harOptions.path_prefix.trim() || undefined,
@@ -198,12 +179,9 @@ async function handleHarUpload(options: UploadCustomRequestOptions): Promise<voi
     emit('update:show', false);
     emit('imported');
     options.onFinish();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-    options.onError();
-  } finally {
-    harImporting.value = false;
-  }
+    return true;
+  }, { loadingRef: harImporting });
+  if (!ok) options.onError();
 }
 </script>
 

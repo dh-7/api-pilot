@@ -3,35 +3,25 @@
 from __future__ import annotations
 
 import json
-import socket
-import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-import uvicorn
 import yaml
 from fastapi import FastAPI, Request
-from httpx import ASGITransport
-from sqlalchemy import Engine
-from sqlalchemy.orm import Session, sessionmaker
+from helpers import start_uvicorn_server
 
 from api_pilot.cli import (
     EXIT_CONFIG_ERROR,
     EXIT_SUCCESS,
     EXIT_TEST_FAILED,
     EXIT_TIMEOUT_OR_CANCELLED,
-)
-from api_pilot.cli import (
     main as cli_main,
 )
-from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import create_db_engine, get_db, init_db
-from api_pilot.main import app as api_app
 from api_pilot.services.report_exporter import export_run_junit_xml
 
 
@@ -61,76 +51,8 @@ def _create_phase_d_target() -> FastAPI:
 
 @pytest.fixture
 def phase_d_server() -> Iterator[str]:
-    srv_app = _create_phase_d_target()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    server = uvicorn.Server(
-        uvicorn.Config(srv_app, host="127.0.0.1", port=port, log_level="warning")
-    )
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 5.0
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert server.started
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
-        sock.close()
-
-
-@pytest.fixture
-def db_engine(tmp_path: Path) -> Iterator[Engine]:
-    db_file = tmp_path / "phase_d.db"
-    eng = create_db_engine(f"sqlite:///{db_file}")
-    init_db(eng)
-    yield eng
-    eng.dispose()
-
-
-@pytest.fixture
-async def client(
-    db_engine: Engine,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> AsyncIterator[httpx.AsyncClient]:
-    runs_dir = tmp_path / "runs"
-    cases_dir = tmp_path / "cases"
-    monkeypatch.setenv("RUNS_DIR", str(runs_dir))
-    monkeypatch.setenv("CASES_DIR", str(cases_dir))
-    monkeypatch.setenv("LLM_MODE", "mock")
-    get_settings.cache_clear()
-
-    session_factory = sessionmaker(
-        bind=db_engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-
-    def _override_db() -> Iterator[Session]:
-        db = session_factory()
-        try:
-            yield db
-        finally:
-            db.close()
-
-    def _override_settings() -> Settings:
-        return Settings(runs_dir=str(runs_dir), cases_dir=str(cases_dir), llm_mode="mock")
-
-    api_app.dependency_overrides[get_db] = _override_db
-    api_app.dependency_overrides[get_settings] = _override_settings
-    try:
-        transport = ASGITransport(app=api_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-            yield c
-    finally:
-        api_app.dependency_overrides.clear()
-        get_settings.cache_clear()
-
+    with start_uvicorn_server(_create_phase_d_target()) as base_url:
+        yield base_url
 
 _SAMPLE_OPENAPI: dict[str, Any] = {
     "openapi": "3.0.3",

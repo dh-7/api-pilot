@@ -38,13 +38,14 @@ import {
   importProjectBundle,
   updateProject,
 } from '@/api/projects';
-import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
 import type { ProjectBundleImportResult, ProjectRead } from '@/api/types';
 import { useProjectStore } from '@/stores/project';
 import { downloadTextFile, formatDateTime } from '@/utils/format';
 
 const router = useRouter();
 const message = useMessage();
+const { runAction } = useAsyncAction(message);
 const projectStore = useProjectStore();
 
 const formModalVisible = ref(false);
@@ -90,45 +91,37 @@ async function handleSaveProject(): Promise<void> {
     message.warning('请输入项目名称');
     return;
   }
-  saving.value = true;
-  try {
-    const desc = projectForm.description.trim() || null;
-    if (isEditMode.value && editingProjectId.value !== null) {
-      await updateProject(editingProjectId.value, {
+  await runAction(
+    async () => {
+      const payload = {
         name: projectForm.name.trim(),
-        description: desc,
-      });
-      message.success('项目已更新');
-      formModalVisible.value = false;
-      await projectStore.loadProjects();
-    } else {
-      const created = await createProject({
-        name: projectForm.name.trim(),
-        description: desc,
-      });
-      message.success(`项目「${created.name}」已创建`);
-      formModalVisible.value = false;
-      await projectStore.loadProjects();
-      enterProject(created.id);
-    }
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    saving.value = false;
-  }
+        description: projectForm.description.trim() || null,
+      };
+      if (isEditMode.value && editingProjectId.value !== null) {
+        await updateProject(editingProjectId.value, payload);
+        message.success('项目已更新');
+        formModalVisible.value = false;
+        await projectStore.loadProjects();
+      } else {
+        const created = await createProject(payload);
+        message.success(`项目「${created.name}」已创建`);
+        formModalVisible.value = false;
+        await projectStore.loadProjects();
+        enterProject(created.id);
+      }
+    },
+    { loadingRef: saving },
+  );
 }
 
 async function handleDeleteProject(proj: ProjectRead): Promise<void> {
-  try {
+  await runAction(async () => {
     await deleteProject(proj.id);
     if (projectStore.activeProjectId === proj.id) {
       projectStore.setActiveProjectId(null);
     }
-    message.success(`已删除项目「${proj.name}」`);
     await projectStore.loadProjects();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  }, { successMessage: `已删除项目「${proj.name}」` });
 }
 
 function openExportModal(proj: ProjectRead): void {
@@ -138,23 +131,18 @@ function openExportModal(proj: ProjectRead): void {
 }
 
 async function handleExportBundle(): Promise<void> {
-  if (!exportingProject.value) {
-    return;
-  }
-  exporting.value = true;
-  try {
-    const yamlContent = await exportProjectBundle(
-      exportingProject.value.id,
-      maskSecretsOnExport.value,
-    );
-    downloadTextFile(`project_${exportingProject.value.id}_bundle.yaml`, yamlContent);
-    message.success('整项目 Bundle YAML 已导出');
-    exportModalVisible.value = false;
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    exporting.value = false;
-  }
+  if (!exportingProject.value) return;
+  await runAction(
+    async () => {
+      const yamlContent = await exportProjectBundle(
+        exportingProject.value!.id,
+        maskSecretsOnExport.value,
+      );
+      downloadTextFile(`project_${exportingProject.value!.id}_bundle.yaml`, yamlContent);
+      exportModalVisible.value = false;
+    },
+    { loadingRef: exporting, successMessage: '整项目 Bundle YAML 已导出' },
+  );
 }
 
 function openImportModal(): void {
@@ -168,19 +156,18 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
     options.onError();
     return;
   }
-  importingBundle.value = true;
-  try {
-    const result = await importProjectBundle(rawFile);
-    importSummary.value = result;
-    message.success(`成功导入项目「${result.project_name}」`);
-    await projectStore.loadProjects();
-    options.onFinish();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-    options.onError();
-  } finally {
-    importingBundle.value = false;
-  }
+  const ok = await runAction(
+    async () => {
+      const result = await importProjectBundle(rawFile);
+      importSummary.value = result;
+      message.success(`成功导入项目「${result.project_name}」`);
+      await projectStore.loadProjects();
+      options.onFinish();
+      return true;
+    },
+    { loadingRef: importingBundle },
+  );
+  if (!ok) options.onError();
 }
 </script>
 

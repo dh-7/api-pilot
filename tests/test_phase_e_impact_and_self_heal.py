@@ -4,25 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
-import threading
-import time
-from collections.abc import AsyncIterator, Iterator
-from pathlib import Path
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
 import pytest
-import uvicorn
 from fastapi import FastAPI, Header, HTTPException
-from httpx import ASGITransport
+from helpers import start_uvicorn_server
 from pydantic import BaseModel
 from sqlalchemy import Engine, select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import sessionmaker
 
-from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import create_db_engine, get_db, init_db
-from api_pilot.main import app as api_app
 from api_pilot.models import CaseRepairProposal, CaseRevision
 from api_pilot.schemas.test_case import AssertionRule, RequestSpec, TestCaseSpec
 from api_pilot.services.ai_diagnoser import _normalize_diagnosis_output
@@ -64,76 +56,8 @@ def _create_phase_e_target() -> FastAPI:
 
 @pytest.fixture
 def phase_e_server() -> Iterator[str]:
-    srv_app = _create_phase_e_target()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    server = uvicorn.Server(
-        uvicorn.Config(srv_app, host="127.0.0.1", port=port, log_level="warning")
-    )
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 5.0
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert server.started
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
-        sock.close()
-
-
-@pytest.fixture
-def db_engine(tmp_path: Path) -> Iterator[Engine]:
-    db_file = tmp_path / "phase_e.db"
-    eng = create_db_engine(f"sqlite:///{db_file}")
-    init_db(eng)
-    yield eng
-    eng.dispose()
-
-
-@pytest.fixture
-async def client(
-    db_engine: Engine,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> AsyncIterator[httpx.AsyncClient]:
-    runs_dir = tmp_path / "runs"
-    cases_dir = tmp_path / "cases"
-    monkeypatch.setenv("RUNS_DIR", str(runs_dir))
-    monkeypatch.setenv("CASES_DIR", str(cases_dir))
-    monkeypatch.setenv("LLM_MODE", "mock")
-    get_settings.cache_clear()
-
-    session_factory = sessionmaker(
-        bind=db_engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-
-    def _override_db() -> Iterator[Session]:
-        db = session_factory()
-        try:
-            yield db
-        finally:
-            db.close()
-
-    def _override_settings() -> Settings:
-        return Settings(runs_dir=str(runs_dir), cases_dir=str(cases_dir), llm_mode="mock")
-
-    api_app.dependency_overrides[get_db] = _override_db
-    api_app.dependency_overrides[get_settings] = _override_settings
-    try:
-        transport = ASGITransport(app=api_app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-            yield c
-    finally:
-        api_app.dependency_overrides.clear()
-        get_settings.cache_clear()
-
+    with start_uvicorn_server(_create_phase_e_target()) as base_url:
+        yield base_url
 
 async def _poll_run(client: httpx.AsyncClient, run_id: int) -> dict[str, Any]:
     detail: dict[str, Any] = {}
@@ -467,3 +391,53 @@ async def test_contract_impact_and_full_self_healing_with_prereq_replay_and_roll
     with session_factory() as db:
         assert list(db.scalars(select(CaseRevision)).all()) == []
         assert list(db.scalars(select(CaseRepairProposal)).all()) == []
+
+
+@pytest.mark.asyncio
+async def test_repair_route_preserves_llm_dynamic_status_codes(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归验证：map_domain_errors 按 MRO 最具体子类匹配，避免 LLM 故障被吞为 500。"""
+    from api_pilot.api import deps, repairs
+    from api_pilot.core.llm_client import (
+        LLMClientError,
+        LLMInvocationError,
+        LLMServiceUnavailableError,
+    )
+
+    # 1. 直接校验 map_domain_errors 在存在宽泛基类时仍优先命中更具体子类与动态状态码
+    with pytest.raises(HTTPException) as exc_502:
+        with deps.map_domain_errors(
+            {RuntimeError: 500},
+            dynamic_status_types=(LLMClientError,),
+        ):
+            raise LLMInvocationError("upstream gateway timeout")
+    assert exc_502.value.status_code == 502
+
+    with pytest.raises(HTTPException) as exc_503:
+        with deps.map_domain_errors(
+            {RuntimeError: 500},
+            dynamic_status_types=(LLMClientError,),
+        ):
+            raise LLMServiceUnavailableError("circuit breaker open")
+    assert exc_503.value.status_code == 503
+
+    # 2. 端到端校验 POST /repair-proposals 遇上游 LLM 异常返回 502 / 503（而非 500）
+    async def _raise_502(*_args: Any, **_kwargs: Any) -> Any:
+        raise LLMInvocationError("upstream bad gateway")
+
+    monkeypatch.setattr(repairs, "generate_repair_proposal", _raise_502)
+    resp_502 = await client.post("/api/v1/case-results/999999/repair-proposals")
+    assert resp_502.status_code == 502
+
+    async def _raise_503(*_args: Any, **_kwargs: Any) -> Any:
+        raise LLMServiceUnavailableError("llm temporarily unavailable")
+
+    monkeypatch.setattr(repairs, "generate_repair_proposal", _raise_503)
+    resp_503 = await client.post("/api/v1/case-results/999999/repair-proposals")
+    assert resp_503.status_code == 503
+
+    # 3. 确认共享 _REPAIR_ERRORS 不再吞并意外 RuntimeError
+    assert RuntimeError not in repairs._REPAIR_ERRORS
+    assert repairs._VERIFY_REPAIR_ERRORS[RuntimeError] == 500

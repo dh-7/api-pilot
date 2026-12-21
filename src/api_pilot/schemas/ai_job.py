@@ -7,7 +7,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from api_pilot.schemas.test_case import CaseType, CoverageLevel, LoadProfile
+from api_pilot.schemas.test_case import (
+    CaseType,
+    CoverageLevel,
+    LoadProfile,
+    _normalize_optional_text_list,
+)
 
 AiJobType = Literal["endpoint", "flow", "batch_endpoints", "diagnose_run"]
 AiJobStatus = Literal[
@@ -63,15 +68,8 @@ class BatchGenerateEndpointsRequest(BaseModel):
 
     @field_validator("business_rules", "role_matrix", mode="before")
     @classmethod
-    def _normalize_optional_text_list(cls, value: Any) -> list[str]:
-        if value is None:
-            return []
-        if isinstance(value, str):
-            cleaned = value.strip()
-            return [cleaned] if cleaned else []
-        if isinstance(value, list):
-            return [str(item).strip() for item in value if str(item).strip()]
-        raise ValueError("must be a list of strings")
+    def _normalize_rules(cls, value: Any) -> list[str]:
+        return _normalize_optional_text_list(value)
 
 
 class AiGenerationJobItemSummary(BaseModel):

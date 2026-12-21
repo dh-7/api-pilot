@@ -14,6 +14,7 @@ import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from helpers import init_isolated_db, make_test_settings, override_app_env
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -42,22 +43,19 @@ from api_pilot.services.maintenance_service import (
 
 
 def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
-    db_file = tmp_path / "m5_m6.db"
-    base: dict[str, Any] = {
-        "database_url": f"sqlite:///{db_file.as_posix()}",
-        "runs_dir": str(tmp_path / "runs"),
-        "cases_dir": str(tmp_path / "cases"),
-        "backups_dir": str(tmp_path / "backups"),
-        "llm_mode": "mock",
-        "redis_url": "",
-        "auth_enabled": True,
-        "allow_private_network_urls": True,
-        "apipilot_secret_key": "test-m5-m6-enterprise-secret-key-32-bytes",
-        "rate_limit_login_per_minute": 50,
-        "rate_limit_llm_per_minute": 50,
-    }
-    base.update(overrides)
-    return Settings(**base)
+    return make_test_settings(
+        tmp_path,
+        "m5_m6.db",
+        {
+            "redis_url": "",
+            "auth_enabled": True,
+            "allow_private_network_urls": True,
+            "apipilot_secret_key": "test-m5-m6-enterprise-secret-key-32-bytes",
+            "rate_limit_login_per_minute": 50,
+            "rate_limit_llm_per_minute": 50,
+        },
+        **overrides,
+    )
 
 
 @pytest.fixture
@@ -65,33 +63,14 @@ def isolated_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Sessio
     settings = _make_settings(tmp_path)
     get_coordinator(settings).reset()
     metrics_registry.reset()
-    db_engine = create_db_engine(settings.database_url)
-    init_db(db_engine)
-    factory = sessionmaker(
-        bind=db_engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-    with factory() as db:
-        ensure_initial_admin(db, settings=settings)
-
-    def _override_db() -> Iterator[Session]:
-        session = factory()
+    db_engine, factory = init_isolated_db(settings, with_admin=True)
+    with override_app_env(settings, factory):
         try:
-            yield session
+            yield settings, factory, tmp_path
         finally:
-            session.close()
-
-    app.dependency_overrides[get_db] = _override_db
-    app.dependency_overrides[get_settings] = lambda: settings
-    try:
-        yield settings, factory, tmp_path
-    finally:
-        app.dependency_overrides.clear()
-        get_coordinator(settings).reset()
-        metrics_registry.reset()
-        db_engine.dispose()
+            get_coordinator(settings).reset()
+            metrics_registry.reset()
+            db_engine.dispose()
 
 
 @pytest.fixture

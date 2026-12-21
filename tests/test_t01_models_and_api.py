@@ -1,17 +1,14 @@
 """Integration tests for T01: database schema, ORM cascades, and core CRUD APIs."""
 
-from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import httpx
 import pytest
-from httpx import ASGITransport
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.main import app
 from api_pilot.models import (
     ApiEndpoint,
@@ -23,72 +20,6 @@ from api_pilot.models import (
     TestRun,
     TestSuite,
 )
-
-
-@pytest.fixture
-def db_engine(tmp_path: Path) -> Iterator[Engine]:
-    """Create an isolated file-backed SQLite engine in tmp_path."""
-    db_file = tmp_path / "test_api_pilot.db"
-    test_engine = create_db_engine(f"sqlite:///{db_file}")
-    init_db(test_engine)
-    yield test_engine
-    test_engine.dispose()
-
-
-@pytest.fixture
-def db_session(db_engine: Engine) -> Iterator[Session]:
-    """Provide a SQLAlchemy session bound to the isolated test engine."""
-    testing_session_local = sessionmaker(
-        bind=db_engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-    session = testing_session_local()
-    try:
-        yield session
-    finally:
-        session.close()
-
-
-@pytest.fixture
-async def client(
-    db_engine: Engine,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> AsyncIterator[httpx.AsyncClient]:
-    """Provide an AsyncClient wired to the isolated test database and mock LLM mode."""
-    cases_dir = tmp_path / "cases"
-    monkeypatch.setenv("CASES_DIR", str(cases_dir))
-    monkeypatch.setenv("LLM_MODE", "mock")
-    get_settings.cache_clear()
-
-    testing_session_local = sessionmaker(
-        bind=db_engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-
-    def _override_get_db() -> Iterator[Session]:
-        db = testing_session_local()
-        try:
-            yield db
-        finally:
-            db.close()
-
-    def _override_get_settings() -> Settings:
-        return Settings(cases_dir=str(cases_dir), llm_mode="mock")
-
-    app.dependency_overrides[get_db] = _override_get_db
-    app.dependency_overrides[get_settings] = _override_get_settings
-    try:
-        transport = ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
-            yield async_client
-    finally:
-        app.dependency_overrides.clear()
-        get_settings.cache_clear()
 
 
 def test_all_eight_tables_and_sqlite_pragmas(db_engine: Engine) -> None:

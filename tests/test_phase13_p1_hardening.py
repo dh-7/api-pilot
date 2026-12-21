@@ -18,17 +18,21 @@ import httpx
 import pytest
 import yaml
 from alembic.config import Config as AlembicConfig
+from helpers import init_isolated_db, make_test_settings, override_app_env
 from sqlalchemy import Connection, inspect, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from alembic import command as alembic_command
-from api_pilot.cli import EXIT_SUCCESS, EXIT_TEST_FAILED, EXIT_TIMEOUT_OR_CANCELLED
-from api_pilot.cli import main as cli_main
+from api_pilot.cli import (
+    EXIT_SUCCESS,
+    EXIT_TEST_FAILED,
+    EXIT_TIMEOUT_OR_CANCELLED,
+    main as cli_main,
+)
 from api_pilot.core.config import Settings
 from api_pilot.core.db import (
     create_db_engine,
     db_utc_datetime,
-    get_db,
     init_db,
     session_factory_from_db,
 )
@@ -60,7 +64,7 @@ from api_pilot.models import (
     User,
 )
 from api_pilot.services import auth_service as auth_service_mod
-from api_pilot.services.auth_service import ensure_initial_admin, get_client_ip
+from api_pilot.services.auth_service import get_client_ip
 from api_pilot.services.case_storage import CaseYamlError, parse_cases_yaml_bytes
 from api_pilot.services.maintenance_service import cleanup_expired_runs
 from api_pilot.services.scheduler_service import MaintenanceTicker
@@ -68,61 +72,35 @@ from api_pilot.services.worker_service import _write_worker_health_file, resolve
 
 
 def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
-    db_file = tmp_path / "phase13.db"
-    base: dict[str, Any] = {
-        "database_url": f"sqlite:///{db_file.as_posix()}",
-        "runs_dir": str(tmp_path / "runs"),
-        "cases_dir": str(tmp_path / "cases"),
-        "backups_dir": str(tmp_path / "backups"),
-        "llm_mode": "mock",
-        "auth_enabled": True,
-        "apipilot_secret_key": "test-phase13-jwt-signing-secret-key-at-least-32-bytes",
-        "apipilot_encryption_key": "phase13-aes-encryption-secret-key-at-least-32-bytes",
-        "metrics_auth_token": "phase13-metrics-token-secret",
-        "rate_limit_login_per_minute": 20,
-        "rate_limit_llm_per_minute": 30,
-        "llm_daily_token_quota": 0,
-    }
-    base.update(overrides)
-    return Settings(**base)
+    return make_test_settings(
+        tmp_path,
+        "phase13.db",
+        {
+            "auth_enabled": True,
+            "apipilot_secret_key": "test-phase13-jwt-signing-secret-key-at-least-32-bytes",
+            "apipilot_encryption_key": "phase13-aes-encryption-secret-key-at-least-32-bytes",
+            "metrics_auth_token": "phase13-metrics-token-secret",
+            "rate_limit_login_per_minute": 20,
+            "rate_limit_llm_per_minute": 30,
+            "llm_daily_token_quota": 0,
+        },
+        **overrides,
+    )
 
 
 @pytest.fixture
 def p13_env(tmp_path: Path) -> Iterator[tuple[Settings, sessionmaker[Session], Path]]:
     reset_coordinator()
     metrics_registry.reset()
-    reset_coordinator()
     settings = _make_settings(tmp_path)
-    db_engine = create_db_engine(settings.database_url)
-    init_db(db_engine)
-    factory = sessionmaker(
-        bind=db_engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-    with factory() as db:
-        ensure_initial_admin(db, settings=settings)
-
-    def _override_db() -> Iterator[Session]:
-        session = factory()
+    db_engine, factory = init_isolated_db(settings, with_admin=True)
+    with override_app_env(settings, factory):
         try:
-            yield session
+            yield settings, factory, tmp_path
         finally:
-            session.close()
-
-    from api_pilot.core.config import get_settings
-
-    app.dependency_overrides[get_db] = _override_db
-    app.dependency_overrides[get_settings] = lambda: settings
-    try:
-        yield settings, factory, tmp_path
-    finally:
-        app.dependency_overrides.clear()
-        reset_coordinator()
-        metrics_registry.reset()
-        reset_coordinator()
-        db_engine.dispose()
+            reset_coordinator()
+            metrics_registry.reset()
+            db_engine.dispose()
 
 
 async def _login_user(client: httpx.AsyncClient, username: str, password: str) -> str:

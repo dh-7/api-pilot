@@ -1,5 +1,5 @@
 import type { CaseType, CoverageLevel, FlowMode } from './common';
-import type { LoadProfile, TestCaseRead, TestCaseSpec } from './case';
+import type { LoadProfile, TestCaseSpec } from './case';
 
 export interface DroppedCaseInfo {
   index: number;
@@ -117,28 +117,6 @@ export interface ProjectCoverageReport {
   endpoints: EndpointCoverageReport[];
 }
 
-export interface GenerateCasesResponse {
-  endpoint_id: number;
-  project_id: number;
-  saved: boolean;
-  total: number;
-  retries: number;
-  llm_mode: string;
-  llm_provider: string;
-  llm_model: string;
-  data_files_created?: string[];
-  coverage_summary?: {
-    total_points: number;
-    covered_points: number;
-    coverage_rate: number;
-    categories: CategoryCoverageRead[];
-  } | null;
-  dropped_cases?: DroppedCaseInfo[];
-  quality_warnings?: QualityWarningInfo[];
-  probe_observations?: ProbeObservationInfo[];
-  cases: Array<TestCaseRead | TestCaseSpec>;
-}
-
 export interface GenerateFlowRequest {
   endpoint_ids: number[];
   scenario?: string | null;
@@ -156,23 +134,6 @@ export interface GenerateFlowRequest {
   create_suite?: boolean;
   suite_name?: string | null;
 }
-
-export interface GenerateFlowResponse {
-  project_id: number;
-  saved: boolean;
-  suite_id: number | null;
-  total: number;
-  retries: number;
-  llm_mode: string;
-  llm_provider: string;
-  llm_model: string;
-  ordered_endpoint_ids?: number[];
-  dropped_cases?: DroppedCaseInfo[];
-  quality_warnings?: QualityWarningInfo[];
-  probe_observations?: ProbeObservationInfo[];
-  cases: Array<TestCaseRead | TestCaseSpec>;
-}
-
 
 export type AiJobType = 'endpoint' | 'flow' | 'batch_endpoints' | 'diagnose_run';
 export type AiJobStatus =
@@ -256,21 +217,8 @@ export interface AiGenerationJobRead {
   updated_at: string;
 }
 
-export interface BatchGenerateEndpointsRequest {
+export interface BatchGenerateEndpointsRequest extends GenerateCasesRequest {
   endpoint_ids: number[];
-  strategies?: CaseType[];
-  available_vars?: string[];
-  coverage_level?: CoverageLevel;
-  max_cases?: number | null;
-  use_ddt_matrix?: boolean;
-  load_profile?: LoadProfile | null;
-  business_rules?: string[];
-  role_matrix?: string[];
-  env_id?: number | null;
-  probe?: boolean;
-  probe_unsafe_methods?: boolean;
-  llm_config_id?: number | null;
-  save?: boolean;
   concurrency?: number | null;
   create_suite?: boolean;
   suite_name?: string | null;

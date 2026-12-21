@@ -724,6 +724,17 @@ ALL_CASE_STRATEGIES: tuple[CaseType, ...] = (
 )
 
 
+def _normalize_optional_text_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    raise ValueError("must be a list of strings")
+
+
 class GenerateCasesRequest(BaseModel):
     """Request payload for AI-assisted test case generation on an endpoint."""
 
@@ -753,15 +764,8 @@ class GenerateCasesRequest(BaseModel):
 
     @field_validator("business_rules", "role_matrix", mode="before")
     @classmethod
-    def _normalize_optional_text_list(cls, value: Any) -> list[str]:
-        if value is None:
-            return []
-        if isinstance(value, str):
-            cleaned = value.strip()
-            return [cleaned] if cleaned else []
-        if isinstance(value, list):
-            return [str(item).strip() for item in value if str(item).strip()]
-        raise ValueError("must be a list of strings")
+    def _normalize_rules(cls, value: Any) -> list[str]:
+        return _normalize_optional_text_list(value)
 
 
 class GenerateCasesResponse(BaseModel):
@@ -805,14 +809,7 @@ class GenerateFlowRequest(BaseModel):
     @field_validator("business_rules", "role_matrix", mode="before")
     @classmethod
     def _normalize_flow_text_list(cls, value: Any) -> list[str]:
-        if value is None:
-            return []
-        if isinstance(value, str):
-            cleaned = value.strip()
-            return [cleaned] if cleaned else []
-        if isinstance(value, list):
-            return [str(item).strip() for item in value if str(item).strip()]
-        raise ValueError("must be a list of strings")
+        return _normalize_optional_text_list(value)
 
 
 class GenerateFlowResponse(BaseModel):

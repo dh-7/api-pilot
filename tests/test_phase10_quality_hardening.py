@@ -75,8 +75,7 @@ from api_pilot.services.response_probe import (
     redact_probe_data,
 )
 from api_pilot.specs.openapi_parser import parse_swagger_or_openapi_bytes
-from target_app.main import app as target_app
-from target_app.main import reset_state as reset_target_state
+from target_app.main import app as target_app, reset_state as reset_target_state
 
 
 @pytest.fixture()

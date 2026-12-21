@@ -1,9 +1,4 @@
-export function downloadTextFile(
-  filename: string,
-  content: string,
-  mimeType = 'text/yaml;charset=utf-8',
-): void {
-  const blob = new Blob([content], { type: mimeType });
+export function downloadBlobFile(filename: string, blob: Blob): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
@@ -12,6 +7,14 @@ export function downloadTextFile(
   anchor.click();
   document.body.removeChild(anchor);
   URL.revokeObjectURL(url);
+}
+
+export function downloadTextFile(
+  filename: string,
+  content: string,
+  mimeType = 'text/yaml;charset=utf-8',
+): void {
+  downloadBlobFile(filename, new Blob([content], { type: mimeType }));
 }
 
 export function formatDateTime(value: string | null | undefined): string {

@@ -2,21 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from pathlib import Path
 from typing import Any
 
-EXECUTOR_PATH = Path(__file__).resolve().parent.parent / "engine" / "test_executor.py"
-SRC_ROOT = Path(__file__).resolve().parent.parent.parent
-PROJECT_ROOT = SRC_ROOT.parent
-
-_SUBPROCESS_TIMEOUT_SECONDS = 120.0
-_TERMINAL_RUN_STATUSES = frozenset(
-    {"completed", "failed", "cancelled", "timed_out", "interrupted"}
-)
-_background_tasks: set[asyncio.Task[None]] = set()
 logger = logging.getLogger(__name__)
 
 def _read_new_stream_lines(

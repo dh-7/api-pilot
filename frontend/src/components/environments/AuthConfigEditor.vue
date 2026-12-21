@@ -787,18 +787,6 @@ async function handleTestAuth(): Promise<void> {
   margin-top: 12px;
 }
 
-.grid-2 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.grid-4 {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
 .grid-method-path {
   display: grid;
   grid-template-columns: 120px 1fr;
@@ -806,8 +794,6 @@ async function handleTestAuth(): Promise<void> {
 }
 
 @media (max-width: 640px) {
-  .grid-2,
-  .grid-4,
   .grid-method-path {
     grid-template-columns: 1fr;
   }

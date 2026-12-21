@@ -4,25 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
-import threading
 import time
-from collections.abc import AsyncIterator, Iterator
-from pathlib import Path
 from typing import Any
 
 import httpx
-import pytest
-import uvicorn
-from httpx import ASGITransport
-from sqlalchemy import Engine
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
 
-from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.engine.extractor import evaluate_assertions
 from api_pilot.engine.test_executor import execute_run
-from api_pilot.main import app
 from api_pilot.models import ApiEndpoint, Project, TestCase
 from api_pilot.services.coverage_planner import (
     evaluate_endpoint_coverage,
@@ -33,109 +22,6 @@ from api_pilot.services.coverage_planner import (
 )
 from api_pilot.specs import parse_openapi_dict
 from target_app.main import app as target_app
-from target_app.main import reset_state as reset_target_state
-
-
-@pytest.fixture
-def db_engine(tmp_path: Path) -> Iterator[Engine]:
-    """Create an isolated file-backed SQLite engine in tmp_path."""
-    db_file = tmp_path / "test_full_dim.db"
-    test_engine = create_db_engine(f"sqlite:///{db_file}")
-    init_db(test_engine)
-    yield test_engine
-    test_engine.dispose()
-
-
-@pytest.fixture
-def db_session(db_engine: Engine) -> Iterator[Session]:
-    """Provide a SQLAlchemy session for unit-level coverage planner checks."""
-    factory = sessionmaker(
-        bind=db_engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-    session = factory()
-    try:
-        yield session
-    finally:
-        session.close()
-
-
-@pytest.fixture
-async def client(
-    db_engine: Engine,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> AsyncIterator[httpx.AsyncClient]:
-    """Provide an AsyncClient wired to isolated DB, RUNS_DIR, CASES_DIR, and mock LLM."""
-    runs_dir = tmp_path / "runs"
-    cases_dir = tmp_path / "cases"
-    isolated_cwd = tmp_path / "cwd"
-    isolated_cwd.mkdir(parents=True, exist_ok=True)
-    monkeypatch.chdir(isolated_cwd)
-    monkeypatch.setenv("RUNS_DIR", str(runs_dir))
-    monkeypatch.setenv("CASES_DIR", str(cases_dir))
-    monkeypatch.setenv("LLM_MODE", "mock")
-    get_settings.cache_clear()
-
-    testing_session_local = sessionmaker(
-        bind=db_engine,
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-
-    def _override_get_db() -> Iterator[Session]:
-        db = testing_session_local()
-        try:
-            yield db
-        finally:
-            db.close()
-
-    def _override_get_settings() -> Settings:
-        return Settings(
-            runs_dir=str(runs_dir),
-            cases_dir=str(cases_dir),
-            llm_mode="mock",
-        )
-
-    app.dependency_overrides[get_db] = _override_get_db
-    app.dependency_overrides[get_settings] = _override_get_settings
-    try:
-        transport = ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
-            yield async_client
-    finally:
-        app.dependency_overrides.clear()
-        get_settings.cache_clear()
-
-
-@pytest.fixture
-def live_target_base_url() -> Iterator[str]:
-    """Start target_app on a free local port in a background thread."""
-    reset_target_state()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-
-    config = uvicorn.Config(target_app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-    thread.start()
-
-    deadline = time.monotonic() + 5.0
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert server.started
-
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
-        sock.close()
-        reset_target_state()
 
 
 def test_new_assertions_and_raw_body_execution(live_target_base_url: str) -> None:

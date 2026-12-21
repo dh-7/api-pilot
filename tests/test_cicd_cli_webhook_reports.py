@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
 import subprocess
 import sys
-import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator, Iterator
@@ -16,15 +14,15 @@ from typing import Any
 
 import httpx
 import pytest
-import uvicorn
 from fastapi import FastAPI
+from helpers import start_uvicorn_server
 from httpx import ASGITransport
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.cli import main as cli_main
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import create_db_engine, get_db, init_db
+from api_pilot.core.db import get_db
 from api_pilot.main import app
 from api_pilot.services import export_run_html_report, export_run_junit_xml
 
@@ -53,43 +51,8 @@ def _build_ci_target_and_callback_app() -> tuple[FastAPI, list[dict[str, Any]]]:
 def ci_host() -> Iterator[tuple[str, list[dict[str, Any]]]]:
     """Run local HTTP host for target endpoints and webhook callback receiver."""
     host_app, callbacks = _build_ci_target_and_callback_app()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-
-    config = uvicorn.Config(host_app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-
-    base_url = f"http://127.0.0.1:{port}"
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline:
-        try:
-            resp = httpx.get(f"{base_url}/ok", timeout=1.0)
-            if resp.status_code == 200:
-                break
-        except httpx.HTTPError:
-            time.sleep(0.05)
-    else:
-        server.should_exit = True
-        thread.join(timeout=2.0)
-        raise RuntimeError("Stage3 CI host failed to start")
-
-    yield base_url, callbacks
-    server.should_exit = True
-    thread.join(timeout=5.0)
-
-
-@pytest.fixture
-def db_engine(tmp_path: Path) -> Iterator[Engine]:
-    db_file = tmp_path / "test_stage3.db"
-    test_engine = create_db_engine(f"sqlite:///{db_file}")
-    init_db(test_engine)
-    yield test_engine
-    test_engine.dispose()
-
+    with start_uvicorn_server(host_app) as base_url:
+        yield base_url, callbacks
 
 @pytest.fixture
 async def client(

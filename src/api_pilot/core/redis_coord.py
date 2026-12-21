@@ -248,47 +248,44 @@ class InMemoryCoordinator:
             if existing is not None and existing[0] == token:
                 self._locks.pop(lock_key, None)
 
-    def publish_run_cancel(self, run_id: int, *, ttl_seconds: int = 3600) -> None:
+    def _publish_cancel(self, store: dict[int, float], item_id: int, ttl_seconds: int) -> None:
         now = time.monotonic()
         with self._lock:
-            self._evict_expiring_map(self._cancels, now, exp_getter=lambda v: v)
-            self._cancels[run_id] = now + max(10, int(ttl_seconds))
+            self._evict_expiring_map(store, now, exp_getter=lambda v: v)
+            store[item_id] = now + max(10, int(ttl_seconds))
+
+    def _is_cancel(self, store: dict[int, float], item_id: int) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            exp = store.get(item_id)
+            if exp is None:
+                return False
+            if exp <= now:
+                store.pop(item_id, None)
+                return False
+            return True
+
+    def _clear_cancel(self, store: dict[int, float], item_id: int) -> None:
+        with self._lock:
+            store.pop(item_id, None)
+
+    def publish_run_cancel(self, run_id: int, *, ttl_seconds: int = 3600) -> None:
+        self._publish_cancel(self._cancels, run_id, ttl_seconds)
 
     def is_cancel_signaled(self, run_id: int) -> bool:
-        now = time.monotonic()
-        with self._lock:
-            exp = self._cancels.get(run_id)
-            if exp is None:
-                return False
-            if exp <= now:
-                self._cancels.pop(run_id, None)
-                return False
-            return True
+        return self._is_cancel(self._cancels, run_id)
 
     def clear_cancel_signal(self, run_id: int) -> None:
-        with self._lock:
-            self._cancels.pop(run_id, None)
+        self._clear_cancel(self._cancels, run_id)
 
     def publish_ai_job_cancel(self, job_id: int, *, ttl_seconds: int = 3600) -> None:
-        now = time.monotonic()
-        with self._lock:
-            self._evict_expiring_map(self._ai_job_cancels, now, exp_getter=lambda v: v)
-            self._ai_job_cancels[job_id] = now + max(10, int(ttl_seconds))
+        self._publish_cancel(self._ai_job_cancels, job_id, ttl_seconds)
 
     def is_ai_job_cancel_signaled(self, job_id: int) -> bool:
-        now = time.monotonic()
-        with self._lock:
-            exp = self._ai_job_cancels.get(job_id)
-            if exp is None:
-                return False
-            if exp <= now:
-                self._ai_job_cancels.pop(job_id, None)
-                return False
-            return True
+        return self._is_cancel(self._ai_job_cancels, job_id)
 
     def clear_ai_job_cancel_signal(self, job_id: int) -> None:
-        with self._lock:
-            self._ai_job_cancels.pop(job_id, None)
+        self._clear_cancel(self._ai_job_cancels, job_id)
 
     def set_ephemeral(
         self,
@@ -498,47 +495,45 @@ class RedisCoordinator:
         except Exception:
             logger.debug("Ignoring Redis lock release failure for %s", lock_key)
 
-    def publish_run_cancel(self, run_id: int, *, ttl_seconds: int = 3600) -> None:
-        key = f"apipilot:run:cancel:{run_id}"
+    def _publish_cancel(self, prefix: str, item_id: int, ttl_seconds: int, op: str) -> None:
         try:
-            self._client.set(key, "1", ex=max(10, int(ttl_seconds)))
-            self._client.publish("apipilot:run:cancel", str(run_id))
+            self._client.set(f"{prefix}:{item_id}", "1", ex=max(10, int(ttl_seconds)))
+            self._client.publish(prefix, str(item_id))
         except Exception as exc:
-            self._log_redis_error("publish_run_cancel", exc)
+            self._log_redis_error(op, exc)
+
+    def _is_cancel(self, prefix: str, item_id: int, op: str) -> bool:
+        try:
+            return bool(self._client.exists(f"{prefix}:{item_id}"))
+        except self._redis_error_cls as exc:
+            self._log_redis_error(op, exc)
+            return False
+
+    def _clear_cancel(self, prefix: str, item_id: int, op: str) -> None:
+        try:
+            self._client.delete(f"{prefix}:{item_id}")
+        except self._redis_error_cls as exc:
+            self._log_redis_error(op, exc)
+
+    def publish_run_cancel(self, run_id: int, *, ttl_seconds: int = 3600) -> None:
+        self._publish_cancel("apipilot:run:cancel", run_id, ttl_seconds, "publish_run_cancel")
 
     def is_cancel_signaled(self, run_id: int) -> bool:
-        try:
-            return bool(self._client.exists(f"apipilot:run:cancel:{run_id}"))
-        except self._redis_error_cls as exc:
-            self._log_redis_error("is_cancel_signaled", exc)
-            return False
+        return self._is_cancel("apipilot:run:cancel", run_id, "is_cancel_signaled")
 
     def clear_cancel_signal(self, run_id: int) -> None:
-        try:
-            self._client.delete(f"apipilot:run:cancel:{run_id}")
-        except self._redis_error_cls as exc:
-            self._log_redis_error("clear_cancel_signal", exc)
+        self._clear_cancel("apipilot:run:cancel", run_id, "clear_cancel_signal")
 
     def publish_ai_job_cancel(self, job_id: int, *, ttl_seconds: int = 3600) -> None:
-        key = f"apipilot:ai_job:cancel:{job_id}"
-        try:
-            self._client.set(key, "1", ex=max(10, int(ttl_seconds)))
-            self._client.publish("apipilot:ai_job:cancel", str(job_id))
-        except Exception as exc:
-            self._log_redis_error("publish_ai_job_cancel", exc)
+        self._publish_cancel(
+            "apipilot:ai_job:cancel", job_id, ttl_seconds, "publish_ai_job_cancel"
+        )
 
     def is_ai_job_cancel_signaled(self, job_id: int) -> bool:
-        try:
-            return bool(self._client.exists(f"apipilot:ai_job:cancel:{job_id}"))
-        except self._redis_error_cls as exc:
-            self._log_redis_error("is_ai_job_cancel_signaled", exc)
-            return False
+        return self._is_cancel("apipilot:ai_job:cancel", job_id, "is_ai_job_cancel_signaled")
 
     def clear_ai_job_cancel_signal(self, job_id: int) -> None:
-        try:
-            self._client.delete(f"apipilot:ai_job:cancel:{job_id}")
-        except self._redis_error_cls as exc:
-            self._log_redis_error("clear_ai_job_cancel_signal", exc)
+        self._clear_cancel("apipilot:ai_job:cancel", job_id, "clear_ai_job_cancel_signal")
 
     def set_ephemeral(
         self,

@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { computed, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useAsyncAction } from '@/composables/useAsyncAction';
+import { useTablePage } from '@/composables/useTablePage';
+import { useWindowWidth } from '@/composables/useWindowWidth';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NButton,
@@ -66,6 +69,7 @@ import {
   type ModuleTreeOption,
 } from '@/utils/moduleTree';
 import {
+  downloadBlobFile,
   downloadTextFile,
   formatCaseTypeLabel,
   formatDateTime,
@@ -84,18 +88,13 @@ const message = useMessage();
 const aiJobsStore = useAiJobsStore();
 
 const pid = computed(() => Number(route.params.pid));
-const loading = ref(false);
 const cases = ref<TestCaseRead[]>([]);
 const endpoints = ref<EndpointRead[]>([]);
 const dataFiles = ref<DataFileSummary[]>([]);
 const moduleSummaries = ref<CaseModuleSummary[]>([]);
 const moduleSearch = ref('');
 const moduleTreeCollapsed = ref(false);
-const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280);
-
-function onWindowResize(): void {
-  windowWidth.value = window.innerWidth;
-}
+const windowWidth = useWindowWidth();
 
 const showSideTree = computed(() => windowWidth.value >= 1200 && !moduleTreeCollapsed.value);
 const isActionsFixed = computed(() => windowWidth.value >= 768);
@@ -194,14 +193,8 @@ const reviewStatusOptions: SelectOption[] = [
   { label: '已驳回', value: 'rejected' },
 ];
 
-const pagination = reactive({
-  page: 1,
-  pageSize: 20,
-  itemCount: 0,
-  showSizePicker: true,
-  pageSizes: [20, 50, 100],
-  prefix: ({ itemCount }: { itemCount?: number }) => `共 ${itemCount ?? 0} 条`,
-});
+const { pagination, loading, offset, bindHandlers } = useTablePage();
+const { runAction } = useAsyncAction(message);
 
 async function loadSupportData(): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) {
@@ -231,29 +224,25 @@ async function loadModulesOnly(): Promise<void> {
 }
 
 async function loadCasesPage(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) {
-    return;
-  }
-  loading.value = true;
-  try {
-    const res = await listCasesPaged(pid.value, {
-      endpointId: filterEndpointId.value,
-      module: filterModule.value,
-      modulePrefix: filterModulePrefix.value,
-      caseType: filterCaseType.value,
-      reviewStatus: filterReviewStatus.value,
-      keyword: filterKeyword.value,
-      limit: pagination.pageSize,
-      offset: (pagination.page - 1) * pagination.pageSize,
-    });
-    cases.value = res.items;
-    pagination.itemCount = res.total;
-    checkedRowKeys.value = [];
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    loading.value = false;
-  }
+  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
+  await runAction(
+    async () => {
+      const res = await listCasesPaged(pid.value, {
+        endpointId: filterEndpointId.value,
+        module: filterModule.value,
+        modulePrefix: filterModulePrefix.value,
+        caseType: filterCaseType.value,
+        reviewStatus: filterReviewStatus.value,
+        keyword: filterKeyword.value,
+        limit: pagination.pageSize,
+        offset: offset(),
+      });
+      cases.value = res.items;
+      pagination.itemCount = res.total;
+      checkedRowKeys.value = [];
+    },
+    { loadingRef: loading },
+  );
 }
 
 async function loadAll(): Promise<void> {
@@ -265,16 +254,7 @@ function handleFilterChange(): void {
   void loadCasesPage();
 }
 
-function handlePageChange(page: number): void {
-  pagination.page = page;
-  void loadCasesPage();
-}
-
-function handlePageSizeChange(pageSize: number): void {
-  pagination.pageSize = pageSize;
-  pagination.page = 1;
-  void loadCasesPage();
-}
+const { handlePageChange, handlePageSizeChange } = bindHandlers(loadCasesPage);
 
 function selectModule(mod: string | null, usePrefix = false): void {
   filterModule.value = mod;
@@ -317,7 +297,7 @@ async function handleCloneCase(row: TestCaseRead): Promise<void> {
 async function openAddToSuiteModal(): Promise<void> {
   if (checkedRowKeys.value.length === 0) return;
   addToSuiteModalVisible.value = true;
-  try {
+  await runAction(async () => {
     suitesList.value = (await listSuitesPaged(pid.value, { limit: 500, offset: 0 })).items;
     if (suitesList.value.length > 0) {
       addToSuiteMode.value = 'existing';
@@ -327,153 +307,120 @@ async function openAddToSuiteModal(): Promise<void> {
       targetSuiteId.value = null;
     }
     newSuiteName.value = '';
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  });
 }
 
 async function handleConfirmAddToSuite(): Promise<void> {
   const selectedIds = [...checkedRowKeys.value];
   if (selectedIds.length === 0) return;
-
-  addingToSuite.value = true;
-  try {
-    if (addToSuiteMode.value === 'new') {
-      const cleanName = newSuiteName.value.trim();
-      if (!cleanName) {
-        message.warning('请输入新测试集名称');
-        addingToSuite.value = false;
+  if (addToSuiteMode.value === 'new' && !newSuiteName.value.trim()) {
+    message.warning('请输入新测试集名称');
+    return;
+  }
+  if (addToSuiteMode.value !== 'new' && !targetSuiteId.value) {
+    message.warning('请选择目标测试集');
+    return;
+  }
+  await runAction(
+    async () => {
+      if (addToSuiteMode.value === 'new') {
+        const cleanName = newSuiteName.value.trim();
+        await createSuite(pid.value, { name: cleanName, case_ids: selectedIds });
+        message.success(`已创建测试集「${cleanName}」并加入 ${selectedIds.length} 条用例`);
+        addToSuiteModalVisible.value = false;
+        checkedRowKeys.value = [];
         return;
       }
-      await createSuite(pid.value, {
-        name: cleanName,
-        case_ids: selectedIds,
-      });
-      message.success(`已创建测试集「${cleanName}」并加入 ${selectedIds.length} 条用例`);
+      const latestSuite = await getSuite(targetSuiteId.value!);
+      const existingSet = new Set(latestSuite.case_ids);
+      const toAppend = selectedIds.filter((id) => !existingSet.has(id));
+      if (toAppend.length === 0) {
+        message.info(`所选 ${selectedIds.length} 条用例均已在测试集「${latestSuite.name}」中，无需重复添加`);
+        addToSuiteModalVisible.value = false;
+        return;
+      }
+      await updateSuite(latestSuite.id, { case_ids: [...latestSuite.case_ids, ...toAppend] });
+      const skipped = selectedIds.length - toAppend.length;
+      message.success(
+        `已加入测试集「${latestSuite.name}」：新增 ${toAppend.length} 条` +
+          (skipped > 0 ? `，跳过 ${skipped} 条已存在` : ''),
+      );
       addToSuiteModalVisible.value = false;
       checkedRowKeys.value = [];
-      return;
-    }
-
-    if (!targetSuiteId.value) {
-      message.warning('请选择目标测试集');
-      addingToSuite.value = false;
-      return;
-    }
-    const latestSuite = await getSuite(targetSuiteId.value);
-    const existingSet = new Set(latestSuite.case_ids);
-    const toAppend = selectedIds.filter((id) => !existingSet.has(id));
-    if (toAppend.length === 0) {
-      message.info(`所选 ${selectedIds.length} 条用例均已在测试集「${latestSuite.name}」中，无需重复添加`);
-      addToSuiteModalVisible.value = false;
-      return;
-    }
-    await updateSuite(latestSuite.id, {
-      case_ids: [...latestSuite.case_ids, ...toAppend],
-    });
-    const skipped = selectedIds.length - toAppend.length;
-    message.success(
-      `已加入测试集「${latestSuite.name}」：新增 ${toAppend.length} 条` +
-        (skipped > 0 ? `，跳过 ${skipped} 条已存在` : ''),
-    );
-    addToSuiteModalVisible.value = false;
-    checkedRowKeys.value = [];
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    addingToSuite.value = false;
-  }
+    },
+    { loadingRef: addingToSuite },
+  );
 }
 
 async function openDetailDrawer(row: TestCaseRead): Promise<void> {
   detailCase.value = row;
   detailDrawerVisible.value = true;
-  detailYamlLoading.value = true;
   detailYamlText.value = '';
-  try {
+  await runAction(async () => {
     detailYamlText.value = await getCaseYaml(row.id);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    detailYamlLoading.value = false;
-  }
+  }, { loadingRef: detailYamlLoading });
 }
 
 async function handleBatchReview(targetStatus: CaseReviewStatus): Promise<void> {
-  if (checkedRowKeys.value.length === 0) {
-    return;
-  }
-  reviewing.value = true;
-  try {
-    const res = await batchReviewCases(pid.value, {
-      case_ids: checkedRowKeys.value,
-      review_status: targetStatus,
-    });
-    message.success(`已完成 ${res.updated} 条用例审核：${formatReviewStatusLabel(res.review_status)}`);
-    await Promise.all([loadCasesPage(), loadModulesOnly()]);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    reviewing.value = false;
-  }
+  if (checkedRowKeys.value.length === 0) return;
+  await runAction(
+    async () => {
+      const res = await batchReviewCases(pid.value, {
+        case_ids: checkedRowKeys.value,
+        review_status: targetStatus,
+      });
+      message.success(`已完成 ${res.updated} 条用例审核：${formatReviewStatusLabel(res.review_status)}`);
+      await Promise.all([loadCasesPage(), loadModulesOnly()]);
+    },
+    { loadingRef: reviewing },
+  );
 }
 
 async function handleBatchDelete(): Promise<void> {
   if (checkedRowKeys.value.length === 0) return;
-  batchDeleting.value = true;
-  try {
-    const res = await batchDeleteCases(pid.value, { case_ids: checkedRowKeys.value });
-    message.success(
-      `已删除 ${res.deleted} 条用例${res.suites_updated > 0 ? `，同步更新 ${res.suites_updated} 个套件` : ''}`,
-    );
-    checkedRowKeys.value = [];
-    await Promise.all([loadCasesPage(), loadModulesOnly()]);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    batchDeleting.value = false;
-  }
+  await runAction(
+    async () => {
+      const res = await batchDeleteCases(pid.value, { case_ids: checkedRowKeys.value });
+      message.success(
+        `已删除 ${res.deleted} 条用例${res.suites_updated > 0 ? `，同步更新 ${res.suites_updated} 个套件` : ''}`,
+      );
+      checkedRowKeys.value = [];
+      await Promise.all([loadCasesPage(), loadModulesOnly()]);
+    },
+    { loadingRef: batchDeleting },
+  );
 }
 
 async function handleBatchUpdateSubmit(payload: TestCaseBatchUpdateRequest): Promise<void> {
-  batchUpdating.value = true;
-  try {
-    const res = await batchUpdateCases(pid.value, payload);
-    message.success(`已批量更新 ${res.updated} 条用例并生成版本快照`);
-    batchUpdateModalVisible.value = false;
-    checkedRowKeys.value = [];
-    await Promise.all([loadCasesPage(), loadModulesOnly()]);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    batchUpdating.value = false;
-  }
+  await runAction(
+    async () => {
+      const res = await batchUpdateCases(pid.value, payload);
+      message.success(`已批量更新 ${res.updated} 条用例并生成版本快照`);
+      batchUpdateModalVisible.value = false;
+      checkedRowKeys.value = [];
+      await Promise.all([loadCasesPage(), loadModulesOnly()]);
+    },
+    { loadingRef: batchUpdating },
+  );
 }
 
 async function handleExportSelectedPytest(): Promise<void> {
   if (checkedRowKeys.value.length === 0) return;
-  batchExporting.value = true;
-  try {
-    const blob = await exportCasesPytest(pid.value, {
-      case_ids: checkedRowKeys.value,
-      env_id: projectStore.activeEnvId,
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `project_${pid.value}_cases_pytest.zip`;
-    a.click();
-    URL.revokeObjectURL(url);
-    message.success(`已导出 ${checkedRowKeys.value.length} 条用例的独立 Pytest 代码包`);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    batchExporting.value = false;
-  }
+  await runAction(
+    async () => {
+      const blob = await exportCasesPytest(pid.value, {
+        case_ids: checkedRowKeys.value,
+        env_id: projectStore.activeEnvId,
+      });
+      downloadBlobFile(`project_${pid.value}_cases_pytest.zip`, blob);
+      message.success(`已导出 ${checkedRowKeys.value.length} 条用例的独立 Pytest 代码包`);
+    },
+    { loadingRef: batchExporting },
+  );
 }
 
 async function handleDeleteCase(row: TestCaseRead): Promise<void> {
-  try {
+  await runAction(async () => {
     const remainingOnPage = cases.value.length - 1;
     await deleteCase(row.id);
     message.success(`已删除用例「${row.name}」`);
@@ -485,19 +432,13 @@ async function handleDeleteCase(row: TestCaseRead): Promise<void> {
       filterModulePrefix.value = false;
     }
     await Promise.all([loadCasesPage(), loadModulesOnly()]);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  });
 }
 
 async function handleExportProjectCases(): Promise<void> {
-  try {
-    const yamlText = await exportProjectCasesYaml(pid.value);
-    downloadTextFile(`project_${pid.value}_cases.yaml`, yamlText);
-    message.success('已导出项目全量用例 YAML');
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  await runAction(async () => {
+    downloadTextFile(`project_${pid.value}_cases.yaml`, await exportProjectCasesYaml(pid.value));
+  }, { successMessage: '已导出项目全量用例 YAML' });
 }
 
 async function handleImportCasesYaml(options: UploadCustomRequestOptions): Promise<void> {
@@ -506,15 +447,14 @@ async function handleImportCasesYaml(options: UploadCustomRequestOptions): Promi
     options.onError();
     return;
   }
-  try {
+  const ok = await runAction(async () => {
     const res = await importProjectCasesYaml(pid.value, file);
     message.success(`成功导入 ${res.total} 条用例`);
     await loadAll();
     options.onFinish();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-    options.onError();
-  }
+    return true;
+  });
+  if (!ok) options.onError();
 }
 
 const columns = computed<DataTableColumns<TestCaseRead>>(() => [
@@ -685,7 +625,6 @@ watch(
 );
 
 onMounted(() => {
-  window.addEventListener('resize', onWindowResize);
   const rawEid = Number(route.query.endpoint_id);
   filterEndpointId.value = Number.isInteger(rawEid) && rawEid > 0 ? rawEid : null;
   void loadAll();
@@ -696,7 +635,6 @@ onBeforeUnmount(() => {
     clearTimeout(keywordTimer);
     keywordTimer = null;
   }
-  window.removeEventListener('resize', onWindowResize);
 });
 </script>
 
@@ -877,72 +815,9 @@ onBeforeUnmount(() => {
   align-items: start;
 }
 
-.module-tree-panel {
-  border: 1px solid var(--ap-border-subtle);
-  border-radius: 8px;
-  padding: 10px;
-}
-
-.module-tree-head {
-  font-size: 13px;
-  font-weight: 600;
-  margin-bottom: 8px;
-}
-
-.module-tree-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  max-height: 540px;
-  overflow-y: auto;
-}
-
-.module-node {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  cursor: pointer;
-  font-size: 12px;
-  transition: background-color 0.14s ease;
-}
-
-.module-node:hover {
-  background-color: rgba(59, 130, 246, 0.08);
-}
-
-.module-node.active {
-  background-color: rgba(16, 185, 129, 0.14);
-  font-weight: 600;
-}
-
-.module-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.module-tree-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  width: 100%;
-  min-width: 0;
-  font-size: 12px;
-}
-
 .cases-main-pane {
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
-}
-
-.compact-list {
-  margin: 0;
-  padding-left: 18px;
 }
 </style>

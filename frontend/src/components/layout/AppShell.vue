@@ -2,13 +2,13 @@
 import {
   computed,
   h,
-  onBeforeUnmount,
   onMounted,
   reactive,
   ref,
   watch,
   type Component,
 } from 'vue';
+import { useWindowWidth } from '@/composables/useWindowWidth';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NAlert,
@@ -83,15 +83,12 @@ const pwdModalOpen = ref(false);
 const pwdSaving = ref(false);
 const pwdForm = reactive({ current: '', next: '' });
 
-const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1280);
+const windowWidth = useWindowWidth();
 const mobileMenuOpen = ref(false);
 
-function onResize(): void {
-  windowWidth.value = window.innerWidth;
-  if (windowWidth.value >= 768) {
-    mobileMenuOpen.value = false;
-  }
-}
+watch(windowWidth, (w) => {
+  if (w >= 768) mobileMenuOpen.value = false;
+});
 
 const isMobile = computed(() => windowWidth.value < 768);
 const isCompactHeader = computed(() => windowWidth.value < 640);
@@ -307,14 +304,9 @@ watch(
 );
 
 onMounted(() => {
-  window.addEventListener('resize', onResize);
   void appStore.refreshHealth();
   void authStore.bootstrap();
   void projectStore.loadProjects();
-});
-
-onBeforeUnmount(() => {
-  window.removeEventListener('resize', onResize);
 });
 </script>
 

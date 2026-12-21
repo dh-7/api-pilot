@@ -1,4 +1,4 @@
-import { apiClient } from '@/api/client';
+import { apiClient, deleteJson, getJson, postJson, putJson } from '@/api/client';
 import type {
   ApiTokenIssuedResponse,
   ApiTokenRead,
@@ -12,35 +12,17 @@ import type {
   UserRead,
 } from '@/api/types';
 
-export async function fetchAuthStatus(): Promise<AuthStatusResponse> {
-  const { data } = await apiClient.get<AuthStatusResponse>('/api/v1/auth/status');
-  return data;
-}
+export const fetchAuthStatus = () => getJson<AuthStatusResponse>('/api/v1/auth/status');
 
-export function getOidcAuthorizeUrl(): string {
-  return '/api/v1/auth/oidc/authorize?redirect=true';
-}
+export const getOidcAuthorizeUrl = () => '/api/v1/auth/oidc/authorize?redirect=true';
 
-export async function exchangeOidcCode(code: string): Promise<LoginResponse> {
-  const { data } = await apiClient.post<LoginResponse>('/api/v1/auth/oidc/exchange', { code });
-  return data;
-}
+export const exchangeOidcCode = (code: string) =>
+  postJson<LoginResponse>('/api/v1/auth/oidc/exchange', { code });
 
-export async function loginWithPassword(
-  username: string,
-  password: string,
-): Promise<LoginResponse> {
-  const { data } = await apiClient.post<LoginResponse>('/api/v1/auth/login', {
-    username,
-    password,
-  });
-  return data;
-}
+export const loginWithPassword = (username: string, password: string) =>
+  postJson<LoginResponse>('/api/v1/auth/login', { username, password });
 
-export async function fetchCurrentUser(): Promise<UserRead> {
-  const { data } = await apiClient.get<UserRead>('/api/v1/auth/me');
-  return data;
-}
+export const fetchCurrentUser = () => getJson<UserRead>('/api/v1/auth/me');
 
 export interface ChangePasswordResponse {
   updated: boolean;
@@ -49,96 +31,43 @@ export interface ChangePasswordResponse {
   expires_in_seconds?: number;
 }
 
-export async function changeOwnPassword(
-  currentPassword: string,
-  newPassword: string,
-): Promise<ChangePasswordResponse> {
-  const { data } = await apiClient.post<ChangePasswordResponse>('/api/v1/auth/change-password', {
+export const changeOwnPassword = (currentPassword: string, newPassword: string) =>
+  postJson<ChangePasswordResponse>('/api/v1/auth/change-password', {
     current_password: currentPassword,
     new_password: newPassword,
   });
-  return data;
-}
 
 export async function logoutSession(): Promise<void> {
   await apiClient.post('/api/v1/auth/logout');
 }
 
-export async function listProjectMembers(pid: number): Promise<ProjectMemberRead[]> {
-  const { data } = await apiClient.get<ProjectMemberRead[]>(`/api/v1/projects/${pid}/members`);
-  return data;
-}
+export const listProjectMembers = (pid: number) =>
+  getJson<ProjectMemberRead[]>(`/api/v1/projects/${pid}/members`);
 
-export async function upsertProjectMember(
+export const upsertProjectMember = (
   pid: number,
   payload: { username?: string; user_id?: number; role: ProjectRole },
-): Promise<ProjectMemberRead> {
-  const { data } = await apiClient.post<ProjectMemberRead>(
-    `/api/v1/projects/${pid}/members`,
-    payload,
-  );
-  return data;
-}
+) => postJson<ProjectMemberRead>(`/api/v1/projects/${pid}/members`, payload);
 
-export async function updateProjectMemberRole(
-  pid: number,
-  uid: number,
-  role: ProjectRole,
-): Promise<ProjectMemberRead> {
-  const { data } = await apiClient.put<ProjectMemberRead>(
-    `/api/v1/projects/${pid}/members/${uid}`,
-    { role },
-  );
-  return data;
-}
+export const updateProjectMemberRole = (pid: number, uid: number, role: ProjectRole) =>
+  putJson<ProjectMemberRead>(`/api/v1/projects/${pid}/members/${uid}`, { role });
 
-export async function removeProjectMember(pid: number, uid: number): Promise<DeleteResponse> {
-  const { data } = await apiClient.delete<DeleteResponse>(
-    `/api/v1/projects/${pid}/members/${uid}`,
-  );
-  return data;
-}
+export const removeProjectMember = (pid: number, uid: number) =>
+  deleteJson<DeleteResponse>(`/api/v1/projects/${pid}/members/${uid}`);
 
-export async function listProjectTokens(pid: number): Promise<ApiTokenRead[]> {
-  const { data } = await apiClient.get<ApiTokenRead[]>(`/api/v1/projects/${pid}/tokens`);
-  return data;
-}
+export const listProjectTokens = (pid: number) =>
+  getJson<ApiTokenRead[]>(`/api/v1/projects/${pid}/tokens`);
 
-export async function createProjectToken(
+export const createProjectToken = (
   pid: number,
   payload: { name: string; role: ProjectRole; expires_in_days?: number | null },
-): Promise<ApiTokenIssuedResponse> {
-  const { data } = await apiClient.post<ApiTokenIssuedResponse>(
-    `/api/v1/projects/${pid}/tokens`,
-    payload,
-  );
-  return data;
-}
+) => postJson<ApiTokenIssuedResponse>(`/api/v1/projects/${pid}/tokens`, payload);
 
-export async function revokeProjectToken(pid: number, tid: number): Promise<DeleteResponse> {
-  const { data } = await apiClient.delete<DeleteResponse>(
-    `/api/v1/projects/${pid}/tokens/${tid}`,
-  );
-  return data;
-}
+export const revokeProjectToken = (pid: number, tid: number) =>
+  deleteJson<DeleteResponse>(`/api/v1/projects/${pid}/tokens/${tid}`);
 
-export async function listProjectAuditLogs(
-  pid: number,
-  limit = 100,
-): Promise<AuditLogRead[]> {
-  const { data } = await apiClient.get<AuditLogRead[]>(`/api/v1/projects/${pid}/audit-logs`, {
-    params: { limit },
-  });
-  return data;
-}
+export const listProjectAuditLogs = (pid: number, limit = 100) =>
+  getJson<AuditLogRead[]>(`/api/v1/projects/${pid}/audit-logs`, { params: { limit } });
 
-export async function fetchProjectLlmUsage(
-  pid: number,
-  days = 30,
-): Promise<ProjectLLMUsageSummary> {
-  const { data } = await apiClient.get<ProjectLLMUsageSummary>(
-    `/api/v1/projects/${pid}/llm-usage`,
-    { params: { days } },
-  );
-  return data;
-}
+export const fetchProjectLlmUsage = (pid: number, days = 30) =>
+  getJson<ProjectLLMUsageSummary>(`/api/v1/projects/${pid}/llm-usage`, { params: { days } });

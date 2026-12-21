@@ -78,15 +78,6 @@ export interface CaseResultRead {
   has_payload?: boolean;
 }
 
-export type DiagnosisCategory =
-  | 'real_bug'
-  | 'outdated_case'
-  | 'invalid_test_data'
-  | 'env_issue'
-  | 'network_error'
-  | 'contract_change'
-  | 'indeterminate';
-
 export type RepairProposalStatus =
   | 'draft'
   | 'verified'
@@ -245,19 +236,6 @@ export interface DiagnoseRequest {
 export interface DiagnoseFailedRequest {
   llm_config_id?: number | null;
   force?: boolean;
-}
-
-export interface RunBatchDiagnoseResponse {
-  run_id: number;
-  total_failed: number;
-  diagnosed: number;
-  skipped: number;
-  failed_diagnoses: Array<{
-    case_result_id: number;
-    case_name: string;
-    error: string;
-  }>;
-  case_results: CaseResultRead[];
 }
 
 export interface TestRunRead {

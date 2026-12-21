@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select, update
@@ -21,15 +19,9 @@ from api_pilot.models import (
 )
 from api_pilot.models.base import utc_now
 
-EXECUTOR_PATH = Path(__file__).resolve().parent.parent / "engine" / "test_executor.py"
-SRC_ROOT = Path(__file__).resolve().parent.parent.parent
-PROJECT_ROOT = SRC_ROOT.parent
-
-_SUBPROCESS_TIMEOUT_SECONDS = 120.0
 _TERMINAL_RUN_STATUSES = frozenset(
     {"completed", "failed", "cancelled", "timed_out", "interrupted"}
 )
-_background_tasks: set[asyncio.Task[None]] = set()
 logger = logging.getLogger(__name__)
 
 class SuiteRunValidationError(ValueError):

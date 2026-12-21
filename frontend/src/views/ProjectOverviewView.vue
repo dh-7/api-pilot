@@ -21,7 +21,7 @@ import {
 } from 'naive-ui';
 import { Boxes, Download, FileCode2, Globe, ListChecks, Pencil, RefreshCw } from 'lucide-vue-next';
 import { listCasesPaged } from '@/api/cases';
-import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
 import { listEndpointsPaged } from '@/api/endpoints';
 import { exportProjectBundle, getProject, updateProject } from '@/api/projects';
 import { listProjectRunsPaged } from '@/api/runs';
@@ -38,10 +38,11 @@ import {
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
+const loading = ref(false);
+const { runAction } = useAsyncAction(message);
 const projectStore = useProjectStore();
 
 const pid = computed(() => Number(route.params.pid));
-const loading = ref(false);
 const project = ref<ProjectRead | null>(null);
 const endpointCount = ref(0);
 const caseCount = ref(0);
@@ -74,28 +75,24 @@ const latestPassRate = computed(() => {
 });
 
 async function loadOverview(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) {
-    return;
-  }
-  loading.value = true;
-  try {
-    const [projRes, epRes, caseRes, suiteRes, runRes] = await Promise.all([
-      getProject(pid.value),
-      listEndpointsPaged(pid.value, { limit: 1, offset: 0 }),
-      listCasesPaged(pid.value, { limit: 1, offset: 0 }),
-      listSuitesPaged(pid.value, { limit: 1, offset: 0 }),
-      listProjectRunsPaged(pid.value, { limit: 10, offset: 0 }),
-    ]);
-    project.value = projRes;
-    endpointCount.value = epRes.total;
-    caseCount.value = caseRes.total;
-    suiteCount.value = suiteRes.total;
-    runs.value = runRes.items;
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    loading.value = false;
-  }
+  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
+  await runAction(
+    async () => {
+      const [projRes, epRes, caseRes, suiteRes, runRes] = await Promise.all([
+        getProject(pid.value),
+        listEndpointsPaged(pid.value, { limit: 1, offset: 0 }),
+        listCasesPaged(pid.value, { limit: 1, offset: 0 }),
+        listSuitesPaged(pid.value, { limit: 1, offset: 0 }),
+        listProjectRunsPaged(pid.value, { limit: 10, offset: 0 }),
+      ]);
+      project.value = projRes;
+      endpointCount.value = epRes.total;
+      caseCount.value = caseRes.total;
+      suiteCount.value = suiteRes.total;
+      runs.value = runRes.items;
+    },
+    { loadingRef: loading },
+  );
 }
 
 function openEditModal(): void {
@@ -112,30 +109,23 @@ async function handleSaveProject(): Promise<void> {
     message.warning('项目名称不能为空');
     return;
   }
-  saving.value = true;
-  try {
-    project.value = await updateProject(pid.value, {
-      name: editForm.name.trim(),
-      description: editForm.description.trim() || null,
-    });
-    message.success('项目信息已更新');
-    editModalVisible.value = false;
-    await projectStore.loadProjects();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    saving.value = false;
-  }
+  await runAction(
+    async () => {
+      project.value = await updateProject(pid.value, {
+        name: editForm.name.trim(),
+        description: editForm.description.trim() || null,
+      });
+      editModalVisible.value = false;
+      await projectStore.loadProjects();
+    },
+    { loadingRef: saving, successMessage: '项目信息已更新' },
+  );
 }
 
 async function handleExportBundle(): Promise<void> {
-  try {
-    const content = await exportProjectBundle(pid.value, true);
-    downloadTextFile(`project_${pid.value}_bundle.yaml`, content);
-    message.success('已导出脱敏项目 Bundle YAML');
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  await runAction(async () => {
+    downloadTextFile(`project_${pid.value}_bundle.yaml`, await exportProjectBundle(pid.value, true));
+  }, { successMessage: '已导出脱敏项目 Bundle YAML' });
 }
 
 const runColumns = computed<DataTableColumns<TestRunRead>>(() => [

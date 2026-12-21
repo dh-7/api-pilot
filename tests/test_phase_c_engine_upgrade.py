@@ -5,16 +5,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import socket
-import threading
-import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
-import uvicorn
 from fastapi import FastAPI, Header, Request, Response
+from helpers import start_uvicorn_server
 from pydantic import ValidationError
 
 from api_pilot.engine.extractor import (
@@ -99,27 +96,8 @@ def _build_engine_target_app() -> tuple[FastAPI, dict[str, int]]:
 @pytest.fixture(scope="module")
 def engine_server() -> Iterator[tuple[str, dict[str, int]]]:
     host_app, state = _build_engine_target_app()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-
-    config = uvicorn.Config(host_app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-    thread.start()
-
-    deadline = time.monotonic() + 5.0
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert server.started
-
-    try:
-        yield f"http://127.0.0.1:{port}", state
-    finally:
-        server.should_exit = True
-        thread.join(timeout=5.0)
-        sock.close()
-
+    with start_uvicorn_server(host_app) as base_url:
+        yield base_url, state
 
 def test_dynamic_functions_nested_and_validation_and_exclusivity() -> None:
     """T16/T18: allow-listed functions with nested vars, error rejection, and schema exclusivity."""

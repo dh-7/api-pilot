@@ -28,16 +28,17 @@ import {
   testLlmConfig,
   updateLlmConfig,
 } from '@/api/llmConfigs';
-import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
 import type { LLMConfigRead, ReasoningEffort } from '@/api/types';
 import { useAppStore } from '@/stores/app';
 import { formatDateTime } from '@/utils/format';
 
 const message = useMessage();
+const loading = ref(false);
+const { runAction } = useAsyncAction(message);
 const appStore = useAppStore();
 
 const configs = ref<LLMConfigRead[]>([]);
-const loading = ref(false);
 const testingId = ref<number | null>(null);
 const modalVisible = ref(false);
 const saving = ref(false);
@@ -67,14 +68,12 @@ const reasoningEffortOptions: SelectOption[] = [
 const isEditMode = computed(() => editingId.value !== null);
 
 async function loadConfigs(): Promise<void> {
-  loading.value = true;
-  try {
-    configs.value = await listLlmConfigs();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    loading.value = false;
-  }
+  await runAction(
+    async () => {
+      configs.value = await listLlmConfigs();
+    },
+    { loadingRef: loading },
+  );
 }
 
 function openCreateModal(): void {
@@ -117,76 +116,57 @@ async function handleSave(): Promise<void> {
     return;
   }
 
-  saving.value = true;
-  const tuningPayload = {
+  const commonPayload = {
+    name: form.name.trim(),
+    provider: form.provider.trim(),
+    base_url: form.base_url.trim(),
+    model: form.model.trim(),
+    is_default: form.is_default,
     timeout_seconds: form.timeout_seconds ?? null,
     reasoning_effort: form.reasoning_effort || null,
     max_tokens: form.max_tokens ?? null,
     temperature: form.temperature ?? null,
   };
-  try {
-    if (isEditMode.value && editingId.value !== null) {
-      await updateLlmConfig(editingId.value, {
-        name: form.name.trim(),
-        provider: form.provider.trim(),
-        base_url: form.base_url.trim(),
-        api_key: form.api_key.trim() ? form.api_key.trim() : undefined,
-        model: form.model.trim(),
-        is_default: form.is_default,
-        ...tuningPayload,
-      });
-      message.success('LLM 配置已更新');
-    } else {
-      await createLlmConfig({
-        name: form.name.trim(),
-        provider: form.provider.trim(),
-        base_url: form.base_url.trim(),
-        api_key: form.api_key.trim(),
-        model: form.model.trim(),
-        is_default: form.is_default,
-        ...tuningPayload,
-      });
-      message.success('LLM 配置已创建');
-    }
-    modalVisible.value = false;
-    await loadConfigs();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    saving.value = false;
-  }
+  await runAction(
+    async () => {
+      if (isEditMode.value && editingId.value !== null) {
+        await updateLlmConfig(editingId.value, {
+          ...commonPayload,
+          api_key: form.api_key.trim() ? form.api_key.trim() : undefined,
+        });
+        message.success('LLM 配置已更新');
+      } else {
+        await createLlmConfig({ ...commonPayload, api_key: form.api_key.trim() });
+        message.success('LLM 配置已创建');
+      }
+      modalVisible.value = false;
+      await loadConfigs();
+    },
+    { loadingRef: saving },
+  );
 }
 
 async function handleSetDefault(row: LLMConfigRead): Promise<void> {
-  try {
+  await runAction(async () => {
     await updateLlmConfig(row.id, { is_default: true });
-    message.success(`已将「${row.name}」设为默认 LLM`);
     await loadConfigs();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  }, { successMessage: `已将「${row.name}」设为默认 LLM` });
 }
 
 async function handleTest(row: LLMConfigRead): Promise<void> {
   testingId.value = row.id;
-  try {
+  await runAction(async () => {
     const res = await testLlmConfig(row.id);
     message.success(`[${res.mode}] ${res.model}: ${res.message}`);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    testingId.value = null;
-  }
+  });
+  testingId.value = null;
 }
 
 async function handleDelete(row: LLMConfigRead): Promise<void> {
-  try {
+  await runAction(async () => {
     await deleteLlmConfig(row.id);
-    message.success(`已删除配置「${row.name}」`);
     await loadConfigs();
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  }
+  }, { successMessage: `已删除配置「${row.name}」` });
 }
 
 const columns = computed<DataTableColumns<LLMConfigRead>>(() => [

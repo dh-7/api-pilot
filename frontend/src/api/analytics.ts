@@ -1,24 +1,10 @@
-import { apiClient } from './client';
+import { getJson } from './client';
 import type { ProjectFlakyReport, ProjectTrendsReport } from './types';
 
-export async function getProjectTrends(
-  pid: number,
-  params: { days?: number; limit?: number } = {},
-): Promise<ProjectTrendsReport> {
-  const { data } = await apiClient.get<ProjectTrendsReport>(
-    `/api/v1/projects/${pid}/analytics/trends`,
-    { params },
-  );
-  return data;
-}
+export const getProjectTrends = (pid: number, params: { days?: number; limit?: number } = {}) =>
+  getJson<ProjectTrendsReport>(`/api/v1/projects/${pid}/analytics/trends`, { params });
 
-export async function getProjectFlakyCases(
+export const getProjectFlakyCases = (
   pid: number,
   params: { limit?: number; min_runs?: number } = {},
-): Promise<ProjectFlakyReport> {
-  const { data } = await apiClient.get<ProjectFlakyReport>(
-    `/api/v1/projects/${pid}/analytics/flaky`,
-    { params },
-  );
-  return data;
-}
+) => getJson<ProjectFlakyReport>(`/api/v1/projects/${pid}/analytics/flaky`, { params });

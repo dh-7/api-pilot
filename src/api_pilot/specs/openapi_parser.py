@@ -608,11 +608,6 @@ class OpenAPIParser:
         target_doc_path, pointer = self._split_and_normalize_ref(ref, doc_path)
         return self._lookup_pointer_in_doc(target_doc_path, pointer, raw_ref=ref), target_doc_path
 
-    def _lookup_ref(self, ref: str) -> Any:
-        """Resolve an internal or ZIP-local JSON Pointer against loaded documents."""
-        target, _ = self._lookup_ref_with_doc(ref, self.current_doc_path)
-        return target
-
 
 def _is_2xx_status(code: str) -> bool:
     upper = code.strip().upper()

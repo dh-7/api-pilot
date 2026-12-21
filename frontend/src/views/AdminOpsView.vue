@@ -37,7 +37,7 @@ import {
   runRetentionCleanup,
   updateUser,
 } from '@/api/admin';
-import { extractApiErrorMessage } from '@/api/client';
+import { useAsyncAction } from '@/composables/useAsyncAction';
 import type {
   AuditLogRead,
   BackupRecordRead,
@@ -45,10 +45,11 @@ import type {
   ProjectLLMUsageSummary,
   UserRead,
 } from '@/api/types';
-import { formatDateTime } from '@/utils/format';
+import { downloadBlobFile, formatDateTime } from '@/utils/format';
 
 const message = useMessage();
 const loading = ref(false);
+const { runAction } = useAsyncAction(message);
 const activeTab = ref('users');
 
 const users = ref<UserRead[]>([]);
@@ -73,25 +74,23 @@ const backingUp = ref(false);
 const cleaning = ref(false);
 
 async function loadAll(): Promise<void> {
-  loading.value = true;
-  try {
-    const [uList, mig, bakList, audits, usage] = await Promise.all([
-      listUsers(),
-      fetchMigrationStatus(),
-      listBackups(),
-      listPlatformAuditLogs(100),
-      fetchPlatformLlmUsage(30),
-    ]);
-    users.value = uList;
-    migrations.value = mig;
-    backups.value = bakList;
-    auditLogs.value = audits;
-    platformUsage.value = usage;
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    loading.value = false;
-  }
+  await runAction(
+    async () => {
+      const [uList, mig, bakList, audits, usage] = await Promise.all([
+        listUsers(),
+        fetchMigrationStatus(),
+        listBackups(),
+        listPlatformAuditLogs(100),
+        fetchPlatformLlmUsage(30),
+      ]);
+      users.value = uList;
+      migrations.value = mig;
+      backups.value = bakList;
+      auditLogs.value = audits;
+      platformUsage.value = usage;
+    },
+    { loadingRef: loading },
+  );
 }
 
 async function handleCreateUser(): Promise<void> {
@@ -99,91 +98,65 @@ async function handleCreateUser(): Promise<void> {
     message.warning('用户名不能为空且密码不少于 6 位');
     return;
   }
-  try {
+  await runAction(async () => {
     await createUser({
       username: userForm.username.trim(),
       email: userForm.email.trim() || null,
       password: userForm.password,
       is_superadmin: userForm.is_superadmin,
     });
-    message.success('用户已创建');
     userModalOpen.value = false;
-    userForm.username = '';
-    userForm.email = '';
-    userForm.password = '';
-    userForm.is_superadmin = false;
+    Object.assign(userForm, { username: '', email: '', password: '', is_superadmin: false });
     await loadAll();
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  }
+  }, { successMessage: '用户已创建' });
 }
 
 async function handleToggleActive(row: UserRead, active: boolean): Promise<void> {
-  try {
+  await runAction(async () => {
     await updateUser(row.id, { is_active: active });
-    message.success(`用户 ${row.username} 已${active ? '启用' : '停用'}`);
     await loadAll();
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  }
+  }, { successMessage: `用户 ${row.username} 已${active ? '启用' : '停用'}` });
 }
 
 async function handleDeleteUser(row: UserRead): Promise<void> {
-  try {
+  await runAction(async () => {
     await deleteUser(row.id);
-    message.success(`已删除用户 ${row.username}`);
     await loadAll();
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  }
+  }, { successMessage: `已删除用户 ${row.username}` });
 }
 
 async function handleCreateBackup(): Promise<void> {
-  backingUp.value = true;
-  try {
-    const rec = await createBackup();
-    message.success(`在线热备份创建成功：${rec.filename}`);
-    await loadAll();
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    backingUp.value = false;
-  }
+  await runAction(
+    async () => {
+      const rec = await createBackup();
+      message.success(`在线热备份创建成功：${rec.filename}`);
+      await loadAll();
+    },
+    { loadingRef: backingUp },
+  );
 }
 
 async function handleDownloadBackup(filename: string): Promise<void> {
-  try {
-    const blob = await downloadBackupBlob(filename);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  }
+  await runAction(async () => {
+    downloadBlobFile(filename, await downloadBackupBlob(filename));
+  });
 }
 
 async function handleRetentionCleanup(): Promise<void> {
-  cleaning.value = true;
-  try {
-    const res = await runRetentionCleanup({
-      max_days: cleanupForm.max_days,
-      max_runs_per_suite: cleanupForm.max_runs_per_suite,
-    });
-    message.success(
-      `清理完成：移除 ${res.deleted_runs} 条批次、${res.deleted_run_dirs} 个运行目录、` +
-        `${res.deleted_audit_logs ?? 0} 条审计日志与 ${res.deleted_llm_usage_logs ?? 0} 条 LLM 记录`,
-    );
-    await loadAll();
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    cleaning.value = false;
-  }
+  await runAction(
+    async () => {
+      const res = await runRetentionCleanup({
+        max_days: cleanupForm.max_days,
+        max_runs_per_suite: cleanupForm.max_runs_per_suite,
+      });
+      message.success(
+        `清理完成：移除 ${res.deleted_runs} 条批次、${res.deleted_run_dirs} 个运行目录、` +
+          `${res.deleted_audit_logs ?? 0} 条审计日志与 ${res.deleted_llm_usage_logs ?? 0} 条 LLM 记录`,
+      );
+      await loadAll();
+    },
+    { loadingRef: cleaning },
+  );
 }
 
 const userColumns: DataTableColumns<UserRead> = [

@@ -14,7 +14,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import httpx
 import uvicorn
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -76,13 +75,6 @@ def _start_uvicorn_target(
         raise RuntimeError(f"{label} server failed to start for LLM evaluation")
 
     return f"http://127.0.0.1:{port}", server, thread
-
-
-def _start_target_app_server() -> tuple[str, uvicorn.Server, threading.Thread]:
-    from target_app.main import app as target_app
-    from target_app.main import reset_state as reset_target_state
-
-    return _start_uvicorn_target(target_app, reset_fn=reset_target_state, label="target_app")
 
 
 def _is_unexecutable_result(item: dict[str, Any]) -> bool:
@@ -410,8 +402,7 @@ async def run_llm_golden_evaluation(
         ]
         flow_scenario_desc = "多角色成员创建读取私有文档并由管理员清理审计日志"
     else:
-        from target_app.main import app as target_asgi
-        from target_app.main import reset_state as reset_fn
+        from target_app.main import app as target_asgi, reset_state as reset_fn
 
         defect_catalog = SEEDED_DEFECT_CATALOG
         env_auth_config = {}
@@ -591,8 +582,7 @@ async def _execute_golden_eval_session(
     env_global_vars: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if target_app is None or reset_fn is None:
-        from target_app.main import app as default_app
-        from target_app.main import reset_state as default_reset
+        from target_app.main import app as default_app, reset_state as default_reset
 
         target_app = default_app
         reset_fn = default_reset
@@ -1177,10 +1167,6 @@ def render_eval_markdown_report(report: dict[str, Any]) -> str:
 
     lines.append("")
     return "\n".join(lines)
-
-
-def verify_httpx_imported() -> bool:
-    return hasattr(httpx, "Client")
 
 
 __all__ = [

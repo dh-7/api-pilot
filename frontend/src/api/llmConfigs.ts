@@ -1,4 +1,4 @@
-import { apiClient } from './client';
+import { deleteJson, getJson, postJson, putJson } from './client';
 import type {
   DeleteResponse,
   LLMConfigCreate,
@@ -7,35 +7,16 @@ import type {
   LLMConfigUpdate,
 } from './types';
 
-export async function listLlmConfigs(): Promise<LLMConfigRead[]> {
-  const { data } = await apiClient.get<LLMConfigRead[]>('/api/v1/llm-configs');
-  return data;
-}
+export const listLlmConfigs = () => getJson<LLMConfigRead[]>('/api/v1/llm-configs');
 
-export async function getLlmConfig(cid: number): Promise<LLMConfigRead> {
-  const { data } = await apiClient.get<LLMConfigRead>(`/api/v1/llm-configs/${cid}`);
-  return data;
-}
+export const createLlmConfig = (payload: LLMConfigCreate) =>
+  postJson<LLMConfigRead>('/api/v1/llm-configs', payload);
 
-export async function createLlmConfig(payload: LLMConfigCreate): Promise<LLMConfigRead> {
-  const { data } = await apiClient.post<LLMConfigRead>('/api/v1/llm-configs', payload);
-  return data;
-}
+export const updateLlmConfig = (cid: number, payload: LLMConfigUpdate) =>
+  putJson<LLMConfigRead>(`/api/v1/llm-configs/${cid}`, payload);
 
-export async function updateLlmConfig(
-  cid: number,
-  payload: LLMConfigUpdate,
-): Promise<LLMConfigRead> {
-  const { data } = await apiClient.put<LLMConfigRead>(`/api/v1/llm-configs/${cid}`, payload);
-  return data;
-}
+export const deleteLlmConfig = (cid: number) =>
+  deleteJson<DeleteResponse>(`/api/v1/llm-configs/${cid}`);
 
-export async function deleteLlmConfig(cid: number): Promise<DeleteResponse> {
-  const { data } = await apiClient.delete<DeleteResponse>(`/api/v1/llm-configs/${cid}`);
-  return data;
-}
-
-export async function testLlmConfig(cid: number): Promise<LLMConfigTestResult> {
-  const { data } = await apiClient.post<LLMConfigTestResult>(`/api/v1/llm-configs/${cid}/test`);
-  return data;
-}
+export const testLlmConfig = (cid: number) =>
+  postJson<LLMConfigTestResult>(`/api/v1/llm-configs/${cid}/test`);

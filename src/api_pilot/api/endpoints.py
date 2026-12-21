@@ -21,6 +21,8 @@ from api_pilot.api.deps import (
     enforce_llm_rate_limit_async,
     get_current_principal,
     get_llm_client,
+    get_or_404,
+    map_domain_errors,
     require_project_access,
 )
 from api_pilot.core.config import Settings, get_settings
@@ -432,12 +434,7 @@ async def generate_cases_for_endpoint(
     payload: Annotated[GenerateCasesRequest | None, Body()] = None,
 ) -> GenerateCasesResponse:
     """Generate TestCaseSpec test cases for an endpoint with AI self-repair and optional save."""
-    endpoint = db.get(ApiEndpoint, eid)
-    if endpoint is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Endpoint {eid} not found",
-        )
+    endpoint = get_or_404(db, ApiEndpoint, eid, "Endpoint")
     require_project_access(db, principal, endpoint.project_id, min_role="maintainer")
     req = payload or GenerateCasesRequest()
     if req.env_id is not None:
@@ -451,43 +448,24 @@ async def generate_cases_for_endpoint(
     if db.in_transaction():
         db.commit()
     await enforce_llm_rate_limit_async(request, principal, settings)
-    try:
+    with map_domain_errors(
+        {
+            LLMQuotaExceededError: status.HTTP_429_TOO_MANY_REQUESTS,
+            LLMConfigNotFoundError: status.HTTP_404_NOT_FOUND,
+        },
+        dynamic_status_types=(LLMClientError,),
+    ):
         result = await generate_test_cases_for_endpoint(
-            db,
-            endpoint,
-            strategies=req.strategies,
-            available_vars=req.available_vars,
-            coverage_level=req.coverage_level,
-            max_cases=req.max_cases,
-            use_ddt_matrix=req.use_ddt_matrix,
-            load_profile=req.load_profile,
-            business_rules=req.business_rules,
-            role_matrix=req.role_matrix,
-            env_id=req.env_id,
-            probe=req.probe,
-            probe_unsafe_methods=req.probe_unsafe_methods,
-            settings=settings,
-            llm_config_id=req.llm_config_id,
-            save=req.save,
-            llm_client=llm_client,
-            cases_dir=resolve_cases_dir(settings),
+            db, endpoint,
+            strategies=req.strategies, available_vars=req.available_vars,
+            coverage_level=req.coverage_level, max_cases=req.max_cases,
+            use_ddt_matrix=req.use_ddt_matrix, load_profile=req.load_profile,
+            business_rules=req.business_rules, role_matrix=req.role_matrix,
+            env_id=req.env_id, probe=req.probe, probe_unsafe_methods=req.probe_unsafe_methods,
+            settings=settings, llm_config_id=req.llm_config_id, save=req.save,
+            llm_client=llm_client, cases_dir=resolve_cases_dir(settings),
             user_id=principal.user_id,
         )
-    except LLMQuotaExceededError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=str(exc),
-        ) from exc
-    except LLMConfigNotFoundError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
-    except LLMClientError as exc:
-        raise HTTPException(
-            status_code=getattr(exc, "status_code", status.HTTP_502_BAD_GATEWAY),
-            detail=str(exc),
-        ) from exc
 
     cases: list[TestCaseRead | TestCaseSpec] = (
         [TestCaseRead.model_validate(item) for item in result.saved_cases]
@@ -551,45 +529,25 @@ async def generate_flow_for_project(
     if db.in_transaction():
         db.commit()
     await enforce_llm_rate_limit_async(request, principal, settings)
-    try:
+    with map_domain_errors(
+        {
+            LLMQuotaExceededError: status.HTTP_429_TOO_MANY_REQUESTS,
+            LLMConfigNotFoundError: status.HTTP_404_NOT_FOUND,
+        },
+        dynamic_status_types=(LLMClientError,),
+    ):
         result = await generate_flow_for_endpoints(
-            db,
-            pid,
-            ordered_endpoints,
-            scenario=payload.scenario,
-            flow_mode=payload.flow_mode,
-            auto_order=payload.auto_order,
-            include_defect_probes=payload.include_defect_probes,
-            max_cases=payload.max_cases,
-            business_rules=payload.business_rules,
-            role_matrix=payload.role_matrix,
-            env_id=payload.env_id,
-            probe=payload.probe,
-            probe_unsafe_methods=payload.probe_unsafe_methods,
-            settings=settings,
-            llm_config_id=payload.llm_config_id,
-            save=payload.save,
-            create_suite=payload.create_suite,
-            suite_name=payload.suite_name,
-            llm_client=llm_client,
-            cases_dir=resolve_cases_dir(settings),
+            db, pid, ordered_endpoints,
+            scenario=payload.scenario, flow_mode=payload.flow_mode,
+            auto_order=payload.auto_order, include_defect_probes=payload.include_defect_probes,
+            max_cases=payload.max_cases, business_rules=payload.business_rules,
+            role_matrix=payload.role_matrix, env_id=payload.env_id,
+            probe=payload.probe, probe_unsafe_methods=payload.probe_unsafe_methods,
+            settings=settings, llm_config_id=payload.llm_config_id, save=payload.save,
+            create_suite=payload.create_suite, suite_name=payload.suite_name,
+            llm_client=llm_client, cases_dir=resolve_cases_dir(settings),
             user_id=principal.user_id,
         )
-    except LLMQuotaExceededError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=str(exc),
-        ) from exc
-    except LLMConfigNotFoundError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
-    except LLMClientError as exc:
-        raise HTTPException(
-            status_code=getattr(exc, "status_code", status.HTTP_502_BAD_GATEWAY),
-            detail=str(exc),
-        ) from exc
 
     cases: list[TestCaseRead | TestCaseSpec] = (
         [TestCaseRead.model_validate(item) for item in result.saved_cases]

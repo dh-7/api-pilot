@@ -16,7 +16,7 @@ from fastapi import (
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from api_pilot.api.deps import get_current_principal, require_project_access
+from api_pilot.api.deps import get_current_principal, map_domain_errors, require_project_access
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.security import read_upload_bytes_limited
@@ -119,17 +119,10 @@ def import_bundle(
     """Import a complete portable project YAML bundle into a new project."""
     _assert_can_create_project(principal)
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
-    try:
+    with map_domain_errors({PortableYamlError: status.HTTP_400_BAD_REQUEST}):
         summary = import_project_bundle_yaml(
-            db,
-            raw_bytes,
-            cases_dir=resolve_cases_dir(settings),
+            db, raw_bytes, cases_dir=resolve_cases_dir(settings)
         )
-    except PortableYamlError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
     result = ProjectBundleImportResult.model_validate(summary)
     grant_project_creator_admin(db, project_id=result.project_id, principal=principal)
     record_audit_log(

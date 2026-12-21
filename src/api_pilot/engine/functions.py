@@ -20,8 +20,7 @@ from urllib.parse import quote, unquote
 
 import jwt
 from cryptography.hazmat.primitives import hashes, padding, serialization
-from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import padding as asym_padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from faker import Faker
@@ -565,23 +564,26 @@ def _fn_date_offset(pos: list[str], kw: dict[str, str]) -> str:
         raise TemplateFunctionError("$date_offset invalid format") from exc
 
 
-def _fn_md5(pos: list[str], kw: dict[str, str]) -> str:
-    if len(pos) != 1 or kw:
-        raise TemplateFunctionError("$md5 requires exactly 1 positional argument")
-    return hashlib.md5(_check_len(pos[0], name="text").encode("utf-8")).hexdigest()
+def _make_unary_fn(
+    func_name: str, transform: Callable[[str], str], *, error_msg: str | None = None
+) -> Callable[[list[str], dict[str, str]], str]:
+    def _impl(pos: list[str], kw: dict[str, str]) -> str:
+        if len(pos) != 1 or kw:
+            raise TemplateFunctionError(f"${func_name} requires exactly 1 argument")
+        payload = _check_len(pos[0], name="text")
+        if error_msg is None:
+            return transform(payload)
+        try:
+            return transform(payload)
+        except Exception as exc:
+            raise TemplateFunctionError(error_msg) from exc
+
+    return _impl
 
 
-def _fn_sha256(pos: list[str], kw: dict[str, str]) -> str:
-    if len(pos) != 1 or kw:
-        raise TemplateFunctionError("$sha256 requires exactly 1 positional argument")
-    return hashlib.sha256(_check_len(pos[0], name="text").encode("utf-8")).hexdigest()
-
-
-def _fn_sm3(pos: list[str], kw: dict[str, str]) -> str:
-    if len(pos) != 1 or kw:
-        raise TemplateFunctionError("$sm3 requires exactly 1 positional argument")
+def _sm3_hex(text: str) -> str:
     digest = hashes.Hash(hashes.SM3())
-    digest.update(_check_len(pos[0], name="text").encode("utf-8"))
+    digest.update(text.encode("utf-8"))
     return digest.finalize().hex()
 
 
@@ -595,32 +597,41 @@ def _make_hmac_fn(func_name: str, digest_mod: Any) -> Callable[[list[str], dict[
     return _impl
 
 
-def _fn_url_encode(pos: list[str], kw: dict[str, str]) -> str:
-    if len(pos) != 1 or kw:
-        raise TemplateFunctionError("$url_encode requires exactly 1 argument")
-    return quote(_check_len(pos[0], name="text"), safe="")
+def _make_cbc_fn(
+    func_name: str, algo: Any, allowed_sizes: set[int], *, encrypt: bool
+) -> Callable[[list[str], dict[str, str]], str]:
+    data_kw = "plaintext" if encrypt else "ciphertext"
+
+    def _impl(pos: list[str], kw: dict[str, str]) -> str:
+        key_raw, data_val, iv_raw = _extract_cbc_args(pos, kw, data_kw=data_kw, func_name=func_name)
+        key_bytes = _decode_symmetric_key(key_raw, allowed_sizes=allowed_sizes, func_name=func_name)
+        _check_len(data_val, name=data_kw)
+        if encrypt:
+            return _cbc_encrypt(
+                algo, key_bytes=key_bytes, plaintext=data_val, explicit_iv=iv_raw,
+                func_name=func_name,
+            )
+        return _cbc_decrypt(
+            algo, key_bytes=key_bytes, ciphertext_b64=data_val, explicit_iv=iv_raw,
+            func_name=func_name,
+        )
+
+    return _impl
 
 
-def _fn_url_decode(pos: list[str], kw: dict[str, str]) -> str:
-    if len(pos) != 1 or kw:
-        raise TemplateFunctionError("$url_decode requires exactly 1 argument")
-    return unquote(_check_len(pos[0], name="text"))
-
-
-def _fn_base64_encode(pos: list[str], kw: dict[str, str]) -> str:
-    if len(pos) != 1 or kw:
-        raise TemplateFunctionError("$base64_encode requires exactly 1 argument")
-    return base64.b64encode(_check_len(pos[0], name="text").encode("utf-8")).decode("ascii")
-
-
-def _fn_base64_decode(pos: list[str], kw: dict[str, str]) -> str:
-    if len(pos) != 1 or kw:
-        raise TemplateFunctionError("$base64_decode requires exactly 1 argument")
-    payload = _check_len(pos[0], name="text")
-    try:
-        return base64.b64decode(payload.encode("ascii"), validate=True).decode("utf-8")
-    except Exception as exc:
-        raise TemplateFunctionError("$base64_decode failed") from exc
+_fn_md5 = _make_unary_fn("md5", lambda s: hashlib.md5(s.encode("utf-8")).hexdigest())
+_fn_sha256 = _make_unary_fn("sha256", lambda s: hashlib.sha256(s.encode("utf-8")).hexdigest())
+_fn_sm3 = _make_unary_fn("sm3", _sm3_hex)
+_fn_url_encode = _make_unary_fn("url_encode", lambda s: quote(s, safe=""))
+_fn_url_decode = _make_unary_fn("url_decode", unquote)
+_fn_base64_encode = _make_unary_fn(
+    "base64_encode", lambda s: base64.b64encode(s.encode("utf-8")).decode("ascii")
+)
+_fn_base64_decode = _make_unary_fn(
+    "base64_decode",
+    lambda s: base64.b64decode(s.encode("ascii"), validate=True).decode("utf-8"),
+    error_msg="$base64_decode failed",
+)
 
 
 def _fn_aes_gcm_encrypt(pos: list[str], kw: dict[str, str]) -> str:
@@ -640,68 +651,10 @@ def _fn_aes_gcm_encrypt(pos: list[str], kw: dict[str, str]) -> str:
     return base64.b64encode(nonce + cipher).decode("ascii")
 
 
-def _fn_aes_cbc_encrypt(pos: list[str], kw: dict[str, str]) -> str:
-    key_raw, plaintext, iv_raw = _extract_cbc_args(
-        pos, kw, data_kw="plaintext", func_name="aes_cbc_encrypt"
-    )
-    key_bytes = _decode_symmetric_key(
-        key_raw, allowed_sizes={16, 24, 32}, func_name="aes_cbc_encrypt"
-    )
-    _check_len(plaintext, name="plaintext")
-    return _cbc_encrypt(
-        algorithms.AES,
-        key_bytes=key_bytes,
-        plaintext=plaintext,
-        explicit_iv=iv_raw,
-        func_name="aes_cbc_encrypt",
-    )
-
-
-def _fn_aes_cbc_decrypt(pos: list[str], kw: dict[str, str]) -> str:
-    key_raw, ciphertext, iv_raw = _extract_cbc_args(
-        pos, kw, data_kw="ciphertext", func_name="aes_cbc_decrypt"
-    )
-    key_bytes = _decode_symmetric_key(
-        key_raw, allowed_sizes={16, 24, 32}, func_name="aes_cbc_decrypt"
-    )
-    _check_len(ciphertext, name="ciphertext")
-    return _cbc_decrypt(
-        algorithms.AES,
-        key_bytes=key_bytes,
-        ciphertext_b64=ciphertext,
-        explicit_iv=iv_raw,
-        func_name="aes_cbc_decrypt",
-    )
-
-
-def _fn_sm4_cbc_encrypt(pos: list[str], kw: dict[str, str]) -> str:
-    key_raw, plaintext, iv_raw = _extract_cbc_args(
-        pos, kw, data_kw="plaintext", func_name="sm4_cbc_encrypt"
-    )
-    key_bytes = _decode_symmetric_key(key_raw, allowed_sizes={16}, func_name="sm4_cbc_encrypt")
-    _check_len(plaintext, name="plaintext")
-    return _cbc_encrypt(
-        algorithms.SM4,
-        key_bytes=key_bytes,
-        plaintext=plaintext,
-        explicit_iv=iv_raw,
-        func_name="sm4_cbc_encrypt",
-    )
-
-
-def _fn_sm4_cbc_decrypt(pos: list[str], kw: dict[str, str]) -> str:
-    key_raw, ciphertext, iv_raw = _extract_cbc_args(
-        pos, kw, data_kw="ciphertext", func_name="sm4_cbc_decrypt"
-    )
-    key_bytes = _decode_symmetric_key(key_raw, allowed_sizes={16}, func_name="sm4_cbc_decrypt")
-    _check_len(ciphertext, name="ciphertext")
-    return _cbc_decrypt(
-        algorithms.SM4,
-        key_bytes=key_bytes,
-        ciphertext_b64=ciphertext,
-        explicit_iv=iv_raw,
-        func_name="sm4_cbc_decrypt",
-    )
+_fn_aes_cbc_encrypt = _make_cbc_fn("aes_cbc_encrypt", algorithms.AES, {16, 24, 32}, encrypt=True)
+_fn_aes_cbc_decrypt = _make_cbc_fn("aes_cbc_decrypt", algorithms.AES, {16, 24, 32}, encrypt=False)
+_fn_sm4_cbc_encrypt = _make_cbc_fn("sm4_cbc_encrypt", algorithms.SM4, {16}, encrypt=True)
+_fn_sm4_cbc_decrypt = _make_cbc_fn("sm4_cbc_decrypt", algorithms.SM4, {16}, encrypt=False)
 
 
 def _fn_rsa_oaep_encrypt(pos: list[str], kw: dict[str, str]) -> str:

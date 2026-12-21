@@ -14,14 +14,8 @@ from api_pilot.schemas.test_case import CaseType
 from api_pilot.services.coverage.models import PlannedCoveragePoint
 from api_pilot.specs.schema_utils import (
     extract_error_statuses as _extract_error_statuses,
-)
-from api_pilot.specs.schema_utils import (
     extract_primary_2xx_status as _extract_primary_2xx_status,
-)
-from api_pilot.specs.schema_utils import (
     resolve_schema_type as _resolve_schema_type,
-)
-from api_pilot.specs.schema_utils import (
     sample_valid_value,
 )
 from api_pilot.specs.schema_walker import (
@@ -271,662 +265,281 @@ def plan_endpoint_coverage(
         and _resolve_schema_type(item.schema) in {"integer", "number"}
     )
 
-    points: list[PlannedCoveragePoint] = [
-        PlannedCoveragePoint(
-            key="positive:valid",
-            category="positive",
-            title="正向主流程",
-            description=f"{method} {path} 携带合法参数与鉴权信息返回 {ok_status} 且满足响应契约",
-            expected_statuses=[ok_status],
-            source="contract",
-        )
-    ]
+    points: list[PlannedCoveragePoint] = []
+    seen_keys: set[str] = set()
 
-    has_optional = any(not f.required for f in fields)
-    if has_optional:
-        points.append(
-            PlannedCoveragePoint(
-                key="positive:optional_params",
-                category="positive",
-                title="正向可选参数组合",
-                description=f"{method} {path} 传入可选过滤/扩展参数正常返回 {ok_status}",
-                expected_statuses=[ok_status],
-                source="contract",
-            )
-        )
+    def _add(
+        key: str,
+        category: Any,
+        title: str,
+        description: str,
+        expected_statuses: list[int],
+        source: Literal["contract", "heuristic", "advisory"] = "contract",
+        indet: str | None = None,
+    ) -> None:
+        if key not in seen_keys:
+            seen_keys.add(key)
+            points.append(PlannedCoveragePoint(
+                key=key, category=category, title=title, description=description,
+                expected_statuses=expected_statuses, source=source, indeterminate_reason=indet,
+            ))
 
-    # Check if there are >= 2 multi-value discrete factors for Pairwise combination
+    _add("positive:valid", "positive", "正向主流程",
+         f"{method} {path} 携带合法参数与鉴权信息返回 {ok_status} 且满足响应契约", [ok_status])
+    if any(not f.required for f in fields):
+        _add("positive:optional_params", "positive", "正向可选参数组合",
+             f"{method} {path} 传入可选过滤/扩展参数正常返回 {ok_status}", [ok_status])
+
     pairwise_factors = _collect_pairwise_factors(fields)
     if len(pairwise_factors) >= 2:
-        points.append(
-            PlannedCoveragePoint(
-                key="positive:pairwise",
-                category="positive",
-                title="多字段正交组合 (Pairwise)",
-                description=(
-                    f"覆盖 {', '.join(sorted(pairwise_factors.keys()))} 的两两正交合法组合"
-                ),
-                expected_statuses=[ok_status],
-                source="contract",
-            )
-        )
-
-    seen_keys: set[str] = {p.key for p in points}
-
-    def _add_point(pt: PlannedCoveragePoint) -> None:
-        if pt.key not in seen_keys:
-            seen_keys.add(pt.key)
-            points.append(pt)
+        _add("positive:pairwise", "positive", "多字段正交组合 (Pairwise)",
+             f"覆盖 {', '.join(sorted(pairwise_factors.keys()))} 的两两正交合法组合", [ok_status])
 
     for f in fields:
-        loc = f.location
-        fpath = f.path
-        schema = f.schema
+        loc, fpath, schema = f.location, f.path, f.schema
         stype = _resolve_schema_type(schema)
-        target_id = f"{loc}.{fpath}"
+        tid = f"{loc}.{fpath}"
 
-        # Required field missing (body/query/header/cookie)
         if f.required and loc != "path":
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"param:missing:{target_id}",
-                    category="param_validation",
-                    title=f"缺少必填字段 {target_id}",
-                    description=f"省略必填 {loc} 参数 {fpath}，预期校验拒绝",
-                    expected_statuses=validation_statuses,
-                    source="contract",
-                )
-            )
-
-        # Multipart file-specific validation points
+            _add(f"param:missing:{tid}", "param_validation", f"缺少必填字段 {tid}",
+                 f"省略必填 {loc} 参数 {fpath}，预期校验拒绝", validation_statuses)
         if f.is_file:
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"param:file_empty:{target_id}",
-                    category="boundary",
-                    title=f"空文件内容上传边界 {target_id}",
-                    description=f"上传 0 字节文件至 {target_id}，验证服务端安全处理",
-                    expected_statuses=[ok_status, *validation_statuses],
-                    source="heuristic",
-                )
-            )
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"param:file_mime:{target_id}",
-                    category="param_validation",
-                    title=f"非常规文件类型探测 {target_id}",
-                    description=f"向文件字段 {target_id} 上传非常规 Content-Type",
-                    expected_statuses=[ok_status, *validation_statuses, 415],
-                    source="heuristic",
-                )
-            )
+            _add(f"param:file_empty:{tid}", "boundary", f"空文件内容上传边界 {tid}",
+                 f"上传 0 字节文件至 {tid}，验证服务端安全处理",
+                 [ok_status, *validation_statuses], "heuristic")
+            _add(f"param:file_mime:{tid}", "param_validation", f"非常规文件类型探测 {tid}",
+                 f"向文件字段 {tid} 上传非常规 Content-Type",
+                 [ok_status, *validation_statuses, 415], "heuristic")
             continue
 
-        # Type validation
         if stype in {"integer", "number", "boolean", "array", "object"}:
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"param:type:{target_id}",
-                    category="param_validation",
-                    title=f"参数类型错误 {target_id}",
-                    description=f"向 {stype} 字段 {target_id} 传入不兼容类型，预期校验失败",
-                    expected_statuses=validation_statuses,
-                    source="contract",
-                )
-            )
-
-        # Const validation
+            _add(f"param:type:{tid}", "param_validation", f"参数类型错误 {tid}",
+                 f"向 {stype} 字段 {tid} 传入不兼容类型，预期校验失败", validation_statuses)
         if "const" in schema:
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"param:const:{target_id}",
-                    category="param_validation",
-                    title=f"常量 const 违背 {target_id}",
-                    description=f"向 {target_id} 传入非固定值 {schema['const']!r}",
-                    expected_statuses=validation_statuses,
-                    source="contract",
-                )
-            )
-
-        # Required non-nullable JSON body field null check
+            _add(f"param:const:{tid}", "param_validation", f"常量 const 违背 {tid}",
+                 f"向 {tid} 传入非固定值 {schema['const']!r}", validation_statuses)
         if (
-            loc == "body"
-            and f.body_kind == "json"
-            and f.required
-            and not f.is_file
-            and schema.get("nullable") is not True
+            loc == "body" and f.body_kind == "json" and f.required
+            and not f.is_file and schema.get("nullable") is not True
         ):
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"param:null:{target_id}",
-                    category="param_validation",
-                    title=f"必填非空字段传 null {target_id}",
-                    description=f"向非 nullable 必填字段 {target_id} 传入 null",
-                    expected_statuses=validation_statuses,
-                    source="contract",
-                )
-            )
-
-        # Enum validation
+            _add(f"param:null:{tid}", "param_validation", f"必填非空字段传 null {tid}",
+                 f"向非 nullable 必填字段 {tid} 传入 null", validation_statuses)
         if isinstance(schema.get("enum"), list) and schema["enum"]:
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"param:enum:{target_id}",
-                    category="param_validation",
-                    title=f"非法枚举值 {target_id}",
-                    description=f"向 {target_id} 传入超出枚举集合 {schema['enum']!r} 的值",
-                    expected_statuses=validation_statuses,
-                    source="contract",
-                )
-            )
-
-        # Explicit format / pattern validation
+            _add(f"param:enum:{tid}", "param_validation", f"非法枚举值 {tid}",
+                 f"向 {tid} 传入超出枚举集合 {schema['enum']!r} 的值", validation_statuses)
         fmt = str(schema.get("format", "")).lower()
         if fmt in {"email", "uuid", "date-time", "date", "uri", "ipv4"} or schema.get("pattern"):
-            rule_hint = fmt or schema.get("pattern")
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"param:format:{target_id}",
-                    category="param_validation",
-                    title=f"格式/正则校验失败 {target_id}",
-                    description=f"向 {target_id} 传入不符合 {rule_hint} 的字符串",
-                    expected_statuses=validation_statuses,
-                    source="contract",
-                )
+            _add(
+                f"param:format:{tid}", "param_validation", f"格式/正则校验失败 {tid}",
+                f"向 {tid} 传入不符合 {fmt or schema.get('pattern')} 的字符串",
+                validation_statuses,
             )
 
-        # Numeric constraints & boundaries
         if stype in {"integer", "number"}:
             if "minimum" in schema or "exclusiveMinimum" in schema:
-                _add_point(
-                    PlannedCoveragePoint(
-                        key=f"boundary:below_min:{target_id}",
-                        category="boundary",
-                        title=f"数值下界越界 {target_id}",
-                        description=f"向 {target_id} 传入低于最小限制的数值",
-                        expected_statuses=validation_statuses,
-                        source="contract",
-                    )
-                )
+                _add(f"boundary:below_min:{tid}", "boundary", f"数值下界越界 {tid}",
+                     f"向 {tid} 传入低于最小限制的数值", validation_statuses)
             else:
-                non_pos_source: Literal["contract", "heuristic", "advisory"]
+                non_pos_src: Literal["contract", "heuristic", "advisory"]
                 if loc == "path":
-                    non_pos_statuses = [400, 404, 422]
-                    non_pos_source = "heuristic"
+                    non_pos_st, non_pos_src = [400, 404, 422], "heuristic"
                 elif _requires_strict_positive(
-                    f,
-                    endpoint,
-                    numeric_body_query_count=numeric_body_query_count,
+                    f, endpoint, numeric_body_query_count=numeric_body_query_count
                 ):
-                    non_pos_statuses = validation_statuses
-                    non_pos_source = "contract"
+                    non_pos_st, non_pos_src = validation_statuses, "contract"
                 else:
-                    non_pos_statuses = [ok_status, *validation_statuses]
-                    non_pos_source = "heuristic"
-                _add_point(
-                    PlannedCoveragePoint(
-                        key=f"boundary:non_positive:{target_id}",
-                        category="boundary",
-                        title=f"数值零/负值边界 {target_id}",
-                        description=f"测试 {target_id} 为 0 或负数的边界行为",
-                        expected_statuses=non_pos_statuses,
-                        source=non_pos_source,
-                    )
-                )
+                    non_pos_st, non_pos_src = [ok_status, *validation_statuses], "heuristic"
+                _add(f"boundary:non_positive:{tid}", "boundary", f"数值零/负值边界 {tid}",
+                     f"测试 {tid} 为 0 或负数的边界行为", non_pos_st, non_pos_src)
             if "maximum" in schema or "exclusiveMaximum" in schema:
-                _add_point(
-                    PlannedCoveragePoint(
-                        key=f"boundary:above_max:{target_id}",
-                        category="boundary",
-                        title=f"数值上界越界 {target_id}",
-                        description=f"向 {target_id} 传入超过最大限制的数值",
-                        expected_statuses=validation_statuses,
-                        source="contract",
-                    )
-                )
+                _add(f"boundary:above_max:{tid}", "boundary", f"数值上界越界 {tid}",
+                     f"向 {tid} 传入超过最大限制的数值", validation_statuses)
             if isinstance(schema.get("multipleOf"), (int, float)) and schema["multipleOf"] > 0:
-                _add_point(
-                    PlannedCoveragePoint(
-                        key=f"param:multiple_of:{target_id}",
-                        category="param_validation",
-                        title=f"步长 multipleOf 违背 {target_id}",
-                        description=f"向 {target_id} 传入非 {schema['multipleOf']} 倍数的数值",
-                        expected_statuses=validation_statuses,
-                        source="contract",
-                    )
-                )
+                _add(f"param:multiple_of:{tid}", "param_validation", f"步长 multipleOf 违背 {tid}",
+                     f"向 {tid} 传入非 {schema['multipleOf']} 倍数的数值", validation_statuses)
             if ("minimum" in schema or "maximum" in schema) and "multipleOf" not in schema:
-                _add_point(
-                    PlannedCoveragePoint(
-                        key=f"boundary:on_point:{target_id}",
-                        category="boundary",
-                        title=f"数值合法临界值 (On-Point) {target_id}",
-                        description=f"向 {target_id} 传入恰好等于边界约束的合法极值",
-                        expected_statuses=[ok_status],
-                        source="contract",
-                    )
-                )
+                _add(f"boundary:on_point:{tid}", "boundary", f"数值合法临界值 (On-Point) {tid}",
+                     f"向 {tid} 传入恰好等于边界约束的合法极值", [ok_status])
         elif stype == "string":
             has_enum = isinstance(schema.get("enum"), list) and bool(schema["enum"])
-            has_explicit_len = "minLength" in schema or "maxLength" in schema
-            if not has_enum and (has_explicit_len or f.required):
+            has_len = "minLength" in schema or "maxLength" in schema
+            if not has_enum and (has_len or f.required):
                 max_len = schema.get("maxLength")
-                indet_reason: str | None = None
-                if isinstance(max_len, int) and max_len >= _MAX_SAFE_STR_LEN:
-                    indet_reason = (
-                        f"maxLength={max_len} exceeds safe generation cap ({_MAX_SAFE_STR_LEN})"
-                    )
-                _add_point(
-                    PlannedCoveragePoint(
-                        key=f"boundary:string_len:{target_id}",
-                        category="boundary",
-                        title=f"字符串长度边界 {target_id}",
-                        description=f"测试 {target_id} 空串/过短/超长边界",
-                        expected_statuses=(
-                            validation_statuses
-                            if has_explicit_len
-                            else [ok_status, *validation_statuses]
-                        ),
-                        source="contract" if has_explicit_len else "heuristic",
-                        indeterminate_reason=indet_reason,
-                    )
+                indet_s = (
+                    f"maxLength={max_len} exceeds safe generation cap ({_MAX_SAFE_STR_LEN})"
+                    if isinstance(max_len, int) and max_len >= _MAX_SAFE_STR_LEN else None
                 )
+                _add(f"boundary:string_len:{tid}", "boundary", f"字符串长度边界 {tid}",
+                     f"测试 {tid} 空串/过短/超长边界",
+                     validation_statuses if has_len else [ok_status, *validation_statuses],
+                     "contract" if has_len else "heuristic", indet_s)
                 if (
-                    has_explicit_len
-                    and not schema.get("pattern")
-                    and not schema.get("enum")
+                    has_len and not schema.get("pattern") and not schema.get("enum")
                     and "const" not in schema
                     and (
                         (isinstance(schema.get("minLength"), int) and schema["minLength"] > 0)
                         or (isinstance(max_len, int) and 0 < max_len < _MAX_SAFE_STR_LEN)
                     )
                 ):
-                    _add_point(
-                        PlannedCoveragePoint(
-                            key=f"boundary:on_point:{target_id}",
-                            category="boundary",
-                            title=f"字符串合法临界长度 (On-Point) {target_id}",
-                            description=(
-                                f"向 {target_id} 传入恰好等于 minLength/maxLength 的合法字符串"
-                            ),
-                            expected_statuses=[ok_status],
-                            source="contract",
-                        )
-                    )
+                    _add(f"boundary:on_point:{tid}", "boundary",
+                         f"字符串合法临界长度 (On-Point) {tid}",
+                         f"向 {tid} 传入恰好等于 minLength/maxLength 的合法字符串", [ok_status])
         elif stype == "array":
-            min_items = schema.get("minItems")
-            max_items = schema.get("maxItems")
-            has_arr_min = isinstance(min_items, int) and min_items > 0
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"boundary:array:{target_id}",
-                    category="boundary",
-                    title=f"数组下界/空数组边界 {target_id}",
-                    description=f"测试数组字段 {target_id} 为空或少于 minItems",
-                    expected_statuses=(
-                        validation_statuses if has_arr_min else [ok_status, *validation_statuses]
-                    ),
-                    source="contract" if has_arr_min else "heuristic",
-                )
-            )
-            if isinstance(max_items, int) and max_items >= 0:
+            min_i, max_i = schema.get("minItems"), schema.get("maxItems")
+            has_min_i = isinstance(min_i, int) and min_i > 0
+            _add(f"boundary:array:{tid}", "boundary", f"数组下界/空数组边界 {tid}",
+                 f"测试数组字段 {tid} 为空或少于 minItems",
+                 validation_statuses if has_min_i else [ok_status, *validation_statuses],
+                 "contract" if has_min_i else "heuristic")
+            if isinstance(max_i, int) and max_i >= 0:
                 arr_indet = (
-                    f"maxItems={max_items} exceeds safe cap ({_MAX_SAFE_ARRAY_ITEMS})"
-                    if max_items >= _MAX_SAFE_ARRAY_ITEMS
-                    else None
+                    f"maxItems={max_i} exceeds safe cap ({_MAX_SAFE_ARRAY_ITEMS})"
+                    if max_i >= _MAX_SAFE_ARRAY_ITEMS else None
                 )
-                _add_point(
-                    PlannedCoveragePoint(
-                        key=f"boundary:array_max:{target_id}",
-                        category="boundary",
-                        title=f"数组上界超限 {target_id}",
-                        description=f"向数组字段 {target_id} 传入超过 maxItems={max_items} 条元素",
-                        expected_statuses=validation_statuses,
-                        source="contract",
-                        indeterminate_reason=arr_indet,
-                    )
-                )
+                _add(f"boundary:array_max:{tid}", "boundary", f"数组上界超限 {tid}",
+                     f"向数组字段 {tid} 传入超过 maxItems={max_i} 条元素",
+                     validation_statuses, "contract", arr_indet)
             if schema.get("uniqueItems") is True:
-                _add_point(
-                    PlannedCoveragePoint(
-                        key=f"param:unique_items:{target_id}",
-                        category="param_validation",
-                        title=f"数组元素重复违背 uniqueItems {target_id}",
-                        description=f"向 {target_id} 传入重复元素，预期校验拒绝",
-                        expected_statuses=validation_statuses,
-                        source="contract",
-                    )
-                )
-            if (isinstance(min_items, int) and 0 < min_items < _MAX_SAFE_ARRAY_ITEMS) or (
-                isinstance(max_items, int) and 0 < max_items < _MAX_SAFE_ARRAY_ITEMS
+                _add(f"param:unique_items:{tid}", "param_validation",
+                     f"数组元素重复违背 uniqueItems {tid}",
+                     f"向 {tid} 传入重复元素，预期校验拒绝", validation_statuses)
+            if (isinstance(min_i, int) and 0 < min_i < _MAX_SAFE_ARRAY_ITEMS) or (
+                isinstance(max_i, int) and 0 < max_i < _MAX_SAFE_ARRAY_ITEMS
             ):
-                _add_point(
-                    PlannedCoveragePoint(
-                        key=f"boundary:on_point:{target_id}",
-                        category="boundary",
-                        title=f"数组元素数合法临界 (On-Point) {target_id}",
-                        description=f"向 {target_id} 传入恰好等于 minItems/maxItems 的合法数组",
-                        expected_statuses=[ok_status],
-                        source="contract",
-                    )
-                )
+                _add(f"boundary:on_point:{tid}", "boundary", f"数组元素数合法临界 (On-Point) {tid}",
+                     f"向 {tid} 传入恰好等于 minItems/maxItems 的合法数组", [ok_status])
 
         if loc == "path":
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"negative:not_found:{f.name}",
-                    category="negative",
-                    title=f"资源不存在 ({f.name})",
-                    description=f"路径参数 {f.name} 使用不存在的标识，预期返回 404",
-                    expected_statuses=[404],
-                    source="contract",
-                )
-            )
+            _add(f"negative:not_found:{f.name}", "negative", f"资源不存在 ({f.name})",
+                 f"路径参数 {f.name} 使用不存在的标识，预期返回 404", [404])
 
-    # Object-level structural constraints: dependentRequired & additionalProperties: false
     for obj_c in walk.object_constraints:
         prefix = f"body.{obj_c.path}" if obj_c.path != "$" else "body"
-        for trigger_key, req_keys in obj_c.dependent_required.items():
-            for dep_key in req_keys:
-                _add_point(
-                    PlannedCoveragePoint(
-                        key=f"param:dependent_required:{prefix}.{trigger_key}->{dep_key}",
-                        category="param_validation",
-                        title=f"关联必填违背 {trigger_key} -> {dep_key}",
-                        description=(
-                            f"提供 {prefix}.{trigger_key} 时省略依赖必填字段 {dep_key}，预期拒绝"
-                        ),
-                        expected_statuses=validation_statuses,
-                        source="contract",
-                    )
-                )
+        for trig_k, req_keys in obj_c.dependent_required.items():
+            for dep_k in req_keys:
+                _add(f"param:dependent_required:{prefix}.{trig_k}->{dep_k}", "param_validation",
+                     f"关联必填违背 {trig_k} -> {dep_k}",
+                     f"提供 {prefix}.{trig_k} 时省略依赖必填字段 {dep_k}，预期拒绝",
+                     validation_statuses)
         if obj_c.additional_properties_forbidden:
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"param:additional_props:{prefix}",
-                    category="param_validation",
-                    title=f"禁止冗余未知字段 {prefix}",
-                    description=f"向声明 additionalProperties=false 的 {prefix} 注入未知键",
-                    expected_statuses=validation_statuses,
-                    source="contract",
-                )
+            _add(
+                f"param:additional_props:{prefix}", "param_validation",
+                f"禁止冗余未知字段 {prefix}",
+                f"向声明 additionalProperties=false 的 {prefix} 注入未知键", validation_statuses,
             )
         if obj_c.min_properties is not None:
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"param:min_props:{prefix}",
-                    category="param_validation",
-                    title=f"对象属性数量低于 minProperties ({prefix})",
-                    description=f"向 {prefix} 传入少于 {obj_c.min_properties} 个属性，预期拒绝",
-                    expected_statuses=validation_statuses,
-                    source="contract",
-                )
+            _add(
+                f"param:min_props:{prefix}", "param_validation",
+                f"对象属性数量低于 minProperties ({prefix})",
+                f"向 {prefix} 传入少于 {obj_c.min_properties} 个属性，预期拒绝",
+                validation_statuses,
             )
         if obj_c.max_properties is not None:
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"param:max_props:{prefix}",
-                    category="param_validation",
-                    title=f"对象属性数量超过 maxProperties ({prefix})",
-                    description=f"向 {prefix} 传入超过 {obj_c.max_properties} 个属性，预期拒绝",
-                    expected_statuses=validation_statuses,
-                    source="contract",
-                )
+            _add(
+                f"param:max_props:{prefix}", "param_validation",
+                f"对象属性数量超过 maxProperties ({prefix})",
+                f"向 {prefix} 传入超过 {obj_c.max_properties} 个属性，预期拒绝",
+                validation_statuses,
             )
 
-    # Combinator branches (oneOf / anyOf)
     if walk.variants:
-        for variant in walk.variants:
-            v_prefix = f"body.{variant.path}" if variant.path != "$" else "body"
-            _add_point(
-                PlannedCoveragePoint(
-                    key=f"param:combinator:{v_prefix}:{variant.combinator}[{variant.index}]",
-                    category="positive",
-                    title=f"条件分支 {variant.combinator}[{variant.index}] ({v_prefix})",
-                    description=(
-                        f"验证 {v_prefix} 满足 {variant.combinator} 第 {variant.index} 分支"
-                    ),
-                    expected_statuses=[ok_status],
-                    source="contract",
-                )
-            )
-        _add_point(
-            PlannedCoveragePoint(
-                key="param:combinator_invalid:body",
-                category="param_validation",
-                title="条件 Schema 无匹配分支",
-                description="构造不满足任何 oneOf/anyOf 分支的非法请求体，预期校验拒绝",
-                expected_statuses=validation_statuses,
-                source="contract",
-            )
-        )
+        for v in walk.variants:
+            vp = f"body.{v.path}" if v.path != "$" else "body"
+            _add(f"param:combinator:{vp}:{v.combinator}[{v.index}]", "positive",
+                 f"条件分支 {v.combinator}[{v.index}] ({vp})",
+                 f"验证 {vp} 满足 {v.combinator} 第 {v.index} 分支", [ok_status])
+        _add("param:combinator_invalid:body", "param_validation", "条件 Schema 无匹配分支",
+             "构造不满足任何 oneOf/anyOf 分支的非法请求体，预期校验拒绝", validation_statuses)
 
     if method in _WRITE_HTTP_METHODS and _has_state_transition_constraint(endpoint):
-        _add_point(
-            PlannedCoveragePoint(
-                key="negative:invalid_state_transition",
-                category="negative",
-                title="非法状态流转/终态回退拦截",
-                description=(
-                    "针对接口文档声明的状态机/终态禁止规则（如已关闭或终态资源不可重开/回退），"
-                    "对已有或基线资源 ID（如 1）发起非法状态变更请求，"
-                    "严格断言拒绝状态码（不含 2xx）"
-                ),
-                expected_statuses=[400, 409, 422],
-                source="contract",
-            )
-        )
+        _add("negative:invalid_state_transition", "negative", "非法状态流转/终态回退拦截",
+             "针对接口文档声明的状态机/终态禁止规则（如已关闭或终态资源不可重开/回退），"
+             "对已有或基线资源 ID（如 1）发起非法状态变更请求，严格断言拒绝状态码（不含 2xx）",
+             [400, 409, 422])
 
-    # Protocol-level negative probes for JSON request bodies & disallowed HTTP methods
     if walk.body_kind == "json" and isinstance(walk.body_schema, dict) and walk.body_schema:
-        _add_point(
-            PlannedCoveragePoint(
-                key="negative:malformed_body",
-                category="negative",
-                title="畸形原始 JSON 报文拦截",
-                description="发送语法非法的原始 JSON 字符串，预期返回 400/422 且不泄露内部堆栈",
-                expected_statuses=validation_statuses,
-                source="heuristic",
-            )
-        )
-        _add_point(
-            PlannedCoveragePoint(
-                key="negative:unsupported_content_type",
-                category="negative",
-                title="不支持的 Content-Type 拦截",
-                description="携带 text/plain Content-Type 发送请求体，预期返回 400/415/422",
-                expected_statuses=[400, 415, 422],
-                source="heuristic",
-            )
-        )
+        _add("negative:malformed_body", "negative", "畸形原始 JSON 报文拦截",
+             "发送语法非法的原始 JSON 字符串，预期返回 400/422 且不泄露内部堆栈",
+             validation_statuses, "heuristic")
+        _add("negative:unsupported_content_type", "negative", "不支持的 Content-Type 拦截",
+             "携带 text/plain Content-Type 发送请求体，预期返回 400/415/422",
+             [400, 415, 422], "heuristic")
 
     if sibling_methods is not None:
-        used_methods = {str(m).upper() for m in sibling_methods} | {method}
-        disallowed = [m for m in _STANDARD_HTTP_METHODS if m not in used_methods]
+        used = {str(m).upper() for m in sibling_methods} | {method}
+        disallowed = [m for m in _STANDARD_HTTP_METHODS if m not in used]
         if disallowed:
-            _add_point(
-                PlannedCoveragePoint(
-                    key="negative:method_not_allowed",
-                    category="negative",
-                    title=f"未允许 HTTP 方法拦截 ({disallowed[0]})",
-                    description=f"向 {path} 发送未注册方法 {disallowed[0]}，预期返回 405",
-                    expected_statuses=[405],
-                    source="heuristic",
-                )
-            )
+            _add("negative:method_not_allowed", "negative",
+                 f"未允许 HTTP 方法拦截 ({disallowed[0]})",
+                 f"向 {path} 发送未注册方法 {disallowed[0]}，预期返回 405", [405], "heuristic")
 
     if not any(p.category == "negative" for p in points):
-        _add_point(
-            PlannedCoveragePoint(
-                key="negative:method_or_payload",
-                category="negative",
-                title="异常请求容错",
-                description=f"测试 {method} {path} 非法参数、不支持方法或异常场景",
-                expected_statuses=[400, 404, 405, 422],
-                source="heuristic",
-            )
-        )
+        _add("negative:method_or_payload", "negative", "异常请求容错",
+             f"测试 {method} {path} 非法参数、不支持方法或异常场景",
+             [400, 404, 405, 422], "heuristic")
 
     err_responses = resp_schema.get("error_responses") or {}
     for code in error_statuses:
-        desc = ""
-        if isinstance(err_responses, dict) and isinstance(err_responses.get(str(code)), dict):
-            desc = str(err_responses[str(code)].get("description") or "")
-        _add_point(
-            PlannedCoveragePoint(
-                key=f"error_code:{code}",
-                category="error_code",
-                title=f"错误码 {code} 覆盖",
-                description=f"触发并校验 HTTP {code} 响应" + (f"（{desc}）" if desc else ""),
-                expected_statuses=[code],
-                source="contract",
-            )
+        desc = (
+            str(err_responses[str(code)].get("description") or "")
+            if isinstance(err_responses, dict) and isinstance(err_responses.get(str(code)), dict)
+            else ""
         )
+        _add(f"error_code:{code}", "error_code", f"错误码 {code} 覆盖",
+             f"触发并校验 HTTP {code} 响应" + (f"（{desc}）" if desc else ""), [code])
 
-    security_reqs = req_schema.get("security") or []
-    if security_reqs:
-        _add_point(
-            PlannedCoveragePoint(
-                key="security:missing_auth",
-                category="security",
-                title="未鉴权访问拦截",
-                description="移除所有认证凭据访问接口，预期返回 401/403",
-                expected_statuses=[401, 403],
-                source="contract",
-            )
-        )
-        _add_point(
-            PlannedCoveragePoint(
-                key="security:invalid_token",
-                category="security",
-                title="无效/伪造认证凭据拦截",
-                description="传入非法或篡改后的 Token/API Key，预期拒绝访问",
-                expected_statuses=[401, 403],
-                source="contract",
-            )
-        )
-
+    if req_schema.get("security"):
+        _add("security:missing_auth", "security", "未鉴权访问拦截",
+             "移除所有认证凭据访问接口，预期返回 401/403", [401, 403])
+        _add("security:invalid_token", "security", "无效/伪造认证凭据拦截",
+             "传入非法或篡改后的 Token/API Key，预期拒绝访问", [401, 403])
     if any(_resolve_schema_type(f.schema) == "string" and not f.is_file for f in fields):
-        _add_point(
-            PlannedCoveragePoint(
-                key="security:injection_probe",
-                category="security",
-                title="注入载荷安全探测",
-                description="传入 SQLi / XSS / 路径遍历 / 命令注入载荷，验证服务安全过滤不崩溃",
-                expected_statuses=[ok_status, 400, 401, 403, 422],
-                source="heuristic",
-            )
-        )
-
-    root_obj_forbids_extra = any(
+        _add("security:injection_probe", "security", "注入载荷安全探测",
+             "传入 SQLi / XSS / 路径遍历 / 命令注入载荷，验证服务安全过滤不崩溃",
+             [ok_status, 400, 401, 403, 422], "heuristic")
+    root_forbids_extra = any(
         oc.path == "$" and oc.additional_properties_forbidden for oc in walk.object_constraints
     )
     if (
-        walk.body_kind == "json"
-        and isinstance(walk.body_schema, dict)
-        and (
-            _resolve_schema_type(walk.body_schema) == "object"
-            or isinstance(walk.body_schema.get("properties"), dict)
-        )
-        and not root_obj_forbids_extra
+        walk.body_kind == "json" and isinstance(walk.body_schema, dict)
+        and (_resolve_schema_type(walk.body_schema) == "object"
+             or isinstance(walk.body_schema.get("properties"), dict))
+        and not root_forbids_extra
     ):
-        _add_point(
-            PlannedCoveragePoint(
-                key="security:mass_assignment",
-                category="security",
-                title="批量赋值越权探测 (Mass Assignment)",
-                description="向请求体注入 is_admin/role 等特权字段，验证服务端安全忽略或拦截",
-                expected_statuses=list(
-                    dict.fromkeys([ok_status, *validation_statuses, 401, 403, 409])
-                ),
-                source="heuristic",
-            )
-        )
-
-    _add_point(
-        PlannedCoveragePoint(
-            key="security:info_leak",
-            category="security",
-            title="敏感堆栈与内部信息防泄露",
-            description="校验异常/安全探测响应不泄露 Traceback、SQL 异常或密码哈希等敏感字样",
-            expected_statuses=[ok_status, *validation_statuses, 401, 403, 404],
-            source="heuristic",
-        )
-    )
+        _add("security:mass_assignment", "security", "批量赋值越权探测 (Mass Assignment)",
+             "向请求体注入 is_admin/role 等特权字段，验证服务端安全忽略或拦截",
+             list(dict.fromkeys([ok_status, *validation_statuses, 401, 403, 409])), "heuristic")
+    _add("security:info_leak", "security", "敏感堆栈与内部信息防泄露",
+         "校验异常/安全探测响应不泄露 Traceback、SQL 异常或密码哈希等敏感字样",
+         [ok_status, *validation_statuses, 401, 403, 404], "heuristic")
 
     clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
     if clean_roles:
-        _add_point(
-            PlannedCoveragePoint(
-                key="security:vertical_rbac",
-                category="security",
-                title="多角色垂直权限隔离 (RBAC)",
-                description=f"基于角色矩阵（{', '.join(clean_roles)}）验证低权限角色越权拦截",
-                expected_statuses=[401, 403],
-                source="contract",
-            )
-        )
+        _add("security:vertical_rbac", "security", "多角色垂直权限隔离 (RBAC)",
+             f"基于角色矩阵（{', '.join(clean_roles)}）验证低权限角色越权拦截", [401, 403])
 
-    _add_point(
-        PlannedCoveragePoint(
-            key="performance:latency",
-            category="performance",
-            title="单次请求响应耗时阈值",
-            description="校验单次正向请求响应耗时满足 response_time_lt 阈值",
-            expected_statuses=[ok_status],
-            source="heuristic",
-        )
-    )
-    _add_point(
-        PlannedCoveragePoint(
-            key="performance:load",
-            category="performance",
-            title="并发压测吞吐与 P95 延迟",
-            description="通过 load_profile 执行并发施压，校验 P95 延迟、错误率与 RPS 达标",
-            expected_statuses=[ok_status],
-            source="heuristic",
-        )
-    )
-
-    replay_expected = (
-        [ok_status]
-        if method in _READ_HTTP_METHODS
+    _add("performance:latency", "performance", "单次请求响应耗时阈值",
+         "校验单次正向请求响应耗时满足 response_time_lt 阈值", [ok_status], "heuristic")
+    _add("performance:load", "performance", "并发压测吞吐与 P95 延迟",
+         "通过 load_profile 执行并发施压，校验 P95 延迟、错误率与 RPS 达标",
+         [ok_status], "heuristic")
+    replay_exp = (
+        [ok_status] if method in _READ_HTTP_METHODS
         else ([ok_status, 204, 404] if method == "DELETE" else [ok_status, 400, 409, 422])
     )
-    _add_point(
-        PlannedCoveragePoint(
-            key="idempotency:replay",
-            category="idempotency",
-            title="重复重放幂等性校验",
-            description=f"连续重放 {method} {path} 请求（repeat>=2），验证状态序列与响应一致/防重",
-            expected_statuses=replay_expected,
-            source="heuristic",
-        )
-    )
+    _add("idempotency:replay", "idempotency", "重复重放幂等性校验",
+         f"连续重放 {method} {path} 请求（repeat>=2），验证状态序列与响应一致/防重",
+         replay_exp, "heuristic")
     if method in _WRITE_HTTP_METHODS:
-        _add_point(
-            PlannedCoveragePoint(
-                key="idempotency:concurrent_race",
-                category="idempotency",
-                title="并发写入竞态与防重保护",
-                description=f"并发发送相同写载荷至 {method} {path}，验证无 5xx 崩溃与防重保护",
-                expected_statuses=[ok_status, 400, 409, 422],
-                source="heuristic",
-            )
-        )
+        _add("idempotency:concurrent_race", "idempotency", "并发写入竞态与防重保护",
+             f"并发发送相同写载荷至 {method} {path}，验证无 5xx 崩溃与防重保护",
+             [ok_status, 400, 409, 422], "heuristic")
 
-    clean_rules = [str(r).strip() for r in (business_rules or []) if str(r).strip()]
-    for idx, rule_text in enumerate(clean_rules, start=1):
-        _add_point(
-            PlannedCoveragePoint(
-                key=f"business:rule_{idx}",
-                category="business",
-                title=f"业务规则 #{idx}: {rule_text[:48]}",
-                description=rule_text,
-                expected_statuses=[ok_status, *validation_statuses, 409],
-                source="contract",
-            )
-        )
+    for idx, rule_text in enumerate(
+        (str(r).strip() for r in (business_rules or []) if str(r).strip()), start=1
+    ):
+        _add(f"business:rule_{idx}", "business", f"业务规则 #{idx}: {rule_text[:48]}",
+             rule_text, [ok_status, *validation_statuses, 409])
 
     return points
 
