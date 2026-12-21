@@ -749,7 +749,7 @@ def test_env_auth_skips_auto_inject_and_refresh_on_login_endpoint() -> None:
         mgr = _EnvAuthManager(
             auth_cfg,
             client=client,
-            base_url="http://mock.local",
+            base_url="http://127.0.0.1",
             service_urls={},
             global_vars={"login_path": "/token"},
             context_vars={},
@@ -776,7 +776,7 @@ def test_env_auth_skips_auto_inject_and_refresh_on_login_endpoint() -> None:
         # auth_registry=None 直调：不得抛 UnboundLocalError，登录端点不注入 Authorization 且不续期
         res_login = _execute_single_request_core(
             client,
-            "http://mock.local",
+            "http://127.0.0.1",
             {
                 "case_id": 1,
                 "case_name": "登录自身",
@@ -802,7 +802,7 @@ def test_env_auth_skips_auto_inject_and_refresh_on_login_endpoint() -> None:
         # 受保护端点正常注入 Authorization
         res_me = _execute_single_request_core(
             client,
-            "http://mock.local",
+            "http://127.0.0.1",
             {
                 "case_id": 2,
                 "case_name": "受保护",
@@ -825,7 +825,7 @@ def test_env_auth_skips_auto_inject_and_refresh_on_login_endpoint() -> None:
             auth_cfg,
             None,
             client=client,
-            base_url="http://mock.local",
+            base_url="http://127.0.0.1",
             service_urls={},
             global_vars={"login_path": "/token"},
             context_vars={},
