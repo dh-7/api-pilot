@@ -17,6 +17,12 @@ from api_pilot.schemas.test_case import (
     FlowMode,
     TestCaseSpec,
 )
+from api_pilot.services.ai_gen.auth_posture import (
+    classify_auth_posture,
+    project_declares_security,
+    resolve_env_managed_auth_headers,
+    resolve_primary_auth_header,
+)
 from api_pilot.services.ai_gen.models import (
     AIFlowGenerationResult,
     CancelCheck,
@@ -36,7 +42,10 @@ from api_pilot.services.ai_gen.sanitizer import (
     sanitize_ungrounded_error_assertions,
     sanitize_ungrounded_success_assertions,
 )
-from api_pilot.services.case_hygiene import apply_case_hygiene
+from api_pilot.services.case_hygiene import (
+    apply_case_hygiene,
+    apply_pre_grounding_hygiene,
+)
 from api_pilot.services.case_storage import (
     write_yaml_mirrors_sync,
 )
@@ -95,12 +104,9 @@ async def generate_flow_for_endpoints(
     clean_rules = [str(r).strip() for r in (business_rules or []) if str(r).strip()]
     clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
     env_context_text, env_var_names = format_environment_context(target_env)
-    flow_inject_header = (
-        str((target_env.auth_config or {}).get("inject_header") or "Authorization").strip()
-        if target_env is not None and isinstance(target_env.auth_config, dict)
-        else "Authorization"
-    ) or "Authorization"
+    flow_managed_auth_headers = resolve_env_managed_auth_headers(target_env)
 
+    proj_has_security = project_declares_security(db, project_id)
     if db.in_transaction():
         db.commit()
 
@@ -195,19 +201,46 @@ async def generate_flow_for_endpoints(
     ep_by_id = {ep.id: ep for ep in ordered_eps}
     sanitized_flow_specs: list[TestCaseSpec] = []
     quality_warnings: list[dict[str, Any]] = []
+    upstream_extracted_vars: set[str] = set()
     for spec, ep_id in zip(specs, matched_ep_ids, strict=True):
         ep_obj = ep_by_id.get(ep_id) if ep_id is not None else None
         obs = obs_map.get(ep_id) if ep_id is not None else None
-        step_specs = sanitize_ungrounded_error_assertions([spec], ep_obj)
+        step_posture = (
+            classify_auth_posture(ep_obj, project_declares_security=proj_has_security)
+            if ep_obj is not None
+            else "unknown"
+        )
+        step_inject_header = resolve_primary_auth_header(target_env, ep_obj)
+        step_specs, pre_warns = apply_pre_grounding_hygiene(
+            [spec],
+            ep_obj,
+            mode="flow",
+            auth_posture=step_posture,
+            observation=obs,
+            inject_header=step_inject_header,
+        )
+        err_warns: list[dict[str, Any]] = []
+        step_specs = sanitize_ungrounded_error_assertions(
+            step_specs, ep_obj, warnings_out=err_warns
+        )
         step_specs, s_warns = sanitize_ungrounded_success_assertions(step_specs, ep_obj, obs)
         step_specs, h_warns = apply_case_hygiene(
             step_specs,
             ep_obj,
             observation=obs,
             mode="flow",
-            inject_header=flow_inject_header,
+            inject_header=step_inject_header,
+            managed_auth_headers=flow_managed_auth_headers,
+            extracted_vars=upstream_extracted_vars,
         )
+        for s_item in step_specs:
+            for ext in s_item.extract:
+                vname = (ext.var_name or "").strip()
+                if vname:
+                    upstream_extracted_vars.add(vname)
         sanitized_flow_specs.extend(step_specs)
+        quality_warnings.extend(w.to_dict() for w in pre_warns)
+        quality_warnings.extend(err_warns)
         quality_warnings.extend(s_warns)
         quality_warnings.extend(w.to_dict() for w in h_warns)
     specs = sanitized_flow_specs

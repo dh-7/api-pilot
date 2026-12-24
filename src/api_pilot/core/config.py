@@ -47,6 +47,8 @@ class Settings(BaseSettings):
     ai_project_max_active_jobs: int = 10
     ai_job_lease_seconds: int = 90
     ai_job_heartbeat_interval_seconds: float = 15.0
+    ai_giant_schema_chars: int = Field(default=24000, ge=2000)
+    ai_giant_schema_max_cases: int = Field(default=12, ge=1, le=100)
     redis_url: str = ""
     max_upload_bytes: int = 20 * 1024 * 1024
     max_executor_response_bytes: int = 10 * 1024 * 1024

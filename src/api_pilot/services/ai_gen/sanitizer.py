@@ -42,6 +42,7 @@ from api_pilot.services.response_probe import (
     extract_schema_jsonpaths,
     normalize_jsonpath_for_comparison,
 )
+from api_pilot.specs.schema_utils import extract_error_response_schema
 
 _CODE_FENCE_RE = re.compile(
     r"```(?:json|JSON)?\s*\n?(.*?)\n?```",
@@ -164,16 +165,66 @@ def enforce_single_endpoint_case_budget(
     specs: list[TestCaseSpec],
     strategies: Sequence[CaseType],
     budget: int,
+    *,
+    protect_producers: bool = True,
 ) -> list[TestCaseSpec]:
-    """按策略代表性 + 优先级对单接口生成用例做确定性裁剪，不超标且保留每类代表用例。"""
+    """按策略代表性 + 优先级对单接口生成用例做确定性裁剪，并保持生产者-消费者依赖闭包。"""
     if budget <= 0 or len(specs) <= budget:
         return specs
 
-    chosen_indices: set[int] = set()
+    code_to_idx: dict[str, int] = {}
+    var_producers: dict[str, list[int]] = {}
+    for idx, spec in enumerate(specs):
+        code = (spec.case_code or "").strip()
+        if code and code not in code_to_idx:
+            code_to_idx[code] = idx
+        for ext in spec.extract:
+            vname = (ext.var_name or "").strip()
+            if vname:
+                var_producers.setdefault(vname, []).append(idx)
 
-    def _rank(idx: int) -> tuple[int, int]:
+    deps_of: dict[int, set[int]] = {idx: set() for idx in range(len(specs))}
+    if protect_producers:
+        for idx, spec in enumerate(specs):
+            for dep_code in spec.depends_on:
+                dep_idx = code_to_idx.get(dep_code.strip())
+                if dep_idx is not None and dep_idx != idx:
+                    deps_of[idx].add(dep_idx)
+            raw_blob = json.dumps(
+                {
+                    "request": dump_request_spec(spec.request),
+                    "assertions": [a.model_dump() for a in spec.assertions],
+                },
+                ensure_ascii=False,
+            )
+            for var_name in _TEMPLATE_VAR_RE.findall(raw_blob):
+                for prod_idx in var_producers.get(var_name, ()):
+                    if prod_idx != idx:
+                        deps_of[idx].add(prod_idx)
+
+    has_deps = any(deps_of.values())
+    referenced_producers: set[int] = set()
+    for dep_set in deps_of.values():
+        referenced_producers.update(dep_set)
+
+    def _transitive_deps(idx: int) -> set[int]:
+        visited: set[int] = set()
+        stack = list(deps_of.get(idx, ()))
+        while stack:
+            cur = stack.pop()
+            if cur in visited or cur == idx:
+                continue
+            visited.add(cur)
+            stack.extend(deps_of.get(cur, ()))
+        return visited
+
+    chosen_indices: set[int] = set()
+    strategy_anchors: set[int] = set()
+
+    def _rank(idx: int) -> tuple[int, int, int]:
         prio = str(specs[idx].priority or "P1")
-        return (_PRIORITY_RANK.get(prio, 2), idx)
+        prod_boost = 0 if idx in referenced_producers else 1
+        return (prod_boost, _PRIORITY_RANK.get(prio, 2), idx)
 
     # 第一轮：按请求的 strategies 为每种策略保底保留优先级最高的 1 条用例
     for strat in strategies:
@@ -187,14 +238,71 @@ def enforce_single_endpoint_case_budget(
         if candidates:
             best_idx = min(candidates, key=_rank)
             chosen_indices.add(best_idx)
+            strategy_anchors.add(best_idx)
 
-    # 第二轮：其余用例按优先级从高到低、原始顺序从前到后补齐至 budget
+    # 第二轮：其余用例按生产者优先、优先级从高到低、原始顺序补齐至 budget
     remaining = [idx for idx in range(len(specs)) if idx not in chosen_indices]
     remaining.sort(key=_rank)
     for idx in remaining:
         if len(chosen_indices) >= budget:
             break
         chosen_indices.add(idx)
+
+    if has_deps:
+        # 闭包修复：为入选消费者补齐缺失生产者，优先淘汰非生产者且非唯一策略保底用例
+        changed = True
+        while changed:
+            changed = False
+            for idx in sorted(chosen_indices, key=lambda i: (_rank(i)[1], i)):
+                needed = _transitive_deps(idx)
+                missing = needed - chosen_indices
+                if not missing:
+                    continue
+                if len(needed) + 1 > budget:
+                    chosen_indices.discard(idx)
+                    changed = True
+                    break
+                active_deps: set[int] = set()
+                for c in chosen_indices:
+                    if c != idx:
+                        active_deps.update(_transitive_deps(c))
+                # 先淘汰非策略锚点，再淘汰策略锚点；绝不淘汰当前消费者或其依赖
+                evictable = [
+                    c
+                    for c in chosen_indices
+                    if c != idx and c not in needed and c not in active_deps
+                ]
+                evictable.sort(
+                    key=lambda c: (
+                        0 if c not in strategy_anchors else 1,
+                        -_PRIORITY_RANK.get(str(specs[c].priority or "P1"), 2),
+                        -c,
+                    )
+                )
+                deficit = len(chosen_indices) + len(missing) - budget
+                if deficit <= 0:
+                    chosen_indices.update(missing)
+                    changed = True
+                    break
+                if len(evictable) >= deficit:
+                    for victim in evictable[:deficit]:
+                        chosen_indices.discard(victim)
+                    chosen_indices.update(missing)
+                    changed = True
+                    break
+                chosen_indices.discard(idx)
+                changed = True
+                break
+
+        # 淘汰后若仍有空余名额，补入无未满足依赖的高优先级候选
+        if len(chosen_indices) < budget:
+            backfill = [idx for idx in range(len(specs)) if idx not in chosen_indices]
+            backfill.sort(key=_rank)
+            for idx in backfill:
+                if len(chosen_indices) >= budget:
+                    break
+                if _transitive_deps(idx) <= chosen_indices:
+                    chosen_indices.add(idx)
 
     return [specs[idx] for idx in sorted(chosen_indices)]
 
@@ -437,11 +545,40 @@ def _extract_top_jsonpath_key(target: str) -> str | None:
     return None
 
 
+_BODY_JSONPATH_ASSERTION_TYPES = frozenset(
+    {
+        "jsonpath_eq",
+        "jsonpath_ne",
+        "jsonpath_contains",
+        "jsonpath_exists",
+        "jsonpath_all_eq",
+        "jsonpath_any_eq",
+        "jsonpath_in",
+        "jsonpath_len_eq",
+        "jsonpath_len_gte",
+        "jsonpath_len_lte",
+        "jsonpath_regex",
+        "jsonpath_type",
+        "jsonpath_gt",
+        "jsonpath_gte",
+        "jsonpath_lt",
+        "jsonpath_lte",
+    }
+)
+
+
+def _error_schema_for_code(err_map: dict[str, Any], code: int) -> dict[str, Any] | None:
+    """兼容提取错误码 Schema（支持 OpenAPIParser 包裹结构与单测扁平结构）。"""
+    return extract_error_response_schema(err_map, code)
+
+
 def sanitize_ungrounded_error_assertions(
     specs: list[TestCaseSpec],
     endpoint: ApiEndpoint | None,
+    *,
+    warnings_out: list[dict[str, Any]] | None = None,
 ) -> list[TestCaseSpec]:
-    """剥离 4xx/5xx 用例中未在 OpenAPI error_responses 契约中声明的响应体 JSONPath 臆测断言。"""
+    """剥离含 4xx/5xx 期望用例中未在契约中接地的响应体 JSONPath 臆测断言。"""
     if not specs:
         return specs
     resp_schema = dict(endpoint.response_schema or {}) if endpoint is not None else {}
@@ -450,6 +587,11 @@ def sanitize_ungrounded_error_assertions(
 
     cleaned_specs: list[TestCaseSpec] = []
     for spec in specs:
+        # DDT 参数化用例的状态码期望由数据行模板驱动，不做静态剥离
+        if spec.parameters or spec.data_file:
+            cleaned_specs.append(spec)
+            continue
+
         expected_codes: list[int] = []
         for rule in spec.assertions:
             if rule.type == "status_code":
@@ -462,30 +604,60 @@ def sanitize_ungrounded_error_assertions(
                         if isinstance(c, int) and not isinstance(c, bool)
                     )
 
-        if not expected_codes or not all(code >= 400 for code in expected_codes):
+        error_codes = [code for code in expected_codes if code >= 400]
+        if not error_codes:
             cleaned_specs.append(spec)
             continue
+        has_non_error = any(code < 400 for code in expected_codes)
 
-        prop_sets: list[set[str]] = []
-        all_documented = True
-        for code in expected_codes:
-            doc_schema = err_map.get(str(code))
-            props = doc_schema.get("properties") if isinstance(doc_schema, dict) else None
-            if isinstance(props, dict) and props:
-                prop_sets.append({str(k) for k in props})
-            else:
-                all_documented = False
+        required_groundings: list[tuple[set[str], set[str]]] = []
+        all_schemas_available = True
+        for code in error_codes:
+            doc_schema = _error_schema_for_code(err_map, code)
+            if doc_schema is None:
+                all_schemas_available = False
                 break
+            paths, open_prefixes = extract_schema_jsonpaths(doc_schema)
+            if not paths and not open_prefixes:
+                all_schemas_available = False
+                break
+            required_groundings.append((paths, open_prefixes))
 
-        documented_props = set.intersection(*prop_sets) if all_documented and prop_sets else set()
+        if has_non_error and all_schemas_available:
+            paths_2xx, open_2xx = _collect_endpoint_2xx_schema_paths(endpoint)
+            if paths_2xx or open_2xx:
+                required_groundings.append((paths_2xx, open_2xx))
+
         filtered_assertions = []
         for rule in spec.assertions:
-            if rule.type in {"jsonpath_eq", "jsonpath_contains", "jsonpath_exists"}:
-                top_key = _extract_top_jsonpath_key(rule.target)
-                if not documented_props or (
-                    top_key is not None and top_key not in documented_props
-                ):
+            if rule.type in _BODY_JSONPATH_ASSERTION_TYPES:
+                # 合法断言例外：明确校验错误体中某字段不存在
+                if rule.type == "jsonpath_exists" and rule.expected is False:
+                    filtered_assertions.append(rule)
                     continue
+                target = (rule.target or "").strip()
+                # 含模板变量或复杂过滤/递归语法的 JSONPath 放行，避免误杀
+                if "{{" not in target and ".." not in target and "[?(" not in target:
+                    norm = normalize_jsonpath_for_comparison(target)
+                    is_grounded = all_schemas_available and bool(required_groundings) and all(
+                        _path_is_grounded(norm, allowed, opens)
+                        for allowed, opens in required_groundings
+                    )
+                    if not is_grounded:
+                        if warnings_out is not None:
+                            warnings_out.append(
+                                {
+                                    "rule": "ungrounded_error_jsonpath",
+                                    "case_code": spec.case_code,
+                                    "case_name": spec.name,
+                                    "message": (
+                                        "已移除含 4xx/5xx 期望用例中未在错误体契约接地的"
+                                        f" JSONPath 断言: {rule.type}({target})"
+                                    ),
+                                    "auto_fixed": True,
+                                }
+                            )
+                        continue
             filtered_assertions.append(rule)
 
         if not filtered_assertions:
@@ -500,17 +672,7 @@ def sanitize_ungrounded_error_assertions(
     return cleaned_specs
 
 
-_JSONPATH_ASSERTION_TYPES = frozenset(
-    {
-        "jsonpath_eq",
-        "jsonpath_contains",
-        "jsonpath_exists",
-        "jsonpath_gt",
-        "jsonpath_gte",
-        "jsonpath_lt",
-        "jsonpath_lte",
-    }
-)
+_JSONPATH_ASSERTION_TYPES = _BODY_JSONPATH_ASSERTION_TYPES
 
 
 def _collect_endpoint_2xx_schema_paths(endpoint: ApiEndpoint | None) -> tuple[set[str], set[str]]:

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from api_pilot.services.ai_gen.auth_posture import (
+    AuthPosture as AuthPosture,
+    classify_auth_posture as classify_auth_posture,
+    project_declares_security as project_declares_security,
+)
 from api_pilot.services.ai_gen.flow import (
     generate_flow_for_endpoints as generate_flow_for_endpoints,
 )
@@ -23,6 +28,7 @@ from api_pilot.services.ai_gen.prompts import (
     build_repair_prompt as build_repair_prompt,
     format_baseline_request_for_prompt as format_baseline_request_for_prompt,
     format_environment_context as format_environment_context,
+    measure_schema_weight as measure_schema_weight,
 )
 from api_pilot.services.ai_gen.sanitizer import (
     _PRIORITY_RANK as _PRIORITY_RANK,

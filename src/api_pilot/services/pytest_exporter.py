@@ -121,6 +121,21 @@ def resolve_url(base_url: str, service_urls: dict[str, str], raw_path: str) -> s
     return f"{base_url.rstrip('/')}/{raw_path.lstrip('/')}"
 
 
+def _parse_exists_expected(expected: Any) -> bool:
+    if expected is None:
+        return True
+    if isinstance(expected, bool):
+        return expected
+    if isinstance(expected, str):
+        norm = expected.strip().lower()
+        if norm in {"", "true", "1", "yes"}:
+            return True
+        if norm in {"false", "0", "no"}:
+            return False
+        return True
+    return bool(expected)
+
+
 def _jsonpath_values(data: Any, expr: str) -> list[Any]:
     if data is None or not expr:
         return []
@@ -198,10 +213,18 @@ def check_assertions(
         elif a_type == "jsonpath_ne":
             vals = _jsonpath_values(resp_json, target)
             assert vals and vals[0] != expected, f"{target}: {vals} == {expected}"
+        elif a_type == "jsonpath_in":
+            vals = _jsonpath_values(resp_json, target)
+            assert vals and isinstance(expected, list) and any(
+                vals[0] == item and not (isinstance(vals[0], bool) ^ isinstance(item, bool))
+                for item in expected
+            ), f"{target}: {vals} not in {expected}"
         elif a_type == "jsonpath_exists":
             vals = _jsonpath_values(resp_json, target)
-            want_exists = bool(expected if expected is not None else True)
-            assert bool(vals) == want_exists, f"{target} missing"
+            want_exists = _parse_exists_expected(expected)
+            assert bool(vals) == want_exists, (
+                f"{target} existence expected {want_exists}, got {bool(vals)}"
+            )
         elif a_type == "jsonpath_contains":
             vals = _jsonpath_values(resp_json, target)
             assert vals and str(expected) in str(vals[0]), (
@@ -213,7 +236,11 @@ def check_assertions(
             actual = resp.headers.get(target)
             assert actual == str(expected), f"header {target}: {actual!r} != {expected!r}"
         elif a_type == "header_exists":
-            assert target in resp.headers, f"header {target} missing"
+            want_exists = _parse_exists_expected(expected)
+            has_hdr = target.lower() in {k.lower() for k in resp.headers}
+            assert has_hdr == want_exists, (
+                f"header {target} existence expected {want_exists}, got {has_hdr}"
+            )
         elif a_type == "header_contains":
             actual = resp.headers.get(target, "")
             assert str(expected) in actual, f"header {target}: {actual!r} lacks {expected!r}"

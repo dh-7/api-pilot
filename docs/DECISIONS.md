@@ -228,3 +228,40 @@
   2. 完成剩余 4 个后端巨石文件（`core/security.py` → 137 行、`engine/extractor.py` → 67 行、`services/ai_generator.py` → 85 行、`services/runner_service.py` → 464 行）与 2 个前端视图（`EndpointsView.vue` → 544 行、`CasesView.vue` 模块树与弹窗组件化）的绞杀者拆包，保留完整 Facade 重导出与 `monkeypatch` 穿透。
   3. 彻底清零 `SlidingWindowRateLimiter`/`rate_limiter` 死代码（测试统一迁移至 `reset_coordinator()`）与 `hydrate_case_from_yaml` 空壳（`GET /projects/{pid}/cases` 仍宽容忽略旧客户端 `hydrate_yaml` 查询参数）。
 
+## ADR-034: Phase 20 生成卫生规则 H7~H10、三态鉴权姿态与 `jsonpath_in` 断言扩枚举（L2/L3）
+- **背景**: Mealie v3.33.0（288 端点、6,856 用例、10,274 次执行）超大规模实测暴露 6 类生成侧短板（单接口误标 `setup` 导致 1,130 条用例被跳过、性能断言缺 `load_profile`、公开接口机械断言 401/403、负向用例误带成功体断言、布尔/枚举字段 `jsonpath_eq` 传候选列表、74KB 巨型 Schema 超时/空响应），以及错误体 Schema 包裹结构与读取方扁平结构错位的潜伏缺陷。
+- **决策**:
+  1. **三态鉴权姿态 (`services/ai_gen/auth_posture.py`)**: 叶子模块隔离防循环导入；采用 `protected | public | unknown` 三态（整份规范未声明 security 时判 `unknown` 不改写），`project_declares_security` 使用 `ApiEndpoint.request_schema["security"].as_string().is_not(None)`（已在 SQLite 实测避开裸 `.is_not(None)` 恒真陷阱，并核对 PG 编译 SQL）。
+  2. **前置卫生管线顺序 (`apply_pre_grounding_hygiene`)**: 按 `H7 → H9 → H10 → H8` 先于两个接地清洗器执行，且仅作用于非参数化 LLM 用例（避免改写 DDT `{{expected_status}}` 模板）；所有 `model_copy` 改写后统一执行 `TestCaseSpec.model_validate` 复核，失败则回滚告警。
+  3. **L3 断言扩枚举（用户已批准）**: `AssertionType` 由 32 类扩至 **33 类**，新增 `jsonpath_in`（非空列表候选集语义，布尔/数值严格区分，前后端与 `pytest_exporter` 全量对齐）。
+  4. **L2 兼容签名扩展（均向后兼容）**:
+     - `sanitize_ungrounded_error_assertions(..., warnings_out=None)`；
+     - `enforce_single_endpoint_case_budget(..., protect_producers=True)`（生产者-消费者依赖闭包）；
+     - `build_generation_messages(..., auth_posture="unknown", giant_schema_mode=False)`；
+     - `format_baseline_request_for_prompt(..., required_only_keys=None)`；
+     - `prune_schema_for_prompt(..., aggressive=False, compact=False, drop_read_only=False)`；
+     - `format_coverage_plan_for_prompt(..., max_points=None)`；
+     - 新增共享辅助 `extract_error_response_schema`（兼容包裹结构与扁平结构）、`resolve_schema_jsonpath_types`、`default_load_profile_for_method`、`measure_schema_weight`。
+  5. **巨型 Schema 隐式预算与范围取舍**: 默认阈值 `AI_GIANT_SCHEMA_CHARS=24000`、`AI_GIANT_SCHEMA_MAX_CASES=12`（standard 取 `min(10, 上限)`），仅裁剪 LLM 产出且保留确定性补充用例。Suite 级 `setup_failure_policy`（需 DB 迁移）与 OpenAPI 可选鉴权 `[{}, {bearer}]` 解析留作后续独立任务，不纳入本轮。
+
+## ADR-035: Phase 21 重放断言对齐（H11）、DDT 环境鉴权继承（H12）与无消息体保护（H3/H13）（L2）
+- **背景**: Phase 20 完成后的 Vikunja `v2.9.1`（OpenAPI 3.1.0，226 端点、4,825 用例、6,909 次执行）全量复测证实 6 项历史短板全部清零，同时新暴露 3 项确定性工程短板：`repeat_statuses_eq` 与 `request.repeat` 长度/语义错配（48 条）、DDT 矩阵与合成用例硬编码 `Authorization: Bearer {{auth_token}}`（1,139 次误失败）、以及 `304`/`204`/`HEAD` 无消息体响应被 H3 强加 `json_schema` 或重放未兼容 `304`（4 条必炸 + 4 条 `PATCH` 重放误报）。
+- **决策**:
+  1. **零 L3 变更**: 不涉及 DB 迁移、不改动 `AssertionType`（保持 33 类）、零新增依赖、零前端改动。
+  2. **L2 向后兼容签名扩展**:
+     - `services/ai_gen/auth_posture.py` 新增 `resolve_env_managed_auth_headers`、`resolve_primary_auth_header`、`strip_managed_auth_placeholders`（仅覆盖 `auth_config` 与非空 `default_headers`，不包含命名 `auth_profiles`）；
+     - `synthesize_ddt_matrices(..., env_managed_auth_headers=None)`、`synthesize_protocol_and_non_functional_cases(..., env_managed_auth_headers=None)`；
+     - `apply_case_hygiene(..., managed_auth_headers=None, extracted_vars=None)`。
+  3. **严格断言语义边界**: 绝不在执行器 `assertions.py` 中对 `json_schema`/JSONPath 静默跳过 `304` 空体（防掩盖真实缺陷），无体保护严格在生成与卫生阶段（Prompt + H3 + H13 + `PW_DDT`）落地；仅在 `repeat_consistent_jsonpath` 非 `strict` 模式（且首次 2xx 提取成功）认可 `304` 为合法幂等无变更响应，并在 `IDEM_REPLAY` 为 `PUT`/`PATCH` 增加 `304`。
+  4. **卫生管线扩展**: 前置 `H7 → H9 → H10 → H8 → H11 → H13`（`idempotency` 含 `repeat_*` 时 H8 让位 H11），后置 `H2 → H1 → H3 → H4 → H6 → H12 → H5`（`SEC_DDT` 缺失凭据行显式置空安全头而不误清普通业务头；`flow` 逐步累积 `upstream_extracted_vars` 防误删）。
+
+## ADR-036: Phase 22 `exists` 空值语义统一（H14）、非空路径采样、`body_not_contains` 冲突豁免（H15）与模板函数前缀修复（H16）（L2）
+- **背景**: Grocy `v4.7.1`（PHP `8.5` + `GROCY-API-KEY` + `34.5%` `204` 无体端点）全量复测验证 Phase 20 + Phase 21 共 9 项历史短板全部清零，同时新暴露 4 项 ApiPilot 自身缺陷：`jsonpath_exists`/`header_exists` 的 `expected: ""` 被按 `bool("") == False` 误判（6 次）；`sample_valid_value` 选中 `enum[0] == ""` 且未绑定可用变量/多路径参数导致 `/objects/` 与 `/objects//1` 空段；`body_not_contains: "sqlite3"` 误杀合法响应字段 `time_local_sqlite3`；以及 LLM 漏写 `$` 前缀生成 `{{random_str(6)}}`（1 次 `unresolved_var`）。
+- **决策**:
+  1. **零 L3 变更**: 零 DB 迁移、零断言枚举变更（保持 33 类）、零新增依赖、零前端改动。
+  2. **四端统一 `exists` 空值语义 + H14**: 新增 `_parse_exists_expected`（`None`/`""`/`"true"`/`"1"`/`"yes"` → `True`，`"false"`/`"0"`/`"no"`/`False` → `False`），对齐 `assertions.py`、`pytest_exporter.py`（含 `header_exists` 大小写无关与 `False` 语义）、`build_default_expected_result` 及前置规则 **H14**（跳过 DDT `{{...}}` 占位符）。
+  3. **非空枚举采样与安全路径渲染**: `sample_valid_value` 优先选取首个非空非纯空白枚举项；`build_baseline_request`/`synthesize_ddt_matrices`/`synthesize_protocol_and_non_functional_cases` 新增向后兼容可选参数 `available_vars`，并通过 `_sample_non_empty_path_segment` 与 `_render_path_with_override` 消除空路径段与裸单花括号残留；Prompt 增补多态路径与 `oneOf` 请求体一致性及 `$` 前缀规范。
+  4. **H15 字段冲突豁免（仅 2xx 用例）与 H16 白名单前缀修复**: H15 仅在预期允许 2xx 时移除/裁剪与 2xx Schema/探测合法属性名子串冲突的 `body_not_contains`（长度 ≥ 3，绝不削弱纯 4xx/5xx 负向防泄露断言）；H16 仅对带括号调用形态且命中 `KNOWN_DYNAMIC_FUNCTION_NAMES` 的占位符补齐 `$` 前缀，未知函数发非自动修复告警，无括号变量名（如 `{{uuid}}`）保持原样。
+
+
+

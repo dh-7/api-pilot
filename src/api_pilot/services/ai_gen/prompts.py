@@ -6,6 +6,7 @@ import json
 from collections.abc import Sequence
 from typing import Any
 
+from api_pilot.core.config import get_settings
 from api_pilot.models import ApiEndpoint, Environment
 from api_pilot.schemas.test_case import (
     CaseType,
@@ -13,11 +14,16 @@ from api_pilot.schemas.test_case import (
     FlowMode,
     LoadProfile,
 )
+from api_pilot.services.ai_gen.auth_posture import AuthPosture
 from api_pilot.services.ai_gen.models import FailedCaseItem
 from api_pilot.services.coverage_planner import (
     build_baseline_request,
 )
-from api_pilot.specs.schema_utils import prune_schema_for_prompt
+from api_pilot.specs.schema_utils import (
+    extract_error_response_schema,
+    prune_schema_for_prompt,
+    serialize_bounded_json,
+)
 
 _SYSTEM_PROMPT = """You are a senior API QA engineer.
 Generate structured HTTP API test cases strictly conforming to the TestCaseSpec JSON schema.
@@ -77,7 +83,7 @@ Rules:
 - Only use allowed priority values: "P0", "P1", "P2", "P3".
 - Allowed assertion types:
   "status_code", "jsonpath_eq", "jsonpath_ne", "jsonpath_contains", "jsonpath_exists",
-  "jsonpath_all_eq", "jsonpath_any_eq", "jsonpath_len_eq", "jsonpath_len_gte",
+  "jsonpath_all_eq", "jsonpath_any_eq", "jsonpath_in", "jsonpath_len_eq", "jsonpath_len_gte",
   "jsonpath_len_lte", "jsonpath_regex", "jsonpath_type",
   "response_time_lt", "json_schema", "header_eq", "header_exists", "header_contains",
   "body_contains", "body_not_contains", "binary_sha256_eq", "binary_size_gte",
@@ -86,6 +92,23 @@ Rules:
   "repeat_statuses_eq", "repeat_consistent_jsonpath".
 - For "status_code", "expected" may be a single integer (e.g., 200) OR a list of acceptable
   integers (e.g., [403, 404] for multi-tenant isolation, or [401, 422] when auth varies).
+- Use "jsonpath_eq" ONLY for literal equality; when asserting a scalar field (boolean or enum)
+  matches one of several candidate values (e.g., [true, false] or ["open", "closed"]), ALWAYS use
+  "jsonpath_in" with a non-empty list as "expected".
+- When using "repeat_statuses_eq" or "repeat_consistent_jsonpath", set "request.repeat" >= 2 and
+  do NOT combine with "load_profile" or "poll_until". "repeat_statuses_eq.expected" MUST be a list
+  whose length strictly equals "request.repeat" (each item is an int status code or list of
+  acceptable codes, e.g., [200, 200] or [201, [201, 409]]; NEVER a scalar 200 or single [200]).
+- For cases whose expected status codes include 304 (conditional If-None-Match / If-Modified-Since
+  requests), 204, 205, or whose HTTP method is HEAD, NEVER attach "json_schema" or JSONPath
+  assertions requiring a JSON response body (use status_code, header_*, response_time_lt, or
+  body_not_contains instead).
+- For polymorphic path enum parameters (e.g., "{entity}") combined with "oneOf"/"anyOf" request
+  bodies, ALWAYS keep the chosen path value semantically consistent with the request body branch;
+  never mix fields from unrelated entity schemas.
+- Built-in dynamic template functions MUST include the leading "$" prefix (e.g.,
+  "{{$random_str(6)}}", "{{$uuid}}", "{{$random_int(1,100)}}"). NEVER omit "$" or invent
+  unregistered function names.
 - Optional execution & coverage fields:
   * "coverage_points": list of checklist keys covered by this case (e.g., ["positive:valid"]).
   * "phase": "setup" | "main" | "teardown"; "depends_on": list of upstream case_code strings.
@@ -154,8 +177,9 @@ Rules:
   "default_headers", auth headers are automatically inherited unless explicitly overridden by a
   static header on security negative cases. Note that OpenAPI "security" list items [{A}, {B}]
   are OR alternatives: to test missing/invalid auth in a security case, omit or tamper ALL headers.
-- Missing-credential security guard: When generating a "security" case testing missing credentials
-  (unauthenticated access expecting 401/403), ALWAYS explicitly set the auth header to an empty
+- Missing-credential security guard: When the endpoint is protected (declares security or 401/403)
+  and you generate a "security" case testing missing credentials (unauthenticated access expecting
+  401/403), ALWAYS explicitly set the auth header to an empty
   string (e.g., {"Authorization": ""} or the endpoint's custom auth header set to "") so environment
   auto-auth injection cannot silently attach a valid token.
 - Unconstrained path-ID boundary codes: When an OpenAPI numeric path parameter (e.g., id/tid) does
@@ -233,13 +257,108 @@ def format_environment_context(env: Environment | None) -> tuple[str | None, lis
                 "勿手写鉴权头或引用未定义 token 变量；'none' 表示不注入鉴权)"
             )
 
+    raw_defaults = getattr(env, "default_headers", None)
+    if isinstance(raw_defaults, dict) and raw_defaults:
+        default_header_names = sorted(
+            str(k).strip()
+            for k, v in raw_defaults.items()
+            if str(k).strip() and v is not None and str(v).strip() != ""
+        )
+        if default_header_names:
+            non_secret_items.append(
+                f"default_headers=[{', '.join(default_header_names)}] "
+                "(这些请求头已由环境自动注入，正向/常规负向用例勿重复硬编码 "
+                "{{auth_token}}/{{api_key}}；测试未授权场景请显式将对应头置为空串 \"\")"
+            )
+
     if not non_secret_items:
         return None, []
     return ", ".join(non_secret_items), all_var_names
 
 
-def format_baseline_request_for_prompt(baseline: dict[str, Any] | None) -> str | None:
-    """将确定性基线请求精简序列化为 JSON 字符串，供 LLM 在反向/边界用例中作为单变量基准。"""
+def measure_schema_weight(endpoint: ApiEndpoint) -> int:
+    """计算接口请求与响应 Schema 的紧凑 JSON 总字符数（用于巨型 Schema 判定）。"""
+    req_len = len(
+        json.dumps(endpoint.request_schema or {}, ensure_ascii=False, separators=(",", ":"))
+    )
+    resp_len = len(
+        json.dumps(endpoint.response_schema or {}, ensure_ascii=False, separators=(",", ":"))
+    )
+    return req_len + resp_len
+
+
+def _summarize_response_schema_for_giant(
+    response_schema: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """为巨型 Schema 模式构造紧凑响应契约摘要（保留 2xx 主骨架与错误码字段名）。"""
+    if not isinstance(response_schema, dict) or not response_schema:
+        return {}
+    summary: dict[str, Any] = {}
+    if response_schema.get("status_code") is not None:
+        summary["status_code"] = response_schema["status_code"]
+    if response_schema.get("content_type") is not None:
+        summary["content_type"] = response_schema["content_type"]
+
+    primary_schema = response_schema.get("schema")
+    if isinstance(primary_schema, dict) and primary_schema:
+        summary["schema"] = prune_schema_for_prompt(
+            primary_schema,
+            max_depth=3,
+            max_properties=20,
+            max_chars=3000,
+            aggressive=True,
+            compact=True,
+        )
+    elif "type" in response_schema or "properties" in response_schema:
+        summary["schema"] = prune_schema_for_prompt(
+            response_schema,
+            max_depth=3,
+            max_properties=20,
+            max_chars=3000,
+            aggressive=True,
+            compact=True,
+        )
+
+    error_codes = response_schema.get("error_codes")
+    if isinstance(error_codes, list) and error_codes:
+        summary["error_codes"] = list(error_codes)
+
+    err_map = response_schema.get("error_responses")
+    if isinstance(err_map, dict) and err_map:
+        err_fields: dict[str, list[str]] = {}
+        for code_key in sorted(err_map.keys(), key=str):
+            err_schema = extract_error_response_schema(err_map, str(code_key))
+            props = err_schema.get("properties") if isinstance(err_schema, dict) else None
+            if isinstance(props, dict) and props:
+                err_fields[str(code_key)] = [str(k) for k in list(props.keys())[:15]]
+            else:
+                err_fields[str(code_key)] = []
+        summary["error_response_fields"] = err_fields
+    return summary
+
+
+def _extract_required_body_keys(request_schema: dict[str, Any] | None) -> set[str] | None:
+    """提取请求体顶层 required 字段集合（不存在时返回 None）。"""
+    if not isinstance(request_schema, dict):
+        return None
+    body = request_schema.get("body")
+    if not isinstance(body, dict):
+        return None
+    schema = body.get("schema")
+    if not isinstance(schema, dict):
+        return None
+    raw_req = schema.get("required")
+    if not isinstance(raw_req, list) or not raw_req:
+        return None
+    return {str(k) for k in raw_req if isinstance(k, str)}
+
+
+def format_baseline_request_for_prompt(
+    baseline: dict[str, Any] | None,
+    *,
+    required_only_keys: set[str] | None = None,
+) -> str | None:
+    """将确定性基线请求精简序列化为合法 JSON 字符串，供 LLM 在反向/边界用例中作为单变量基准。"""
     if not isinstance(baseline, dict) or not baseline:
         return None
     compact: dict[str, Any] = {
@@ -254,6 +373,8 @@ def format_baseline_request_for_prompt(baseline: dict[str, Any] | None) -> str |
         compact["query"] = baseline["query"]
     body_payload = baseline.get("body_payload")
     if body_payload is not None:
+        if required_only_keys is not None and isinstance(body_payload, dict):
+            body_payload = {k: v for k, v in body_payload.items() if k in required_only_keys}
         body_kind = baseline.get("body_kind")
         if body_kind == "form":
             compact["form_body"] = body_payload
@@ -264,7 +385,10 @@ def format_baseline_request_for_prompt(baseline: dict[str, Any] | None) -> str |
         else:
             compact["json_body"] = body_payload
     rendered = json.dumps(compact, ensure_ascii=False, indent=2)
-    return rendered[:2000] + "\n...(truncated)" if len(rendered) > 2000 else rendered
+    if len(rendered) <= 2000:
+        return rendered
+    return serialize_bounded_json(compact, max_chars=3000, indent=2)
+
 
 def build_generation_messages(
     endpoint: ApiEndpoint,
@@ -280,23 +404,60 @@ def build_generation_messages(
     baseline_request: dict[str, Any] | None = None,
     env_context_text: str | None = None,
     probe_context_text: str | None = None,
+    auth_posture: AuthPosture = "unknown",
+    giant_schema_mode: bool = False,
 ) -> list[dict[str, str]]:
     """Build initial system + user chat messages containing endpoint contract and strategies."""
     strategies_text = ", ".join(strategies)
-    request_schema_json = json.dumps(
-        prune_schema_for_prompt(endpoint.request_schema),
-        ensure_ascii=False,
-        indent=2,
-    )
-    response_schema_json = json.dumps(
-        prune_schema_for_prompt(endpoint.response_schema),
-        ensure_ascii=False,
-        indent=2,
+    if giant_schema_mode:
+        request_schema_json = json.dumps(
+            prune_schema_for_prompt(
+                endpoint.request_schema,
+                max_chars=8000,
+                aggressive=True,
+                compact=True,
+                drop_read_only=True,
+            ),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        response_schema_json = json.dumps(
+            _summarize_response_schema_for_giant(endpoint.response_schema),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    else:
+        request_schema_json = json.dumps(
+            prune_schema_for_prompt(endpoint.request_schema),
+            ensure_ascii=False,
+            indent=2,
+        )
+        response_schema_json = json.dumps(
+            prune_schema_for_prompt(endpoint.response_schema),
+            ensure_ascii=False,
+            indent=2,
+        )
+    same_as_note = (
+        'Note: {"$sameAs": "<path>"} indicates an identical sub-schema defined at <path>.\n'
+        if '"$sameAs"' in request_schema_json or '"$sameAs"' in response_schema_json
+        else ""
     )
     tags_text = ", ".join(endpoint.tags or []) if endpoint.tags else "(none)"
     raw_desc = getattr(endpoint, "description", None)
     desc_text = raw_desc.strip()[:1500] if isinstance(raw_desc, str) and raw_desc.strip() else ""
     desc_line = f"- Description: {desc_text}\n" if desc_text else ""
+    posture_line = ""
+    if auth_posture == "public":
+        posture_line = (
+            "- Authentication Posture: PUBLIC (OpenAPI declares no security requirement and "
+            "documents no 401/403). Do NOT generate missing/invalid-credential cases expecting "
+            "401/403; focus security cases on injection, info-leak and mass-assignment.\n"
+        )
+    elif auth_posture == "protected":
+        posture_line = (
+            "- Authentication Posture: PROTECTED (OpenAPI declares security, 401/403 responses, "
+            "or auth headers).\n"
+        )
     vars_section = (
         f"- Upstream Context Variables Available (prefer referencing via {{{{var_name}}}}): "
         f"{', '.join(available_vars)}\n"
@@ -330,11 +491,23 @@ def build_generation_messages(
     baseline_obj = (
         baseline_request if baseline_request is not None else build_baseline_request(endpoint)
     )
-    baseline_json = format_baseline_request_for_prompt(baseline_obj)
+    req_only_keys = (
+        _extract_required_body_keys(endpoint.request_schema) if giant_schema_mode else None
+    )
+    baseline_json = format_baseline_request_for_prompt(
+        baseline_obj,
+        required_only_keys=req_only_keys,
+    )
     baseline_section = (
         f"\nBaseline Valid Request (copy verbatim and mutate ONLY ONE field/aspect per "
         f"negative or boundary case):\n{baseline_json}\n"
         if baseline_json
+        else ""
+    )
+    giant_instruction = (
+        "- Large-payload mode: for negative/boundary cases include only required fields plus "
+        "the single mutated field, and keep steps concise (<= 3 lines).\n"
+        if giant_schema_mode
         else ""
     )
     probe_section = f"\n{probe_context_text}\n" if probe_context_text else ""
@@ -380,11 +553,13 @@ def build_generation_messages(
         f"- Tags: {tags_text}\n"
         f"- Strategies: {strategies_text}\n"
         f"- Coverage Level: {coverage_level}\n"
+        f"{posture_line}"
         f"{vars_section}"
         f"{env_section}"
         f"{lp_section}"
         f"{rules_section}"
         f"{roles_section}\n"
+        f"{same_as_note}"
         f"Request Schema:\n{request_schema_json}\n\n"
         f"Response Schema:\n{response_schema_json}\n"
         f"{baseline_section}"
@@ -393,6 +568,9 @@ def build_generation_messages(
         "- Keep request.method strictly equal to the target endpoint method above (do not switch "
         "to GET/DELETE to guess 405, as the same path may validly serve other HTTP methods "
         "unless explicitly testing negative:method_not_allowed).\n"
+        "- Single-endpoint generation: always use phase=\"main\"; never mark preparation cases "
+        "as \"setup\" (express ordering with depends_on instead).\n"
+        f"{giant_instruction}"
         f"{depth_instruction} and return ONLY "
         'a JSON object formatted as {"cases": [<TestCaseSpec>, ...]}.'
     )
@@ -416,17 +594,42 @@ def build_flow_generation_messages(
     probe_contexts_by_ep: dict[int, str] | None = None,
 ) -> list[dict[str, str]]:
     """Build chat messages instructing the LLM to generate an ordered, chained flow."""
+    giant_threshold = get_settings().ai_giant_schema_chars
     step_blocks: list[str] = []
     for idx, endpoint in enumerate(endpoints, start=1):
-        req_json = json.dumps(
-            prune_schema_for_prompt(endpoint.request_schema, max_chars=8000),
-            ensure_ascii=False,
-            indent=2,
-        )
-        resp_json = json.dumps(
-            prune_schema_for_prompt(endpoint.response_schema, max_chars=8000),
-            ensure_ascii=False,
-            indent=2,
+        is_step_giant = measure_schema_weight(endpoint) > giant_threshold
+        if is_step_giant:
+            req_json = json.dumps(
+                prune_schema_for_prompt(
+                    endpoint.request_schema,
+                    max_chars=8000,
+                    aggressive=True,
+                    compact=True,
+                    drop_read_only=True,
+                ),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            resp_json = json.dumps(
+                _summarize_response_schema_for_giant(endpoint.response_schema),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        else:
+            req_json = json.dumps(
+                prune_schema_for_prompt(endpoint.request_schema, max_chars=8000),
+                ensure_ascii=False,
+                indent=2,
+            )
+            resp_json = json.dumps(
+                prune_schema_for_prompt(endpoint.response_schema, max_chars=8000),
+                ensure_ascii=False,
+                indent=2,
+            )
+        step_same_as = (
+            '- Note: {"$sameAs": "<path>"} indicates an identical sub-schema defined at <path>.\n'
+            if '"$sameAs"' in req_json or '"$sameAs"' in resp_json
+            else ""
         )
         raw_desc = getattr(endpoint, "description", None)
         desc_line = (
@@ -443,6 +646,7 @@ def build_flow_generation_messages(
             f"### Step {idx}: {endpoint.method.upper()} {endpoint.path}\n"
             f"- Summary: {endpoint.summary or '(none)'}\n"
             f"{desc_line}"
+            f"{step_same_as}"
             f"- Request Schema:\n{req_json}\n"
             f"- Response Schema:\n{resp_json}"
             f"{probe_block}"

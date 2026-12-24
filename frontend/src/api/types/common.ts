@@ -19,6 +19,7 @@ export type AssertionType =
   | 'jsonpath_exists'
   | 'jsonpath_all_eq'
   | 'jsonpath_any_eq'
+  | 'jsonpath_in'
   | 'jsonpath_len_eq'
   | 'jsonpath_len_gte'
   | 'jsonpath_len_lte'

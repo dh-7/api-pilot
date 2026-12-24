@@ -25,6 +25,10 @@ from api_pilot.engine.extractor import (
     render_request_spec,
 )
 from api_pilot.models import ApiEndpoint, Environment
+from api_pilot.services.ai_gen.auth_posture import (
+    resolve_env_managed_auth_headers,
+    strip_managed_auth_placeholders,
+)
 from api_pilot.services.coverage_planner import build_baseline_request
 from api_pilot.services.isolated_executor import (
     build_env_execution_payload,
@@ -229,6 +233,76 @@ def extract_schema_jsonpaths(
     return paths, open_prefixes
 
 
+def _infer_schema_node_type(node: dict[str, Any]) -> str | None:
+    """从单个 OpenAPI/JSON Schema 节点推断主数据类型（过滤 null 联合）。"""
+    raw_type = node.get("type")
+    if isinstance(raw_type, str) and raw_type.strip():
+        return raw_type.strip().lower()
+    if isinstance(raw_type, list):
+        for item in raw_type:
+            if isinstance(item, str) and item.strip().lower() != "null":
+                return item.strip().lower()
+    raw_enum = node.get("enum")
+    if isinstance(raw_enum, list) and raw_enum:
+        for sample in raw_enum:
+            if sample is None:
+                continue
+            if isinstance(sample, bool):
+                return "boolean"
+            if isinstance(sample, int):
+                return "integer"
+            if isinstance(sample, float):
+                return "number"
+            if isinstance(sample, str):
+                return "string"
+            if isinstance(sample, list):
+                return "array"
+            if isinstance(sample, dict):
+                return "object"
+    if isinstance(node.get("properties"), dict) and node["properties"]:
+        return "object"
+    if isinstance(node.get("items"), dict):
+        return "array"
+    return None
+
+
+def resolve_schema_jsonpath_types(
+    schema: dict[str, Any] | None,
+    *,
+    max_depth: int = MAX_SKELETON_DEPTH,
+    max_paths: int = MAX_SKELETON_PATHS,
+) -> dict[str, str]:
+    """从 OpenAPI/JSON Schema 提取归一化 JSONPath 路径到主数据类型的映射。"""
+    types_by_path: dict[str, str] = {}
+    if not isinstance(schema, dict) or not schema:
+        return types_by_path
+
+    def _walk(node: Any, prefix: str, depth: int) -> None:
+        if not isinstance(node, dict) or len(types_by_path) >= max_paths:
+            return
+        norm_prefix = normalize_jsonpath_for_comparison(prefix)
+        inferred = _infer_schema_node_type(node)
+        if inferred and (norm_prefix not in types_by_path or types_by_path[norm_prefix] == "null"):
+            types_by_path[norm_prefix] = inferred
+        if depth >= max_depth:
+            return
+        for comb in ("allOf", "anyOf", "oneOf"):
+            sub_list = node.get(comb)
+            if isinstance(sub_list, list):
+                for sub in sub_list:
+                    _walk(sub, prefix, depth)
+        props = node.get("properties")
+        if isinstance(props, dict) and props:
+            for key, sub_schema in props.items():
+                _walk(sub_schema, _format_child_path(prefix, str(key)), depth + 1)
+        items = node.get("items")
+        if isinstance(items, dict):
+            _walk(items, f"{prefix}[*]", depth + 1)
+
+    _walk(schema, "$", 0)
+    return types_by_path
+
+
 def redact_probe_data(
     data: Any,
     *,
@@ -340,6 +414,7 @@ async def probe_endpoints(
                 if ev:
                     runtime_auth_vars.add(ev)
     sensitive_values = [v for v in env.decrypted_secret_vars.values() if v]
+    managed_auth_headers = resolve_env_managed_auth_headers(env)
 
     for idx, ep in enumerate(endpoints):
         ep_by_id[ep.id] = ep
@@ -365,6 +440,10 @@ async def probe_endpoints(
             continue
 
         baseline = build_baseline_request(ep)
+        if managed_auth_headers and isinstance(baseline.get("headers"), dict):
+            baseline["headers"] = strip_managed_auth_placeholders(
+                baseline["headers"], managed_auth_headers
+            )
         probe_req = _baseline_to_probe_request(baseline)
         # 预渲染检查是否存在未解析占位符（运行期由 auth_config 产出的 export_var 不算缺失）
         try:
@@ -541,4 +620,5 @@ __all__ = [
     "normalize_jsonpath_for_comparison",
     "probe_endpoints",
     "redact_probe_data",
+    "resolve_schema_jsonpath_types",
 ]

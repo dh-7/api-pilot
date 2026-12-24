@@ -797,6 +797,11 @@ _FUNCTION_REGISTRY: dict[str, Callable[[list[str], dict[str, str]], str]] = {
 }
 
 
+KNOWN_DYNAMIC_FUNCTION_NAMES: frozenset[str] = (
+    frozenset(_FUNCTION_REGISTRY) | frozenset(_RAW_ARG_REGISTRY)
+)
+
+
 def evaluate_dynamic_function(expr: str) -> str:
     """在静态白名单注册表中执行 $function 表达式（零 eval/exec，报错零敏感回显）。"""
     stripped = expr.strip()

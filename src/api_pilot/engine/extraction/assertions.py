@@ -1,4 +1,4 @@
-"""32 类断言评估器与 OpenAPI JSON Schema 归一化校验。"""
+"""33 类断言评估器与 OpenAPI JSON Schema 归一化校验。"""
 
 from __future__ import annotations
 
@@ -167,6 +167,22 @@ _ALLOWED_JSON_TYPES = frozenset(
 )
 
 
+def _parse_exists_expected(expected: Any) -> bool:
+    """统一解析 jsonpath_exists / header_exists 的预期布尔值（空串/None 语义为期望存在 True）。"""
+    if expected is None:
+        return True
+    if isinstance(expected, bool):
+        return expected
+    if isinstance(expected, str):
+        norm = expected.strip().lower()
+        if norm in {"", "true", "1", "yes"}:
+            return True
+        if norm in {"false", "0", "no"}:
+            return False
+        return True
+    return bool(expected)
+
+
 def _match_status_code(got: int, expected: Any, *, strict_list: bool = False) -> bool:
     if isinstance(expected, list):
         allowed: list[int] = []
@@ -260,6 +276,24 @@ def evaluate_assertions(
                     lbl = "expected" if assertion_type == "jsonpath_eq" else "expected not equal to"
                     error = f"JSONPath '{target}' {lbl} {expected!r}, got {actual!r}"
 
+        elif assertion_type == "jsonpath_in":
+            matched, value, lookup_err = _evaluate_jsonpath_target(response_json, target)
+            if not matched:
+                error = lookup_err
+            else:
+                actual = value
+                if not isinstance(expected, list) or not expected:
+                    error = (
+                        f"jsonpath_in requires a non-empty list as expected, got {expected!r}"
+                    )
+                else:
+                    passed = any(_json_values_equal(actual, item) for item in expected)
+                    if not passed:
+                        error = (
+                            f"JSONPath '{target}' value {actual!r} "
+                            f"not in expected set {expected!r}"
+                        )
+
         elif assertion_type == "jsonpath_contains":
             matched, value, lookup_err = _evaluate_jsonpath_target(response_json, target)
             if not matched:
@@ -285,7 +319,7 @@ def evaluate_assertions(
                     error = f"JSONPath '{target}' value {actual!r} does not contain {expected!r}"
 
         elif assertion_type == "jsonpath_exists":
-            exp_bool = True if expected is None else bool(expected)
+            exp_bool = _parse_exists_expected(expected)
             if response_json is None:
                 actual, passed = False, not exp_bool
                 if not passed:
@@ -354,7 +388,7 @@ def evaluate_assertions(
             if not header_name:
                 error = "Assertion target header name is empty"
             elif assertion_type == "header_exists":
-                exp_bool = True if expected is None else bool(expected)
+                exp_bool = _parse_exists_expected(expected)
                 actual = header_name.lower() in headers_lower
                 passed = actual is exp_bool
                 if not passed:
@@ -588,7 +622,9 @@ def evaluate_assertions(
                         non_ok = [c for i, c in enumerate(statuses) if i not in ok_indices]
                         if str(expected or "").strip().lower() == "strict":
                             error = f"Strict repeat consistency expected all 2xx, got {statuses!r}"
-                        elif ok_indices[0] == 0 and all(c in {400, 409, 422} for c in non_ok):
+                        elif ok_indices[0] == 0 and all(
+                            c in {304, 400, 409, 422} for c in non_ok
+                        ):
                             passed = True
                         else:
                             error = (

@@ -320,12 +320,27 @@ def prepare_cases_yaml_batch(
     )
     paths: list[Path] = []
     pending_writes: list[tuple[Path, str, Path | None]] = []
+    renamed_by_project: dict[int, dict[str, str]] = {pid: {} for pid in project_ids}
+
+    # 第一遍：为整批用例分配项目内唯一 case_code，并记录撞码改名映射
     for case in cases:
-        case.case_code = _ensure_unique_case_code(
+        old_code = (case.case_code or "").strip()
+        new_code = _ensure_unique_case_code(
             db,
             case,
             reserved_codes=reserved_by_project[case.project_id],
         )
+        case.case_code = new_code
+        if old_code and old_code != new_code:
+            renamed_by_project[case.project_id].setdefault(old_code, new_code)
+
+    # 第二遍：同步改写同批用例 depends_on 中的撞码引用，再序列化 YAML 镜像
+    for case in cases:
+        rename_map = renamed_by_project.get(case.project_id) or {}
+        if rename_map and case.depends_on:
+            remapped = [rename_map.get(str(dep).strip(), dep) for dep in case.depends_on]
+            if remapped != list(case.depends_on):
+                case.depends_on = remapped
         safe_code = _sanitize_slug(case.case_code, fallback=f"CASE_{case.id}")
         target_path = root_dir / f"project_{case.project_id}" / f"{safe_code}_{case.id}.yaml"
         if mirror_enabled:

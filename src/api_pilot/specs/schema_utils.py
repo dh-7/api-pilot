@@ -77,7 +77,15 @@ def sample_valid_value(schema: Any, *, field_name: str = "", _depth: int = 0) ->
     if "default" in schema:
         return copy.deepcopy(schema["default"])
     if isinstance(schema.get("enum"), list) and schema["enum"]:
-        return copy.deepcopy(schema["enum"][0])
+        non_empty = next(
+            (
+                v
+                for v in schema["enum"]
+                if v is not None and (not isinstance(v, str) or v.strip() != "")
+            ),
+            schema["enum"][0],
+        )
+        return copy.deepcopy(non_empty)
 
     for comp in ("anyOf", "oneOf"):
         variants = schema.get(comp)
@@ -235,6 +243,24 @@ def extract_error_statuses(response_schema: dict[str, Any]) -> list[int]:
     return sorted(codes)
 
 
+def extract_error_response_schema(
+    err_map: dict[str, Any] | None,
+    code: int | str,
+) -> dict[str, Any] | None:
+    """兼容提取 error_responses[code] 的 JSON Schema（支持包裹结构与扁平结构）。"""
+    if not isinstance(err_map, dict):
+        return None
+    entry = err_map.get(str(code))
+    if not isinstance(entry, dict):
+        return None
+    wrapped = entry.get("schema")
+    if isinstance(wrapped, dict) and wrapped:
+        return wrapped
+    if "properties" in entry or "type" in entry:
+        return entry
+    return None
+
+
 def compute_contract_hash(
     request_schema: dict[str, Any] | None,
     response_schema: dict[str, Any] | None,
@@ -277,6 +303,10 @@ def _prune_schema_node(
     depth: int,
     max_depth: int,
     max_properties: int,
+    aggressive: bool = False,
+    drop_read_only: bool = False,
+    seen_subtrees: dict[str, str] | None = None,
+    node_path: str = "$",
 ) -> Any:
     """递归裁剪单个 Schema 节点（仅返回新对象，绝不篡改原始输入）。"""
     if isinstance(node, list):
@@ -286,8 +316,12 @@ def _prune_schema_node(
                 depth=depth,
                 max_depth=max_depth,
                 max_properties=max_properties,
+                aggressive=aggressive,
+                drop_read_only=drop_read_only,
+                seen_subtrees=seen_subtrees,
+                node_path=f"{node_path}[{idx}]",
             )
-            for item in node[:12]
+            for idx, item in enumerate(node[:12])
         ]
     if not isinstance(node, dict):
         if isinstance(node, str) and len(node) > 120:
@@ -310,6 +344,8 @@ def _prune_schema_node(
         # 剥离冗余扩展与示例，瘦身超长描述
         if ks in {"examples"} or ks.startswith("x-"):
             continue
+        if aggressive and depth >= 2 and ks in {"title", "description", "example", "default"}:
+            continue
         if ks == "description" and isinstance(v, str):
             cleaned[ks] = v[:120] + "…" if len(v) > 120 else v
             continue
@@ -318,6 +354,8 @@ def _prune_schema_node(
             scored: list[tuple[int, str, Any]] = []
             for prop_name, prop_schema in v.items():
                 pn = str(prop_name)
+                if drop_read_only and isinstance(prop_schema, dict) and prop_schema.get("readOnly"):
+                    continue
                 if pn in required_set:
                     rank = 0
                 elif isinstance(prop_schema, dict) and any(
@@ -335,6 +373,10 @@ def _prune_schema_node(
                     depth=depth + 1,
                     max_depth=max_depth,
                     max_properties=max_properties,
+                    aggressive=aggressive,
+                    drop_read_only=drop_read_only,
+                    seen_subtrees=seen_subtrees,
+                    node_path=f"{node_path}.properties.{pn}",
                 )
             dropped = len(scored) - len(kept_props)
             if dropped > 0:
@@ -346,7 +388,19 @@ def _prune_schema_node(
             depth=depth + 1 if ks in {"items", "allOf", "anyOf", "oneOf"} else depth,
             max_depth=max_depth,
             max_properties=max_properties,
+            aggressive=aggressive,
+            drop_read_only=drop_read_only,
+            seen_subtrees=seen_subtrees,
+            node_path=f"{node_path}.{ks}",
         )
+
+    if aggressive and seen_subtrees is not None and depth >= 1 and cleaned:
+        sig = json.dumps(cleaned, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if len(sig) > 300:
+            prev_path = seen_subtrees.get(sig)
+            if prev_path is not None:
+                return {"$sameAs": prev_path}
+            seen_subtrees[sig] = node_path
     return cleaned
 
 
@@ -356,6 +410,9 @@ def prune_schema_for_prompt(
     max_depth: int = 5,
     max_properties: int = 35,
     max_chars: int = 12000,
+    aggressive: bool = False,
+    compact: bool = False,
+    drop_read_only: bool = False,
 ) -> dict[str, Any]:
     """Prompt 专用 OpenAPI Schema 智能裁剪器（保 required/约束，绝不篡改原始 Schema）。"""
     if not isinstance(schema, dict) or not schema:
@@ -363,13 +420,20 @@ def prune_schema_for_prompt(
     cur_depth = max(1, max_depth)
     cur_props = max(5, max_properties)
     while True:
+        seen_subtrees: dict[str, str] | None = {} if aggressive else None
         pruned = _prune_schema_node(
             schema,
             depth=0,
             max_depth=cur_depth,
             max_properties=cur_props,
+            aggressive=aggressive,
+            drop_read_only=drop_read_only,
+            seen_subtrees=seen_subtrees,
         )
-        rendered = json.dumps(pruned, ensure_ascii=False, indent=2)
+        if compact:
+            rendered = json.dumps(pruned, ensure_ascii=False, separators=(",", ":"))
+        else:
+            rendered = json.dumps(pruned, ensure_ascii=False, indent=2)
         if len(rendered) <= max_chars or (cur_props <= 5 and cur_depth <= 1):
             return pruned if isinstance(pruned, dict) else {}
         if cur_props > 10:

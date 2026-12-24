@@ -236,7 +236,7 @@ assertions:
   - `test_cases` 新增 `skip_if`（`left`/`operator`/`right`/`reason` 声明式跳过）与 `for_each`（`items_var`/`item_alias`/`index_alias`/`max_iterations`，与 DDT/`load_profile` 严格互斥）；`test_suites` 新增 `setup_suite_id`（自引用外键，最大链深 `3`，成环拦截返回 `400`）与 `persist_cookies`（跨步骤 Cookie 会话保留）；`regression_schedules` 新增 `timezone`（默认 `UTC`，支持 IANA 时区与夏令时校准）。
   - 新增 `mock_stubs` 表（`id`、`project_id`、`endpoint_id`、`name`、`method`、`path_pattern`、`match_query`、`match_headers`、`status_code`、`response_headers`、`response_body`、`delay_ms`、`enabled`、`hit_count`、`created_at`/`updated_at`）。
 - **断言、多模式提取与安全内置函数扩容**：
-  - 断言类型扩容至 **32 类**：新增 `jsonpath_ne`、`jsonpath_all_eq`、`jsonpath_any_eq`、`jsonpath_len_eq`、`jsonpath_len_gte`、`jsonpath_len_lte`、`jsonpath_regex`（沿用线性 ReDoS 拦截）、`jsonpath_type`、`body_contains`、`binary_sha256_eq`、`binary_size_gte`。
+  - 断言类型扩容至 **33 类**：在原有 32 类基础上于 Phase 20 新增 `jsonpath_in`（非空候选列表语义，布尔/数值严格区分，前后端与独立 `pytest` 导出包全量同步）；原 Phase 14 新增 `jsonpath_ne`、`jsonpath_all_eq`、`jsonpath_any_eq`、`jsonpath_len_eq`、`jsonpath_len_gte`、`jsonpath_len_lte`、`jsonpath_regex`（沿用线性 ReDoS 拦截）、`jsonpath_type`、`body_contains`、`binary_sha256_eq`、`binary_size_gte`。
   - `ExtractRule` 扩展 `match_mode`（`first | all | count | last`）与第 6 提取源 `source="binary"`（`sha256 | byte_length | filename`），并支持点路径 Token 解析。
   - `functions.py` 新增 `$url_encode`、`$url_decode`、`$hmac_sha1`、`$hmac_sha512`、`$canonical_query`、`$aes_gcm_encrypt` 及零 `eval/exec` 纯 AST 四则表达式函数 `$calc`（<=500 字符、<=64 AST 节点，严格白名单 `round` 与基础算术）。
 - **执行闭环、并发 401 刷新与多源资产导入**：
@@ -285,6 +285,32 @@ assertions:
   - `specs/schema_utils.py` 新增 `prune_schema_for_prompt` 与 `serialize_bounded_json` 替换 4 处 Prompt 无上限序列化锚点（绝不篡改原始 Schema / `mock_context`）。
   - 剩余 4 个后端巨石文件（`security.py`、`extractor.py`、`ai_generator.py`、`runner_service.py`）与 2 个前端视图（`EndpointsView.vue`、`CasesView.vue`）完成绞杀者拆包。
   - 清零 `SlidingWindowRateLimiter`/`rate_limiter` 死代码与 `hydrate_case_from_yaml` 空壳（`GET /projects/{pid}/cases` 仍宽容忽略旧客户端可选的 `hydrate_yaml` 查询参数）。
+
+### 4.14 Phase 20 AI 生成卫生加固与 33 类断言（零新增表，ADR-034）
+- **三态鉴权姿态 (`services/ai_gen/auth_posture.py`)**：通过 `ApiEndpoint.request_schema["security"].as_string().is_not(None)`（SQLite/PG 双库兼容）判断项目是否存在安全声明，结合单接口 `security`、`401/403` 响应与鉴权头参数返回 `protected | public | unknown`。
+- **前置卫生规则 `apply_pre_grounding_hygiene`（`H7 → H9 → H10 → H8`）**：仅作用于非参数化 LLM 用例并在每次 `model_copy` 后经 `TestCaseSpec.model_validate` 复核（失败回滚告警）：
+  - **H7（`single` 模式）**：禁止单接口产出全局 `phase="setup"`，降级为 `main` 并按提取变量自动补充局部 `depends_on` 与稳定前移重排；配套 `prepare_cases_yaml_batch` 两遍重映射批内撞码引用与 `enforce_single_endpoint_case_budget` 生产者-消费者依赖闭包。
+  - **H9（`public` 姿态）**：将公开接口上“缺失凭据须返回 401/403”改写为 `2xx` 匿名校验并显式置空注入头；将“无效/过期 Token”改写为 `[2xx..., 401, 403]` 健壮性检查；同步剥离残留错误体 JSONPath 断言。
+  - **H10**：基于 2xx Schema 类型映射与探测骨架，将标量字段上误用 `jsonpath_eq` 传入候选列表的断言转为 `jsonpath_in`（`array` 或未知非布尔类型、及 `jsonpath_ne` 列表仅告警）。
+  - **H8**：缺失 `load_profile` 的负载断言（`p95_latency_lt`/`p99_latency_lt`/`error_rate_lt`/`rps_gt`/`success_count_lte`）在兼容的 `performance`/`idempotency` 用例上自动补齐默认档位，否则剥离并保底 `status_code`。
+- **错误体接地清洗增强（`sanitize_ungrounded_error_assertions`）与 H4 修复**：新增共享 `extract_error_response_schema` 同时兼容 `OpenAPIParser` 包裹结构与扁平结构；覆盖全部 16 类 body JSONPath 断言、保留 `jsonpath_exists: false`、支持含 `>=400` 混合期望码双向接地检查。
+- **巨型 Schema 智能压缩与隐式预算**：`Settings` 新增 `AI_GIANT_SCHEMA_CHARS`（默认 `24000`）与 `AI_GIANT_SCHEMA_MAX_CASES`（默认 `12`）；`prune_schema_for_prompt` 新增 `aggressive`/`compact`/`drop_read_only` 与 `$sameAs` 重复子树折叠；`format_baseline_request_for_prompt` 超 2000 字符时改用 `serialize_bounded_json` 保证合法 JSON；巨型接口未显式传入 `max_cases` 时启用隐式 LLM 用例上限（`exhaustive=12`/`standard=min(10, 上限)`，不影响确定性补充用例）并产出 `G1_giant_schema_compaction` 信息性告警。
+
+### 4.15 Phase 21 重放断言对齐、DDT 环境鉴权继承与无消息体保护（零新增表，ADR-035）
+- **环境鉴权头统一解析 (`services/ai_gen/auth_posture.py`)**：`resolve_env_managed_auth_headers` 汇总 `auth_config.inject_header` 与非空 `default_headers`（不含命名 `auth_profiles`）；`resolve_primary_auth_header` 为 H5/H9 确定待置空主认证头；`strip_managed_auth_placeholders` 仅剔除命中环境托管头的默认 `{{auth_token}}`/`{{api_key}}` 占位符。
+- **DDT / 合成用例 / 探测全链路继承**：`synthesize_ddt_matrices` 与 `synthesize_protocol_and_non_functional_cases` 支持 `env_managed_auth_headers`，`SEC_DDT` 基于 OpenAPI `security` 全部备选头构造 `missing_auth`（显式置空 `""` 且不误清业务头）与 `invalid_token`/`expired_jwt`；`response_probe.probe_endpoints` 同步剥离环境已托管占位符；`format_environment_context` 输出 `default_headers` 非空键名（不泄值）。
+- **卫生规则 H11 / H12 / H13 与 H3 / H8 协同**：
+  - **H11**：展开 `repeat_statuses_eq` 误写的标量/单元素/互异候选集、对齐 `request.repeat`（多条长度矛盾仅告警）、剥离 `load_profile`/`poll_until` 互斥或非法期望；`idempotency` 含 `repeat_*` 时 H8 让位 H11。
+  - **H12**：后置剥离环境已托管的冗余 `{{auth_token}}`/`{{api_key}}` 头，并将非 `Basic` 拼接篡改头（如 `Bearer {{auth_token}}tampered`）中的未定义占位符固化为静态伪造串（跳过 DDT、`auth_profile` 及 `extracted_vars` 中变量，`flow` 按序累积上游提取变量）。
+  - **H13 / H3 / `PW_DDT`**：`HEAD` 或期望码含 `204`/`205`/`304` 时，H13 剥离 `json_schema` 与正体 JSONPath（保留 `jsonpath_exists: false`，纯无体另剥离 `body_contains`/`repeat_consistent_jsonpath`，不误伤期望纯 `200` 的 `If-None-Match` 用例）；H3 禁止向 `HEAD`/无体/非纯 2xx 用例追加 `json_schema`；`PW_DDT` 对 `HEAD`/`204`/`205` 不追加 `json_schema`。
+- **重放 `304` 兼容**：`evaluate_assertions` 的 `repeat_consistent_jsonpath` 非 `strict` 模式认可 `{304, 400, 409, 422}`；`IDEM_REPLAY` 对 `PUT`/`PATCH` 第 2 次重放期望纳入 `304`。
+
+### 4.16 Phase 22 `exists` 空值规范、路径采样与 H14~H16（零新增表，ADR-036）
+- **`exists` 断言空值语义统一**：`assertions.py`、`pytest_exporter.py`、`build_default_expected_result` 与前置规则 **H14** 统一遵循 `_parse_exists_expected`（`None`/`""`/`"true"`/`"1"`/`"yes"` → `True`，`False`/`0`/`"false"`/`"0"`/`"no"` → `False`；H14 跳过 DDT 模板占位符）。
+- **路径参数非空枚举与可用变量优先绑定**：`sample_valid_value` 跳过空/纯空白枚举首项；`build_baseline_request` 与 `coverage_planner` 通过 `_sample_non_empty_path_segment` / `_render_path_with_override` 优先绑定 `available_vars` 并确保多参数路径变异不产出空路径段或残留裸 `{param}`。
+- **卫生规则 H15 / H16**：
+  - **H15（后置，H4 后）**：仅当用例预期允许 2xx 时，移除或裁剪与 2xx 响应 Schema/探测对象属性名子串冲突（长度 ≥ 3）的 `body_not_contains` 项（绝不削弱纯 4xx/5xx 负向用例）。
+  - **H16（前置，H14 后）**：基于 `engine/functions.py` 导出的 `KNOWN_DYNAMIC_FUNCTION_NAMES` 单一事实源，为带括号函数调用形态占位符（如 `{{random_str(6)}}`）补齐缺失 `$` 前缀；未知函数仅告警不强改；无括号变量名（如 `{{uuid}}`）原样保留。
 
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。

@@ -10,7 +10,7 @@ import {
 import { formatAssertionTypeLabel } from '@/utils/format';
 import { analyzeSuiteDependencies, extractReferencedVars } from '@/utils/templateVars';
 
-const ALL_32_ASSERTION_TYPES: AssertionType[] = [
+const ALL_33_ASSERTION_TYPES: AssertionType[] = [
   'status_code',
   'jsonpath_eq',
   'jsonpath_ne',
@@ -18,6 +18,7 @@ const ALL_32_ASSERTION_TYPES: AssertionType[] = [
   'jsonpath_exists',
   'jsonpath_all_eq',
   'jsonpath_any_eq',
+  'jsonpath_in',
   'jsonpath_len_eq',
   'jsonpath_len_gte',
   'jsonpath_len_lte',
@@ -109,8 +110,8 @@ describe('Phase 14 caseFormHelpers & formatters', () => {
     });
   });
 
-  it('formats Chinese labels for all 32 assertion types', () => {
-    for (const assertionType of ALL_32_ASSERTION_TYPES) {
+  it('formats Chinese labels for all 33 assertion types', () => {
+    for (const assertionType of ALL_33_ASSERTION_TYPES) {
       const label = formatAssertionTypeLabel(assertionType);
       expect(label).not.toBe(assertionType);
       expect(label).toContain(assertionType);
@@ -183,5 +184,13 @@ describe('Phase 14 caseFormHelpers & formatters', () => {
     expect(reqExtras.delay_before_ms).toBe(250);
     expect(reqExtras.retry?.retry_on_status_codes).toEqual([503]);
     expect(reqExtras.poll_until?.timeout_ms).toBe(5000);
+  });
+
+  it('parses and formats jsonpath_in candidate list expected values', () => {
+    expect(ALL_33_ASSERTION_TYPES).toHaveLength(33);
+    expect(formatAssertionTypeLabel('jsonpath_in')).toContain('jsonpath_in');
+    expect(parseExpectedValue('[true, false]', 'jsonpath_in')).toEqual([true, false]);
+    expect(formatExpectedForInput([true, false], 'jsonpath_in')).toBe('[true,false]');
+    expect(parseExpectedValue('["open", "closed"]', 'jsonpath_in')).toEqual(['open', 'closed']);
   });
 });

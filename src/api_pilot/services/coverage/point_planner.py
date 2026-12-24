@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Any, Literal
 
 from api_pilot.engine.extractor import OMIT_SENTINEL
@@ -600,9 +600,37 @@ def _collect_pairwise_factors(fields: Sequence[FieldSpec]) -> dict[str, list[Any
     return factors
 
 
+def _sample_non_empty_path_segment(
+    pname: str,
+    pschema: dict[str, Any],
+    available_vars: Collection[str] | None = None,
+) -> str:
+    """为路径占位符选取可用变量或非空且不含 '/' 的合法段值，避免生成空路径段。"""
+    if available_vars and pname in available_vars:
+        return f"{{{{{pname}}}}}"
+    val = sample_valid_value(pschema, field_name=pname)
+    rendered = str(val) if val is not None else ""
+    if rendered.strip() and "/" not in rendered:
+        return rendered
+    enum_vals = pschema.get("enum") if isinstance(pschema, dict) else None
+    if isinstance(enum_vals, list):
+        for item in enum_vals:
+            if item is None:
+                continue
+            cand = str(item)
+            if cand.strip() and "/" not in cand:
+                return cand
+    stype = _resolve_schema_type(pschema) if isinstance(pschema, dict) else ""
+    if stype in {"integer", "number"}:
+        return "1"
+    return "sample"
+
+
 def build_baseline_request(
     endpoint: ApiEndpoint,
     walk: SchemaWalkResult | None = None,
+    *,
+    available_vars: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Construct a valid baseline HTTP request structure from an endpoint's schemas."""
     req_schema = dict(endpoint.request_schema or {})
@@ -620,7 +648,11 @@ def build_baseline_request(
         pschema = pmeta.get("schema", {}) if isinstance(pmeta, dict) else {}
         rendered_path = rendered_path.replace(
             f"{{{pname}}}",
-            str(sample_valid_value(pschema, field_name=str(pname))),
+            _sample_non_empty_path_segment(
+                str(pname),
+                pschema if isinstance(pschema, dict) else {},
+                available_vars=available_vars,
+            ),
         )
 
     headers: dict[str, Any] = {}
@@ -785,15 +817,44 @@ def filter_coverage_points_by_strategies(
     return filtered
 
 
-def format_coverage_plan_for_prompt(points: Sequence[PlannedCoveragePoint]) -> str:
+_PROMPT_CATEGORY_PRIORITY: dict[str, int] = {
+    "positive": 0,
+    "error_code": 1,
+    "security": 1,
+    "business": 1,
+    "performance": 2,
+    "idempotency": 2,
+    "boundary": 3,
+    "negative": 3,
+    "param_validation": 4,
+}
+
+
+def format_coverage_plan_for_prompt(
+    points: Sequence[PlannedCoveragePoint],
+    *,
+    max_points: int | None = None,
+) -> str:
     """Format planned coverage points into a compact prompt section for LLM guidance."""
+    selected = list(points)
+    omitted = 0
+    if max_points is not None and max_points > 0 and len(selected) > max_points:
+        indexed = list(enumerate(selected))
+        indexed.sort(key=lambda item: (_PROMPT_CATEGORY_PRIORITY.get(item[1].category, 5), item[0]))
+        kept = indexed[:max_points]
+        kept.sort(key=lambda item: item[0])
+        selected = [pt for _i, pt in kept]
+        omitted = len(points) - len(selected)
+
     lines = ["Derived Contract Coverage Checklist (aim to cover these points):"]
-    for pt in points:
+    for pt in selected:
         statuses = ", ".join(str(s) for s in pt.expected_statuses)
         lines.append(
             f"- [{pt.category}/{pt.source}] ({pt.key}) {pt.title}: "
             f"{pt.description} [expected HTTP: {statuses}]"
         )
+    if omitted > 0:
+        lines.append(f"- (... {omitted} lower-priority checklist points omitted for large schema)")
     return "\n".join(lines)
 
 __all__ = [

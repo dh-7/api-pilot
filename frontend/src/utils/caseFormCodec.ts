@@ -117,14 +117,14 @@ const mkGroup = (key: string, label: string, types: AssertionType[]): SelectGrou
   children: toOptions(types, formatAssertionTypeLabel),
 });
 
-/** 32 类断言按高频程度与语义分 4 组，标签统一复用 format.ts 字典。 */
+/** 33 类断言按高频程度与语义分 4 组，标签统一复用 format.ts 字典。 */
 export const ASSERTION_TYPE_GROUPS: SelectGroupOption[] = [
   mkGroup('common', '常用', [
     'status_code', 'jsonpath_eq', 'jsonpath_ne', 'jsonpath_contains',
     'jsonpath_exists', 'response_time_lt',
   ]),
   mkGroup('structure_and_headers', '结构、列表与响应头', [
-    'json_schema', 'jsonpath_all_eq', 'jsonpath_any_eq', 'jsonpath_len_eq',
+    'json_schema', 'jsonpath_all_eq', 'jsonpath_any_eq', 'jsonpath_in', 'jsonpath_len_eq',
     'jsonpath_len_gte', 'jsonpath_len_lte', 'jsonpath_type', 'header_eq',
     'header_exists', 'header_contains',
   ]),

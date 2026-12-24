@@ -157,6 +157,7 @@ const ASSERTION_TYPE_LABEL_MAP: Record<string, string> = {
   jsonpath_exists: 'JSONPath 存在性 (jsonpath_exists)',
   jsonpath_all_eq: '列表全部等于 (jsonpath_all_eq)',
   jsonpath_any_eq: '列表任一等于 (jsonpath_any_eq)',
+  jsonpath_in: '取值属于候选集 (jsonpath_in)',
   jsonpath_len_eq: '集合长度等于 (jsonpath_len_eq)',
   jsonpath_len_gte: '集合长度大于等于 (jsonpath_len_gte)',
   jsonpath_len_lte: '集合长度小于等于 (jsonpath_len_lte)',

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,7 @@ from api_pilot.schemas.test_case import (
     TestCaseSpec,
     infer_module_from_path,
 )
+from api_pilot.services.ai_gen.auth_posture import strip_managed_auth_placeholders
 from api_pilot.services.coverage.evaluator import (
     evaluate_endpoint_coverage as _eval_endpoint_coverage,
     evaluate_project_coverage as _eval_project_coverage,
@@ -75,6 +76,7 @@ from api_pilot.services.coverage.point_planner import (  # noqa: E402
     _format_cookie_header,
     _freeze_random_templates,
     _has_nonempty_2xx_response_schema,
+    _sample_non_empty_path_segment,
     _set_nested_path,
     build_baseline_request as build_baseline_request,
     filter_coverage_points_by_strategies as filter_coverage_points_by_strategies,
@@ -182,18 +184,84 @@ def _apply_location_override(
     return {f"{loc}_override": copied}
 
 
+def _extract_security_auth_headers(req_schema: dict[str, Any]) -> list[tuple[str, str]]:
+    """收集 OpenAPI security 声明的全部认证请求头与方案类型（不提前 break，覆盖 OR 备选）。"""
+    result: list[tuple[str, str]] = []
+    idx_by_lower: dict[str, int] = {}
+    for sec in req_schema.get("security") or []:
+        if not isinstance(sec, dict):
+            continue
+        sec_type = str(sec.get("type", "")).lower()
+        sec_scheme = str(sec.get("scheme", "")).lower()
+        pair: tuple[str, str] | None = None
+        if sec_type == "http" and sec_scheme == "bearer":
+            pair = ("Authorization", "bearer")
+        elif sec_type == "http" and sec_scheme == "basic":
+            pair = ("Authorization", "basic")
+        elif sec_type == "apikey" and str(sec.get("in", "")).lower() == "header":
+            hname = str(sec.get("name") or "").strip()
+            if hname:
+                pair = (hname, "apikey")
+        if pair is None:
+            continue
+        low = pair[0].lower()
+        if low in idx_by_lower:
+            existing_idx = idx_by_lower[low]
+            # 同一头名同时存在 bearer 与 basic 时优先保留 bearer 语义
+            if result[existing_idx][1] == "basic" and pair[1] == "bearer":
+                result[existing_idx] = pair
+            continue
+        idx_by_lower[low] = len(result)
+        result.append(pair)
+    return result
+
+
+def _render_path_with_override(
+    raw_path: str,
+    path_params: dict[str, Any],
+    override_name: str,
+    override_value: str,
+    available_vars: Collection[str] | None = None,
+) -> str:
+    """变异单个路径参数时，同时确保其余路径参数也渲染为可用变量或非空合法段值。"""
+    rendered = raw_path
+    for pname, pmeta in path_params.items():
+        pname_str = str(pname)
+        if pname_str == override_name:
+            rendered = rendered.replace(f"{{{pname_str}}}", override_value)
+            continue
+        pschema = pmeta.get("schema", {}) if isinstance(pmeta, dict) else {}
+        rendered = rendered.replace(
+            f"{{{pname_str}}}",
+            _sample_non_empty_path_segment(
+                pname_str,
+                pschema if isinstance(pschema, dict) else {},
+                available_vars=available_vars,
+            ),
+        )
+    if f"{{{override_name}}}" in rendered:
+        rendered = rendered.replace(f"{{{override_name}}}", override_value)
+    return rendered
+
+
 def synthesize_ddt_matrices(
     endpoint: ApiEndpoint,
     *,
     strategies: Sequence[CaseType],
     max_ddt_rows: int = _DEFAULT_MAX_DDT_ROWS,
+    env_managed_auth_headers: Collection[str] | None = None,
+    available_vars: Collection[str] | None = None,
 ) -> list[SynthesizedDdtMatrix]:
     """Build compact DDT YAML matrices covering deep validation, boundaries, and pairwise combos."""
     req_schema = dict(endpoint.request_schema or {})
     resp_schema = dict(endpoint.response_schema or {})
     walk = walk_request_schema(req_schema)
     fields = walk.fields
-    baseline = _build_baseline_request(endpoint, walk)
+    baseline = _build_baseline_request(endpoint, walk, available_vars=available_vars)
+    if env_managed_auth_headers and isinstance(baseline.get("headers"), dict):
+        baseline["headers"] = strip_managed_auth_placeholders(
+            baseline["headers"], env_managed_auth_headers
+        )
     ok_status = _extract_primary_2xx_status(endpoint.method, resp_schema)
     error_statuses = _extract_error_statuses(resp_schema)
     validation_statuses = [c for c in error_statuses if c in {400, 422}] or [400, 422]
@@ -300,18 +368,31 @@ def synthesize_ddt_matrices(
             tid = f"{loc}.{fpath}"
 
             if loc == "path":
+                path_params_map = req_schema.get("path_params") or {}
                 neg_rows.append(_row(
                     row_name=f"路径参数_{f.name}_资源不存在",
                     probe_point=f"negative:not_found:{f.name}",
                     expected_status=[404, *validation_statuses],
-                    req_path=endpoint.path.replace(f"{{{f.name}}}", "999999"),
+                    req_path=_render_path_with_override(
+                        endpoint.path,
+                        path_params_map,
+                        f.name,
+                        "999999",
+                        available_vars=available_vars,
+                    ),
                 ))
                 if stype in {"integer", "number", "boolean"}:
                     neg_rows.append(_row(
                         row_name=f"路径参数_{f.name}_类型非法",
                         probe_point=f"param:type:{tid}",
                         expected_status=validation_statuses,
-                        req_path=endpoint.path.replace(f"{{{f.name}}}", "invalid_id"),
+                        req_path=_render_path_with_override(
+                            endpoint.path,
+                            path_params_map,
+                            f.name,
+                            "invalid_id",
+                            available_vars=available_vars,
+                        ),
                     ))
                 continue
 
@@ -617,7 +698,13 @@ def synthesize_ddt_matrices(
                     bnd_rows.append(_row(
                         row_name=label, probe_point=probe_key,
                         expected_status=[ok_status, 404, *validation_statuses],
-                        req_path=endpoint.path.replace(f"{{{f.name}}}", str(val)),
+                        req_path=_render_path_with_override(
+                            endpoint.path,
+                            req_schema.get("path_params") or {},
+                            f.name,
+                            str(val),
+                            available_vars=available_vars,
+                        ),
                     ))
                 elif loc in {"query", "header", "cookie"} or (loc == "body" and has_body):
                     bnd_rows.append(_row(
@@ -681,7 +768,11 @@ def synthesize_ddt_matrices(
         pos_assertions: list[AssertionRule] = [
             AssertionRule(type="status_code", target="", expected="{{expected_status}}")
         ]
-        if _has_nonempty_2xx_response_schema(resp_schema):
+        if (
+            endpoint.method.upper() != "HEAD"
+            and ok_status not in {204, 205}
+            and _has_nonempty_2xx_response_schema(resp_schema)
+        ):
             pos_assertions.append(AssertionRule(type="json_schema", target="$", expected=None))
         _pack_matrix(
             pos_rows, suffix="pairwise_matrix", code_tag="PW",
@@ -705,13 +796,20 @@ def synthesize_protocol_and_non_functional_cases(
     load_profile: dict[str, Any] | None = None,
     business_rules: Sequence[str] | None = None,
     role_matrix: Sequence[str] | None = None,
+    env_managed_auth_headers: Collection[str] | None = None,
+    available_vars: Collection[str] | None = None,
 ) -> list[TestCaseSpec]:
     """Synthesize protocol-negative, inline security DDT, performance, and idempotency cases."""
     req_schema = dict(endpoint.request_schema or {})
     resp_schema = dict(endpoint.response_schema or {})
     walk = walk_request_schema(req_schema)
     fields = walk.fields
-    baseline = _build_baseline_request(endpoint, walk)
+    baseline = _build_baseline_request(endpoint, walk, available_vars=available_vars)
+    sec_auth_headers = _extract_security_auth_headers(req_schema)
+    if env_managed_auth_headers and isinstance(baseline.get("headers"), dict):
+        baseline["headers"] = strip_managed_auth_placeholders(
+            baseline["headers"], env_managed_auth_headers
+        )
     method = endpoint.method.upper()
     ok_status = _extract_primary_2xx_status(method, resp_schema)
     error_statuses = _extract_error_statuses(resp_schema)
@@ -798,7 +896,8 @@ def synthesize_protocol_and_non_functional_cases(
     if "security" in strategies:
         sec_rows: list[dict[str, Any]] = []
         query_keys = list((req_schema.get("query_params") or {}).keys())
-        all_header_keys = list(dict.fromkeys([*baseline["headers"].keys()]))
+        sec_auth_header_keys = [h for h, _kind in sec_auth_headers]
+        all_header_keys = list(dict.fromkeys([*baseline["headers"].keys(), *sec_auth_header_keys]))
         has_body = baseline["body_payload"] is not None
 
         def _sec_row(**kw: Any) -> dict[str, Any]:
@@ -808,13 +907,22 @@ def synthesize_protocol_and_non_functional_cases(
             )
 
         if req_schema.get("security"):
-            no_auth_h = {
-                k: v for k, v in baseline["headers"].items()
-                if k.lower() not in {"authorization", "x-api-key"}
-            }
+            # 显式置空安全认证头以清除环境 auth_config / default_headers，不误清普通业务头
+            no_auth_h = dict(baseline["headers"])
+            for hname in sec_auth_header_keys:
+                no_auth_h[hname] = ""
+            for k in list(no_auth_h):
+                if k.lower() in {"authorization", "x-api-key"}:
+                    no_auth_h[k] = ""
             tampered_h = dict(baseline["headers"])
-            if any(k.lower() == "authorization" for k in tampered_h):
-                tampered_h["Authorization"] = "Bearer invalid.tampered.token"
+            if sec_auth_headers:
+                for hname, kind in sec_auth_headers:
+                    if kind == "bearer":
+                        tampered_h[hname] = "Bearer invalid.tampered.token"
+                    elif kind == "basic":
+                        tampered_h[hname] = "Basic aW52YWxpZDppbnZhbGlk"
+                    else:
+                        tampered_h[hname] = "invalid_tampered_key"
             else:
                 for k in list(tampered_h):
                     if "key" in k.lower() or "token" in k.lower():
@@ -825,7 +933,10 @@ def synthesize_protocol_and_non_functional_cases(
                 _sec_row(row_name="篡改或无效Token", probe_point="security:invalid_token",
                          expected_status=[401, 403], header_override=tampered_h),
             ])
-            if any(k.lower() == "authorization" for k in baseline["headers"]):
+            has_bearer_or_auth = any(kind == "bearer" for _h, kind in sec_auth_headers) or any(
+                k.lower() == "authorization" for k in baseline["headers"]
+            )
+            if has_bearer_or_auth:
                 expired_h = {
                     **baseline["headers"],
                     "Authorization": (
@@ -953,9 +1064,17 @@ def synthesize_protocol_and_non_functional_cases(
     # 4. Idempotency Replay & Concurrent Write Race Probes
     if "idempotency" in strategies:
         replay_expected: list[Any] = (
-            [ok_status, ok_status] if method in _READ_HTTP_METHODS
-            else ([ok_status, [ok_status, 204, 404]] if method == "DELETE"
-                  else [ok_status, [ok_status, 400, 409, 422]])
+            [ok_status, ok_status]
+            if method in _READ_HTTP_METHODS
+            else (
+                [ok_status, [ok_status, 204, 404]]
+                if method == "DELETE"
+                else (
+                    [ok_status, [ok_status, 304, 400, 409, 422]]
+                    if method in {"PUT", "PATCH"}
+                    else [ok_status, [ok_status, 400, 409, 422]]
+                )
+            )
         )
         replay_assertions = [
             AssertionRule(type="repeat_statuses_eq", target="", expected=replay_expected),
@@ -1001,6 +1120,16 @@ def synthesize_protocol_and_non_functional_cases(
 
     _ = business_rules, role_matrix
     return extra_cases
+
+
+def default_load_profile_for_method(method: str) -> LoadProfile:
+    """按 HTTP 方法返回默认轻量化并发压测档位（读/写分离）。"""
+    template = (
+        _DEFAULT_READ_LOAD_PROFILE
+        if str(method or "").upper() in _READ_HTTP_METHODS
+        else _DEFAULT_WRITE_LOAD_PROFILE
+    )
+    return LoadProfile(**dict(template))
 
 
 def evaluate_endpoint_coverage(

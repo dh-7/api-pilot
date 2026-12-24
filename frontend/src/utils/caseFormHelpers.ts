@@ -43,6 +43,7 @@ const TYPED_VALUE_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
   'jsonpath_contains',
   'jsonpath_all_eq',
   'jsonpath_any_eq',
+  'jsonpath_in',
 ]);
 
 function looksLikeNonStringLiteral(raw: string): boolean {

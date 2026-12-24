@@ -35,6 +35,7 @@ AssertionType = Literal[
     "jsonpath_ne",
     "jsonpath_all_eq",
     "jsonpath_any_eq",
+    "jsonpath_in",
     "jsonpath_len_eq",
     "jsonpath_len_gte",
     "jsonpath_len_lte",
@@ -162,7 +163,13 @@ def build_default_expected_result(assertions: Sequence["AssertionRule"]) -> str:
         elif rule.type == "jsonpath_contains":
             parts.append(f"{rule.target} 包含 {rule.expected!r}")
         elif rule.type == "jsonpath_exists":
-            verb = "存在" if rule.expected else "不存在"
+            exp_val = rule.expected
+            want_exists = not (
+                exp_val is False
+                or exp_val == 0
+                or (isinstance(exp_val, str) and exp_val.strip().lower() in {"false", "0", "no"})
+            )
+            verb = "存在" if want_exists else "不存在"
             parts.append(f"{rule.target} {verb}")
         elif rule.type == "response_time_lt":
             parts.append(f"响应耗时小于 {rule.expected}ms")
@@ -172,7 +179,13 @@ def build_default_expected_result(assertions: Sequence["AssertionRule"]) -> str:
         elif rule.type == "header_eq":
             parts.append(f"响应头 {rule.target} 等于 {rule.expected!r}")
         elif rule.type == "header_exists":
-            verb = "存在" if rule.expected is not False else "不存在"
+            exp_val = rule.expected
+            want_exists = not (
+                exp_val is False
+                or exp_val == 0
+                or (isinstance(exp_val, str) and exp_val.strip().lower() in {"false", "0", "no"})
+            )
+            verb = "存在" if want_exists else "不存在"
             parts.append(f"响应头 {rule.target} {verb}")
         elif rule.type == "header_contains":
             parts.append(f"响应头 {rule.target} 包含 {rule.expected!r}")
@@ -186,6 +199,8 @@ def build_default_expected_result(assertions: Sequence["AssertionRule"]) -> str:
             parts.append(f"{rule.target} 全部元素等于 {rule.expected!r}")
         elif rule.type == "jsonpath_any_eq":
             parts.append(f"{rule.target} 存在元素等于 {rule.expected!r}")
+        elif rule.type == "jsonpath_in":
+            parts.append(f"{rule.target} 取值属于 {rule.expected!r}")
         elif rule.type == "jsonpath_len_eq":
             parts.append(f"{rule.target} 长度等于 {rule.expected}")
         elif rule.type == "jsonpath_len_gte":
@@ -250,6 +265,13 @@ class AssertionRule(BaseModel):
     type: AssertionType
     target: str = ""
     expected: Any = None
+
+    @model_validator(mode="after")
+    def _validate_assertion_expected(self) -> "AssertionRule":
+        if self.type == "jsonpath_in":
+            if not isinstance(self.expected, list) or len(self.expected) == 0:
+                raise ValueError("jsonpath_in requires a non-empty list as expected")
+        return self
 
 
 class PollConfig(BaseModel):

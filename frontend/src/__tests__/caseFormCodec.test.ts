@@ -14,7 +14,7 @@ import {
   parseYamlToPayload,
 } from '@/utils/caseFormCodec';
 
-const ALL_32_ASSERTION_TYPES: AssertionType[] = [
+const ALL_33_ASSERTION_TYPES: AssertionType[] = [
   'status_code',
   'jsonpath_eq',
   'jsonpath_ne',
@@ -22,6 +22,7 @@ const ALL_32_ASSERTION_TYPES: AssertionType[] = [
   'jsonpath_exists',
   'jsonpath_all_eq',
   'jsonpath_any_eq',
+  'jsonpath_in',
   'jsonpath_len_eq',
   'jsonpath_len_gte',
   'jsonpath_len_lte',
@@ -50,14 +51,14 @@ const ALL_32_ASSERTION_TYPES: AssertionType[] = [
 ];
 
 describe('caseFormCodec', () => {
-  it('ASSERTION_TYPE_GROUPS 精确包含全部 32 类断言且无重复', () => {
+  it('ASSERTION_TYPE_GROUPS 精确包含全部 33 类断言且无重复', () => {
     const flatValues = ASSERTION_TYPE_GROUPS.flatMap((group) =>
       (group.children ?? []).map((item) => String(item.value)),
     );
     expect(ASSERTION_TYPE_GROUPS).toHaveLength(4);
-    expect(flatValues).toHaveLength(32);
-    expect(new Set(flatValues).size).toBe(32);
-    expect(new Set(flatValues)).toEqual(new Set(ALL_32_ASSERTION_TYPES));
+    expect(flatValues).toHaveLength(33);
+    expect(new Set(flatValues).size).toBe(33);
+    expect(new Set(flatValues)).toEqual(new Set(ALL_33_ASSERTION_TYPES));
   });
 
   it('createEmptyCaseFormState 保持默认 /health 与 status_code=200 断言', () => {
@@ -183,5 +184,42 @@ describe('caseFormCodec', () => {
       { type: 'status_code', target: '', expectedRaw: '204' },
     );
     expect(fUp.nextAssertions?.[0].expectedRaw).toBe('204');
+  });
+
+  it('jsonpath_in 支持表单与 YAML 编解码往返', () => {
+    const form = createEmptyCaseFormState();
+    form.name = '校验布尔候选集';
+    form.method = 'GET';
+    form.path = '/items';
+    form.assertions = [
+      { uid: 1, type: 'jsonpath_in', target: '$.active', expectedRaw: '[true, false]' },
+    ];
+    const payload = buildPayloadFromForm(form);
+    expect(payload.assertions?.[0]).toEqual({
+      type: 'jsonpath_in',
+      target: '$.active',
+      expected: [true, false],
+    });
+
+    const yamlText = jsYaml.dump({
+      name: form.name,
+      case_type: form.case_type,
+      request: payload.request,
+      assertions: payload.assertions,
+    });
+    const parsed = parseYamlToPayload(yamlText, {
+      endpoint_id: null,
+      is_ai_generated: false,
+    });
+    expect(parsed.assertions?.[0]).toEqual({
+      type: 'jsonpath_in',
+      target: '$.active',
+      expected: [true, false],
+    });
+
+    const restored = createEmptyCaseFormState();
+    applySourceDataToFormState(restored, parsed);
+    expect(restored.assertions[0].type).toBe('jsonpath_in');
+    expect(restored.assertions[0].expectedRaw).toBe('[true,false]');
   });
 });

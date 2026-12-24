@@ -11,7 +11,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from api_pilot.core.config import Settings
+from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.llm_client import LLMClient
 from api_pilot.models import ApiEndpoint, Environment, TestCase
 from api_pilot.schemas.test_case import (
@@ -21,6 +21,13 @@ from api_pilot.schemas.test_case import (
     CoverageLevel,
     LoadProfile,
     dump_request_spec,
+)
+from api_pilot.services.ai_gen.auth_posture import (
+    classify_auth_posture,
+    project_declares_security,
+    resolve_env_managed_auth_headers,
+    resolve_primary_auth_header,
+    strip_managed_auth_placeholders,
 )
 from api_pilot.services.ai_gen.models import (
     AIGenerationResult,
@@ -32,6 +39,7 @@ from api_pilot.services.ai_gen.models import (
 from api_pilot.services.ai_gen.prompts import (
     build_generation_messages,
     format_environment_context,
+    measure_schema_weight,
 )
 from api_pilot.services.ai_gen.sanitizer import (
     _persist_generated_cases,
@@ -40,7 +48,10 @@ from api_pilot.services.ai_gen.sanitizer import (
     sanitize_ungrounded_error_assertions,
     sanitize_ungrounded_success_assertions,
 )
-from api_pilot.services.case_hygiene import apply_case_hygiene
+from api_pilot.services.case_hygiene import (
+    apply_case_hygiene,
+    apply_pre_grounding_hygiene,
+)
 from api_pilot.services.case_storage import (
     prepare_project_data_file_write,
     write_yaml_mirrors_sync,
@@ -107,11 +118,8 @@ async def generate_test_cases_for_endpoint(
             )
 
     env_context_text, env_var_names = format_environment_context(target_env)
-    env_inject_header = (
-        str((target_env.auth_config or {}).get("inject_header") or "Authorization").strip()
-        if target_env is not None and isinstance(target_env.auth_config, dict)
-        else "Authorization"
-    ) or "Authorization"
+    managed_auth_headers = resolve_env_managed_auth_headers(target_env)
+    env_inject_header = resolve_primary_auth_header(target_env, endpoint)
     merged_available_vars = list(dict.fromkeys([*(available_vars or []), *env_var_names]))
 
     sibling_methods = [
@@ -125,6 +133,23 @@ async def generate_test_cases_for_endpoint(
             )
         ).all()
     ] or [endpoint.method.upper()]
+    proj_has_security = project_declares_security(db, endpoint.project_id)
+    auth_posture = classify_auth_posture(
+        endpoint,
+        project_declares_security=proj_has_security,
+    )
+
+    active_settings = settings or get_settings()
+    raw_schema_weight = measure_schema_weight(endpoint)
+    is_giant = raw_schema_weight > active_settings.ai_giant_schema_chars
+    if is_giant and max_cases is None and coverage_level != "fast":
+        implicit_budget: int | None = (
+            active_settings.ai_giant_schema_max_cases
+            if coverage_level == "exhaustive"
+            else min(10, active_settings.ai_giant_schema_max_cases)
+        )
+    else:
+        implicit_budget = None
 
     # 进入长耗时异步探测与 LLM 调用前提交释放只读事务，归还连接池连接
     if db.in_transaction():
@@ -153,23 +178,11 @@ async def generate_test_cases_for_endpoint(
     clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
 
     active_client = llm_client or LLMClient()
-    baseline = build_baseline_request(endpoint)
-    has_env_auto_auth = bool(
-        target_env is not None
-        and isinstance(target_env.auth_config, dict)
-        and str(target_env.auth_config.get("type") or "").strip()
-    )
-    if has_env_auto_auth and isinstance(baseline.get("headers"), dict):
-        inject_lower = env_inject_header.lower()
-        baseline["headers"] = {
-            hk: hv
-            for hk, hv in baseline["headers"].items()
-            if not (
-                str(hk).strip().lower() == inject_lower
-                and isinstance(hv, str)
-                and ("{{auth_token}}" in hv or "{{api_key}}" in hv)
-            )
-        }
+    baseline = build_baseline_request(endpoint, available_vars=merged_available_vars or None)
+    if managed_auth_headers and isinstance(baseline.get("headers"), dict):
+        baseline["headers"] = strip_managed_auth_placeholders(
+            baseline["headers"], managed_auth_headers
+        )
     planned_points = plan_endpoint_coverage(
         endpoint,
         sibling_methods=sibling_methods,
@@ -179,7 +192,9 @@ async def generate_test_cases_for_endpoint(
     if coverage_level == "fast":
         fast_points = select_fast_coverage_points(planned_points, active_strategies)
         coverage_plan_text: str | None = (
-            format_coverage_plan_for_prompt(fast_points) if fast_points else None
+            format_coverage_plan_for_prompt(fast_points, max_points=40 if is_giant else None)
+            if fast_points
+            else None
         )
     else:
         need_checklist = (
@@ -196,15 +211,18 @@ async def generate_test_cases_for_endpoint(
             else []
         )
         coverage_plan_text = (
-            format_coverage_plan_for_prompt(filtered_points) if filtered_points else None
+            format_coverage_plan_for_prompt(filtered_points, max_points=40 if is_giant else None)
+            if filtered_points
+            else None
         )
     probe_prompt_text = format_probe_observation_for_prompt(probe_obs)
+    effective_prompt_max_cases = max_cases if max_cases is not None else implicit_budget
     messages = build_generation_messages(
         endpoint,
         active_strategies,
         available_vars=merged_available_vars or None,
         coverage_level=coverage_level,
-        max_cases=max_cases,
+        max_cases=effective_prompt_max_cases,
         coverage_plan_text=coverage_plan_text,
         load_profile=load_profile,
         business_rules=clean_rules,
@@ -212,6 +230,8 @@ async def generate_test_cases_for_endpoint(
         baseline_request=baseline,
         env_context_text=env_context_text,
         probe_context_text=probe_prompt_text,
+        auth_posture=auth_posture,
+        giant_schema_mode=is_giant,
     )
     mock_context: dict[str, Any] = {
         "task": "generate_cases",
@@ -259,10 +279,27 @@ async def generate_test_cases_for_endpoint(
         "正在执行反幻觉断言清洗与用例卫生检查...",
     )
 
+    specs, pre_warnings = apply_pre_grounding_hygiene(
+        specs,
+        endpoint,
+        mode="single",
+        auth_posture=auth_posture,
+        observation=probe_obs,
+        load_profile=load_profile,
+        inject_header=env_inject_header,
+    )
+    if implicit_budget is not None:
+        specs = enforce_single_endpoint_case_budget(specs, active_strategies, implicit_budget)
+
     pending_matrices: list[Any] = []
     data_files_created: list[str] = []
     if coverage_level == "exhaustive" and use_ddt_matrix:
-        matrices = synthesize_ddt_matrices(endpoint, strategies=active_strategies)
+        matrices = synthesize_ddt_matrices(
+            endpoint,
+            strategies=active_strategies,
+            env_managed_auth_headers=managed_auth_headers,
+            available_vars=merged_available_vars or None,
+        )
         for matrix in matrices:
             if save:
                 pending_matrices.append(matrix)
@@ -285,6 +322,8 @@ async def generate_test_cases_for_endpoint(
             load_profile=load_profile.model_dump() if load_profile else None,
             business_rules=clean_rules,
             role_matrix=clean_roles,
+            env_managed_auth_headers=managed_auth_headers,
+            available_vars=merged_available_vars or None,
         )
         existing_points = {pt for s in specs for pt in s.coverage_points}
         has_perf_load = any(
@@ -306,8 +345,15 @@ async def generate_test_cases_for_endpoint(
             specs.append(extra)
             existing_points.update(extra.coverage_points)
 
-    specs = sanitize_ungrounded_error_assertions(specs, endpoint)
+    err_warnings: list[dict[str, Any]] = []
+    specs = sanitize_ungrounded_error_assertions(specs, endpoint, warnings_out=err_warnings)
     specs, success_warnings = sanitize_ungrounded_success_assertions(specs, endpoint, probe_obs)
+    batch_extracted_vars = {
+        (ext.var_name or "").strip()
+        for s in specs
+        for ext in s.extract
+        if (ext.var_name or "").strip()
+    }
     specs, hygiene_warnings = apply_case_hygiene(
         specs,
         endpoint,
@@ -315,6 +361,8 @@ async def generate_test_cases_for_endpoint(
         observation=probe_obs,
         mode="single",
         inject_header=env_inject_header,
+        managed_auth_headers=managed_auth_headers,
+        extracted_vars=batch_extracted_vars,
     )
     if max_cases is not None or coverage_level == "fast":
         budget = (
@@ -324,9 +372,32 @@ async def generate_test_cases_for_endpoint(
         )
         specs = enforce_single_endpoint_case_budget(specs, active_strategies, budget)
 
+    giant_warnings: list[dict[str, Any]] = []
+    if is_giant:
+        compacted_prompt_len = sum(len(m.get("content", "")) for m in messages)
+        budget_desc = (
+            f"，隐式 LLM 用例上限={implicit_budget}" if implicit_budget is not None else ""
+        )
+        giant_warnings.append(
+            {
+                "rule": "G1_giant_schema_compaction",
+                "case_code": "",
+                "case_name": f"{endpoint.method.upper()} {endpoint.path}",
+                "message": (
+                    f"检测到巨型 Schema（原始约 {raw_schema_weight} 字符），"
+                    f"已启用激进压缩与重复子树折叠（提示词 {compacted_prompt_len} 字符）"
+                    f"{budget_desc}"
+                ),
+                "auto_fixed": True,
+            }
+        )
+
     quality_warnings: list[dict[str, Any]] = [
+        *[w.to_dict() for w in pre_warnings],
+        *err_warnings,
         *success_warnings,
         *[w.to_dict() for w in hygiene_warnings],
+        *giant_warnings,
     ]
 
     _raise_if_cancelled(cancel_check)

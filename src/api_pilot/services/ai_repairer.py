@@ -96,6 +96,7 @@ _ASSERTION_STRENGTH_WEIGHT: dict[str, int] = {
     "jsonpath_ne": 2,
     "jsonpath_contains": 2,
     "jsonpath_any_eq": 2,
+    "jsonpath_in": 2,
     "jsonpath_len_eq": 2,
     "jsonpath_len_gte": 2,
     "jsonpath_len_lte": 2,

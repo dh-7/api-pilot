@@ -414,3 +414,73 @@
 - [x] **T19-3: 死代码清零、专项测试、文档对齐与全量终验**
   - **Scope**: `src/api_pilot/{services/case_storage,services/__init__,api/cases,services/ai_repairer,services/portable_yaml,services/coverage/evaluator}.py`、`frontend/src/{api/cases,composables/useCaseFormSupport,views/CasesView,views/ProjectOverviewView,components/suites/SuiteCaseSorter}.*`、`tests/test_phase19_pruner_strangler_and_cleanup.py`、`frontend/src/__tests__/phase18QaPower.test.ts`、`frontend/e2e/smoke.spec.ts`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`、`README.md`
   - **Acceptance Criteria**: 全量迁移并移除 `SlidingWindowRateLimiter`/`rate_limiter` 与 `hydrate_case_from_yaml`；双库离线 SQL（SQLite/PG 均含 `V012`/`V013`、`NULL_ROWS=0`）与 `scripts/verify.ps1` 全绿（`ruff` 0、`mypy` 139 文件 0、`pytest` `224 passed, 2 skipped`、`eslint` 0、`vitest` 11 文件 `71 passed`、`vue-tsc && vite build` `9.08s`）。
+
+## Phase 20 Mealie 实测 6 项 AI 生成短板专项加固（ADR-034）
+
+- [x] **T20-1: 三态鉴权姿态判定与 H9 公开接口鉴权改写**
+  - **Scope**: `src/api_pilot/services/ai_gen/{auth_posture,prompts,single_endpoint,flow}.py`、`src/api_pilot/services/case_hygiene.py`
+  - **Acceptance Criteria**: 新增 `auth_posture.py`（`.as_string().is_not(None)` 方言无关探测 + `protected|public|unknown` 三态）；H9 改写公开接口缺失/无效凭据 401/403 用例并同步剥离残留错误体 JSONPath 断言。
+
+- [x] **T20-2: H7 单接口 `setup` 降级、预算生产者闭包与批内 `depends_on` 重映射**
+  - **Scope**: `src/api_pilot/services/{case_hygiene,case_storage}.py`、`src/api_pilot/services/ai_gen/sanitizer.py`
+  - **Acceptance Criteria**: `mode="single"` 禁止 `phase="setup"` 并自动补局部 `depends_on` 与重排；预算裁剪维护生产者-消费者依赖闭包；`prepare_cases_yaml_batch` 两遍重映射批内撞码引用。
+
+- [x] **T20-3: H8 性能断言 `load_profile` 补齐与安全剥离**
+  - **Scope**: `src/api_pilot/services/{coverage_planner,case_hygiene}.py`
+  - **Acceptance Criteria**: 缺失 `load_profile` 且满足非冲突条件时补请求级/默认压测档位，否则剥离负载断言并保底 `status_code`。
+
+- [x] **T20-4: 错误体接地清洗增强与包裹结构潜伏缺陷修复**
+  - **Scope**: `src/api_pilot/specs/schema_utils.py`、`src/api_pilot/services/ai_gen/sanitizer.py`、`src/api_pilot/services/case_hygiene.py`
+  - **Acceptance Criteria**: 新增共享 `extract_error_response_schema` 兼容包裹结构与扁平结构；覆盖全部 16 类 body JSONPath 断言、保留 `jsonpath_exists False`、处理混合期望码；H4 弱断言告警对真实包裹结构生效。
+
+- [x] **T20-5: 新增 `jsonpath_in` 断言类型（33 类）与 H10 候选列表改写**
+  - **Scope**: `src/api_pilot/schemas/test_case.py`、`src/api_pilot/engine/extraction/assertions.py`、`src/api_pilot/services/{pytest_exporter,ai_repairer,response_probe,case_hygiene}.py`、`frontend/src/{api/types/common,utils/format,utils/caseFormHelpers,utils/caseFormCodec}.ts`、`frontend/src/__tests__/{caseFormCodec,phase14Helpers}.test.ts`
+  - **Acceptance Criteria**: 前后端与导出包全量支持 `jsonpath_in`（区分 bool 与 int、非空列表校验）；H10 基于 Schema 类型与探测骨架将标量候选列表 `jsonpath_eq` 转为 `jsonpath_in`。
+
+- [x] **T20-6: 巨型 Schema 智能压缩、合法基线与隐式预算**
+  - **Scope**: `src/api_pilot/core/config.py`、`src/api_pilot/specs/schema_utils.py`、`src/api_pilot/services/coverage/point_planner.py`、`src/api_pilot/services/ai_gen/{prompts,single_endpoint,flow}.py`、`src/api_pilot/services/ai_generator.py`
+  - **Acceptance Criteria**: `prune_schema_for_prompt` 支持 `aggressive`/`compact`/`drop_read_only` 与 `$sameAs` 折叠；基线序列化保证合法 JSON；巨型接口启用紧凑摘要、隐式 LLM 预算与 `G1_giant_schema_compaction` 告警。
+
+- [x] **T20-7: 专项测试、文档同步与全量验收门禁**
+  - **Scope**: `tests/test_phase20_generation_hygiene_hardening.py`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`
+  - **Acceptance Criteria**: 专项测试覆盖全部 6 项短板与潜伏缺陷回归；`scripts/verify.ps1` 退出码 `0`。
+
+## Phase 21 Vikunja 实测 3 项新暴露短板加固（ADR-035）
+
+- [x] **T21-1: 环境鉴权头统一解析、DDT/合成/探测继承与 `SEC_DDT` 置空修正**
+  - **Scope**: `src/api_pilot/services/ai_gen/{auth_posture,single_endpoint,flow,prompts}.py`、`src/api_pilot/services/{coverage_planner,response_probe}.py`
+  - **Acceptance Criteria**: 新增 `resolve_env_managed_auth_headers`/`resolve_primary_auth_header`/`strip_managed_auth_placeholders`；DDT 与合成用例在环境托管鉴权时不再硬编码 `{{auth_token}}`，`SEC_DDT` 缺失凭据行显式置空安全头且不误清业务头，`response_probe` 不因缺 `auth_token` 误跳过，`default_headers` 键名透传至 Prompt（不泄值）。
+
+- [x] **T21-2: 卫生规则 H11（重放对齐）/ H12（冗余鉴权清洗）/ H13（无体保护）与 H3/H8 协同**
+  - **Scope**: `src/api_pilot/services/case_hygiene.py`
+  - **Acceptance Criteria**: H11 展开标量/单元素/候选集、对齐 `request.repeat`、处理互斥冲突并与 H8 正确协同；H12 移除冗余占位符并固化非 `Basic` 拼接篡改头（保护 `auth_profile` 与 `extracted_vars`）；H13 与 H3 保护 `HEAD`/`204`/`205`/`304` 且不误伤期望纯 `200` 的条件请求用例。
+
+- [x] **T21-3: `repeat_consistent_jsonpath` 与 `IDEM_REPLAY` 的 `304` 兼容**
+  - **Scope**: `src/api_pilot/engine/extraction/assertions.py`、`src/api_pilot/services/coverage_planner.py`
+  - **Acceptance Criteria**: 非 `strict` 模式认可 `{304, 400, 409, 422}`（`strict` 与 5xx 仍拒绝）；`PUT`/`PATCH` 的 `IDEM_REPLAY` 纳入 `304`；`PW_DDT` 对 `HEAD`/`204`/`205` 不追加 `json_schema`。
+
+- [x] **T21-4: 专项测试、离线路演、文档同步与全量验收门禁**
+  - **Scope**: `tests/test_phase21_repeat_auth_nobody_hardening.py`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`
+  - **Acceptance Criteria**: 专项测试与强关联回归全绿；Vikunja `eval.db` 只读离线路演确认修复率；`scripts/verify.ps1` 退出码 `0`。
+
+## Phase 22 Grocy 实测 4 项 ApiPilot 自身缺陷修复（ADR-036）
+
+- [x] **T22-1: `jsonpath_exists` / `header_exists` 空值语义四端对齐与 H14**
+  - **Scope**: `src/api_pilot/engine/extraction/assertions.py`、`src/api_pilot/services/pytest_exporter.py`、`src/api_pilot/schemas/test_case.py`、`src/api_pilot/services/case_hygiene.py`
+  - **Acceptance Criteria**: `_parse_exists_expected` 统一解析 `""`/`None`/`"true"`/`"false"`，H14 自动规范非布尔 `expected` 且跳过 DDT 模板。
+
+- [x] **T22-2: 路径参数非空枚举采样、`available_vars` 优先绑定与多参数路径安全替换**
+  - **Scope**: `src/api_pilot/specs/schema_utils.py`、`src/api_pilot/services/coverage/point_planner.py`、`src/api_pilot/services/coverage_planner.py`、`src/api_pilot/services/ai_gen/{single_endpoint,prompts}.py`
+  - **Acceptance Criteria**: 跳过空枚举首项、透传 `available_vars`、变异多参数路径不产出 `//` 或裸 `{param}`；Prompt 补充多态路径与 `$` 前缀约束。
+
+- [x] **T22-3: H15 `body_not_contains` 响应字段冲突豁免与 H16 模板函数 `$` 前缀修复**
+  - **Scope**: `src/api_pilot/engine/functions.py`、`src/api_pilot/services/case_hygiene.py`
+  - **Acceptance Criteria**: H15 仅在预期允许 2xx 时豁免合法字段冲突；H16 自动补齐白名单函数 `$` 前缀并对未知函数告警，不误伤无括号变量名。
+
+- [x] **T22-4: 专项测试、Grocy `eval.db` 离线路演、文档同步与全量验收门禁**
+  - **Scope**: `tests/test_phase22_exists_path_leak_template_hardening.py`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`
+  - **Acceptance Criteria**: 专项测试与 Grocy 离线路演全绿；`scripts/verify.ps1` 退出码 `0`。
+
+### 后续独立待办（不纳入 Phase 20/21/22）
+- [ ] **Suite 级 `setup_failure_policy`**：为 `test_suites` 新增 `setup_failure_policy`（`fail_fast` | `dependents_only`）列、Alembic 迁移及 API/前端开关（L3）。
+- [ ] **OpenAPI 可选鉴权 `[{}, {bearer: []}]` 解析**：在解析器区分可选鉴权与强制鉴权（注意会改变 `contract_hash`）。
