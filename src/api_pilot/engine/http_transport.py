@@ -418,6 +418,11 @@ def _advance_redirect(
     return True, next_url, crossed
 
 
+_HOP_BY_HOP_OR_DECODED_HEADERS = frozenset(
+    {"content-encoding", "content-length", "transfer-encoding"}
+)
+
+
 def _append_bounded_chunk(
     chunks: list[bytes], total: int, chunk: bytes, max_response_bytes: int
 ) -> int:
@@ -428,6 +433,21 @@ def _append_bounded_chunk(
         )
     chunks.append(chunk)
     return total
+
+
+def _build_decoded_response(resp: httpx.Response, chunks: list[bytes]) -> httpx.Response:
+    """用已流式解压的明文字节构造 httpx.Response，剔除压缩编码头防止二次解压崩溃。"""
+    filtered_headers = [
+        (k, v)
+        for k, v in resp.headers.multi_items()
+        if k.lower() not in _HOP_BY_HOP_OR_DECODED_HEADERS
+    ]
+    return httpx.Response(
+        status_code=resp.status_code,
+        headers=filtered_headers,
+        content=b"".join(chunks),
+        request=resp.request,
+    )
 
 
 async def _async_send_bounded_request(
@@ -473,10 +493,7 @@ async def _async_send_bounded_request(
                     total = 0
                     async for chunk in resp.aiter_bytes():
                         total = _append_bounded_chunk(chunks, total, chunk, max_response_bytes)
-                    return httpx.Response(
-                        status_code=resp.status_code, headers=resp.headers,
-                        content=b"".join(chunks), request=resp.request,
-                    )
+                    return _build_decoded_response(resp, chunks)
         async with async_client.stream(follow_redirects=False, **current_kwargs) as resp:
             jumped, current_url, newly_crossed = _advance_redirect(
                 resp.status_code, resp.headers.get("location"), current_url, current_kwargs,
@@ -490,10 +507,7 @@ async def _async_send_bounded_request(
             total = 0
             async for chunk in resp.aiter_bytes():
                 total = _append_bounded_chunk(chunks, total, chunk, max_response_bytes)
-            return httpx.Response(
-                status_code=resp.status_code, headers=resp.headers,
-                content=b"".join(chunks), request=resp.request,
-            )
+            return _build_decoded_response(resp, chunks)
 
     raise SSRFBlockedError(
         f"Too many redirects (>{_MAX_EXECUTOR_REDIRECTS}) while requesting "
@@ -540,10 +554,7 @@ def _send_bounded_request(
                     total = 0
                     for chunk in resp.iter_bytes():
                         total = _append_bounded_chunk(chunks, total, chunk, max_response_bytes)
-                    return httpx.Response(
-                        status_code=resp.status_code, headers=resp.headers,
-                        content=b"".join(chunks), request=resp.request,
-                    )
+                    return _build_decoded_response(resp, chunks)
         with client.stream(follow_redirects=False, **current_kwargs) as resp:
             jumped, current_url, newly_crossed = _advance_redirect(
                 resp.status_code, resp.headers.get("location"), current_url, current_kwargs,
@@ -557,10 +568,7 @@ def _send_bounded_request(
             total = 0
             for chunk in resp.iter_bytes():
                 total = _append_bounded_chunk(chunks, total, chunk, max_response_bytes)
-            return httpx.Response(
-                status_code=resp.status_code, headers=resp.headers,
-                content=b"".join(chunks), request=resp.request,
-            )
+            return _build_decoded_response(resp, chunks)
 
     raise SSRFBlockedError(
         f"Too many redirects (>{_MAX_EXECUTOR_REDIRECTS}) while requesting "

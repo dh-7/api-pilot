@@ -579,3 +579,47 @@ def test_status_code_assertion_list_and_template_normalization() -> None:
     )
     assert fail_res[0]["passed"] is False
     assert "Expected status_code [403, 404], got 200" in str(fail_res[0]["error"])
+
+
+async def test_gzip_encoded_response_does_not_double_decompress() -> None:
+    """回归测试：带 Content-Encoding: gzip 的响应流经有界读取后不应触发二次解压崩溃。"""
+    import gzip
+
+    from api_pilot.engine.http_transport import _async_send_bounded_request, _send_bounded_request
+
+    payload_bytes = gzip.compress(json.dumps({"ok": True, "items": [1, 2, 3]}).encode("utf-8"))
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code=200,
+            headers=[
+                ("Content-Type", "application/json"),
+                ("Content-Encoding", "gzip"),
+                ("Content-Length", str(len(payload_bytes))),
+                ("Set-Cookie", "a=1; Path=/"),
+                ("Set-Cookie", "b=2; Path=/"),
+            ],
+            content=payload_bytes,
+        )
+
+    sync_client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        sync_resp = _send_bounded_request(
+            sync_client,
+            {"method": "GET", "url": "http://127.0.0.1:9999/gzip-test"},
+        )
+    finally:
+        sync_client.close()
+
+    assert sync_resp.status_code == 200
+    assert sync_resp.json() == {"ok": True, "items": [1, 2, 3]}
+    assert len(sync_resp.headers.get_list("set-cookie")) == 2
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as async_client:
+        async_resp = await _async_send_bounded_request(
+            async_client,
+            {"method": "GET", "url": "http://127.0.0.1:9999/gzip-test"},
+        )
+    assert async_resp.status_code == 200
+    assert async_resp.json() == {"ok": True, "items": [1, 2, 3]}
+    assert len(async_resp.headers.get_list("set-cookie")) == 2

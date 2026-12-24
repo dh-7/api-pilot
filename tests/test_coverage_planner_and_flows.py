@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from api_pilot.engine.extractor import OMIT_SENTINEL, render_request_spec
 from api_pilot.models import ApiEndpoint
@@ -314,3 +315,83 @@ async def test_exhaustive_generation_coverage_api_and_idor_flow(
     assert detail["failed"] == 1
     assert "IDOR-6" in detail["case_results"][-1]["case_name"]
     assert detail["case_results"][-1]["status"] == "failed"
+
+
+def test_large_openapi_spec_exceeding_100k_nodes_and_per_operation_bomb_guard() -> None:
+    """验证大型规范（>10万总节点）正常解析，同时单操作指数 $ref 炸弹仍被严格熔断。"""
+    from api_pilot.specs.openapi_parser import OpenAPIParseError, OpenAPIParser
+
+    shared_props = {f"field_{i}": {"type": "string"} for i in range(180)}
+    large_doc = {
+        "openapi": "3.1.0",
+        "info": {"title": "Large API", "version": "1.0.0"},
+        "paths": {
+            f"/items/{idx}": {
+                "post": {
+                    "summary": f"Create item {idx}",
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/BigItem"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/BigItem"}
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+            for idx in range(220)
+        },
+        "components": {
+            "schemas": {
+                "BigItem": {
+                    "type": "object",
+                    "properties": shared_props,
+                }
+            }
+        },
+    }
+    parser = OpenAPIParser(large_doc)
+    endpoints = parser.parse()
+    assert len(endpoints) == 220
+    assert parser._resolved_nodes > 100_000
+
+    # 单个操作构造指数级 DAG 膨胀应触发 max_nodes_per_operation 防爆守卫
+    bomb_schemas: dict[str, Any] = {"L0": {"type": "string"}}
+    for lvl in range(1, 16):
+        bomb_schemas[f"L{lvl}"] = {
+            "type": "object",
+            "properties": {
+                "a": {"$ref": f"#/components/schemas/L{lvl - 1}"},
+                "b": {"$ref": f"#/components/schemas/L{lvl - 1}"},
+            },
+        }
+    bomb_doc = {
+        "openapi": "3.1.0",
+        "info": {"title": "Bomb", "version": "1.0.0"},
+        "paths": {
+            "/boom": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/L15"}
+                            }
+                        }
+                    },
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+        "components": {"schemas": bomb_schemas},
+    }
+    with pytest.raises(OpenAPIParseError, match="max nodes per operation"):
+        OpenAPIParser(bomb_doc).parse()

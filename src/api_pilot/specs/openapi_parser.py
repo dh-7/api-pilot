@@ -69,7 +69,8 @@ class OpenAPIParser:
         *,
         docs_by_path: dict[str, dict[str, Any]] | None = None,
         current_doc_path: str = "",
-        max_resolved_nodes: int = 100_000,
+        max_resolved_nodes: int = 1_000_000,
+        max_nodes_per_operation: int = 50_000,
     ) -> None:
         self.document = document
         self.max_depth = max_depth
@@ -77,7 +78,9 @@ class OpenAPIParser:
         self.current_doc_path = current_doc_path
         self.root_doc_path = current_doc_path
         self.max_resolved_nodes = max(100, int(max_resolved_nodes))
+        self.max_nodes_per_operation = max(100, int(max_nodes_per_operation))
         self._resolved_nodes = 0
+        self._operation_resolved_nodes = 0
 
     def parse(self) -> list[ParsedEndpoint]:
         """Validate the OpenAPI 3.x root structure and extract normalized endpoints."""
@@ -181,6 +184,7 @@ class OpenAPIParser:
         path_summary: str | None,
         path_description: str | None = None,
     ) -> ParsedEndpoint:
+        self._operation_resolved_nodes = 0
         summary_val = operation.get("summary")
         summary = summary_val if isinstance(summary_val, str) else path_summary
         description = _clean_description(operation.get("description")) or path_description
@@ -473,9 +477,15 @@ class OpenAPIParser:
     ) -> Any:
         """Expand internal and ZIP-local $ref references with cycle/depth/budget guards."""
         self._resolved_nodes += 1
+        self._operation_resolved_nodes += 1
         if self._resolved_nodes > self.max_resolved_nodes:
             raise OpenAPIParseError(
                 f"OpenAPI $ref expansion exceeded max resolved nodes ({self.max_resolved_nodes})"
+            )
+        if self._operation_resolved_nodes > self.max_nodes_per_operation:
+            raise OpenAPIParseError(
+                "OpenAPI operation $ref expansion exceeded max nodes per operation "
+                f"({self.max_nodes_per_operation})"
             )
         doc_path = self.current_doc_path if current_doc_path is None else current_doc_path
         if isinstance(node, str | int | float | bool) or node is None:
