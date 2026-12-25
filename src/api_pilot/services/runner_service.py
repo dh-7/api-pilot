@@ -94,13 +94,31 @@ def cancel_suite_run(
     *,
     settings: Settings | None = None,
 ) -> TestRun:
-    """Cancel an in-flight (pending or running) test run and broadcast cross-node signal."""
-    run = db.get(TestRun, run_id)
-    if run is None:
-        raise TestRunNotFoundError(f"Test run {run_id} not found")
-    if run.status in _TERMINAL_RUN_STATUSES:
+    """原子 CAS 取消在途测试批次，仅在抢占成功时广播跨节点取消信号。"""
+    from sqlalchemy import func, update
+
+    now = _db_time(db, utc_now())
+    stmt = (
+        update(TestRun)
+        .where(TestRun.id == run_id, TestRun.status.notin_(tuple(_TERMINAL_RUN_STATUSES)))
+        .values(
+            status="cancelled",
+            lease_expires_at=None,
+            started_at=func.coalesce(TestRun.started_at, now),
+            finished_at=func.coalesce(TestRun.finished_at, now),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    result = db.execute(stmt)
+    db.commit()
+
+    if int(getattr(result, "rowcount", 0) or 0) == 0:
+        db.expire_all()
+        existing = db.get(TestRun, run_id)
+        if existing is None:
+            raise TestRunNotFoundError(f"Test run {run_id} not found")
         raise InvalidRunCancelStateError(
-            f"Test run {run_id} is already in terminal state '{run.status}'"
+            f"Test run {run_id} is already in terminal state '{existing.status}'"
         )
 
     get_coordinator(settings).publish_run_cancel(run_id)
@@ -108,15 +126,10 @@ def cancel_suite_run(
     if handle is not None:
         handle.request_cancel()
 
-    now = _db_time(db, utc_now())
-    if run.started_at is None:
-        run.started_at = now
-    run.status = "cancelled"
-    run.lease_expires_at = None
-    run.finished_at = now
-    db.commit()
-    db.refresh(run)
-    return run
+    db.expire_all()
+    refreshed = db.get(TestRun, run_id)
+    assert refreshed is not None
+    return refreshed
 
 
 def _write_sanitized_input_sync(input_path: Path, sanitized_payload: dict[str, Any]) -> None:
@@ -458,7 +471,7 @@ async def shutdown_active_runs(
 
     terminated = 0
     for handle in list(_active_runs.values()):
-        handle.request_cancel()
+        handle.request_shutdown()
         terminated += 1
 
     if still_pending:

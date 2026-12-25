@@ -13,7 +13,12 @@ from api_pilot.api.deps import get_current_principal, require_superadmin
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.llm_client import create_async_openai_client, sanitize_llm_error_message
-from api_pilot.core.security import SSRFBlockedError, parse_csv_list, validate_outbound_url
+from api_pilot.core.security import (
+    SSRFBlockedError,
+    parse_csv_list,
+    validate_outbound_url,
+    validate_outbound_url_async,
+)
 from api_pilot.models import LLMConfig
 from api_pilot.schemas import (
     DeleteResponse,
@@ -200,7 +205,7 @@ async def test_llm_config(
 
     allowed_hosts = parse_csv_list(settings.allowed_target_hosts)
     try:
-        validated_url = validate_outbound_url(
+        validated_url = await validate_outbound_url_async(
             base_url,
             allow_private_networks=settings.allow_private_network_urls,
             allowed_hosts=allowed_hosts,

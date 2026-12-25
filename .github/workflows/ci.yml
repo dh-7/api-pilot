@@ -95,6 +95,7 @@ jobs:
           tests/test_phase21_repeat_auth_nobody_hardening.py
           tests/test_phase22_exists_path_leak_template_hardening.py
           tests/test_phase23_role_risk_and_resilience.py
+          tests/test_phase24_prod_stability_and_security.py
           -q
 
   frontend:

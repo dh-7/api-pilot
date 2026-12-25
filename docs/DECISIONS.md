@@ -271,6 +271,17 @@
   3. **高危写操作防护 SSOT 与 `409` 审批门禁**: 新建叶子模块 `services/case_risk.py`（R1 改密/凭据轮转、R2 删改账号/权限/启停、R3 无前置删种子/批量清空，双层识别 `{{req_path}}`、`data_file`、`endpoint.path`、`rows_json`，仅沿显式 `depends_on` 收集上游 `POST` 提取变量）；`case_hygiene.py` 仅留薄胶水 H17（仅告警）；`TestCaseRead` 纯内存派生 `risk_level`/`risk_reasons`；`batch-review` 与 `PUT /cases/{cid}`（仅状态跃迁至 `approved` 时）在未传 `acknowledge_high_risk=True` 时返回 HTTP `409 Conflict`（`detail.code = "HIGH_RISK_CASES_REQUIRE_ACK"`）；`auto_approve_on_trial_pass` 跳过高危草稿；前端 `ApiClientError` 新增 `data` 保留原始 `detail` 对象并弹出二次确认弹窗。
   4. **槽位故障隔离与 `dependents_only` 精准依赖闭包**: `_EnvAuthManager` 锁内缓存 `_init_error` 防重复打登录端点，`_MultiProfileAuthRegistry` 提供 `uses_default_profile` 并跳过 `pre_skip_reason`；`test_executor.py` 覆盖 `setup`/`main`/`teardown` 隔离默认槽位失败、排除并发批次冲突并在命名槽位 DDT 首行失败后折叠后续行为 `skipped`；编写精准 `_extract_referenced_vars` 替代 `var in blob` 子串匹配，杜绝短变量名误杀；全链路透传至 API/Runner/IsolatedExecutor/AIRepairer/PortableYAML/CLI/PytestExporter/SuitesView。
 
+## ADR-038: Phase 24 零迁移生产稳定性与安全收尾（WP1~WP8）（L2/L3）
+- **背景**: 全面生产就绪审查定位出单机 Docker Compose 与多副本 K8s 共有的 8 类高危稳定性、并发、灾备、事件循环阻塞与剩余安全 P1 隐患，须在不变更数据库 Schema（保持 `V014`）、不新增 Python 运行时依赖的前提下收敛闭环。
+- **决策**:
+  1. **Worker 独立心跳、单飞维护与探针生存停机序（WP1）**: 启动前同步落盘首次心跳与健康文件，随后拆离独立 `_heartbeat_loop`、`_reaper_loop` 与 `_schedule_loop`（维护任务单飞异步执行）；停机严格按「取消派发/巡检 → 保活心跳并排干在途任务 → 维护短超时收尾 → 取消心跳并删健康文件」执行；`MaintenanceTicker.tick` 显式保存 `slot_token` 并在 `not ran[...]`（异常或 `exec` 互斥）时释放槽位锁；K8s 模板对齐 `GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS: "45"`。
+  2. **压测防 OOM 与无死锁 POSIX `RLIMIT`（WP2）**: `run_concurrent_load` 显式传 `httpx.Limits`（签名兼容 monkeypatch）、固定工作协程池、聚合 Top-5 `error_breakdown`，并经 `_async_send_bounded_request(should_retain_body=...)` 在拿到状态码后首胜抢占（最多缓存 1 ok + 1 err，其余流式丢弃）；弃用存在 `fork()` 死锁与 `EPERM` 风险的 `preexec_fn`，改由白名单环境变量在子进程入口 `test_executor.py` 安全调用 `resource.setrlimit`；CLI `_run_project_yaml_dir` 透传压测上限。
+  3. **并发状态机 CAS 与优雅停机语义对齐（WP3）**: `_mark_run_cancelled` 与 `cancel_suite_run` 改用条件 `UPDATE`（后者先 CAS 提交成功再广播取消信号）；`_ingest_stream_items` 强校验 `run.status == "running"` 与 `worker_id` 归属权（失配返 `-1` 并中止孤儿进程）；AI 任务与嵌入式 Run 停机统一调用 `request_shutdown()`（落盘 `interrupted` 而非 `cancelled`）。
+  4. **灾备原子化与续期互斥锁（WP4）**: `pg_dump`/`pg_restore` 双端补 `--no-comments`（防非 superuser 因 `COMMENT ON SCHEMA public` 整事务回滚），`pg_restore` 补 `--single-transaction --exit-on-error`；SQLite `cases/` 仅在非挂载点且父目录可写时生成外部副本，统一委托 `_replace_directory_atomically`；手工备份复用 `run_with_renewed_lock`（互斥返 `409`）。
+  5. **全链路异步 DNS 与安全 P1 收口（WP5/WP6）**: 新增 `validate_outbound_url_async` 与 `parse_and_validate_webhook_url_async` 卸载全库 `async def` 路径（`oidc_service` 保留模块符号 `validate_outbound_url` 经 `to_thread` 兼容 monkeypatch）；AI 自愈三阶段统一锁定高敏字段/方法并阻断未确认高危升级、非匿名态强制主体审计人；SSRF  clients 默认 `trust_env=False`、剥离代理环境变量、禁普通/泛域名豁免回环 IP（含 `::ffff:127.0.0.1`）、`diff-url` 升至 `maintainer`；扩展 `_SECRET_KEY_RE` 与 `_mask_dsn_userinfo`（覆盖 `redis://:pwd@host`），前后端导出默认 `mask_secrets=true` 且 `viewer` 强制脱敏，`pytest_exporter` 脱敏 `auth_config`/`auth_profiles` 与用例敏感体；`forbid_api_token` 禁调 tokens/members/`PUT`/`DELETE` project，生产禁永不过期/超 365 天令牌，成员更新同步降级关联令牌；`validate_production_baseline` 补齐 4 项 Fail-Fast。
+  6. **Alembic 前向护栏与前端生产收尾（WP7/WP8）**: `alembic/env.py` 启 `transaction_per_migration=True` 与 PG 咨询锁/会话级 `lock_timeout`（`finally` 先 `rollback()` 再 `RESET`），`migrations.py` 拆分 `stamp`/`upgrade` 连接，`0006` 使用 `CONCURRENTLY` 并临时放宽 `lock_timeout`，`0001~0008` `downgrade()` 统一抛 `NotImplementedError`，`get_migration_status` 双账本只读校验；前端补全登出/401/跨 Tab 全量清场、`quickDebugStorage` 混合占位符分级脱敏、`useAiJobsStore` 链式 `setTimeout` + 防重入 + `ApiClientError` 停表退避熔断，并显式声明同步锁定 `@codemirror/commands`。
+
+
 
 
 

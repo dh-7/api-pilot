@@ -42,7 +42,10 @@
 | `AUTH_ENABLED` | 必须为 `true` | 禁止生产关闭鉴权 |
 | `AUTO_MIGRATE_ON_STARTUP` | 多副本必须为 `false` | 交由独立 `migrate` 服务/Job 串行执行 |
 | `APIPILOT_SECRET_KEY` | 独立高熵随机串（禁止默认/占位符） | `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
-| `APIPILOT_ENCRYPTION_KEY` | 与 JWT 密钥分离的独立高熵随机串 | `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
+| `APIPILOT_ENCRYPTION_KEY` | 必须非空、`>= 32` 位且与 `APIPILOT_SECRET_KEY` 不同 | `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
+| `REDIS_URL` | `RUN_DISPATCH_MODE=worker` 时必须非空 | 指向高可用 Redis 7 实例 |
+| `OIDC_CLIENT_ID` / `OIDC_DISCOVERY_URL` / `OIDC_REDIRECT_URI` | `OIDC_ENABLED=true` 时非空且 URL 必须为 `https://` | 接入企业 OIDC IdP |
+| `MOCK_GATEWAY_ALLOW_ANONYMOUS` | 必须为 `false`（生产硬阻断） | 禁止匿名访问 Mock 网关 |
 | `INITIAL_ADMIN_PASSWORD` | 强口令（`>= 8` 位含字母与数字，禁默认/占位符） | 使用默认密码或管理员重置时强制触发 `must_change_password` 改密；自定义强口令初始化时为 `false` |
 | `METRICS_AUTH_TOKEN` | 非占位符随机 Bearer 令牌 | 供 Prometheus 抓取 `/metrics` |
 | `WEBHOOK_SECRET` | **建议留空**（若启用须 `>= 32` 位且禁占位符） | 全局共享密钥会跳过单项目 RBAC，生产优先签发项目级 CI `ApiToken` |
@@ -162,7 +165,9 @@ api-pilot restore-backup /data/backups/<archive>.tar.gz \
 api-pilot migrate --status
 ```
 
-> PostgreSQL 大库建议同步启用托管实例 PITR / 定时 `pg_dump` 异地备份；跨方言逻辑快照适合小中型迁移与灾备校验。
+> PostgreSQL 大库建议同步启用托管实例 PITR / 定时 `pg_dump` 异地备份；跨方言逻辑快照适合小中型迁移与灾备校验。`pg_dump`/`pg_restore` 已默认携带 `--no-comments`（兼容非 superuser 托管库）且恢复启用 `--single-transaction --exit-on-error`。Alembic 迁移为严格前向不可假降级策略（`downgrade()` 显式抛出 `NotImplementedError`），数据库回退必须通过备份恢复执行。
+>
+> **K8s 优雅停机预算**：Worker 配置 `GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS=45`（`terminationGracePeriodSeconds: 60` 预留 15s 收尾缓冲）；排干期间心跳协程保持存活，防止 `livenessProbe`（60s）误判触发强杀。
 
 ### 4. 可观测性、探针与告警基线
 

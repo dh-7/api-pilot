@@ -93,10 +93,11 @@ class AiJobCancelConflictError(ValueError):
 
 @dataclass(slots=True)
 class _ActiveAiJobHandle:
-    """进程内异步 AI 任务句柄，支持排队取消与运行中协程即时中断。"""
+    """进程内异步 AI 任务句柄，支持排队取消、运行中协程即时中断与优雅停机区分。"""
 
     job_id: int
     cancel_requested: bool = False
+    shutdown_requested: bool = False
     cancel_event: asyncio.Event | None = None
     outer_task: asyncio.Task[None] | None = None
     work_task: asyncio.Task[Any] | None = None
@@ -109,6 +110,10 @@ class _ActiveAiJobHandle:
             self.work_task.cancel()
         elif self.outer_task is not None and not self.outer_task.done() and self.work_task is None:
             self.outer_task.cancel()
+
+    def request_shutdown(self) -> None:
+        # 仅标记停机中断，严禁置位 cancel_requested，避免优雅停机被误落盘为 cancelled
+        self.shutdown_requested = True
 
 
 _active_ai_jobs: dict[int, _ActiveAiJobHandle] = {}
@@ -1450,16 +1455,26 @@ async def execute_ai_generation_job(
         else:
             cancel_summary = None
             cancel_progress = None
+        is_shutdown = local_handle.shutdown_requested and not local_handle.cancel_requested
+        if is_shutdown:
+            final_status = "interrupted"
+            final_stage_msg = "执行中断（服务优雅停机）"
+            final_err_msg: str | None = "执行中断（服务优雅停机）"
+        else:
+            final_status = "cancelled"
+            final_stage_msg = "任务已取消"
+            final_err_msg = None
         await asyncio.shield(
             asyncio.to_thread(
                 _finalize_ai_job,
                 session_factory,
                 job_id,
-                status="cancelled",
+                status=final_status,
                 stage="done",
-                stage_message="任务已取消",
+                stage_message=final_stage_msg,
                 progress_completed=cancel_progress,
                 result_summary=cancel_summary,
+                error_msg=final_err_msg,
                 expected_worker_id=worker_id,
             )
         )
@@ -1695,7 +1710,7 @@ async def shutdown_active_ai_jobs(*, timeout_seconds: float = 10.0) -> int:
 
     terminated = 0
     for handle in list(_active_ai_jobs.values()):
-        handle.request_cancel()
+        handle.request_shutdown()
         terminated += 1
 
     if still_pending:
@@ -1713,6 +1728,7 @@ __all__ = [
     "AiJobNotFoundError",
     "AiJobResourceNotFoundError",
     "AiJobValidationError",
+    "_active_ai_jobs",
     "cancel_ai_generation_job",
     "claim_next_pending_ai_job",
     "execute_ai_generation_job",

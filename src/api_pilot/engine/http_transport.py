@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import http.cookiejar
@@ -10,6 +11,7 @@ import random
 import re
 import time
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote, urljoin
 
@@ -20,6 +22,7 @@ from api_pilot.core.security import (
     is_same_origin,
     strip_cross_origin_headers,
     validate_outbound_url,
+    validate_outbound_url_async,
 )
 
 _NON_IDEMPOTENT_METHODS = frozenset({"POST", "PATCH"})
@@ -450,6 +453,27 @@ def _build_decoded_response(resp: httpx.Response, chunks: list[bytes]) -> httpx.
     )
 
 
+async def _advance_redirect_async(
+    status_code: int,
+    location: str | None,
+    current_url: str,
+    current_kwargs: dict[str, Any],
+    *,
+    allow_private_networks: bool,
+    allowed_target_hosts: tuple[str, ...],
+) -> tuple[bool, str, bool]:
+    """在工作线程中执行重定向目标 SSRF DNS 校验，避免阻塞异步事件循环。"""
+    return await asyncio.to_thread(
+        _advance_redirect,
+        status_code,
+        location,
+        current_url,
+        current_kwargs,
+        allow_private_networks=allow_private_networks,
+        allowed_target_hosts=allowed_target_hosts,
+    )
+
+
 async def _async_send_bounded_request(
     async_client: httpx.AsyncClient,
     request_kwargs: dict[str, Any],
@@ -457,16 +481,36 @@ async def _async_send_bounded_request(
     allow_private_networks: bool = True,
     allowed_target_hosts: tuple[str, ...] = (),
     max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+    should_retain_body: Callable[[int], bool] | None = None,
 ) -> httpx.Response:
     """异步执行 HTTP 请求，强制逐跳 SSRF 校验并限制响应体最大字节数。"""
     current_kwargs = dict(request_kwargs)
-    current_url = validate_outbound_url(
+    current_url = await validate_outbound_url_async(
         str(current_kwargs.get("url") or ""),
         allow_private_networks=allow_private_networks,
         allowed_hosts=allowed_target_hosts,
     )
     current_kwargs["url"] = current_url
     crossed_origin = False
+
+    async def _consume_bounded_response(resp: httpx.Response) -> httpx.Response:
+        # 拿到响应头后再决定是否缓存响应体，避免压测样本丢失与首波 OOM
+        retain = (
+            True if should_retain_body is None else bool(should_retain_body(resp.status_code))
+        )
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in resp.aiter_bytes():
+            if retain:
+                total = _append_bounded_chunk(chunks, total, chunk, max_response_bytes)
+            else:
+                total += len(chunk)
+                if total > max_response_bytes:
+                    raise ValueError(
+                        f"Response body exceeded maximum allowed size of "
+                        f"{max_response_bytes} bytes"
+                    )
+        return _build_decoded_response(resp, chunks)
 
     for _hop in range(_MAX_EXECUTOR_REDIRECTS + 1):
         isolated_cm = (
@@ -482,20 +526,16 @@ async def _async_send_bounded_request(
             async with isolated_cm as active:
                 _disable_cookie_persistence(active)
                 async with active.stream(follow_redirects=False, **current_kwargs) as resp:
-                    jumped, current_url, _ = _advance_redirect(
+                    jumped, current_url, _ = await _advance_redirect_async(
                         resp.status_code, resp.headers.get("location"), current_url,
                         current_kwargs, allow_private_networks=allow_private_networks,
                         allowed_target_hosts=allowed_target_hosts,
                     )
                     if jumped:
                         continue
-                    chunks: list[bytes] = []
-                    total = 0
-                    async for chunk in resp.aiter_bytes():
-                        total = _append_bounded_chunk(chunks, total, chunk, max_response_bytes)
-                    return _build_decoded_response(resp, chunks)
+                    return await _consume_bounded_response(resp)
         async with async_client.stream(follow_redirects=False, **current_kwargs) as resp:
-            jumped, current_url, newly_crossed = _advance_redirect(
+            jumped, current_url, newly_crossed = await _advance_redirect_async(
                 resp.status_code, resp.headers.get("location"), current_url, current_kwargs,
                 allow_private_networks=allow_private_networks,
                 allowed_target_hosts=allowed_target_hosts,
@@ -503,11 +543,7 @@ async def _async_send_bounded_request(
             if jumped:
                 crossed_origin = crossed_origin or newly_crossed
                 continue
-            chunks = []
-            total = 0
-            async for chunk in resp.aiter_bytes():
-                total = _append_bounded_chunk(chunks, total, chunk, max_response_bytes)
-            return _build_decoded_response(resp, chunks)
+            return await _consume_bounded_response(resp)
 
     raise SSRFBlockedError(
         f"Too many redirects (>{_MAX_EXECUTOR_REDIRECTS}) while requesting "

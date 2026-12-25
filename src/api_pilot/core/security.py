@@ -45,6 +45,7 @@ from api_pilot.core.sec.ssrf import (
     resolve_and_pin_host_ips as resolve_and_pin_host_ips,
     strip_cross_origin_headers as strip_cross_origin_headers,
     validate_outbound_url as validate_outbound_url,
+    validate_outbound_url_async as validate_outbound_url_async,
     validate_static_outbound_url as validate_static_outbound_url,
 )
 from api_pilot.core.sec.yaml_guard import (

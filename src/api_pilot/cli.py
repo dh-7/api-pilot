@@ -51,6 +51,10 @@ from api_pilot.services.report_exporter import (
     export_run_junit_xml,
 )
 from api_pilot.services.runner.context_builder import build_run_execution_context
+from api_pilot.services.runner.subprocess_exec import (
+    _build_subprocess_env,
+    resolve_subprocess_rlimit_kwargs,
+)
 from api_pilot.services.runner_service import SuiteRunValidationError
 from api_pilot.services.worker_service import resolve_worker_health_file, run_worker_loop
 
@@ -99,16 +103,23 @@ def _execute_run_with_timeout(
     with tempfile.TemporaryDirectory(prefix="apipilot_cli_run_") as tmp_dir:
         out_path = Path(tmp_dir) / "output.json"
         stdin_payload = json.dumps(payload, ensure_ascii=False)
+        rlimit_kw = resolve_subprocess_rlimit_kwargs(
+            get_settings(),
+            timeout_seconds=timeout_seconds,
+        )
+        proc_env = _build_subprocess_env(None, out_path, use_stdin=True, **rlimit_kw)
         try:
             proc = subprocess.run(
                 [
                     sys.executable,
+                    "-B",
                     "-m",
                     "api_pilot.engine.test_executor",
                     "-",
                     str(out_path),
                 ],
                 input=stdin_payload,
+                env=proc_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -645,6 +656,8 @@ def _run_project_yaml_dir(
             "allow_private_network_urls": settings.allow_private_network_urls,
             "allowed_target_hosts": list(parse_csv_list(settings.allowed_target_hosts)),
             "max_response_bytes": settings.max_executor_response_bytes,
+            "max_load_concurrency_limit": settings.max_load_concurrency_limit,
+            "max_load_requests_limit": settings.max_load_requests_limit,
             "parallelism": parallelism,
             "persist_cookies": persist_cookies,
             "setup_failure_policy": setup_failure_policy,

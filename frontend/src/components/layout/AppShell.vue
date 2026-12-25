@@ -71,6 +71,7 @@ import { extractApiErrorMessage } from '@/api/client';
 import { useAiJobsStore } from '@/stores/aiJobs';
 import { useAuthStore } from '@/stores/auth';
 import { useProjectStore } from '@/stores/project';
+import { clearAllQuickDebugStorage } from '@/utils/quickDebugStorage';
 
 const route = useRoute();
 const router = useRouter();
@@ -258,7 +259,8 @@ function handleUserMenuSelect(key: string): void {
   }
   if (key === 'logout') {
     aiJobsStore.clear();
-    projectStore.clearProjectEnvironments();
+    projectStore.resetAll();
+    clearAllQuickDebugStorage();
     void authStore.logout().finally(() => {
       void router.replace('/login');
     });

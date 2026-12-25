@@ -502,3 +502,22 @@
 ### 后续独立待办（不纳入 Phase 20/21/22）
 - [x] **Suite 级 `setup_failure_policy`**：已纳入 Phase 23（`V014`，ADR-037）完成。
 - [ ] **OpenAPI 可选鉴权 `[{}, {bearer: []}]` 解析**：在解析器区分可选鉴权与强制鉴权（注意会改变 `contract_hash`）。
+
+## Phase 24 零迁移生产稳定性与安全收尾（ADR-038）
+
+- [x] **T24-1: Worker 独立心跳、单飞维护、探针生存停机序与槽位锁释放（WP1）**
+  - **Scope**: `src/api_pilot/services/{worker_service,scheduler_service}.py`、`deploy/k8s/configmap-secret.example.yaml`
+- [x] **T24-2: 压测防 OOM、连接池上限、安全 POSIX `RLIMIT` 与 CLI 透传（WP2）**
+  - **Scope**: `src/api_pilot/core/config.py`、`src/api_pilot/engine/{http_transport,load_runner,test_executor}.py`、`src/api_pilot/services/runner/{subprocess_exec,background}.py`、`src/api_pilot/services/isolated_executor.py`、`src/api_pilot/cli.py`
+- [x] **T24-3: 并发状态机 CAS 防脏写与优雅停机 `interrupted` 语义对齐（WP3）**
+  - **Scope**: `src/api_pilot/services/runner/{finalize,background}.py`、`src/api_pilot/services/{runner_service,ai_job_service,worker_service}.py`
+- [x] **T24-4: 灾备恢复原子化、非 superuser 兼容、挂载点安全与续期备份锁（WP4）**
+  - **Scope**: `src/api_pilot/services/{maintenance_service,scheduler_service}.py`、`src/api_pilot/api/admin.py`
+- [x] **T24-5: 全链路异步 DNS 卸载（WP5）**
+  - **Scope**: `src/api_pilot/core/sec/ssrf.py`、`src/api_pilot/core/{security,llm_client}.py`、`src/api_pilot/services/{notification_service,oidc_service}.py`、`src/api_pilot/engine/http_transport.py`、`src/api_pilot/api/{llm_configs,webhooks,schedules}.py`
+- [x] **T24-6: 安全 P1 全链路收口（WP6）**
+  - **Scope**: `src/api_pilot/services/{ai_repairer,portable_yaml,pytest_exporter,auth_service}.py`、`src/api_pilot/api/{repairs,endpoints,auth,projects,environments}.py`、`src/api_pilot/main.py`、`deploy/k8s/configmap-secret.example.yaml`
+- [x] **T24-7: Alembic 前向护栏、无锁热索引与双账本健康校验（WP7）**
+  - **Scope**: `alembic/env.py`、`alembic/versions/0001~0008`、`src/api_pilot/core/migrations.py`
+- [x] **T24-8: 前端生产收尾、默认脱敏对齐、显式依赖锁定与专项回归验收（WP8）**
+  - **Scope**: `frontend/src/*`、`frontend/{package.json,package-lock.json,vite.config.ts}`、`tests/test_phase24_prod_stability_and_security.py`、`frontend/src/__tests__/phase24ProductionPolish.test.ts`、`.github/workflows/ci.yml`、`docs/*`

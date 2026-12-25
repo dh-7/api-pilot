@@ -32,7 +32,7 @@ from api_pilot.services.auth_service import (
     record_audit_log,
     resolve_bearer_principal,
 )
-from api_pilot.services.notification_service import parse_and_validate_webhook_url
+from api_pilot.services.notification_service import parse_and_validate_webhook_url_async
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
@@ -194,7 +194,7 @@ async def trigger_suite_webhook(
     await asyncio.to_thread(_enforce_webhook_rate_limit, request, principal, settings)
     if payload.callback_url and payload.callback_url.strip():
         try:
-            parse_and_validate_webhook_url(
+            await parse_and_validate_webhook_url_async(
                 payload.callback_url.strip(),
                 allow_private_networks=settings.allow_private_network_urls,
                 allowed_hosts=parse_csv_list(settings.allowed_target_hosts),

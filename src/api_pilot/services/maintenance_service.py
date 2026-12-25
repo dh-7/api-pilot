@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -300,6 +301,9 @@ def _replace_directory_contents_in_place(src_dir: Path, target_dir: Path) -> Non
         shutil.rmtree(backup_dir, ignore_errors=True)
 
 
+logger = logging.getLogger(__name__)
+
+
 def _replace_directory_atomically(src_dir: Path, target_dir: Path) -> None:
     """使用同父目录暂存+原子改名替换目录；挂载点或 EBUSY/EXDEV 自动降级原地替换。"""
     if target_dir.exists() and os.path.ismount(target_dir):
@@ -367,6 +371,7 @@ def _create_postgresql_pg_dump_backup(
                     "--format=custom",
                     "--no-owner",
                     "--no-privileges",
+                    "--no-comments",
                     f"--file={dump_file}",
                     safe_db_url,
                 ],
@@ -984,6 +989,9 @@ def restore_from_backup(
                         "--if-exists",
                         "--no-owner",
                         "--no-privileges",
+                        "--no-comments",
+                        "--single-transaction",
+                        "--exit-on-error",
                         f"--dbname={safe_db_url}",
                         str(dump_file),
                     ],
@@ -1059,14 +1067,32 @@ def restore_from_backup(
 
         extracted_cases = tmp_dir / "cases"
         if extracted_cases.is_dir():
-            if target_cases_dir.exists():
+            # 仅在非挂载点且父目录可写时生成外部回滚副本，兼容 readOnlyRootFilesystem 容器
+            if (
+                target_cases_dir.exists()
+                and not os.path.ismount(target_cases_dir)
+                and os.access(target_cases_dir.parent, os.W_OK)
+            ):
                 rollback_cases = target_cases_dir.with_name(
                     f"{target_cases_dir.name}.pre-restore-{stamp}"
                 )
-                shutil.move(str(target_cases_dir), str(rollback_cases))
-                pre_restore_cases = str(rollback_cases)
-            target_cases_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(extracted_cases, target_cases_dir)
+                try:
+                    shutil.copytree(target_cases_dir, rollback_cases)
+                    pre_restore_cases = str(rollback_cases)
+                except OSError as exc:
+                    logger.warning(
+                        "Skipping external pre-restore cases snapshot (%s): %s",
+                        rollback_cases,
+                        exc,
+                    )
+                    pre_restore_cases = None
+            elif target_cases_dir.exists():
+                logger.warning(
+                    "Target cases dir %s is a mount point or parent is read-only; "
+                    "delegating rollback directly to in-place atomic replacement",
+                    target_cases_dir,
+                )
+            _replace_directory_atomically(extracted_cases, target_cases_dir)
 
     return {
         **report,

@@ -28,6 +28,7 @@ from api_pilot.models import (
 from api_pilot.models.base import utc_now
 from api_pilot.schemas.test_case import TestCaseSpec
 from api_pilot.services.ai_diagnoser import NON_REPAIRABLE_CATEGORIES, REPAIRABLE_CATEGORIES
+from api_pilot.services.case_risk import assess_single_case_risk_with_db
 from api_pilot.services.case_storage import (
     apply_spec_to_case,
     build_yaml_payload,
@@ -178,6 +179,27 @@ def validate_no_assertion_weakening(
             raise RepairNotAllowedError(
                 "Anti-weakening guard rejected patch: cannot widen positive 2xx to 4xx/5xx"
             )
+
+
+def _enforce_repair_invariants(
+    orig_spec: dict[str, Any],
+    patched_spec: dict[str, Any],
+) -> dict[str, Any]:
+    """锁定 AI 修复补丁的高敏字段与 HTTP 方法，在生成/验证/应用三阶段保持一致护栏。"""
+    enforced = dict(patched_spec)
+    for locked_key in ("auth_profile", "data_checks", "load_profile"):
+        if locked_key in orig_spec:
+            enforced[locked_key] = orig_spec[locked_key]
+        else:
+            enforced.pop(locked_key, None)
+
+    orig_req = orig_spec.get("request")
+    patched_req = enforced.get("request")
+    if isinstance(orig_req, dict) and isinstance(patched_req, dict) and orig_req.get("method"):
+        next_req = dict(patched_req)
+        next_req["method"] = orig_req["method"]
+        enforced["request"] = next_req
+    return enforced
 
 
 def _case_to_spec_dict(case: TestCase) -> dict[str, Any]:
@@ -427,12 +449,16 @@ async def generate_repair_proposal(
             raise RepairNotAllowedError(
                 "Repair proposal for case_spec scope must provide 'patched_case' object"
             )
+        locked_raw_patch = _enforce_repair_invariants(orig_spec_dict, raw_patched_case)
         try:
-            patched_spec = TestCaseSpec.model_validate(raw_patched_case)
+            patched_spec = TestCaseSpec.model_validate(locked_raw_patch)
         except ValidationError as exc:
             raise RepairNotAllowedError(f"Patched case failed Pydantic validation: {exc}") from exc
         validate_no_assertion_weakening(orig_spec, patched_spec)
-        normalized_patched = patched_spec.model_dump()
+        normalized_patched = _enforce_repair_invariants(
+            orig_spec_dict,
+            patched_spec.model_dump(),
+        )
         patch_json = {"patched_case": normalized_patched}
         unified_diff = _build_unified_diff(
             orig_spec_dict,
@@ -583,7 +609,12 @@ async def verify_repair_proposal(
         patched_row = dict(proposal.patch_json.get("dataset_row_patch") or {})
         target_payload["dataset_rows"] = [patched_row]
     else:
-        patched_spec = TestCaseSpec.model_validate(proposal.patch_json["patched_case"])
+        orig_spec_dict = _case_to_spec_dict(test_case)
+        locked_verify_patch = _enforce_repair_invariants(
+            orig_spec_dict,
+            dict(proposal.patch_json.get("patched_case") or {}),
+        )
+        patched_spec = TestCaseSpec.model_validate(locked_verify_patch)
         from api_pilot.schemas.test_case import dump_extract_rule, dump_request_spec
 
         target_payload["name"] = patched_spec.name
@@ -600,13 +631,16 @@ async def verify_repair_proposal(
         target_payload["for_each"] = (
             patched_spec.for_each.model_dump() if patched_spec.for_each is not None else None
         )
-        # 保留原用例 auth_profile 与 data_checks，严禁 AI 修复补丁篡改鉴权身份或新增 DB 校验
+        # 保留原用例 auth_profile、data_checks 与 load_profile，严禁补丁篡改鉴权/DB 校验/压测
         orig_auth_profile = getattr(test_case, "auth_profile", None)
         if orig_auth_profile:
             target_payload["auth_profile"] = orig_auth_profile
         orig_data_checks = list(getattr(test_case, "data_checks", None) or [])
         if orig_data_checks:
             target_payload["data_checks"] = orig_data_checks
+        orig_load_profile = getattr(test_case, "load_profile", None)
+        if orig_load_profile:
+            target_payload["load_profile"] = orig_load_profile
 
     execution_cases.append(target_payload)
 
@@ -706,6 +740,7 @@ def apply_repair_proposal(
         )
     ).first()
 
+    before_risk = assess_single_case_risk_with_db(db, hydrated_case)
     if proposal.target_scope == "data_file":
         if not hydrated_case.data_file or proposal.dataset_row_index is None:
             raise RepairNotAllowedError("Invalid data_file scope metadata on proposal")
@@ -733,11 +768,22 @@ def apply_repair_proposal(
                 dataset_row_index=idx,
             )
         new_row = dict(proposal.patch_json.get("dataset_row_patch") or {})
-        rows[idx] = new_row
+        updated_rows = list(rows)
+        updated_rows[idx] = new_row
+        # 先在内存中评估修改后的风险等级（通过模拟参数列表），避免先写盘后再回滚残留脏文件
+        prev_params = list(hydrated_case.parameters or [])
+        hydrated_case.parameters = updated_rows
+        after_risk = assess_single_case_risk_with_db(db, hydrated_case)
+        hydrated_case.parameters = prev_params
+        if before_risk.risk_level == "none" and after_risk.risk_level == "high" and not force:
+            db.rollback()
+            raise RepairNotAllowedError(
+                "Repair escalates case to high risk; manual approval required"
+            )
         save_project_data_file(
             hydrated_case.project_id,
             fname,
-            rows,
+            updated_rows,
             db=db,
             cases_dir=active_cases_dir,
         )
@@ -753,8 +799,13 @@ def apply_repair_proposal(
             dataset_row_index=idx,
         )
     else:
-        orig_spec = TestCaseSpec.model_validate(_case_to_spec_dict(hydrated_case))
-        patched_spec = TestCaseSpec.model_validate(proposal.patch_json["patched_case"])
+        orig_spec_dict = _case_to_spec_dict(hydrated_case)
+        orig_spec = TestCaseSpec.model_validate(orig_spec_dict)
+        locked_apply_patch = _enforce_repair_invariants(
+            orig_spec_dict,
+            dict(proposal.patch_json.get("patched_case") or {}),
+        )
+        patched_spec = TestCaseSpec.model_validate(locked_apply_patch)
         validate_no_assertion_weakening(orig_spec, patched_spec)
         if existing_rev is None:
             _create_revision_snapshot(
@@ -769,6 +820,13 @@ def apply_repair_proposal(
             patched_spec,
             is_ai_generated=bool(hydrated_case.is_ai_generated),
         )
+        db.flush()
+        after_risk = assess_single_case_risk_with_db(db, hydrated_case)
+        if before_risk.risk_level == "none" and after_risk.risk_level == "high" and not force:
+            db.rollback()
+            raise RepairNotAllowedError(
+                "Repair escalates case to high risk; manual approval required"
+            )
         hydrated_case.version = current_version + 1
         if hydrated_case.endpoint_id is not None:
             ep = db.get(ApiEndpoint, hydrated_case.endpoint_id)

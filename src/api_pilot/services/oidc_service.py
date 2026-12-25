@@ -123,7 +123,9 @@ async def _fetch_oidc_discovery(
 
     if transport is None:
         try:
-            validate_outbound_url(
+            # 保留模块级 validate_outbound_url 符号，兼顾线程池卸载与测试 monkeypatch 穿透
+            await asyncio.to_thread(
+                validate_outbound_url,
                 url,
                 allow_private_networks=settings.allow_private_network_urls,
                 allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
@@ -350,7 +352,8 @@ async def complete_oidc_callback(
         allowed_hosts = parse_csv_list(active.allowed_target_hosts)
         for ep_url in (token_ep, jwks_uri):
             try:
-                validate_outbound_url(
+                await asyncio.to_thread(
+                    validate_outbound_url,
                     ep_url,
                     allow_private_networks=active.allow_private_network_urls,
                     allowed_hosts=allowed_hosts,

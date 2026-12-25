@@ -315,6 +315,18 @@ def get_effective_project_role(
     return member.role if member.role in ROLE_LEVELS else "viewer"  # type: ignore[return-value]
 
 
+def forbid_api_token(
+    principal: AuthPrincipal,
+    action: str = "this operation",
+) -> None:
+    """禁止项目级 CI API Token 执行高危治理操作（令牌/成员管理与项目修改删除）。"""
+    if principal.auth_method == "api_token":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"API tokens are not allowed to perform {action}",
+        )
+
+
 def assert_project_role(
     db: Session,
     principal: AuthPrincipal,

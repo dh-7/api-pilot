@@ -767,12 +767,13 @@ async def test_t31_observability_readiness_metrics_and_graceful_shutdown(
     assert "apipilot_active_runs" in metrics.text
     assert "apipilot_llm_tokens_total" in metrics.text
 
-    # Verify shutdown_active_runs cancels registered active handles cleanly
+    # Phase 24 (ADR-038): 优雅停机改用 request_shutdown()，落盘 interrupted 而非误标 cancelled
     fake_handle = _ActiveRunHandle(run_id=999999)
     _active_runs[999999] = fake_handle
     try:
         terminated = await shutdown_active_runs(timeout_seconds=0.1)
         assert terminated >= 1
-        assert fake_handle.cancel_requested is True
+        assert fake_handle.shutdown_requested is True
+        assert fake_handle.cancel_requested is False
     finally:
         _active_runs.pop(999999, None)

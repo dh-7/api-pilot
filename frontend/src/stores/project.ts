@@ -179,6 +179,14 @@ export const useProjectStore = defineStore('project', () => {
     persistEnvMap({});
   }
 
+  function resetAll(): void {
+    projects.value = [];
+    loading.value = false;
+    loadError.value = null;
+    setActiveProjectId(null);
+    clearProjectEnvironments();
+  }
+
   return {
     projects,
     loading,
@@ -194,5 +202,6 @@ export const useProjectStore = defineStore('project', () => {
     loadProjectEnvironments,
     setActiveEnvId,
     clearProjectEnvironments,
+    resetAll,
   };
 });

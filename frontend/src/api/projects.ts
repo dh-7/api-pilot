@@ -20,7 +20,7 @@ export const updateProject = (pid: number, payload: ProjectUpdate) =>
 export const deleteProject = (pid: number) =>
   deleteJson<DeleteResponse>(`/api/v1/projects/${pid}`);
 
-export const exportProjectBundle = (pid: number, maskSecrets = false) =>
+export const exportProjectBundle = (pid: number, maskSecrets = true) =>
   getJson<string>(`/api/v1/projects/${pid}/export-bundle`, {
     params: { mask_secrets: maskSecrets },
     responseType: 'text',

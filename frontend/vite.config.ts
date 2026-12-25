@@ -25,7 +25,7 @@ export default defineConfig({
             '@codemirror/lang-yaml',
             '@codemirror/theme-one-dark',
           ],
-          'utils-vendor': ['js-yaml', 'sortablejs', 'date-fns'],
+          'utils-vendor': ['js-yaml', 'sortablejs'],
         },
       },
     },

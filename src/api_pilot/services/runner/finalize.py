@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.models import (
@@ -120,18 +120,21 @@ def _mark_run_failed(
 
 
 def _mark_run_cancelled(session_factory: sessionmaker[Session], run_id: int) -> None:
-    """Ensure a cancelled TestRun stays in cancelled state with finished_at set."""
+    """使用条件 UPDATE 原子置为 cancelled，严禁覆盖已达终态的批次。"""
     with session_factory() as session:
-        run = session.get(TestRun, run_id)
-        if run is None:
-            return
         now = _db_time(session, utc_now())
-        if run.started_at is None:
-            run.started_at = now
-        run.status = "cancelled"
-        run.lease_expires_at = None
-        if run.finished_at is None:
-            run.finished_at = now
+        stmt = (
+            update(TestRun)
+            .where(TestRun.id == run_id, TestRun.status.notin_(tuple(_TERMINAL_RUN_STATUSES)))
+            .values(
+                status="cancelled",
+                lease_expires_at=None,
+                started_at=func.coalesce(TestRun.started_at, now),
+                finished_at=func.coalesce(TestRun.finished_at, now),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        session.execute(stmt)
         session.commit()
 
 
@@ -170,14 +173,17 @@ def _ingest_stream_items(
     session_factory: sessionmaker[Session],
     run_id: int,
     items: list[dict[str, Any]],
+    *,
+    worker_id: str | None = None,
 ) -> int:
-    """将子进程流式刷盘的 CaseExecutionResult 增量写入数据库并刷新批次实时计数。"""
+    """将子进程流式刷盘的 CaseExecutionResult 增量写入数据库并校验运行态与归属权。"""
     if not items:
         return 0
     with session_factory() as session:
-        run = session.get(TestRun, run_id)
-        if run is None:
-            return 0
+        run = _load_owned_active_run(session, run_id, worker_id=worker_id)
+        # 显式要求 status == "running"（不改动 _load_owned_active_run 以保 _finalize_streamed_run）
+        if run is None or run.status != "running":
+            return -1
         candidate_ids = {
             item.get("case_id")
             for item in items

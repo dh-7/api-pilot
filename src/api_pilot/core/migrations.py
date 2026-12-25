@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -462,13 +462,29 @@ def _sync_alembic_head(target_engine: Engine, *, existing_versions: set[str]) ->
     cfg = AlembicConfig(str(alembic_ini))
     cfg.set_main_option("script_location", str(alembic_dir))
     cfg.attributes["skip_logging_config"] = True
-    with target_engine.connect() as conn:
-        cfg.attributes["connection"] = conn
-        if current_rev is None:
+    # 拆分 stamp 与 upgrade 为独立连接，避免残留事务撞上 0006 的 autocommit_block()
+    if current_rev is None:
+        with target_engine.connect() as stamp_conn:
+            cfg.attributes["connection"] = stamp_conn
             alembic_command.stamp(cfg, stamp_target)
-        if current_rev != HEAD_MIGRATION_VERSION:
-            alembic_command.upgrade(cfg, "head")
-        conn.commit()
+            stamp_conn.commit()
+    if current_rev != HEAD_MIGRATION_VERSION:
+        is_pg = target_engine.dialect.name == "postgresql"
+        with target_engine.connect() as upg_conn:
+            cfg.attributes["connection"] = upg_conn
+            if is_pg:
+                upg_conn.execute(text("SET lock_timeout = '5s'"))
+                upg_conn.commit()
+            try:
+                alembic_command.upgrade(cfg, "head")
+                upg_conn.commit()
+            finally:
+                if is_pg:
+                    with suppress(Exception):
+                        upg_conn.rollback()
+                    with suppress(Exception):
+                        upg_conn.execute(text("RESET lock_timeout"))
+                        upg_conn.commit()
 
 
 def run_migrations(target_engine: Engine) -> list[str]:
@@ -536,17 +552,20 @@ def run_migrations(target_engine: Engine) -> list[str]:
 
 
 def get_migration_status(target_engine: Engine | Connection) -> dict[str, Any]:
-    """只读返回当前数据库迁移版本与账本历史（严禁执行任何建表或写 DDL）。"""
+    """只读返回当前数据库迁移版本与双账本健康状态（严禁执行任何建表或写 DDL）。"""
     engine_obj = target_engine.engine if isinstance(target_engine, Connection) else target_engine
-    if not inspect(engine_obj).has_table("schema_migrations"):
+    inspector = inspect(engine_obj)
+    if not inspector.has_table("schema_migrations"):
         return {
             "head_version": HEAD_MIGRATION_VERSION,
             "current_version": None,
+            "alembic_version": None,
             "up_to_date": False,
             "total_migrations": len(MIGRATIONS),
             "applied_count": 0,
             "applied": [],
         }
+    has_alembic_table = inspector.has_table("alembic_version")
     with engine_obj.connect() as conn:
         rows = conn.execute(
             text(
@@ -554,6 +573,11 @@ def get_migration_status(target_engine: Engine | Connection) -> dict[str, Any]:
                 "FROM schema_migrations ORDER BY version ASC"
             )
         ).fetchall()
+        alembic_rows = (
+            conn.execute(text("SELECT version_num FROM alembic_version")).fetchall()
+            if has_alembic_table
+            else []
+        )
     applied = [
         {
             "version": str(r[0]),
@@ -564,10 +588,22 @@ def get_migration_status(target_engine: Engine | Connection) -> dict[str, Any]:
         for r in rows
     ]
     current_version = applied[-1]["version"] if applied else None
+    alembic_versions = [str(r[0]) for r in alembic_rows]
+    alembic_diag: str | list[str] | None
+    if not has_alembic_table:
+        alembic_diag = None
+        alembic_ok = not (current_version is not None and current_version >= "V008")
+    elif len(alembic_versions) == 1:
+        alembic_diag = alembic_versions[0]
+        alembic_ok = alembic_versions[0] == HEAD_MIGRATION_VERSION
+    else:
+        alembic_diag = alembic_versions
+        alembic_ok = False
     return {
         "head_version": HEAD_MIGRATION_VERSION,
         "current_version": current_version,
-        "up_to_date": current_version == HEAD_MIGRATION_VERSION,
+        "alembic_version": alembic_diag,
+        "up_to_date": current_version == HEAD_MIGRATION_VERSION and alembic_ok,
         "total_migrations": len(MIGRATIONS),
         "applied_count": len(applied),
         "applied": applied,

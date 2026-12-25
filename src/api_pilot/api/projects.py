@@ -37,7 +37,10 @@ from api_pilot.services import (
     resolve_cases_dir,
 )
 from api_pilot.services.auth_service import (
+    ROLE_LEVELS,
     AuthPrincipal,
+    forbid_api_token,
+    get_effective_project_role,
     grant_project_creator_admin,
     list_accessible_project_ids,
     record_audit_log,
@@ -157,6 +160,7 @@ def update_project(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> Project:
     """Update an existing project's name or description (project admin)."""
+    forbid_api_token(principal, "project configuration update")
     project = require_project_access(db, principal, pid, min_role="admin")
     updates = payload.model_dump(exclude_unset=True)
     if "name" in updates and payload.name is not None:
@@ -189,15 +193,21 @@ def export_bundle(
     mask_secrets: Annotated[
         bool,
         Query(description="Mask sensitive global_vars keys in exported environments"),
-    ] = False,
+    ] = True,
 ) -> Response:
     """Export an entire project (environments, data files, cases, suites) as YAML (viewer+)."""
     project = require_project_access(db, principal, pid, min_role="viewer")
+    effective_role = get_effective_project_role(db, principal, pid)
+    effective_mask = mask_secrets
+    if not principal.is_superadmin and (
+        effective_role is None or ROLE_LEVELS.get(effective_role, 0) < ROLE_LEVELS["maintainer"]
+    ):
+        effective_mask = True
     content = export_project_bundle_yaml(
         db,
         project,
         cases_dir=resolve_cases_dir(settings),
-        mask_secrets=mask_secrets,
+        mask_secrets=effective_mask,
     )
     return Response(
         content=content,
@@ -228,6 +238,7 @@ def delete_project(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> DeleteResponse:
     """Delete a project, its cascade-owned resources, and its YAML cases directory (admin)."""
+    forbid_api_token(principal, "project deletion")
     project = require_project_access(db, principal, pid, min_role="admin")
     project_name = project.name
     db.delete(project)

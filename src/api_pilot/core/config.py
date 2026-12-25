@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     max_concurrent_runs: int = 4
     run_dispatch_mode: Literal["embedded", "worker"] = "embedded"
     max_run_timeout_seconds: int = 7200
+    subprocess_cpu_limit_seconds: int = Field(default=0, ge=0)
+    subprocess_max_memory_mb: int = Field(default=0, ge=0)
+    subprocess_max_nofile: int = Field(default=0, ge=0)
     worker_lease_seconds: int = 45
     worker_heartbeat_interval_seconds: float = 10.0
     worker_health_file: str = ""

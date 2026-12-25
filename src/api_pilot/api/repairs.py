@@ -166,7 +166,11 @@ def apply_repair_proposal_route(
         if proposal is not None else None
     )
     req = payload or ApplyRepairProposalRequest()
-    operator = req.operator if req.operator and req.operator != "user" else principal.username
+    # 非匿名鉴权态强制使用真实登录主体用户名，禁止客户端伪造审计操作人
+    if principal.auth_method != "anonymous_disabled":
+        operator = principal.username
+    else:
+        operator = req.operator if req.operator and req.operator != "user" else principal.username
     with map_domain_errors(_VERIFY_REPAIR_ERRORS):
         applied = apply_repair_proposal(
             db, pid, force=req.force, operator=operator,
@@ -197,7 +201,10 @@ def reject_repair_proposal_route(
         if proposal is not None else None
     )
     req = payload or RejectRepairProposalRequest()
-    operator = req.operator if req.operator and req.operator != "user" else principal.username
+    if principal.auth_method != "anonymous_disabled":
+        operator = principal.username
+    else:
+        operator = req.operator if req.operator and req.operator != "user" else principal.username
     with map_domain_errors(_VERIFY_REPAIR_ERRORS):
         rejected = reject_repair_proposal(db, pid, reason=req.reason, operator=operator)
     record_audit_log(

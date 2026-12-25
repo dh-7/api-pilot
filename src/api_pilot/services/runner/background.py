@@ -30,7 +30,7 @@ from api_pilot.models import CaseResult, Environment, TestRun, TestSuite
 from api_pilot.services.notification_service import (
     build_notification_payload,
     evaluate_provider_response,
-    parse_and_validate_webhook_url,
+    parse_and_validate_webhook_url_async,
     should_skip_notification,
 )
 from api_pilot.services.runner.finalize import (
@@ -54,6 +54,7 @@ from api_pilot.services.runner.subprocess_exec import (
     _run_pytest_subprocess_sync,
     _subprocess_group_kwargs,
     _terminate_subprocess_tree,
+    resolve_subprocess_rlimit_kwargs,
 )
 
 EXECUTOR_PATH = Path(__file__).resolve().parent.parent.parent / "engine" / "test_executor.py"
@@ -82,7 +83,7 @@ async def _dispatch_run_callback(
     """Send best-effort webhook/IM notification after a test run reaches terminal status."""
     active_settings = settings or get_settings()
     try:
-        target = parse_and_validate_webhook_url(
+        target = await parse_and_validate_webhook_url_async(
             callback_url.strip(),
             allow_private_networks=allow_private_networks,
             allowed_hosts=parse_csv_list(active_settings.allowed_target_hosts),
@@ -238,17 +239,31 @@ async def _execute_run_in_background(
             )
             if items:
                 ingest_fut = asyncio.ensure_future(
-                    asyncio.to_thread(_ingest_stream_items, session_factory, run_id, items)
+                    asyncio.to_thread(
+                        _ingest_stream_items,
+                        session_factory,
+                        run_id,
+                        items,
+                        worker_id=worker_id,
+                    )
                 )
                 try:
-                    await asyncio.shield(ingest_fut)
+                    inserted = await asyncio.shield(ingest_fut)
                 except asyncio.CancelledError:
-                    await ingest_fut
+                    inserted = await ingest_fut
+                    if inserted < 0:
+                        active_handle.request_cancel()
+                        raise
                     stream_byte_offset = max(stream_byte_offset, new_offset)
-                    ingested_count += len(items)
+                    ingested_count += inserted
                     raise
+                if inserted < 0:
+                    # 租约归属权已失配或批次已非 running，立即中止孤儿进程并停止推进计数
+                    active_handle.request_cancel()
+                    return 0
                 stream_byte_offset = max(stream_byte_offset, new_offset)
-                ingested_count += len(items)
+                ingested_count += inserted
+                return inserted
             elif new_offset > stream_byte_offset:
                 # 跳过空行或损坏行后同样推进偏移，防止每 0.15s 死循环重读告警
                 stream_byte_offset = new_offset
@@ -307,11 +322,16 @@ async def _execute_run_in_background(
                 return
 
             use_stdin = stdin_payload_json is not None
+            rlimit_kw = resolve_subprocess_rlimit_kwargs(
+                active_settings,
+                timeout_seconds=timeout_seconds,
+            )
             proc_env = _build_subprocess_env(
                 input_path,
                 output_path,
                 use_stdin=use_stdin,
                 stream_path=stream_path,
+                **rlimit_kw,
             )
             cmd = [
                 sys.executable,

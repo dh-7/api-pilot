@@ -386,6 +386,22 @@ def _dispatch_due_schedules_locked(
     return triggered_run_ids
 
 
+def run_with_renewed_lock(
+    coord: CoordinatorBackend,
+    exec_lock_key: str,
+    *,
+    ttl_seconds: int,
+    fn: Callable[[], None],
+) -> bool:
+    """持有分布式互斥锁执行维护任务，并启后台守护线程每 ttl/3 自动续期防长任务锁过期。"""
+    return _run_with_renewed_lock(
+        coord,
+        exec_lock_key,
+        ttl_seconds=ttl_seconds,
+        fn=fn,
+    )
+
+
 def _run_with_renewed_lock(
     coord: CoordinatorBackend,
     exec_lock_key: str,
@@ -470,11 +486,9 @@ class MaintenanceTicker:
             self.next_backup_at = self._init_next(self._settings.auto_backup_cron, current)
             coord = get_coordinator(self._settings)
             slot_key = self._slot_key(due_backup_at)
-            # 周期幂等槽位键不主动释放，靠 3600s TTL 自然过期阻断多节点同周期重复触发
-            if (
-                coord.acquire_lock(f"maintenance:backup:slot:{slot_key}", ttl_seconds=3600)
-                is not None
-            ):
+            slot_lock_name = f"maintenance:backup:slot:{slot_key}"
+            slot_token = coord.acquire_lock(slot_lock_name, ttl_seconds=3600)
+            if slot_token is not None:
                 def _do_backup() -> None:
                     try:
                         record = create_online_backup(settings=self._settings)
@@ -483,22 +497,26 @@ class MaintenanceTicker:
                     except Exception:
                         logger.exception("Scheduled online backup failed")
 
-                _run_with_renewed_lock(
-                    coord,
-                    "maintenance:backup:exec",
-                    ttl_seconds=120,
-                    fn=_do_backup,
-                )
+                try:
+                    _run_with_renewed_lock(
+                        coord,
+                        "maintenance:backup:exec",
+                        ttl_seconds=120,
+                        fn=_do_backup,
+                    )
+                finally:
+                    # 执行抛错或因手工备份占用 exec 锁未执行时统一释放槽位锁，允许同窗口其他节点接手
+                    if not ran["backup"]:
+                        coord.release_lock(slot_lock_name, slot_token)
 
         if self.next_retention_at is not None and current >= self.next_retention_at:
             due_retention_at = self.next_retention_at
             self.next_retention_at = self._init_next(self._settings.auto_retention_cron, current)
             coord = get_coordinator(self._settings)
             slot_key = self._slot_key(due_retention_at)
-            if (
-                coord.acquire_lock(f"maintenance:retention:slot:{slot_key}", ttl_seconds=3600)
-                is not None
-            ):
+            slot_lock_name = f"maintenance:retention:slot:{slot_key}"
+            slot_token = coord.acquire_lock(slot_lock_name, ttl_seconds=3600)
+            if slot_token is not None:
                 def _do_retention() -> None:
                     try:
                         with session_factory() as db:
@@ -514,12 +532,16 @@ class MaintenanceTicker:
                     except Exception:
                         logger.exception("Scheduled retention cleanup failed")
 
-                _run_with_renewed_lock(
-                    coord,
-                    "maintenance:retention:exec",
-                    ttl_seconds=120,
-                    fn=_do_retention,
-                )
+                try:
+                    _run_with_renewed_lock(
+                        coord,
+                        "maintenance:retention:exec",
+                        ttl_seconds=120,
+                        fn=_do_retention,
+                    )
+                finally:
+                    if not ran["retention"]:
+                        coord.release_lock(slot_lock_name, slot_token)
 
         return ran
 

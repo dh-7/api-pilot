@@ -29,5 +29,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """基线版本不支持自动降级删表，防止误删核心业务数据。"""
-    return None
+    """前向生产迁移禁止假回滚，回退请通过备份恢复。"""
+    raise NotImplementedError(
+        "Forward-only production migration; restore from backup to roll back."
+    )

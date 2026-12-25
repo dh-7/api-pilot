@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import time
 from collections import Counter
@@ -17,6 +18,23 @@ AsyncClientFactory = Callable[..., Any]
 DisableCookiePersistenceFn = Callable[[httpx.Client | httpx.AsyncClient], None]
 PrepareRequestKwargsFn = Callable[..., tuple[dict[str, Any], dict[str, Any]]]
 AsyncSendBoundedRequestFn = Callable[..., Awaitable[httpx.Response]]
+
+
+def _accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    """兼容测试 monkeypatch 的自定义工厂/传输函数，仅在支持目标参数或 **kwargs 时传入。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg_name and param.kind in {
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        }:
+            return True
+    return False
 
 
 def percentile(sorted_values: list[float], pct: float) -> float:
@@ -59,25 +77,54 @@ async def run_concurrent_load(
     total_requests = max(1, min(5000, int(load_profile.get("total_requests", 10))))
     timeout_seconds = max(1.0, min(300.0, float(load_profile.get("timeout_seconds", 30.0))))
 
-    semaphore = asyncio.Semaphore(concurrency)
     latencies_ms: list[float] = []
     status_counter: Counter[int] = Counter()
+    error_counter: Counter[str] = Counter()
     network_errors = 0
     first_ok_response: httpx.Response | None = None
     first_err_response: httpx.Response | None = None
     first_actual_request: dict[str, Any] = {}
+    ok_sample_claimed = False
+    err_sample_claimed = False
+    next_idx = 0
 
-    async with async_client_factory(
-        allow_private_networks=allow_private_networks,
-        allowed_hosts=allowed_target_hosts,
-        verify=verify_tls,
-        timeout=timeout_seconds,
-    ) as async_client:
+    def _should_retain_body(status_code: int) -> bool:
+        """在事件循环单线程内同步首胜抢占，确保至多缓存 1 个成功样本与 1 个错误样本。"""
+        nonlocal ok_sample_claimed, err_sample_claimed
+        if status_code < 400:
+            if not ok_sample_claimed:
+                ok_sample_claimed = True
+                return True
+            return False
+        if not err_sample_claimed:
+            err_sample_claimed = True
+            return True
+        return False
+
+    client_kwargs: dict[str, Any] = {
+        "allow_private_networks": allow_private_networks,
+        "allowed_hosts": allowed_target_hosts,
+        "verify": verify_tls,
+        "timeout": timeout_seconds,
+    }
+    if _accepts_kwarg(async_client_factory, "limits"):
+        client_kwargs["limits"] = httpx.Limits(
+            max_connections=concurrency,
+            max_keepalive_connections=concurrency,
+        )
+    pass_should_retain = _accepts_kwarg(async_send_bounded_request_fn, "should_retain_body")
+
+    async with async_client_factory(**client_kwargs) as async_client:
         disable_cookie_persistence_fn(async_client)
 
-        async def _send_one(idx: int) -> None:
-            nonlocal network_errors, first_ok_response, first_err_response, first_actual_request
-            async with semaphore:
+        async def _worker() -> None:
+            nonlocal next_idx, network_errors, first_ok_response, first_err_response
+            nonlocal first_actual_request
+            while True:
+                idx = next_idx
+                if idx >= total_requests:
+                    return
+                next_idx = idx + 1
                 req_start = time.perf_counter()
                 try:
                     rendered = render_request_spec(
@@ -96,12 +143,17 @@ async def run_concurrent_load(
                     )
                     if idx == 0 and not first_actual_request:
                         first_actual_request = req_snapshot
+                    send_kwargs: dict[str, Any] = {
+                        "allow_private_networks": allow_private_networks,
+                        "allowed_target_hosts": allowed_target_hosts,
+                        "max_response_bytes": max_response_bytes,
+                    }
+                    if pass_should_retain:
+                        send_kwargs["should_retain_body"] = _should_retain_body
                     resp = await async_send_bounded_request_fn(
                         async_client,
                         req_kwargs,
-                        allow_private_networks=allow_private_networks,
-                        allowed_target_hosts=allowed_target_hosts,
-                        max_response_bytes=max_response_bytes,
+                        **send_kwargs,
                     )
                     elapsed_ms = max(0.0, (time.perf_counter() - req_start) * 1000.0)
                     latencies_ms.append(elapsed_ms)
@@ -110,13 +162,15 @@ async def run_concurrent_load(
                         first_ok_response = resp
                     elif resp.status_code >= 400 and first_err_response is None:
                         first_err_response = resp
-                except Exception:
+                except Exception as exc:
                     elapsed_ms = max(0.0, (time.perf_counter() - req_start) * 1000.0)
                     latencies_ms.append(elapsed_ms)
                     network_errors += 1
+                    error_counter[type(exc).__name__] += 1
 
+        worker_count = min(concurrency, total_requests)
         suite_start = time.perf_counter()
-        await asyncio.gather(*(_send_one(i) for i in range(total_requests)))
+        await asyncio.gather(*(_worker() for _ in range(worker_count)))
         total_wall_ms = max(1, int(round((time.perf_counter() - suite_start) * 1000)))
 
     sorted_lat = sorted(latencies_ms)
@@ -133,6 +187,7 @@ async def run_concurrent_load(
         "success_count": success_count,
         "http_error_count": failed_http_count,
         "network_error_count": network_errors,
+        "error_breakdown": dict(error_counter.most_common(5)),
         "error_rate": round(total_errors / total_requests, 4),
         "rps": rps,
         "min_ms": round(sorted_lat[0], 2) if sorted_lat else 0.0,

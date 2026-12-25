@@ -2167,8 +2167,51 @@ def execute_run_from_files(
     return result_payload
 
 
+def _apply_subprocess_rlimits_from_env() -> None:
+    """在隔离子进程入口按白名单环境变量施加 POSIX 资源软上限（严禁在主进程调用）。"""
+    if os.name == "nt":
+        return
+    try:
+        import resource  # noqa: PLC0415
+    except ImportError:
+        return
+
+    import logging  # noqa: PLC0415
+
+    rlimit_logger = logging.getLogger(__name__)
+    getrlimit_fn = getattr(resource, "getrlimit", None)
+    setrlimit_fn = getattr(resource, "setrlimit", None)
+    rlim_infinity = getattr(resource, "RLIM_INFINITY", -1)
+    if not callable(getrlimit_fn) or not callable(setrlimit_fn):
+        return
+    specs: tuple[tuple[str, str, int, int], ...] = (
+        ("APIPILOT_SUBPROCESS_CPU_SECONDS", "RLIMIT_CPU", 1, 1),
+        ("APIPILOT_SUBPROCESS_MAX_MEMORY_MB", "RLIMIT_AS", 1024 * 1024, 256),
+        ("APIPILOT_SUBPROCESS_MAX_NOFILE", "RLIMIT_NOFILE", 1, 1),
+    )
+    for env_key, res_name, multiplier, min_raw in specs:
+        raw_val = (os.environ.get(env_key) or "").strip()
+        if not raw_val:
+            continue
+        res_id = getattr(resource, res_name, None)
+        if res_id is None:
+            continue
+        try:
+            parsed = int(raw_val)
+            if parsed < min_raw:
+                continue
+            target = parsed * multiplier
+            _soft, hard = getrlimit_fn(res_id)
+            if hard != rlim_infinity:
+                target = min(target, hard)
+            setrlimit_fn(res_id, (target, hard))
+        except (OSError, ValueError) as exc:
+            rlimit_logger.warning("Failed to apply %s from %s: %s", res_name, env_key, exc)
+
+
 def test_execute_suite() -> None:
     """Pytest entrypoint invoked by runner/worker in an isolated subprocess."""
+    _apply_subprocess_rlimits_from_env()
     input_env = os.environ.get("APIPILOT_RUN_INPUT")
     output_env = os.environ.get("APIPILOT_RUN_OUTPUT")
     stream_env = os.environ.get("APIPILOT_RUN_STREAM")
@@ -2194,6 +2237,7 @@ def test_execute_suite() -> None:
 if __name__ == "__main__":
     import sys
 
+    _apply_subprocess_rlimits_from_env()
     if len(sys.argv) != 3:
         raise SystemExit(2)
     if sys.argv[1] == "-":

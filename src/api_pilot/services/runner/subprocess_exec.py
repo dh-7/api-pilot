@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import signal
 import subprocess
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 SRC_ROOT = Path(__file__).resolve().parent.parent.parent
 PROJECT_ROOT = SRC_ROOT.parent
@@ -40,9 +41,6 @@ _SUBPROCESS_ENV_ALLOWLIST = frozenset(
         "PYTHONUTF8",
         "PYTHONIOENCODING",
         "PYTHONDONTWRITEBYTECODE",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "NO_PROXY",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
         "REQUESTS_CA_BUNDLE",
@@ -124,14 +122,45 @@ def _terminate_subprocess_tree(
     with suppress(ProcessLookupError, OSError):
         proc.kill()
 
+class SubprocessRlimitKwargs(TypedDict):
+    """子进程 POSIX RLIMIT 环境变量关键字参数类型。"""
+
+    cpu_seconds: int | None
+    max_memory_mb: int | None
+    max_nofile: int | None
+
+
+def resolve_subprocess_rlimit_kwargs(
+    settings: Any | None,
+    *,
+    timeout_seconds: float,
+) -> SubprocessRlimitKwargs:
+    """根据配置与超时预算计算子进程 POSIX 资源软上限环境变量参数。"""
+    cfg_cpu = int(getattr(settings, "subprocess_cpu_limit_seconds", 0) or 0)
+    cfg_mem_mb = int(getattr(settings, "subprocess_max_memory_mb", 0) or 0)
+    cfg_nofile = int(getattr(settings, "subprocess_max_nofile", 0) or 0)
+    cpu_seconds = cfg_cpu if cfg_cpu > 0 else max(60, int(math.ceil(timeout_seconds)) + 30)
+    # 仅在显式配置 >= 256MB 时才限制虚拟地址空间，避免 64 位 Linux 下正常进程被误杀
+    max_memory_mb = cfg_mem_mb if cfg_mem_mb >= 256 else None
+    max_nofile = cfg_nofile if cfg_nofile > 0 else None
+    return {
+        "cpu_seconds": cpu_seconds,
+        "max_memory_mb": max_memory_mb,
+        "max_nofile": max_nofile,
+    }
+
+
 def _build_subprocess_env(
     input_path: Path | None,
     output_path: Path,
     *,
     use_stdin: bool = False,
     stream_path: Path | None = None,
+    cpu_seconds: int | None = None,
+    max_memory_mb: int | None = None,
+    max_nofile: int | None = None,
 ) -> dict[str, str]:
-    """仅透传白名单必需系统环境变量，杜绝主进程密钥泄露给 Pytest 子进程。"""
+    """仅透传白名单必需系统环境变量，杜绝主进程密钥与代理配置泄露给 Pytest 子进程。"""
     proc_env: dict[str, str] = {}
     for key, value in os.environ.items():
         if key.upper() in _SUBPROCESS_ENV_ALLOWLIST:
@@ -144,6 +173,12 @@ def _build_subprocess_env(
     proc_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     if stream_path is not None:
         proc_env["APIPILOT_RUN_STREAM"] = str(stream_path.resolve())
+    if cpu_seconds is not None and cpu_seconds > 0:
+        proc_env["APIPILOT_SUBPROCESS_CPU_SECONDS"] = str(int(cpu_seconds))
+    if max_memory_mb is not None and max_memory_mb > 0:
+        proc_env["APIPILOT_SUBPROCESS_MAX_MEMORY_MB"] = str(int(max_memory_mb))
+    if max_nofile is not None and max_nofile > 0:
+        proc_env["APIPILOT_SUBPROCESS_MAX_NOFILE"] = str(int(max_nofile))
 
     existing_pythonpath = os.environ.get("PYTHONPATH", "")
     src_str = str(SRC_ROOT)

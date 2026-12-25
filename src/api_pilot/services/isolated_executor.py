@@ -23,6 +23,7 @@ from typing import Any
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.security import parse_csv_list
 from api_pilot.models import Environment
+from api_pilot.services.runner.subprocess_exec import resolve_subprocess_rlimit_kwargs
 from api_pilot.services.runner_service import (
     PROJECT_ROOT,
     _build_subprocess_env,
@@ -157,15 +158,20 @@ async def run_isolated_executor(
     payload: dict[str, Any],
     *,
     timeout_seconds: float = 60.0,
+    settings: Settings | None = None,
 ) -> dict[str, Any]:
     """在最小环境变量白名单隔离的子进程中通过 stdin 注入执行载荷，支持即时取消与进程树清理。"""
     safe_timeout = max(1.0, float(timeout_seconds))
     serialized_input = json.dumps(payload, ensure_ascii=False)
+    rlimit_kw = resolve_subprocess_rlimit_kwargs(
+        settings or get_settings(),
+        timeout_seconds=safe_timeout,
+    )
 
     def _invoke_sync(cancel_evt: threading.Event) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="apipilot_isolated_exec_") as tmp_dir:
             out_path = Path(tmp_dir) / "output.json"
-            proc_env = _build_subprocess_env(None, out_path, use_stdin=True)
+            proc_env = _build_subprocess_env(None, out_path, use_stdin=True, **rlimit_kw)
             cmd = [sys.executable, "-B", "-m", "api_pilot.engine.test_executor", "-", str(out_path)]
             # 此处仅在异步回退分支使用，补齐 -B 避免只读根文件系统写 .pyc
             proc = subprocess.Popen(
@@ -209,7 +215,7 @@ async def run_isolated_executor(
 
     with tempfile.TemporaryDirectory(prefix="apipilot_isolated_exec_") as tmp_dir:
         out_path = Path(tmp_dir) / "output.json"
-        proc_env = _build_subprocess_env(None, out_path, use_stdin=True)
+        proc_env = _build_subprocess_env(None, out_path, use_stdin=True, **rlimit_kw)
         cmd = [sys.executable, "-B", "-m", "api_pilot.engine.test_executor", "-", str(out_path)]
 
         try:

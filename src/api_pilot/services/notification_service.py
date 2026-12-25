@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Sequence
@@ -105,6 +106,21 @@ def parse_and_validate_webhook_url(
         channel=channel,
         trigger=explicit_trigger,
         masked_url=masked,
+    )
+
+
+async def parse_and_validate_webhook_url_async(
+    raw_url: str,
+    *,
+    allow_private_networks: bool = False,
+    allowed_hosts: Sequence[str] = (),
+) -> ParsedWebhookTarget:
+    """异步线程池执行 Webhook URL 解析与 SSRF DNS 校验，防止阻塞事件循环。"""
+    return await asyncio.to_thread(
+        parse_and_validate_webhook_url,
+        raw_url,
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
     )
 
 

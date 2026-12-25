@@ -196,7 +196,7 @@ async def diff_openapi_url(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> OpenAPIDiffResult:
     """Preview added, changed, and deprecated endpoints against a remote OpenAPI/Swagger URL."""
-    require_project_access(db, principal, pid, min_role="viewer")
+    require_project_access(db, principal, pid, min_role="maintainer")
     if db.in_transaction():
         db.rollback()
     try:

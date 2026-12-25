@@ -40,7 +40,7 @@ from api_pilot.core.security import (
     SSRFBlockedError,
     create_ssrf_safe_async_httpx_client,
     parse_csv_list,
-    validate_outbound_url,
+    validate_outbound_url_async,
 )
 from api_pilot.models import LLMConfig, LLMUsageLog
 
@@ -1117,7 +1117,7 @@ class LLMClient:
             else:
                 allowed_hosts = parse_csv_list(active_settings.allowed_target_hosts)
                 try:
-                    validate_outbound_url(
+                    await validate_outbound_url_async(
                         resolved.base_url,
                         allow_private_networks=active_settings.allow_private_network_urls,
                         allowed_hosts=allowed_hosts,

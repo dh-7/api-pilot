@@ -219,5 +219,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """保留核心数据，不执行破坏性删表或删列。"""
-    return None
+    """前向生产迁移禁止假回滚，回退请通过备份恢复。"""
+    raise NotImplementedError(
+        "Forward-only production migration; restore from backup to roll back."
+    )

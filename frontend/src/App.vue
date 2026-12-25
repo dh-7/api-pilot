@@ -13,12 +13,14 @@ import {
   dateZhCN,
   zhCN,
 } from 'naive-ui';
+import { AUTH_TOKEN_STORAGE_KEY } from '@/api/client';
 import AppShell from '@/components/layout/AppShell.vue';
 import { useGlobalErrorBoundary } from '@/composables/useGlobalErrorBoundary';
 import { useAiJobsStore } from '@/stores/aiJobs';
 import { useAppStore } from '@/stores/app';
 import { useAuthStore } from '@/stores/auth';
 import { useProjectStore } from '@/stores/project';
+import { clearAllQuickDebugStorage } from '@/utils/quickDebugStorage';
 import { darkThemeOverrides, lightThemeOverrides } from '@/styles/theme';
 
 const route = useRoute();
@@ -36,10 +38,21 @@ const isStandalonePage = computed(() => Boolean(route.meta.public));
 
 function handleUnauthorized(): void {
   aiJobsStore.clear();
-  projectStore.clearProjectEnvironments();
+  projectStore.resetAll();
+  clearAllQuickDebugStorage();
   authStore.clearLocalSession();
   if (route.name !== 'login') {
     void router.replace({ name: 'login', query: { redirect: route.fullPath } });
+  }
+}
+
+function handleStorageEvent(event: StorageEvent): void {
+  // 仅当开启鉴权且其他标签页移除了登录令牌或清空 storage 时同步登出
+  if (
+    authStore.authEnabled &&
+    ((event.key === AUTH_TOKEN_STORAGE_KEY && !event.newValue) || event.key === null)
+  ) {
+    handleUnauthorized();
   }
 }
 
@@ -67,10 +80,12 @@ watchEffect(() => {
 
 onMounted(() => {
   window.addEventListener('apipilot:unauthorized', handleUnauthorized);
+  window.addEventListener('storage', handleStorageEvent);
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener('apipilot:unauthorized', handleUnauthorized);
+  window.removeEventListener('storage', handleStorageEvent);
 });
 </script>
 

@@ -50,7 +50,12 @@ from api_pilot.services import (
     sync_project_environments_yaml,
     test_environment_auth,
 )
-from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
+from api_pilot.services.auth_service import (
+    ROLE_LEVELS,
+    AuthPrincipal,
+    get_effective_project_role,
+    record_audit_log,
+)
 
 router = APIRouter(prefix="/projects/{pid}/environments", tags=["environments"])
 
@@ -195,12 +200,18 @@ def export_project_environments_yaml(
     mask_secrets: Annotated[
         bool,
         Query(description="Mask sensitive global_vars keys such as token/secret/password/key"),
-    ] = False,
+    ] = True,
 ) -> Response:
     """Export all environments of a project as portable UTF-8 YAML (viewer+)."""
     require_project_access(db, principal, pid, min_role="viewer")
+    effective_role = get_effective_project_role(db, principal, pid)
+    effective_mask = mask_secrets
+    if not principal.is_superadmin and (
+        effective_role is None or ROLE_LEVELS.get(effective_role, 0) < ROLE_LEVELS["maintainer"]
+    ):
+        effective_mask = True
     return Response(
-        content=export_environments_yaml(db, pid, mask_secrets=mask_secrets),
+        content=export_environments_yaml(db, pid, mask_secrets=effective_mask),
         media_type="text/yaml; charset=utf-8",
     )
 

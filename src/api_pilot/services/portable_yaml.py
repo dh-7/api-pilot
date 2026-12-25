@@ -38,7 +38,10 @@ from api_pilot.services.case_storage import (
 )
 from api_pilot.specs.schema_utils import compute_contract_hash
 
-_SECRET_KEY_RE = re.compile(r"(token|secret|password|passwd|api_key|apikey|auth)", re.IGNORECASE)
+_SECRET_KEY_RE = re.compile(
+    r"(token|secret|password|passwd|api[-_]?key|apikey|private[-_]?key|credential|cookie|auth)",
+    re.IGNORECASE,
+)
 _TEMPLATE_REF_RE = re.compile(r"\{\{.+?\}\}")
 _AUTH_META_KEYS: frozenset[str] = frozenset(
     {
@@ -139,12 +142,14 @@ def _mask_sensitive_mapping(
         ]
     if parent_sensitive and obj is not None and not _has_template_ref(obj):
         return "***"
+    if isinstance(obj, str) and "://" in obj and "@" in obj and not _has_template_ref(obj):
+        return _mask_dsn_userinfo(obj)
     return obj
 
 
 def _mask_dsn_userinfo(raw_dsn: str) -> str:
-    """脱敏数据源 DSN 中的 user:password@ 凭据片段，防止导出 YAML 泄露。"""
-    return re.sub(r"://([^:/?#\s]+):([^@/?#\s]+)@", r"://\1:***@", raw_dsn)
+    """脱敏数据源 DSN 中的 user:password@ 与无用户名 :password@ 凭据片段。"""
+    return re.sub(r"://([^:/?#\s]*):([^@/?#\s]+)@", r"://\1:***@", raw_dsn)
 
 
 def _validate_single_auth_urls_static(auth_config: dict[str, Any] | None) -> None:
@@ -273,7 +278,7 @@ def sync_project_environments_yaml(
 ) -> Path:
     """Write the latest project environments snapshot to environments.yaml."""
     target = _project_yaml_dir(project_id, cases_dir=cases_dir) / "environments.yaml"
-    atomic_write_text(target, export_environments_yaml(db, project_id, mask_secrets=False))
+    atomic_write_text(target, export_environments_yaml(db, project_id, mask_secrets=True))
     return target
 
 

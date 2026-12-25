@@ -331,6 +331,12 @@ assertions:
   - 默认 `auth_config` 握手失败在锁内缓存 `_init_error`，仅影响 `uses_default_profile` 用例（首条 `error`、其余 `skipped`），`auth_profile="none"` 与健康命名槽位照常执行并并发；命名槽位 DDT 首行握手失败后其余行折叠为 `skipped`。
   - `dependents_only` 基于精准 `_extract_referenced_vars`（`{{var}}` / `{var}` / `for_each.items_var` / `skip_if.left`）维护显式 `depends_on` 与隐式缺失 `extract` 变量的双重传递闭包，`teardown` 阶段始终执行；能力全链路透传至 REST API、`context_builder`、`isolated_executor`、`ai_repairer`、`portable_yaml`、`cli`（同步补 `auth_profile` 与 `data_checks`）、`pytest_exporter` 及前端 `SuitesView.vue`。
 
+### 4.18 Phase 24 零迁移生产稳定性与安全收尾（ADR-038）
+- **Worker 韧性与停机契约**：启动先同步落盘首次健康文件与 Redis 心跳，心跳/巡检/调度独立协程运行且维护单飞；优雅停机按「停派发 → 带心跳排干 → 维护短超时收尾 → 停心跳」执行；自动维护槽位锁在执行异常或 `exec` 互斥时释放。
+- **压测与子进程资源边界**：`load_runner` 固定并发工作池、显式连接池上限、首胜回调流式丢弃非样本响应体并输出 Top-5 `error_breakdown`；POSIX 子进程通过白名单环境变量在入口处施加 `RLIMIT_CPU`/`RLIMIT_AS`（仅 `>=256MB`）/`RLIMIT_NOFILE`，禁用 `preexec_fn`。
+- **CAS 状态机与灾备原子化**：`TestRun` 取消走条件 `UPDATE`（先 CAS 再广播取消），流式入库校验 `status == "running"` 与 `worker_id`；优雅停机将 Run/AI Job 统一置 `interrupted`；`pg_dump`/`pg_restore` 双端启用 `--no-comments` 且恢复启用 `--single-transaction --exit-on-error`；手工备份复用带自动续期的分布式互斥锁（冲突返 `409`）。
+- **异步 DNS、安全基线与前后端收尾**：全库 `async def` 出站校验经工作线程卸载（`oidc_service` 保持模块符号兼容）；AI 自愈三阶段统一锁定高敏字段/方法并阻断未确认高危升级；SSRF 禁用 `trust_env` 与代理环境变量、禁止普通/泛域名豁免回环 IP；导出前后端默认 `mask_secrets=true` 且 `viewer` 强制脱敏、`pytest_exporter` 与 `portable_yaml` 覆盖连字符头/Cookie/Redis DSN/`auth_config`/`auth_profiles`；`ApiToken` 禁止治理操作且生产禁永不过期/超 365 天；生产启动基线补齐 4 项 Fail-Fast；Alembic 全链前向不可假降级且 `/health/ready` 只读校验双账本；前端完善登出/401/跨 Tab 清场、`quickDebugStorage` 分级脱敏、`useAiJobsStore` 链式轮询退避熔断并显式锁定 `@codemirror/commands`。
+
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。
 - 不包含前端 UI 自动化（Playwright / Selenium / Appium）。

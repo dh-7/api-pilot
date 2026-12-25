@@ -21,7 +21,7 @@ export const updateEnvironment = (pid: number, eid: number, payload: Environment
 export const deleteEnvironment = (pid: number, eid: number) =>
   deleteJson<DeleteResponse>(`/api/v1/projects/${pid}/environments/${eid}`);
 
-export const exportEnvironmentsYaml = (pid: number, maskSecrets = false) =>
+export const exportEnvironmentsYaml = (pid: number, maskSecrets = true) =>
   getJson<string>(`/api/v1/projects/${pid}/environments/export-yaml`, {
     params: { mask_secrets: maskSecrets },
     responseType: 'text',

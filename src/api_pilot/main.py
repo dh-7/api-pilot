@@ -176,6 +176,35 @@ def validate_production_baseline(
             "Production startup blocked: RUN_DISPATCH_MODE=worker requires PostgreSQL, "
             "SQLite is not supported for multi-node distributed worker deployments"
         )
+    if not enc_key or len(enc_key) < 32 or enc_key == secret_key:
+        raise RuntimeError(
+            "Production startup blocked: APIPILOT_ENCRYPTION_KEY must be set (>=32 chars) "
+            "and must differ from APIPILOT_SECRET_KEY"
+        )
+    if settings.run_dispatch_mode == "worker" and not settings.redis_url.strip():
+        raise RuntimeError(
+            "Production startup blocked: RUN_DISPATCH_MODE=worker requires REDIS_URL"
+        )
+    if settings.oidc_enabled:
+        oidc_client_id = settings.oidc_client_id.strip()
+        oidc_discovery = settings.oidc_discovery_url.strip()
+        oidc_redirect = settings.oidc_redirect_uri.strip()
+        if not oidc_client_id:
+            raise RuntimeError(
+                "Production startup blocked: OIDC_ENABLED=true requires non-empty OIDC_CLIENT_ID"
+            )
+        if not oidc_discovery.lower().startswith("https://"):
+            raise RuntimeError(
+                "Production startup blocked: OIDC_DISCOVERY_URL must use https:// in production"
+            )
+        if not oidc_redirect.lower().startswith("https://"):
+            raise RuntimeError(
+                "Production startup blocked: OIDC_REDIRECT_URI must use https:// in production"
+            )
+    if settings.mock_gateway_allow_anonymous:
+        raise RuntimeError(
+            "Production startup blocked: MOCK_GATEWAY_ALLOW_ANONYMOUS must be false in production"
+        )
     if settings.allow_private_network_urls:
         logger.warning(
             "Production security warning: ALLOW_PRIVATE_NETWORK_URLS is true in production mode"

@@ -13,6 +13,7 @@ from api_pilot.api.deps import require_superadmin
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.migrations import get_migration_status
+from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.models import AuditLog
 from api_pilot.schemas import (
     AuditLogRead,
@@ -29,6 +30,7 @@ from api_pilot.services.maintenance_service import (
     list_backups,
     resolve_backup_file_path,
 )
+from api_pilot.services.scheduler_service import run_with_renewed_lock
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -58,14 +60,37 @@ def trigger_online_backup(
     settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
 ) -> BackupRecordRead:
-    """Trigger a zero-downtime SQLite online hot backup + cases/ archive."""
-    try:
-        record = create_online_backup(db=db, settings=settings)
-    except (ValueError, FileNotFoundError) as exc:
+    """Trigger a zero-downtime SQLite/PostgreSQL online hot backup + cases/ archive."""
+    coord = get_coordinator(settings)
+    holder: dict[str, BackupRecordRead] = {}
+    err_holder: list[Exception] = []
+
+    def _do_backup() -> None:
+        try:
+            holder["record"] = create_online_backup(db=db, settings=settings)
+        except Exception as exc:
+            err_holder.append(exc)
+
+    acquired = run_with_renewed_lock(
+        coord,
+        "maintenance:backup:exec",
+        ttl_seconds=120,
+        fn=_do_backup,
+    )
+    if not acquired:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another backup is currently in progress",
+        )
+    if err_holder:
+        exc = err_holder[0]
+        if isinstance(exc, (ValueError, FileNotFoundError)):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        raise exc
+    record = holder["record"]
 
     record_audit_log(
         db,

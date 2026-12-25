@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 import sys
@@ -61,8 +62,10 @@ def _is_host_allowlisted(
     hostname: str,
     ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
     allowed_hosts: Sequence[str],
+    *,
+    allow_domain_match: bool = True,
 ) -> bool:
-    """判断主机名或 IP 是否命中精确放行白名单（支持域名、*.通配符、IP 与 CIDR）。"""
+    """判断主机名或 IP 是否命中精确放行白名单（回环 IP 禁止普通域名与泛域名豁免）。"""
     if not allowed_hosts:
         return False
     clean_host = hostname.strip().lower().rstrip(".")
@@ -84,6 +87,11 @@ def _is_host_allowlisted(
             continue
         except ValueError:
             pass
+        # 回环目标仅允许显式 IP/CIDR 或显式 "localhost" 条目放行，杜绝域名/泛域名 DNS 劫持绕过
+        if not allow_domain_match:
+            if entry == "localhost" and clean_host == "localhost":
+                return True
+            continue
         # 域名精确或通配符匹配
         if entry.startswith("*."):
             suffix = entry[1:]  # 包含前导点 ".domain.com"
@@ -126,6 +134,13 @@ def _is_always_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
     return None
 
 
+def _is_loopback_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """判断 IP 本身或其内嵌 IPv4 地址（如 ::ffff:127.0.0.1）是否为回环地址。"""
+    if ip.is_loopback:
+        return True
+    return any(sub_ip.is_loopback for sub_ip in _extract_embedded_ipv4s(ip))
+
+
 def _is_blocked_ip(
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
     *,
@@ -147,7 +162,12 @@ def _is_blocked_ip(
         if mapped_reason is not None:
             return mapped_reason
     if not allow_private_networks and not ip.is_global:
-        if _is_host_allowlisted(hostname, ip, allowed_hosts):
+        if _is_host_allowlisted(
+            hostname,
+            ip,
+            allowed_hosts,
+            allow_domain_match=not _is_loopback_ip(ip),
+        ):
             return None
         return f"blocked non-global/private IP {ip}"
     return None
@@ -313,6 +333,21 @@ def validate_outbound_url(
     return cleaned
 
 
+async def validate_outbound_url_async(
+    url: str,
+    *,
+    allow_private_networks: bool = True,
+    allowed_hosts: Sequence[str] = (),
+) -> str:
+    """在工作线程中执行出站 URL SSRF 与 DNS 校验，避免阻塞 asyncio 事件循环。"""
+    return await asyncio.to_thread(
+        validate_outbound_url,
+        url,
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
+    )
+
+
 class SSRFSafeSyncBackend(httpcore.SyncBackend):
     """建连期强制执行 SSRF DNS 解析校验与 IP Pinning 的同步网络后端。"""
 
@@ -416,6 +451,8 @@ def create_ssrf_safe_httpx_client(
     **client_kwargs: Any,
 ) -> httpx.Client:
     """创建具备建连期 IP Pinning 与 SSRF 防护的同步 httpx.Client（Fail-Closed）。"""
+    # 默认禁用环境代理，杜绝 HTTP_PROXY/HTTPS_PROXY 绕过 IP Pinning
+    client_kwargs.setdefault("trust_env", False)
     if transport is not None:
         return httpx.Client(transport=transport, **client_kwargs)
     safe_transport = (
@@ -443,6 +480,7 @@ def create_ssrf_safe_async_httpx_client(
     **client_kwargs: Any,
 ) -> httpx.AsyncClient:
     """创建具备建连期 IP Pinning 与 SSRF 防护的异步 httpx.AsyncClient（Fail-Closed）。"""
+    client_kwargs.setdefault("trust_env", False)
     if transport is not None:
         return httpx.AsyncClient(transport=transport, **client_kwargs)
     safe_transport = (
@@ -495,7 +533,7 @@ async def fetch_bytes_with_safe_redirects(
     max_response_bytes: int = 20 * 1024 * 1024,
 ) -> tuple[int, bytes]:
     """Perform HTTP GET with per-hop SSRF validation, origin header stripping & size cap."""
-    current_url = validate_outbound_url(
+    current_url = await validate_outbound_url_async(
         url,
         allow_private_networks=allow_private_networks,
         allowed_hosts=allowed_hosts,
@@ -523,7 +561,7 @@ async def fetch_bytes_with_safe_redirects(
                     location = response.headers.get("location")
                     if not location:
                         break
-                    next_url = validate_outbound_url(
+                    next_url = await validate_outbound_url_async(
                         urljoin(current_url, location.strip()),
                         allow_private_networks=allow_private_networks,
                         allowed_hosts=allowed_hosts,
@@ -557,7 +595,7 @@ async def post_json_with_safe_redirects(
     max_response_bytes: int = 64 * 1024,
 ) -> httpx.Response:
     """POST JSON payload with per-hop SSRF validation and bounded streaming response body."""
-    current_url = validate_outbound_url(
+    current_url = await validate_outbound_url_async(
         url,
         allow_private_networks=allow_private_networks,
         allowed_hosts=allowed_hosts,
@@ -585,7 +623,7 @@ async def post_json_with_safe_redirects(
                     location = response.headers.get("location")
                     if location:
                         next_url = urljoin(current_url, location.strip())
-                        current_url = validate_outbound_url(
+                        current_url = await validate_outbound_url_async(
                             next_url,
                             allow_private_networks=allow_private_networks,
                             allowed_hosts=allowed_hosts,

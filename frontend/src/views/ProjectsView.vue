@@ -58,7 +58,7 @@ const projectForm = reactive({
 
 const exportModalVisible = ref(false);
 const exportingProject = ref<ProjectRead | null>(null);
-const maskSecretsOnExport = ref(false);
+const maskSecretsOnExport = ref(true);
 const exporting = ref(false);
 
 const importModalVisible = ref(false);
@@ -126,7 +126,7 @@ async function handleDeleteProject(proj: ProjectRead): Promise<void> {
 
 function openExportModal(proj: ProjectRead): void {
   exportingProject.value = proj;
-  maskSecretsOnExport.value = false;
+  maskSecretsOnExport.value = true;
   exportModalVisible.value = true;
 }
 

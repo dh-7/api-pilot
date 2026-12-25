@@ -1,5 +1,6 @@
 import { computed, ref } from 'vue';
 import { defineStore } from 'pinia';
+import { ApiClientError } from '@/api/client';
 import {
   cancelAiJob,
   listProjectAiJobs,
@@ -16,6 +17,8 @@ import type {
 } from '@/api/types';
 
 const ACTIVE_STATUSES = new Set<AiJobStatus>(['pending', 'running']);
+const POLL_BACKOFF_MS = [1500, 3000, 6000, 12000, 30000] as const;
+const MAX_CONSECUTIVE_POLL_FAILURES = 5;
 
 export function isAiJobActive(status: AiJobStatus): boolean {
   return ACTIVE_STATUSES.has(status);
@@ -29,9 +32,13 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
   const unreadDoneCount = ref(0);
   const lastCompletedStamp = ref(0);
   const lastDiagnoseCompletedStamp = ref(0);
+  const pollError = ref<string | null>(null);
 
   let generationSeq = 0;
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let inFlight = false;
+  let authStopped = false;
+  let consecutiveFailures = 0;
   let visibilityListenerBound = false;
 
   const activeJobs = computed(() => jobs.value.filter((j) => isAiJobActive(j.status)));
@@ -40,16 +47,27 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
 
   function stopPolling(): void {
     if (pollTimer !== null) {
-      clearInterval(pollTimer);
+      clearTimeout(pollTimer);
       pollTimer = null;
     }
+  }
+
+  function resetPollCircuit(): void {
+    authStopped = false;
+    consecutiveFailures = 0;
+    pollError.value = null;
+  }
+
+  function nextBackoffDelayMs(): number {
+    const idx = Math.min(consecutiveFailures, POLL_BACKOFF_MS.length - 1);
+    return POLL_BACKOFF_MS[idx] ?? 30000;
   }
 
   function handleVisibilityChange(): void {
     if (typeof document === 'undefined') return;
     if (document.visibilityState === 'hidden') {
       stopPolling();
-    } else if (activeProjectId.value && activeCount.value > 0) {
+    } else if (activeProjectId.value && activeCount.value > 0 && !authStopped && !pollError.value) {
       void refreshJobs();
       ensurePolling();
     }
@@ -61,23 +79,27 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     visibilityListenerBound = true;
   }
 
-  function ensurePolling(): void {
+  function scheduleNextPoll(delayMs: number): void {
     bindVisibilityListener();
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
       return;
     }
-    if (activeCount.value <= 0 || !activeProjectId.value) {
+    if (activeCount.value <= 0 || !activeProjectId.value || authStopped || pollError.value) {
       stopPolling();
       return;
     }
     if (pollTimer !== null) return;
-    pollTimer = setInterval(() => {
-      if (activeCount.value <= 0 || !activeProjectId.value) {
-        stopPolling();
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      if (activeCount.value <= 0 || !activeProjectId.value || authStopped || pollError.value) {
         return;
       }
       void refreshJobs();
-    }, 1500);
+    }, delayMs);
+  }
+
+  function ensurePolling(): void {
+    scheduleNextPoll(nextBackoffDelayMs());
   }
 
   function mergeJobsSnapshot(incoming: AiGenerationJobRead[]): void {
@@ -129,21 +151,51 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
 
   async function refreshJobs(): Promise<void> {
     const pid = activeProjectId.value;
-    if (!pid) return;
+    if (!pid || inFlight) return;
     const reqSeq = generationSeq;
     const isInitial = jobs.value.length === 0;
+    inFlight = true;
     if (isInitial) loading.value = true;
     try {
       const list = await listProjectAiJobs(pid, { limit: 30, offset: 0 });
       if (reqSeq !== generationSeq || activeProjectId.value !== pid) {
         return;
       }
+      resetPollCircuit();
       mergeJobsSnapshot(list);
-    } catch {
-      // 轮询失败时保持静默，避免刷屏打扰
+    } catch (err) {
+      if (reqSeq !== generationSeq || activeProjectId.value !== pid) {
+        return;
+      }
+      const statusCode =
+        err instanceof ApiClientError
+          ? err.status
+          : (err as { response?: { status?: number } } | null | undefined)?.response?.status;
+      if (statusCode === 401 || statusCode === 403 || statusCode === 404) {
+        authStopped = true;
+        stopPolling();
+      } else {
+        consecutiveFailures += 1;
+        stopPolling();
+        if (consecutiveFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
+          pollError.value = '后台任务状态同步连续失败，已暂停自动轮询';
+        }
+      }
     } finally {
-      if (isInitial && reqSeq === generationSeq) {
-        loading.value = false;
+      if (reqSeq === generationSeq) {
+        inFlight = false;
+        if (isInitial) {
+          loading.value = false;
+        }
+        if (
+          activeProjectId.value === pid &&
+          activeCount.value > 0 &&
+          !authStopped &&
+          !pollError.value &&
+          pollTimer === null
+        ) {
+          scheduleNextPoll(nextBackoffDelayMs());
+        }
       }
     }
   }
@@ -154,7 +206,9 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
       return;
     }
     generationSeq += 1;
+    inFlight = false;
     stopPolling();
+    resetPollCircuit();
     activeProjectId.value = normalized;
     jobs.value = [];
     unreadDoneCount.value = 0;
@@ -165,7 +219,9 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
 
   function clear(): void {
     generationSeq += 1;
+    inFlight = false;
     stopPolling();
+    resetPollCircuit();
     activeProjectId.value = null;
     jobs.value = [];
     unreadDoneCount.value = 0;
@@ -175,6 +231,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
   function openDrawer(): void {
     drawerOpen.value = true;
     unreadDoneCount.value = 0;
+    resetPollCircuit();
     if (activeProjectId.value) {
       void refreshJobs();
     }
@@ -188,6 +245,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     endpointId: number,
     payload: GenerateCasesRequest,
   ): Promise<AiGenerationJobRead> {
+    resetPollCircuit();
     const job = await submitEndpointGenerationAsync(endpointId, payload);
     if (activeProjectId.value === null) {
       activeProjectId.value = job.project_id;
@@ -201,6 +259,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     projectId: number,
     payload: GenerateFlowRequest,
   ): Promise<AiGenerationJobRead> {
+    resetPollCircuit();
     const job = await submitFlowGenerationAsync(projectId, payload);
     if (activeProjectId.value === null) {
       activeProjectId.value = job.project_id;
@@ -214,6 +273,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     projectId: number,
     payload: BatchGenerateEndpointsRequest,
   ): Promise<AiGenerationJobRead> {
+    resetPollCircuit();
     const job = await submitBatchEndpointsGenerationAsync(projectId, payload);
     if (activeProjectId.value === null) {
       activeProjectId.value = job.project_id;
@@ -237,6 +297,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     unreadDoneCount,
     lastCompletedStamp,
     lastDiagnoseCompletedStamp,
+    pollError,
     activeJobs,
     activeCount,
     badgeCount,

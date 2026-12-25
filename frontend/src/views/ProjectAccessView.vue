@@ -286,7 +286,10 @@ const usageLogColumns: DataTableColumns<LLMUsageLogRead> = [
 ];
 
 onMounted(() => void loadAll());
-watch(pid, () => void loadAll());
+watch(pid, () => {
+  newlyIssuedToken.value = '';
+  void loadAll();
+});
 </script>
 
 <template>
@@ -398,7 +401,10 @@ watch(pid, () => void loadAll());
           <NSelect v-model:value="tokenForm.role" :options="roleOptions" />
         </NFormItem>
         <NFormItem label="有效天数">
-          <NInputNumber v-model:value="tokenForm.expires_in_days" :min="1" :max="3650" style="width: 100%" />
+          <NSpace vertical :size="4" style="width: 100%">
+            <NInputNumber v-model:value="tokenForm.expires_in_days" :min="1" :max="365" style="width: 100%" />
+            <NText depth="3" style="font-size: 12px">生产环境有效天数上限为 365 天，建议定期轮换。</NText>
+          </NSpace>
         </NFormItem>
         <NSpace justify="end">
           <NButton @click="tokenModalOpen = false">取消</NButton>

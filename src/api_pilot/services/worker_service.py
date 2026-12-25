@@ -22,6 +22,7 @@ from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.models import Environment, TestRun, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.services.ai_job_service import (
+    _active_ai_jobs,
     claim_next_pending_ai_job,
     execute_ai_generation_job,
     reap_expired_ai_job_leases,
@@ -161,6 +162,10 @@ async def execute_claimed_run(
         logger.warning("Worker failed to prepare run %s: %s", run_id, exc)
         await asyncio.to_thread(_mark_run_failed, session_factory, run_id, worker_id=worker_id)
         return
+    except Exception:
+        logger.exception("Worker encountered unexpected error preparing run %s", run_id)
+        await asyncio.to_thread(_mark_run_failed, session_factory, run_id, worker_id=worker_id)
+        return
 
     if prepared is None:
         await asyncio.to_thread(_mark_run_failed, session_factory, run_id, worker_id=worker_id)
@@ -168,14 +173,18 @@ async def execute_claimed_run(
 
     input_payload, sanitized_payload, planned_items, secret_keys, run = prepared
     run_dir = active_runs_dir / str(run_id)
-    run_dir.mkdir(parents=True, exist_ok=True)
     input_path = run_dir / "input.json"
     output_path = run_dir / "result.json"
     stream_path = run_dir / "stream.ndjson"
-    input_path.write_text(
-        json.dumps(sanitized_payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+
+    def _write_sanitized_input() -> None:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        input_path.write_text(
+            json.dumps(sanitized_payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    await asyncio.to_thread(_write_sanitized_input)
     stdin_payload_json = json.dumps(input_payload, ensure_ascii=False)
 
     handle = _ActiveRunHandle(run_id=run_id)
@@ -308,13 +317,79 @@ async def run_worker_loop(
     in_flight: set[asyncio.Task[None]] = set()
     ai_in_flight: set[asyncio.Task[None]] = set()
     claimed_run_ids: set[int] = set()
+    claimed_ai_job_ids: set[int] = set()
     maintenance_ticker = (
         MaintenanceTicker(active_settings) if active_settings.enable_scheduler else None
     )
-    last_reap_at = 0.0
-    last_sched_at = 0.0
+    maintenance_task: asyncio.Task[Any] | None = None
+    heartbeat_task: asyncio.Task[None] | None = None
+    reaper_task: asyncio.Task[None] | None = None
+    schedule_task: asyncio.Task[None] | None = None
     poll_s = max(0.1, float(poll_interval))
+    hb_interval = min(10.0, max(2.0, float(active_settings.worker_heartbeat_interval_seconds)))
+    hb_ttl = max(20, int(active_settings.worker_lease_seconds))
+    reap_interval = max(5.0, min(float(active_settings.worker_lease_seconds) / 3.0, 15.0))
     health_file = resolve_worker_health_file(active_settings)
+
+    async def _heartbeat_loop() -> None:
+        while True:
+            await asyncio.sleep(hb_interval)
+            try:
+                await asyncio.to_thread(coord.heartbeat_worker, wid, ttl_seconds=hb_ttl)
+                await asyncio.to_thread(_write_worker_health_file, health_file, worker_id=wid)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Worker heartbeat refresh failed: %s", exc)
+
+    async def _reaper_loop() -> None:
+        while True:
+            try:
+                await reap_expired_leases(session_factory, settings=active_settings)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Worker reap_expired_leases failed: %s", exc, exc_info=True)
+            try:
+                await reap_expired_ai_job_leases(session_factory, settings=active_settings)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Worker reap_expired_ai_job_leases failed: %s", exc, exc_info=True
+                )
+            await asyncio.sleep(reap_interval)
+
+    async def _schedule_loop() -> None:
+        nonlocal maintenance_task
+        while True:
+            try:
+                await asyncio.to_thread(
+                    dispatch_due_schedules,
+                    session_factory,
+                    settings=active_settings,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Worker schedule dispatch failed: %s", exc, exc_info=True)
+
+            if maintenance_ticker is not None and (
+                maintenance_task is None or maintenance_task.done()
+            ):
+                async def _run_maintenance() -> None:
+                    try:
+                        await asyncio.to_thread(maintenance_ticker.tick, session_factory)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Worker maintenance tick failed: %s", exc, exc_info=True
+                        )
+
+                # 单飞后台维护协程，防止大库 pg_dump 阻塞心跳刷新与任务抢占
+                maintenance_task = asyncio.create_task(_run_maintenance())
+            await asyncio.sleep(15.0)
 
     logger.info(
         "ApiPilot worker %s started (concurrency=%d, ai_concurrency=%d, coord=%s)",
@@ -324,44 +399,15 @@ async def run_worker_loop(
         coord.mode,
     )
     try:
-        _write_worker_health_file(health_file, worker_id=wid)
+        # 启动后台心跳协程前先同步落盘首次健康文件与 Redis 心跳，避免探针冷启动误判
+        await asyncio.to_thread(_write_worker_health_file, health_file, worker_id=wid)
+        await asyncio.to_thread(coord.heartbeat_worker, wid, ttl_seconds=hb_ttl)
+        heartbeat_task = asyncio.create_task(_heartbeat_loop())
+        reaper_task = asyncio.create_task(_reaper_loop())
+        if active_settings.enable_scheduler:
+            schedule_task = asyncio.create_task(_schedule_loop())
+
         while stop_event is None or not stop_event.is_set():
-            await asyncio.to_thread(
-                coord.heartbeat_worker,
-                wid,
-                ttl_seconds=max(20, int(active_settings.worker_lease_seconds)),
-            )
-            _write_worker_health_file(health_file, worker_id=wid)
-
-            now_mono = asyncio.get_running_loop().time()
-            if now_mono - last_reap_at >= 10.0:
-                try:
-                    await reap_expired_leases(session_factory, settings=active_settings)
-                except Exception as exc:
-                    logger.warning("Worker reap_expired_leases failed: %s", exc, exc_info=True)
-                try:
-                    await reap_expired_ai_job_leases(session_factory, settings=active_settings)
-                except Exception as exc:
-                    logger.warning(
-                        "Worker reap_expired_ai_job_leases failed: %s", exc, exc_info=True
-                    )
-                last_reap_at = now_mono
-
-            if active_settings.enable_scheduler and now_mono - last_sched_at >= 15.0:
-                try:
-                    await asyncio.to_thread(
-                        dispatch_due_schedules,
-                        session_factory,
-                        settings=active_settings,
-                    )
-                    if maintenance_ticker is not None:
-                        await asyncio.to_thread(maintenance_ticker.tick, session_factory)
-                except Exception as exc:
-                    logger.warning(
-                        "Worker scheduler/maintenance tick failed: %s", exc, exc_info=True
-                    )
-                last_sched_at = now_mono
-
             while len(in_flight) < max_slots:
                 claimed_id = await asyncio.to_thread(
                     claim_next_pending_run,
@@ -397,6 +443,7 @@ async def run_worker_loop(
                 )
                 if claimed_ai_id is None:
                     break
+                claimed_ai_job_ids.add(claimed_ai_id)
                 ai_task = asyncio.create_task(
                     execute_ai_generation_job(
                         session_factory,
@@ -409,8 +456,23 @@ async def run_worker_loop(
                 ai_in_flight.add(ai_task)
                 ai_task.add_done_callback(ai_in_flight.discard)
 
+                def _discard_claimed_ai(
+                    _t: asyncio.Task[None],
+                    jid: int = claimed_ai_id,
+                ) -> None:
+                    claimed_ai_job_ids.discard(jid)
+
+                ai_task.add_done_callback(_discard_claimed_ai)
+
             await asyncio.sleep(poll_s)
     finally:
+        # 停机序：先停巡检与调度派发 → 保持心跳存活期间排干在途任务 → 最后收尾维护与心跳
+        bg_stop_tasks = [t for t in (reaper_task, schedule_task) if t is not None]
+        for t in bg_stop_tasks:
+            t.cancel()
+        if bg_stop_tasks:
+            await asyncio.gather(*bg_stop_tasks, return_exceptions=True)
+
         all_tasks = in_flight | ai_in_flight
         if all_tasks:
             await asyncio.wait(all_tasks, timeout=active_settings.graceful_shutdown_timeout_seconds)
@@ -418,10 +480,31 @@ async def run_worker_loop(
                 handle = _active_runs.get(rid)
                 if handle is not None:
                     handle.request_shutdown()
+            for jid in list(claimed_ai_job_ids):
+                ai_handle = _active_ai_jobs.get(jid)
+                if ai_handle is not None:
+                    ai_handle.request_shutdown()
             for t in list(all_tasks):
                 if not t.done():
                     t.cancel()
             await asyncio.gather(*all_tasks, return_exceptions=True)
+
+        if maintenance_task is not None and not maintenance_task.done():
+            maint_timeout = min(
+                5.0,
+                max(1.0, float(active_settings.graceful_shutdown_timeout_seconds) / 4.0),
+            )
+            _done, pending_maint = await asyncio.wait({maintenance_task}, timeout=maint_timeout)
+            for mt in pending_maint:
+                mt.cancel()
+            if pending_maint:
+                await asyncio.gather(*pending_maint, return_exceptions=True)
+
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat_task
+
         await asyncio.to_thread(coord.remove_worker, wid)
         with suppress(OSError):
             health_file.unlink(missing_ok=True)

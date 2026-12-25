@@ -48,6 +48,11 @@ def upgrade() -> None:
             tables=[Base.metadata.tables[ProjectMockToken.__tablename__]],
             checkfirst=False,
         )
+        _ensure_index(
+            "case_results",
+            "ix_case_results_run_status_id",
+            ["run_id", "status", "id"],
+        )
     else:
         inspector = inspect(bind)
         if not inspector.has_table(ProjectMockToken.__tablename__):
@@ -61,11 +66,34 @@ def upgrade() -> None:
             ["project_id", "revoked_at"],
         )
 
-    _ensure_index(
-        "case_results",
-        "ix_case_results_run_status_id",
-        ["run_id", "status", "id"],
-    )
+        is_pg = bind.dialect.name == "postgresql"
+        has_case_results = inspector.has_table("case_results")
+        existing_cr_indexes = (
+            {idx["name"] for idx in inspector.get_indexes("case_results")}
+            if has_case_results
+            else set()
+        )
+        if (
+            is_pg
+            and has_case_results
+            and "ix_case_results_run_status_id" not in existing_cr_indexes
+        ):
+            # 热表建索引使用 CONCURRENTLY 并临时放宽 lock_timeout，避免阻塞读写或被 5s 超时误杀
+            with op.get_context().autocommit_block():
+                try:
+                    op.execute("SET lock_timeout = '0'")
+                    op.execute(
+                        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_case_results_run_status_id "
+                        "ON case_results (run_id, status, id)"
+                    )
+                finally:
+                    op.execute("SET lock_timeout = '5s'")
+        elif has_case_results:
+            _ensure_index(
+                "case_results",
+                "ix_case_results_run_status_id",
+                ["run_id", "status", "id"],
+            )
 
     from api_pilot.core.migrations import sync_schema_migrations_ledger
 
@@ -77,5 +105,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """保留核心数据，不执行破坏性删表或删索引。"""
-    return None
+    """前向生产迁移禁止假回滚，回退请通过备份恢复。"""
+    raise NotImplementedError(
+        "Forward-only production migration; restore from backup to roll back."
+    )

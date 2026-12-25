@@ -11,7 +11,15 @@ const SENSITIVE_HEADER_NAMES = new Set([
   'set-cookie',
 ]);
 const SENSITIVE_KEY_RE = /(password|passwd|secret|token|api[_-]?key|private[_-]?key)/i;
+const SENSITIVE_COOKIE_KEY_RE = /(session|sid|jsessionid|phpsessid|csrf|xsrf|auth|token|jwt|secret|password|key)/i;
 const PLACEHOLDER_RE = /^\{\{[^{}]+\}\}$/;
+// 负向前瞻跳过以 {{ 开头的变量占位符，确保 token={{t}}&password=realpwd 仅脱敏明文
+const INLINE_SENSITIVE_KV_RE =
+  /((?:"|')?(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token)(?:"|')?\s*[:=]\s*)(?:"((?!\{\{)[^"]+)"|'((?!\{\{)[^']+)'|((?!\{\{)[^\s&'",;}{]+))/gi;
+const INLINE_BEARER_RE = /(Bearer\s+)(?!\{\{)[A-Za-z0-9._\-+/=]{8,}/gi;
+const INLINE_SK_RE = /(?<!\{\{)\bsk-[A-Za-z0-9_-]{8,}\b/gi;
+const RAW_TOKEN_PATTERN_RE = /(Bearer\s+[A-Za-z0-9._\-+/=]{8,}|\bsk-[A-Za-z0-9_-]{8,}\b)/i;
+const QUICK_DEBUG_KEY_PREFIX = 'apipilot_quick_debug_';
 
 export interface QuickDebugTabDraft {
   id: string;
@@ -64,6 +72,54 @@ export function sanitizeValueForSession(value: unknown): unknown {
   return value;
 }
 
+function sanitizeRawTextForSession(raw: string): string {
+  if (!raw) return '';
+  const hasTemplate = /\{\{/.test(raw);
+  const looksSensitive = SENSITIVE_KEY_RE.test(raw) || RAW_TOKEN_PATTERN_RE.test(raw);
+  if (!looksSensitive) return raw;
+  // 无占位符时保持清空契约（兼容 phase18QaPower 单测）
+  if (!hasTemplate) return '';
+  return raw
+    .replace(INLINE_SENSITIVE_KV_RE, (_m, prefix: string, dq?: string, sq?: string) => {
+      if (dq !== undefined) return `${prefix}"***"`;
+      if (sq !== undefined) return `${prefix}'***'`;
+      return `${prefix}***`;
+    })
+    .replace(INLINE_BEARER_RE, '$1***')
+    .replace(INLINE_SK_RE, '***');
+}
+
+function sanitizeCookiesForSession(cookies: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(cookies || {})) {
+    if (SENSITIVE_COOKIE_KEY_RE.test(k) && v !== null && v !== undefined && v !== '' && !isPlaceholder(v)) {
+      out[k] = '';
+    } else {
+      out[k] = sanitizeValueForSession(v);
+    }
+  }
+  return out;
+}
+
+function sanitizeRedisArgsForSession(args: unknown[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const val = String(args[i] ?? '');
+    const prev = i > 0 ? String(args[i - 1] ?? '').trim().toUpperCase() : '';
+    const isAuthArg = prev === 'AUTH';
+    const isLongOpaque = !isPlaceholder(val) && val.length >= 24 && /^[A-Za-z0-9._\-+/=:]+$/.test(val);
+    if (
+      !isPlaceholder(val) &&
+      (isAuthArg || SENSITIVE_KEY_RE.test(val) || RAW_TOKEN_PATTERN_RE.test(val) || isLongOpaque)
+    ) {
+      out.push('');
+    } else {
+      out.push(val);
+    }
+  }
+  return out;
+}
+
 export function sanitizeDraftForSession(draft: QuickDebugTabDraft): QuickDebugTabDraft {
   const safeHeaders: Record<string, string> = {};
   for (const [k, v] of Object.entries(draft.headers || {})) {
@@ -83,17 +139,11 @@ export function sanitizeDraftForSession(draft: QuickDebugTabDraft): QuickDebugTa
       const parsed = JSON.parse(safeJsonRaw) as unknown;
       safeJsonRaw = JSON.stringify(sanitizeValueForSession(parsed), null, 2);
     } catch {
-      // 非合法 JSON 文本且疑似包含敏感字面值时清空，宁可重填不落盘明文
-      if (SENSITIVE_KEY_RE.test(safeJsonRaw) && !/\{\{/.test(safeJsonRaw)) {
-        safeJsonRaw = '';
-      }
+      safeJsonRaw = sanitizeRawTextForSession(safeJsonRaw);
     }
   }
 
-  const safeRawBody =
-    draft.rawBodyRaw && SENSITIVE_KEY_RE.test(draft.rawBodyRaw) && !/\{\{/.test(draft.rawBodyRaw)
-      ? ''
-      : draft.rawBodyRaw || '';
+  const safeRawBody = draft.rawBodyRaw ? sanitizeRawTextForSession(draft.rawBodyRaw) : '';
 
   const safeDataChecks: DataCheckRule[] = Array.isArray(draft.dataChecks)
     ? draft.dataChecks.map((rule) => ({
@@ -102,7 +152,9 @@ export function sanitizeDraftForSession(draft: QuickDebugTabDraft): QuickDebugTa
           rule.params && typeof rule.params === 'object'
             ? ((sanitizeValueForSession(rule.params) as Record<string, unknown>) ?? {})
             : {},
-        redis_args: Array.isArray(rule.redis_args) ? [...rule.redis_args] : undefined,
+        redis_args: Array.isArray(rule.redis_args)
+          ? sanitizeRedisArgsForSession(rule.redis_args)
+          : undefined,
       }))
     : [];
 
@@ -113,7 +165,7 @@ export function sanitizeDraftForSession(draft: QuickDebugTabDraft): QuickDebugTa
     path: draft.path,
     headers: safeHeaders,
     query: (sanitizeValueForSession(draft.query || {}) as Record<string, unknown>) ?? {},
-    cookies: (sanitizeValueForSession(draft.cookies || {}) as Record<string, unknown>) ?? {},
+    cookies: sanitizeCookiesForSession(draft.cookies || {}),
     bodyMode: draft.bodyMode,
     jsonBodyRaw: safeJsonRaw,
     rawBodyRaw: safeRawBody,
@@ -121,6 +173,25 @@ export function sanitizeDraftForSession(draft: QuickDebugTabDraft): QuickDebugTa
     dataChecks: safeDataChecks,
     runDataChecks: Boolean(draft.runDataChecks),
   };
+}
+
+export function clearAllQuickDebugStorage(): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    // 先收集全部匹配前缀的键再统一删除，防止边遍历索引边删除导致漏删
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i += 1) {
+      const key = sessionStorage.key(i);
+      if (key && key.startsWith(QUICK_DEBUG_KEY_PREFIX)) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      sessionStorage.removeItem(key);
+    }
+  } catch {
+    // 忽略存储受限异常
+  }
 }
 
 function tabsStorageKey(pid: number): string {

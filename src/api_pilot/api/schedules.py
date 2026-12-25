@@ -40,7 +40,7 @@ from api_pilot.services.auth_service import (
 from api_pilot.services.notification_service import (
     build_notification_payload,
     evaluate_provider_response,
-    parse_and_validate_webhook_url,
+    parse_and_validate_webhook_url_async,
 )
 from api_pilot.services.runner_service import SuiteRunValidationError
 from api_pilot.services.scheduler_service import (
@@ -114,7 +114,7 @@ async def test_project_schedule_notify(
         raw_url = str(payload.webhook_url or "").strip()
 
     try:
-        target = parse_and_validate_webhook_url(
+        target = await parse_and_validate_webhook_url_async(
             raw_url,
             allow_private_networks=settings.allow_private_network_urls,
             allowed_hosts=parse_csv_list(settings.allowed_target_hosts),

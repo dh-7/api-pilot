@@ -13,13 +13,26 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from api_pilot.core.sec.redact import _SENSITIVE_HEADER_NAMES
 from api_pilot.models import Environment, ProjectDataFile, TestCase, TestSuite
 from api_pilot.services.case_storage import read_project_data_file
+from api_pilot.services.portable_yaml import (
+    _AUTH_META_KEYS,
+    _SECRET_KEY_RE,
+    _mask_sensitive_mapping,
+)
 
 _IDENT_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9_]")
 _PLACEHOLDER_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}")
-_SENSITIVE_HEADER_KEYS = frozenset(
-    {"authorization", "proxy-authorization", "x-api-key", "cookie", "set-cookie"}
+_SENSITIVE_HEADER_KEYS = _SENSITIVE_HEADER_NAMES
+_SENSITIVE_COOKIE_KEY_RE = re.compile(
+    r"(session|sid|jsessionid|phpsessid|csrf|xsrf|auth|token|jwt|secret|password|key)",
+    re.IGNORECASE,
+)
+_RAW_SECRET_HINT_RE = re.compile(
+    r"(bearer\s+[A-Za-z0-9._\-]{8,}|sk-[A-Za-z0-9_\-]{8,}|"
+    r"(password|passwd|secret|token|api[-_]?key)\s*[:=]\s*['\"]?[^\s&'\",{}]{2,})",
+    re.IGNORECASE,
 )
 
 _HELPERS_PY = '''"""自包含 HTTP 测试执行辅助库（零 ApiPilot 平台依赖）。"""
@@ -615,11 +628,31 @@ def _sanitize_headers(headers: dict[str, Any] | None) -> dict[str, str]:
     for k, v in (headers or {}).items():
         ks = str(k)
         vs = str(v)
-        if ks.lower() in _SENSITIVE_HEADER_KEYS and "{{" not in vs:
+        if (ks.lower() in _SENSITIVE_HEADER_KEYS or _SECRET_KEY_RE.search(ks)) and "{{" not in vs:
             out[ks] = f"{{{{{ks.lower().replace('-', '_')}}}}}"
         else:
             out[ks] = vs
     return out
+
+
+def _sanitize_cookies(cookies: dict[str, Any] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in (cookies or {}).items():
+        ks = str(k)
+        vs = str(v) if v is not None else ""
+        if _SENSITIVE_COOKIE_KEY_RE.search(ks) and "{{" not in vs:
+            out[ks] = "***"
+        else:
+            out[ks] = v
+    return out
+
+
+def _sanitize_raw_body_for_export(raw_body: Any) -> Any:
+    if not isinstance(raw_body, str) or not raw_body:
+        return raw_body
+    if "{{" not in raw_body and _RAW_SECRET_HINT_RE.search(raw_body):
+        return "***"
+    return raw_body
 
 
 def _case_to_export_dict(
@@ -656,6 +689,23 @@ def _case_to_export_dict(
     req = dict(case.request_data or {})
     if isinstance(req.get("headers"), dict):
         req["headers"] = _sanitize_headers(req["headers"])
+    if isinstance(req.get("cookies"), dict):
+        req["cookies"] = _sanitize_cookies(req["cookies"])
+    for mapping_key in ("query", "json_body", "form_body"):
+        if mapping_key in req and req[mapping_key] is not None:
+            req[mapping_key] = _mask_sensitive_mapping(req[mapping_key], mask_secrets=True)
+    if "raw_body" in req and req["raw_body"] is not None:
+        req["raw_body"] = _sanitize_raw_body_for_export(req["raw_body"])
+
+    raw_data_checks = list(getattr(case, "data_checks", None) or [])
+    sanitized_checks: list[Any] = []
+    for chk in raw_data_checks:
+        if isinstance(chk, dict) and "params" in chk and chk["params"] is not None:
+            next_chk = dict(chk)
+            next_chk["params"] = _mask_sensitive_mapping(chk["params"], mask_secrets=True)
+            sanitized_checks.append(next_chk)
+        else:
+            sanitized_checks.append(chk)
 
     return {
         "case_id": case.id,
@@ -670,7 +720,7 @@ def _case_to_export_dict(
         "extract": list(case.extract_rules or []),
         "assertions": list(case.assertions or []),
         "dataset_rows": dataset_rows,
-        "data_checks": list(getattr(case, "data_checks", None) or []),
+        "data_checks": sanitized_checks,
     }
 
 
@@ -902,7 +952,11 @@ def export_cases_as_pytest_zip(
     config_payload: dict[str, Any] = {
         "base_url": env.base_url if env is not None else "",
         "verify_tls": bool(env.verify_tls) if env is not None else True,
-        "global_vars": dict(env.global_vars or {}) if env is not None else {},
+        "global_vars": (
+            _mask_sensitive_mapping(dict(env.global_vars or {}), mask_secrets=True)
+            if env is not None
+            else {}
+        ),
         "secret_keys": secret_keys,
         "service_urls": dict(getattr(env, "service_urls", None) or {}) if env is not None else {},
         "default_headers": (
@@ -910,8 +964,27 @@ def export_cases_as_pytest_zip(
             if env is not None
             else {}
         ),
-        "auth_config": getattr(env, "auth_config", None) if env is not None else None,
-        "auth_profiles": dict(getattr(env, "auth_profiles", None) or {}) if env is not None else {},
+        "auth_config": (
+            _mask_sensitive_mapping(
+                getattr(env, "auth_config", None),
+                mask_secrets=True,
+                exempt_keys=_AUTH_META_KEYS,
+            )
+            if env is not None and getattr(env, "auth_config", None) is not None
+            else None
+        ),
+        "auth_profiles": (
+            {
+                str(k): _mask_sensitive_mapping(
+                    v,
+                    mask_secrets=True,
+                    exempt_keys=_AUTH_META_KEYS,
+                )
+                for k, v in dict(getattr(env, "auth_profiles", None) or {}).items()
+            }
+            if env is not None
+            else {}
+        ),
         "setup_failure_policy": (
             setup_failure_policy
             if setup_failure_policy in {"fail_fast", "dependents_only"}

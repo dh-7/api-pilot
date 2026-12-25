@@ -49,6 +49,7 @@ from api_pilot.services.auth_service import (
     count_active_superadmins,
     create_access_token,
     ensure_initial_admin,
+    forbid_api_token,
     get_client_ip,
     issue_project_api_token,
     record_audit_log,
@@ -616,6 +617,7 @@ def add_project_member(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> ProjectMemberRead:
     """Add or upsert a user's project RBAC role (project admin only)."""
+    forbid_api_token(principal, "project member management")
     require_project_access(db, principal, pid, min_role="admin")
     target_user: User | None = None
     if payload.user_id is not None:
@@ -641,9 +643,25 @@ def add_project_member(
             ProjectMember.user_id == target_user.id,
         )
     ).first()
+    downgraded_tokens = 0
     if existing is not None:
         existing.role = payload.role
         member = existing
+        # 已有成员角色变更时同步收紧其项目关联 ApiToken 权限，防止高权令牌残留
+        role_levels_str: dict[str, int] = {str(k): v for k, v in ROLE_LEVELS.items()}
+        new_level = role_levels_str.get(payload.role, 1)
+        project_tokens = list(
+            db.scalars(
+                select(ApiToken).where(
+                    ApiToken.project_id == pid,
+                    ApiToken.user_id == target_user.id,
+                )
+            ).all()
+        )
+        for tok in project_tokens:
+            if role_levels_str.get(tok.role, 1) > new_level:
+                tok.role = payload.role
+                downgraded_tokens += 1
     else:
         member = ProjectMember(project_id=pid, user_id=target_user.id, role=payload.role)
         db.add(member)
@@ -656,7 +674,11 @@ def add_project_member(
         resource_id=member.id,
         project_id=pid,
         principal=principal,
-        detail={"target_username": target_user.username, "role": member.role},
+        detail={
+            "target_username": target_user.username,
+            "role": member.role,
+            "downgraded_tokens": downgraded_tokens,
+        },
         request=request,
     )
     return _serialize_member(member, target_user)
@@ -687,6 +709,7 @@ def update_project_member(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> ProjectMemberRead:
     """Update an existing project member's role (project admin only)."""
+    forbid_api_token(principal, "project member management")
     require_project_access(db, principal, pid, min_role="admin")
     member = _get_member_or_404(db, pid, uid)
     target_user = get_or_404(db, User, uid, "User")
@@ -735,6 +758,7 @@ def remove_project_member(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> DeleteResponse:
     """Remove a user from a project (project admin only)."""
+    forbid_api_token(principal, "project member management")
     require_project_access(db, principal, pid, min_role="admin")
     member = _get_member_or_404(db, pid, uid)
     member_id = member.id
@@ -772,6 +796,7 @@ def list_project_tokens(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> list[ApiToken]:
     """List all CI/CD API tokens scoped to a project (project admin only)."""
+    forbid_api_token(principal, "project token management")
     require_project_access(db, principal, pid, min_role="admin")
     return list(
         db.scalars(
@@ -796,7 +821,17 @@ def create_project_token(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> ApiTokenIssuedResponse:
     """Issue a new project-scoped CI/CD API token (plaintext returned once)."""
+    forbid_api_token(principal, "project token management")
     require_project_access(db, principal, pid, min_role="admin")
+    if settings.app_env.strip().lower() in {"prod", "production"} and (
+        payload.expires_in_days is None
+        or payload.expires_in_days < 1
+        or payload.expires_in_days > 365
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Production API tokens must specify expires_in_days between 1 and 365",
+        )
     owner = _resolve_actor_user(db, principal, settings)
     token_row, raw_token = issue_project_api_token(
         db,
@@ -839,6 +874,7 @@ def revoke_project_token(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> DeleteResponse:
     """Revoke a project-scoped API token immediately (project admin only)."""
+    forbid_api_token(principal, "project token management")
     require_project_access(db, principal, pid, min_role="admin")
     token_row = db.get(ApiToken, tid)
     if token_row is None or token_row.project_id != pid:
