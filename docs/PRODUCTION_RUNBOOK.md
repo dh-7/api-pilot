@@ -1,6 +1,6 @@
 # ApiPilot 生产部署与运维手册（PRODUCTION_RUNBOOK）
 
-> 适用范围：企业内网 Docker Compose 单机全栈 / Kubernetes 多副本集群（基线数据库版本 `V014`，应用版本 `0.2.0`）。
+> 适用范围：企业内网 Docker Compose 单机全栈 / Kubernetes 多副本集群（基线数据库版本 `V014`，应用版本 `1.0.0`）。
 > 相关模板：[.env.production.example](../.env.production.example)、[docker-compose.yml](../docker-compose.yml)、[deploy/k8s/](../deploy/k8s/)、[deploy/Caddyfile.example](../deploy/Caddyfile.example)、[deploy/nginx.conf.example](../deploy/nginx.conf.example)。
 
 ---
@@ -82,7 +82,7 @@ docker compose --env-file .env.production exec worker api-pilot worker-health --
 
 ### 方案 B：Kubernetes 多副本集群
 
-上线前先将 `deploy/k8s/*.yaml` 中的占位镜像 `ghcr.io/your-org/api-pilot:0.2.0` 替换为实际镜像地址与固定版本 Tag，并通过 KMS / ExternalSecrets 注入 `apipilot-secrets`。严格按以下顺序应用：
+上线前先将 `deploy/k8s/*.yaml` 中的占位镜像 `ghcr.io/your-org/api-pilot:1.0.0` 替换为实际镜像地址与固定版本 Tag，并通过 KMS / ExternalSecrets 注入 `apipilot-secrets`。严格按以下顺序应用：
 
 ```bash
 # 1. 命名空间与共享 PVC（无 RWX 存储时请先按第 1 节调整 YAML）
@@ -165,6 +165,24 @@ api-pilot restore-backup /data/backups/<archive>.tar.gz \
 api-pilot migrate --status
 ```
 
+Docker Compose 全栈停写与事务性恢复示例（**注意**：`migrate` 服务未挂载 `/data/backups` 与 `/data/cases` 卷，恢复必须使用挂载了这两个卷的 `worker` 一次性容器）：
+
+```bash
+# 1. 只读校验归档完整性与 SHA-256（不写入磁盘/数据库）
+docker compose --env-file .env.production exec -T worker \
+  api-pilot restore-backup /data/backups/<archive>.tar.gz --dry-run
+
+# 2. 停写 API 与 Worker
+docker compose --env-file .env.production stop api worker
+
+# 3. 使用挂载了备份与用例卷的 worker 一次性容器执行事务性恢复
+docker compose --env-file .env.production run --rm --no-deps worker \
+  api-pilot restore-backup /data/backups/<archive>.tar.gz --cases-dir /data/cases
+
+# 4. 重启服务并核验就绪状态
+docker compose --env-file .env.production start api worker
+```
+
 > PostgreSQL 大库建议同步启用托管实例 PITR / 定时 `pg_dump` 异地备份；跨方言逻辑快照适合小中型迁移与灾备校验。`pg_dump`/`pg_restore` 已默认携带 `--no-comments`（兼容非 superuser 托管库）且恢复启用 `--single-transaction --exit-on-error`。Alembic 迁移为严格前向不可假降级策略（`downgrade()` 显式抛出 `NotImplementedError`），数据库回退必须通过备份恢复执行。
 >
 > **K8s 优雅停机预算**：Worker 配置 `GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS=45`（`terminationGracePeriodSeconds: 60` 预留 15s 收尾缓冲）；排干期间心跳协程保持存活，防止 `livenessProbe`（60s）误判触发强杀。
@@ -196,7 +214,9 @@ api-pilot eval-llm --scenario all --min-score 0.80 \
   --report-md reports/eval_report.md
 ```
 
-也可在 GitHub Actions 中手动触发 `ApiPilot Real LLM Golden Evaluation` 工作流并选择目标 `scenario`。
+也可在 GitHub Actions 中手动触发 `ApiPilot Real LLM Golden Evaluation` 工作流并选择目标 `scenario`：
+- 触发前请在仓库 `Settings → Secrets and variables → Actions` 配置 Secret `LLM_API_KEY`，以及 Variables `LLM_PROVIDER`、`LLM_BASE_URL`、`LLM_MODEL`；
+- 手动触发时建议勾选 `require_real_llm=true`（缺少 Secret 时立即失败，避免静默回退至 `mock` 模式误判评测结论）。
 
 ---
 

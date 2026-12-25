@@ -330,7 +330,7 @@ onMounted(() => {
         <div class="brand" role="button" tabindex="0" @click="router.push('/projects')">
           <Rocket :size="20" class="brand-icon" />
           <span class="brand-name">ApiPilot</span>
-          <NTag v-if="!isCompactHeader" size="tiny" :bordered="false" type="success">v0.2.0</NTag>
+          <NTag v-if="!isCompactHeader" size="tiny" :bordered="false" type="success">v1.0.0</NTag>
         </div>
 
         <NSelect

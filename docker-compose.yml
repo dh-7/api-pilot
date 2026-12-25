@@ -42,7 +42,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ${APIPILOT_IMAGE:-apipilot:0.2.0}
+    image: ${APIPILOT_IMAGE:-apipilot:1.0.0}
     container_name: apipilot-migrate
     restart: "no"
     env_file:
@@ -56,7 +56,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ${APIPILOT_IMAGE:-apipilot:0.2.0}
+    image: ${APIPILOT_IMAGE:-apipilot:1.0.0}
     restart: unless-stopped
     ports:
       # 默认绑定回环，通过前置 Caddy/Nginx 提供 HTTPS（见 deploy/）
@@ -98,7 +98,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ${APIPILOT_IMAGE:-apipilot:0.2.0}
+    image: ${APIPILOT_IMAGE:-apipilot:1.0.0}
     restart: unless-stopped
     env_file:
       - .env.production

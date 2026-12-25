@@ -24,6 +24,15 @@ on:
         description: Minimum acceptable overall evaluation score (0.0 ~ 1.0)
         required: false
         default: "0.80"
+      timeout:
+        description: LLM request timeout in seconds
+        required: false
+        default: "120"
+      require_real_llm:
+        description: Fail fast if LLM_API_KEY secret is missing instead of falling back to mock
+        type: boolean
+        required: false
+        default: false
   schedule:
     - cron: "0 2 * * 0"
 
@@ -47,9 +56,15 @@ jobs:
           LLM_MODEL: ${{ vars.LLM_MODEL || 'deepseek-chat' }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY || 'sk-mock' }}
         run: |
+          echo "Effective LLM_MODE=${LLM_MODE} LLM_PROVIDER=${LLM_PROVIDER} LLM_MODEL=${LLM_MODEL}"
+          if [ "${{ github.event.inputs.require_real_llm }}" = "true" ] && [ "${LLM_MODE}" != "openai_compatible" ]; then
+            echo "ERROR: require_real_llm=true but LLM_API_KEY secret is not configured (got LLM_MODE=${LLM_MODE})" >&2
+            exit 1
+          fi
           uv run api-pilot eval-llm \
             --scenario "${{ github.event.inputs.scenario || 'ecommerce' }}" \
             --min-score "${{ github.event.inputs.min_score || '0.80' }}" \
+            --timeout "${{ github.event.inputs.timeout || '120' }}" \
             --report-out reports/llm_eval_report.json \
             --report-md reports/llm_eval_report.md
       - name: Upload Evaluation Report

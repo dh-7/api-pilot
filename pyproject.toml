@@ -1,6 +1,6 @@
 [project]
 name = "api-pilot"
-version = "0.2.0"
+version = "1.0.0"
 description = "AI-assisted OpenAPI test generation, execution, and diagnosis platform"
 readme = "README.md"
 requires-python = ">=3.12"

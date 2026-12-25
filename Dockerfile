@@ -1,5 +1,5 @@
-# Stage 1: 构建 Vue 3 前端静态包
-FROM node:20.18-alpine AS frontend-builder
+# Stage 1: 构建 Vue 3 前端静态包（产物架构无关，使用原生构建平台避免 arm64 QEMU 模拟超时或 OOM）
+FROM --platform=$BUILDPLATFORM node:20.18-alpine AS frontend-builder
 WORKDIR /app/frontend
 COPY frontend/package.json frontend/package-lock.json* ./
 RUN npm ci --no-audit --no-fund

@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
+from api_pilot import __version__
 from api_pilot.api import api_router
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import SessionLocal, get_db, init_db
@@ -276,7 +277,7 @@ _hide_docs_at_boot = (
 
 app = FastAPI(
     title="ApiPilot",
-    version="0.2.0",
+    version=__version__,
     description="AI-assisted OpenAPI test generation, execution, and diagnosis platform",
     lifespan=lifespan,
     docs_url=None if _hide_docs_at_boot else "/docs",

@@ -32,6 +32,7 @@ from openai import (
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
+from api_pilot import __version__
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import db_utc_datetime, session_factory_from_db
 from api_pilot.core.mock_llm import generate_mock_completion
@@ -140,7 +141,7 @@ _NON_RETRYABLE_OPENAI_ERRORS = (
     NotFoundError,
     UnprocessableEntityError,
 )
-_OPENCODE_DEFAULT_USER_AGENT = "ApiPilot/0.2.0"
+_OPENCODE_DEFAULT_USER_AGENT = f"ApiPilot/{__version__}"
 # OpenCode Go 要求携带稳定会话 ID 以维持路由一致性与提示词缓存命中
 _OPENCODE_SESSION_ID = f"ses_apipilot_{uuid.uuid4().hex[:16]}"
 _quota_lock = threading.Lock()

@@ -78,7 +78,7 @@ jobs:
           APIPILOT_TEST_REDIS_URL: redis://127.0.0.1:6379/0
           LLM_MODE: mock
         run: uv run pytest tests/test_pg_redis_integration.py -v
-      - name: Run enterprise M1-M6 and Phase 17-23 regression tests
+      - name: Run enterprise M1-M6 and Phase 17-24 regression tests
         env:
           DATABASE_URL: postgresql+psycopg://apipilot:apipilot_ci_password@127.0.0.1:5432/apipilot_test
           LLM_MODE: mock
