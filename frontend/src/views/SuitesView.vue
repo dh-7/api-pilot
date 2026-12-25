@@ -38,7 +38,7 @@ import {
   runSuite,
   updateSuite,
 } from '@/api/suites';
-import type { EnvironmentRead, TestCaseRead, TestSuiteRead } from '@/api/types';
+import type { EnvironmentRead, SetupFailurePolicy, TestCaseRead, TestSuiteRead } from '@/api/types';
 import SuiteCaseSorter from '@/components/suites/SuiteCaseSorter.vue';
 import { useProjectStore } from '@/stores/project';
 import { downloadBlobFile, downloadTextFile, formatDateTime } from '@/utils/format';
@@ -68,8 +68,14 @@ const suiteForm = reactive({
   case_ids: [] as number[],
   setup_suite_id: null as number | null,
   persist_cookies: false,
+  setup_failure_policy: 'fail_fast' as SetupFailurePolicy,
   parallelism: 1,
 });
+
+const setupFailurePolicyOptions: SelectOption[] = [
+  { label: 'fail_fast（快速失败，任一前置失败跳过后续）', value: 'fail_fast' },
+  { label: 'dependents_only（仅跳过依赖失败前置的用例）', value: 'dependents_only' },
+];
 
 const runModalVisible = ref(false);
 const runningSuite = ref(false);
@@ -212,6 +218,7 @@ function openCreateModal(): void {
   suiteForm.case_ids = [];
   suiteForm.setup_suite_id = null;
   suiteForm.persist_cookies = false;
+  suiteForm.setup_failure_policy = 'fail_fast';
   suiteForm.parallelism = 1;
   modalVisible.value = true;
   void ensureSetupSuitesLoaded(null);
@@ -223,6 +230,7 @@ function openEditModal(row: TestSuiteRead): void {
   suiteForm.case_ids = [...row.case_ids];
   suiteForm.setup_suite_id = row.setup_suite_id ?? null;
   suiteForm.persist_cookies = row.persist_cookies ?? false;
+  suiteForm.setup_failure_policy = row.setup_failure_policy ?? 'fail_fast';
   suiteForm.parallelism = row.parallelism ?? 1;
   modalVisible.value = true;
   void ensureSetupSuitesLoaded(row.setup_suite_id ?? null);
@@ -242,6 +250,7 @@ async function handleSaveSuite(): Promise<void> {
         case_ids: suiteForm.case_ids,
         setup_suite_id: suiteForm.setup_suite_id,
         persist_cookies: suiteForm.persist_cookies,
+        setup_failure_policy: suiteForm.setup_failure_policy,
         parallelism: suiteForm.parallelism,
       });
       message.success('测试集已更新');
@@ -251,6 +260,7 @@ async function handleSaveSuite(): Promise<void> {
         case_ids: suiteForm.case_ids,
         setup_suite_id: suiteForm.setup_suite_id,
         persist_cookies: suiteForm.persist_cookies,
+        setup_failure_policy: suiteForm.setup_failure_policy,
         parallelism: suiteForm.parallelism,
       });
       message.success('测试集已创建');
@@ -341,6 +351,15 @@ const columns = computed<DataTableColumns<TestSuiteRead>>(() => [
     key: 'name',
     width: 220,
     render: (row) => h('span', { style: { fontWeight: '600' } }, row.name),
+  },
+  {
+    title: '失败策略',
+    key: 'setup_failure_policy',
+    width: 120,
+    render: (row) =>
+      row.setup_failure_policy === 'dependents_only'
+        ? h(NTag, { type: 'info', size: 'tiny', bordered: false }, () => '仅跳过依赖')
+        : h(NTag, { size: 'tiny', bordered: false }, () => '快速失败'),
   },
   {
     title: '有序用例链路',
@@ -464,7 +483,7 @@ onMounted(() => {
         <NFormItem label="测试集名称" required>
           <NInput v-model:value="suiteForm.name" placeholder="例如：电商下单回归套件" />
         </NFormItem>
-        <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px">
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px">
           <NFormItem label="无状态独立用例并发度">
             <NInputNumber v-model:value="suiteForm.parallelism" :min="1" :max="20" style="width: 100%" />
           </NFormItem>
@@ -475,6 +494,12 @@ onMounted(() => {
               :loading="setupSuitesLoading"
               clearable
               placeholder="可选：先执行前置 Suite"
+            />
+          </NFormItem>
+          <NFormItem label="前置用例失败策略 (setup_failure_policy)">
+            <NSelect
+              v-model:value="suiteForm.setup_failure_policy"
+              :options="setupFailurePolicyOptions"
             />
           </NFormItem>
           <NFormItem label="跨步保留服务端 Cookie (persist_cookies)">

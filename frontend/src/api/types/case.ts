@@ -142,6 +142,7 @@ export interface TestCaseCreate extends Omit<TestCaseSpec, 'case_code' | 'module
   endpoint_id?: number | null;
   is_ai_generated?: boolean;
   review_status?: CaseReviewStatus;
+  acknowledge_high_risk?: boolean;
 }
 
 export interface TestCaseUpdate {
@@ -170,6 +171,7 @@ export interface TestCaseUpdate {
   assertions?: AssertionRule[] | null;
   is_ai_generated?: boolean | null;
   review_status?: CaseReviewStatus | null;
+  acknowledge_high_risk?: boolean;
 }
 
 export interface TestCaseRead {
@@ -204,12 +206,15 @@ export interface TestCaseRead {
   reviewed_by?: number | null;
   reviewed_at?: string | null;
   updated_at: string;
+  risk_level?: 'none' | 'high';
+  risk_reasons?: string[];
 }
 
 export interface TestCaseBatchReviewRequest {
   case_ids: number[];
   review_status: CaseReviewStatus;
   comment?: string | null;
+  acknowledge_high_risk?: boolean;
 }
 
 export interface TestCaseBatchReviewResponse {
@@ -321,6 +326,7 @@ export interface TestCaseBatchUpdateRequest {
   auth_profile?: string | null;
   add_headers?: Record<string, string>;
   remove_header_keys?: string[];
+  acknowledge_high_risk?: boolean;
 }
 
 export interface TestCaseBatchUpdateResponse {

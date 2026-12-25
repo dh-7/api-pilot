@@ -5,14 +5,23 @@ from __future__ import annotations
 import csv
 import io
 import re
+import stat
+import zipfile
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 from openpyxl import Workbook, load_workbook
 
+from api_pilot.core.security import safe_load_yaml_bounded
+
 MAX_DDT_ROWS = 2000
 MAX_DDT_COLS = 100
+_MAX_XLSX_ENTRIES = 100
+_MAX_XLSX_SHARED_STRINGS_BYTES = 10 * 1024 * 1024
+_MAX_XLSX_SINGLE_ENTRY_BYTES = 15 * 1024 * 1024
+_MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES = 30 * 1024 * 1024
+_XLSX_READ_CHUNK_BYTES = 64 * 1024
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
@@ -93,6 +102,50 @@ def _rows_from_headers_and_body(
     return parsed
 
 
+def _validate_xlsx_zip_safety(raw_bytes: bytes) -> None:
+    """在交给 openpyxl 之前流式核验 .xlsx ZIP 归档，阻断 Zip Bomb、路径穿越与符号链接。"""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
+    except zipfile.BadZipFile as exc:
+        raise TabularDdtError("无效的 Excel (.xlsx) 文件") from exc
+
+    with zf:
+        infos = zf.infolist()
+        if not infos:
+            raise TabularDdtError("无效的 Excel (.xlsx) 文件")
+        if len(infos) > _MAX_XLSX_ENTRIES:
+            raise TabularDdtError(f"Excel 归档条目数超出安全上限 ({_MAX_XLSX_ENTRIES})")
+
+        total_bytes = 0
+        for info in infos:
+            name = info.filename.replace("\\", "/")
+            if name.startswith("/") or ".." in name.split("/"):
+                raise TabularDdtError("Excel 归档包含非法路径")
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise TabularDdtError("Excel 归档不允许包含符号链接")
+            if info.is_dir():
+                continue
+
+            entry_limit = (
+                _MAX_XLSX_SHARED_STRINGS_BYTES
+                if name.lower().endswith("sharedstrings.xml")
+                else _MAX_XLSX_SINGLE_ENTRY_BYTES
+            )
+            entry_bytes = 0
+            with zf.open(info, "r") as member_fp:
+                while True:
+                    chunk = member_fp.read(_XLSX_READ_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    entry_bytes += len(chunk)
+                    total_bytes += len(chunk)
+                    if entry_bytes > entry_limit:
+                        raise TabularDdtError("Excel 内部文件解压体积超出安全上限")
+                    if total_bytes > _MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES:
+                        raise TabularDdtError("Excel 解压总体积超出安全上限（疑似 Zip Bomb）")
+
+
 def parse_tabular_ddt_bytes(
     raw_bytes: bytes,
     filename: str,
@@ -113,6 +166,7 @@ def parse_tabular_ddt_bytes(
         return _rows_from_headers_and_body(all_rows[0], all_rows[1:])
 
     if ext == ".xlsx":
+        _validate_xlsx_zip_safety(raw_bytes)
         try:
             wb = load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
         except Exception as exc:
@@ -147,9 +201,9 @@ def parse_tabular_ddt_bytes(
     if ext in {".yaml", ".yml"}:
         text = _decode_text_bytes(raw_bytes)
         try:
-            loaded = yaml.safe_load(text)
-        except yaml.YAMLError as exc:
-            raise TabularDdtError("YAML 解析失败") from exc
+            loaded = safe_load_yaml_bounded(text)
+        except (yaml.YAMLError, ValueError) as exc:
+            raise TabularDdtError(f"YAML 解析失败: {exc}") from exc
         if not isinstance(loaded, list):
             raise TabularDdtError("YAML DDT 文件根节点必须是数组")
         if len(loaded) > MAX_DDT_ROWS:

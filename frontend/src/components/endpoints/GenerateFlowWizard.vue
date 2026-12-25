@@ -230,11 +230,12 @@ async function handleSavePreview(): Promise<void> {
       await createCase(props.projectId, {
         ...(item as TestCaseSpec),
         is_ai_generated: true,
+        review_status: 'draft',
       });
     }
     resultSaved.value = true;
     emit('completed');
-    message.success(`已保存 ${resultCases.value.length} 条串联用例到用例库`);
+    message.success(`已将 ${resultCases.value.length} 条串联预览用例保存为草稿`);
   } catch (error) {
     message.error(extractApiErrorMessage(error));
   } finally {

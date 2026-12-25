@@ -148,6 +148,7 @@ def create_suite(
         timeout_seconds=payload.timeout_seconds,
         setup_suite_id=payload.setup_suite_id,
         persist_cookies=bool(payload.persist_cookies),
+        setup_failure_policy=payload.setup_failure_policy,
     )
     db.add(suite)
     db.commit()
@@ -245,6 +246,8 @@ def update_suite(
         suite.setup_suite_id = payload.setup_suite_id
     if "persist_cookies" in updates and payload.persist_cookies is not None:
         suite.persist_cookies = bool(payload.persist_cookies)
+    if "setup_failure_policy" in updates and payload.setup_failure_policy is not None:
+        suite.setup_failure_policy = payload.setup_failure_policy
 
     db.commit()
     db.refresh(suite)

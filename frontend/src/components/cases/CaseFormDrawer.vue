@@ -9,6 +9,7 @@ import {
 import { PanelRightClose, PanelRightOpen, Play } from 'lucide-vue-next';
 import { createCase, updateCase } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
+import { extractHighRiskReviewDetail } from '@/utils/caseRisk';
 import type {
   AssertionType, CaseDebugDraft, CaseDebugResponse, DataFileSummary,
   EndpointRead, ExtractRule, TestCaseCreate, TestCaseRead,
@@ -342,12 +343,13 @@ async function handleSubmit(): Promise<void> {
   saving.value = true;
   try {
     if (props.editingCase) {
-      await updateCase(props.editingCase.id, {
+      const updateBody = {
         ...payload,
         case_code: payload.case_code || undefined,
         module: payload.module || undefined,
         expected_result: payload.expected_result || undefined,
-      });
+      };
+      await updateCase(props.editingCase.id, updateBody);
       message.success('用例已更新并同步至 YAML');
     } else {
       await createCase(props.projectId, payload);
@@ -357,7 +359,48 @@ async function handleSubmit(): Promise<void> {
     emit('update:show', false);
     emit('saved');
   } catch (error) {
-    message.error(extractApiErrorMessage(error));
+    const highRisk = extractHighRiskReviewDetail(error);
+    if (!highRisk) {
+      message.error(extractApiErrorMessage(error));
+      return;
+    }
+    const editingTargetId = props.editingCase?.id ?? null;
+    dialog.warning({
+      title: '确认通过高危写操作用例？',
+      content: `${highRisk.message}\n${highRisk.high_risk_cases
+        .flatMap((c) => c.risk_reasons)
+        .join('；')}`,
+      positiveText: '确认已隔离测试库并保存',
+      negativeText: '取消',
+      onPositiveClick: async () => {
+        saving.value = true;
+        try {
+          if (editingTargetId !== null) {
+            await updateCase(editingTargetId, {
+              ...payload,
+              case_code: payload.case_code || undefined,
+              module: payload.module || undefined,
+              expected_result: payload.expected_result || undefined,
+              acknowledge_high_risk: true,
+            });
+            message.success('用例已更新并确认高危风险');
+          } else {
+            await createCase(props.projectId, {
+              ...payload,
+              acknowledge_high_risk: true,
+            });
+            message.success('用例已创建并确认高危风险');
+          }
+          skipDirtyConfirmOnce.value = true;
+          emit('update:show', false);
+          emit('saved');
+        } catch (retryError) {
+          message.error(extractApiErrorMessage(retryError));
+        } finally {
+          saving.value = false;
+        }
+      },
+    });
   } finally {
     saving.value = false;
   }

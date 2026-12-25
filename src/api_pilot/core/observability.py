@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from collections import defaultdict
@@ -43,11 +44,16 @@ class JsonLogFormatter(logging.Formatter):
 
 
 def configure_logging(*, app_env: str = "dev") -> None:
-    """Configure structured JSON logging in production environments."""
+    """Configure structured JSON logging and INFO level in production environments."""
     if app_env.lower() not in {"prod", "production"}:
         return
+    raw_level = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
+    resolved_level = getattr(logging, raw_level, logging.INFO)
+    if not isinstance(resolved_level, int):
+        resolved_level = logging.INFO
     formatter = JsonLogFormatter()
     root_logger = logging.getLogger()
+    root_logger.setLevel(resolved_level)
     if not root_logger.handlers:
         handler = logging.StreamHandler()
         handler.setFormatter(formatter)

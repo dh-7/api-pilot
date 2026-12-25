@@ -30,6 +30,7 @@ from api_pilot.schemas.ai_job import (
 from api_pilot.schemas.test_case import GenerateCasesRequest, GenerateFlowRequest
 from api_pilot.services.ai_job_service import (
     AiJobActiveLimitError,
+    AiJobAuthProfileError,
     AiJobCancelConflictError,
     AiJobNotFoundError,
     AiJobResourceNotFoundError,
@@ -54,6 +55,7 @@ _BASE_SUBMIT_ERRORS: dict[type[BaseException], int] = {
     LLMConfigNotFoundError: status.HTTP_404_NOT_FOUND,
     AiJobResourceNotFoundError: status.HTTP_404_NOT_FOUND,
     AiJobValidationError: status.HTTP_400_BAD_REQUEST,
+    AiJobAuthProfileError: status.HTTP_400_BAD_REQUEST,
 }
 _BATCH_SUBMIT_ERRORS = {
     **_BASE_SUBMIT_ERRORS,

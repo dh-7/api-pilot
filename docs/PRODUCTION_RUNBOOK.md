@@ -1,6 +1,6 @@
 # ApiPilot 生产部署与运维手册（PRODUCTION_RUNBOOK）
 
-> 适用范围：企业内网 Docker Compose 单机全栈 / Kubernetes 多副本集群（基线数据库版本 `V013`，应用版本 `0.2.0`）。
+> 适用范围：企业内网 Docker Compose 单机全栈 / Kubernetes 多副本集群（基线数据库版本 `V014`，应用版本 `0.2.0`）。
 > 相关模板：[.env.production.example](../.env.production.example)、[docker-compose.yml](../docker-compose.yml)、[deploy/k8s/](../deploy/k8s/)、[deploy/Caddyfile.example](../deploy/Caddyfile.example)、[deploy/nginx.conf.example](../deploy/nginx.conf.example)。
 
 ---
@@ -45,6 +45,7 @@
 | `APIPILOT_ENCRYPTION_KEY` | 与 JWT 密钥分离的独立高熵随机串 | `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
 | `INITIAL_ADMIN_PASSWORD` | 强口令（`>= 8` 位含字母与数字，禁默认/占位符） | 使用默认密码或管理员重置时强制触发 `must_change_password` 改密；自定义强口令初始化时为 `false` |
 | `METRICS_AUTH_TOKEN` | 非占位符随机 Bearer 令牌 | 供 Prometheus 抓取 `/metrics` |
+| `WEBHOOK_SECRET` | **建议留空**（若启用须 `>= 32` 位且禁占位符） | 全局共享密钥会跳过单项目 RBAC，生产优先签发项目级 CI `ApiToken` |
 | `CORS_ALLOWED_ORIGINS` | 显式 HTTPS 源（禁 `*`） | 例：`https://apipilot.your-org.com` |
 | `ALLOW_PRIVATE_NETWORK_URLS` | 默认 `false`（强安全边界） | 内部靶机走下述 `ALLOWED_TARGET_HOSTS` 白名单 |
 

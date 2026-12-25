@@ -513,12 +513,17 @@ async def verify_repair_proposal(
     prereq_cases: list[TestCase] = []
     prereq_phase_overrides: dict[int, str] = {}
     persist_cookies = False
+    setup_failure_policy = "fail_fast"
     if replay_prerequisites:
         cr = db.get(CaseResult, proposal.case_result_id)
         run = db.get(TestRun, cr.run_id) if cr is not None else None
         suite = db.get(TestSuite, run.suite_id) if run is not None else None
         if suite is not None:
             persist_cookies = bool(getattr(suite, "persist_cookies", False))
+            raw_policy = str(getattr(suite, "setup_failure_policy", "fail_fast") or "fail_fast")
+            setup_failure_policy = (
+                raw_policy if raw_policy in {"fail_fast", "dependents_only"} else "fail_fast"
+            )
             from api_pilot.services.runner_service import expand_suite_execution_cases
 
             try:
@@ -612,6 +617,7 @@ async def verify_repair_proposal(
         run_id=0,
         override_vars=override_vars,
         persist_cookies=persist_cookies,
+        setup_failure_policy=setup_failure_policy,
     )
     target_case_id = int(test_case.id)
     prereq_count = len(prereq_cases)

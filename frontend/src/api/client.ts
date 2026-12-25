@@ -17,17 +17,22 @@ export function isUnauthorizedGuardLocked(): boolean {
 export class ApiClientError extends Error {
   status: number;
   detail: string;
+  readonly data?: unknown;
 
-  constructor(message: string, status = 0) {
+  constructor(message: string, status = 0, data?: unknown) {
     super(message);
     this.name = 'ApiClientError';
     this.status = status;
     this.detail = message;
+    this.data = data;
   }
 }
 
 interface FastAPIErrorPayload {
-  detail?: string | Array<{ msg?: string; loc?: Array<string | number> }>;
+  detail?:
+    | string
+    | Array<{ msg?: string; loc?: Array<string | number> }>
+    | Record<string, unknown>;
 }
 
 export function extractApiErrorMessage(error: unknown): string {
@@ -49,6 +54,12 @@ export function extractApiErrorMessage(error: unknown): string {
           })
           .join('; '),
       );
+    }
+    if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+      const msg = detail.message;
+      if (typeof msg === 'string' && msg.trim()) {
+        return appendSsrfGuidance(msg);
+      }
     }
     if (axiosErr.message) {
       return appendSsrfGuidance(axiosErr.message);
@@ -112,8 +123,11 @@ apiClient.interceptors.response.use(
       window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
       window.dispatchEvent(new CustomEvent('apipilot:unauthorized'));
     }
+    const rawDetail = axios.isAxiosError(error)
+      ? (error.response?.data as FastAPIErrorPayload | undefined)?.detail
+      : undefined;
     const message = extractApiErrorMessage(error);
-    return Promise.reject(new ApiClientError(message, status));
+    return Promise.reject(new ApiClientError(message, status, rawDetail));
   },
 );
 

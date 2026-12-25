@@ -48,6 +48,7 @@ class BatchGenerateEndpointsRequest(BaseModel):
     business_rules: list[str] = Field(default_factory=list)
     role_matrix: list[str] = Field(default_factory=list)
     env_id: int | None = None
+    default_auth_profile: str | None = Field(default=None, max_length=64)
     probe: bool = True
     probe_unsafe_methods: bool = False
     llm_config_id: int | None = None
@@ -55,6 +56,14 @@ class BatchGenerateEndpointsRequest(BaseModel):
     concurrency: int | None = Field(default=None, ge=1, le=10)
     create_suite: bool = False
     suite_name: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("default_auth_profile")
+    @classmethod
+    def _normalize_default_auth_profile(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("strategies")
     @classmethod

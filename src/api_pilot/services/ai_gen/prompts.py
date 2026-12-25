@@ -406,6 +406,7 @@ def build_generation_messages(
     probe_context_text: str | None = None,
     auth_posture: AuthPosture = "unknown",
     giant_schema_mode: bool = False,
+    recommended_auth_profile: str | None = None,
 ) -> list[dict[str, str]]:
     """Build initial system + user chat messages containing endpoint contract and strategies."""
     strategies_text = ", ".join(strategies)
@@ -457,6 +458,12 @@ def build_generation_messages(
         posture_line = (
             "- Authentication Posture: PROTECTED (OpenAPI declares security, 401/403 responses, "
             "or auth headers).\n"
+        )
+    if recommended_auth_profile:
+        posture_line += (
+            f"- Recommended auth_profile for normal/validation/boundary/performance cases: "
+            f"'{recommended_auth_profile}' (do NOT force this high-privilege profile onto "
+            "security/unauthorized/RBAC negative cases; keep them using low-privilege or 'none').\n"
         )
     vars_section = (
         f"- Upstream Context Variables Available (prefer referencing via {{{{var_name}}}}): "

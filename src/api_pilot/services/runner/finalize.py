@@ -342,26 +342,44 @@ def _auto_approve_trial_cases_in_session(session: Session, run: TestRun) -> int:
             statuses_by_case.setdefault(cr.case_id, []).append(cr.status)
 
     now = _db_time(session, utc_now())
-    promoted = 0
+    candidate_cases: list[TestCase] = []
     for cid, statuses in statuses_by_case.items():
         if not statuses or not all(st == "passed" for st in statuses):
             continue
         tc = session.get(TestCase, cid)
         if tc is not None and tc.review_status == "draft":
-            tc.review_status = "approved"
-            tc.reviewed_at = now
-            session.add(
-                AuditLog(
-                    project_id=project.id,
-                    actor_user_id=None,
-                    actor_username="system",
-                    action="case.auto_approve_trial",
-                    resource_type="test_case",
-                    resource_id=str(tc.id),
-                    detail={"run_id": run.id, "case_code": tc.case_code},
-                )
+            candidate_cases.append(tc)
+    if not candidate_cases:
+        return 0
+
+    from api_pilot.services.case_risk import assess_cases_risk_with_db
+
+    risk_map = assess_cases_risk_with_db(session, candidate_cases)
+    promoted = 0
+    for tc in candidate_cases:
+        risk_info = risk_map.get(tc.id)
+        if risk_info is not None and risk_info.risk_level == "high":
+            logger.info(
+                "Skip auto-approve for high-risk draft case %s (%s): %s",
+                tc.id,
+                tc.case_code,
+                "; ".join(risk_info.risk_reasons),
             )
-            promoted += 1
+            continue
+        tc.review_status = "approved"
+        tc.reviewed_at = now
+        session.add(
+            AuditLog(
+                project_id=project.id,
+                actor_user_id=None,
+                actor_username="system",
+                action="case.auto_approve_trial",
+                resource_type="test_case",
+                resource_id=str(tc.id),
+                detail={"run_id": run.id, "case_code": tc.case_code},
+            )
+        )
+        promoted += 1
     return promoted
 
 

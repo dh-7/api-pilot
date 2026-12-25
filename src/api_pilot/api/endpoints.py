@@ -437,6 +437,7 @@ async def generate_cases_for_endpoint(
     endpoint = get_or_404(db, ApiEndpoint, eid, "Endpoint")
     require_project_access(db, principal, endpoint.project_id, min_role="maintainer")
     req = payload or GenerateCasesRequest()
+    env_row: Environment | None = None
     if req.env_id is not None:
         env_row = db.get(Environment, req.env_id)
         if env_row is None or env_row.project_id != endpoint.project_id:
@@ -444,6 +445,16 @@ async def generate_cases_for_endpoint(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Environment {req.env_id} not found in project {endpoint.project_id}",
             )
+    if req.default_auth_profile is not None:
+        from api_pilot.services.ai_gen.auth_posture import validate_explicit_auth_profile
+
+        try:
+            validate_explicit_auth_profile(env_row, req.default_auth_profile)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
     # 先释放只读事务再执行异步限流与 LLM/探测耗时操作（使用 commit 保持 ORM 对象可用）
     if db.in_transaction():
         db.commit()
@@ -461,7 +472,8 @@ async def generate_cases_for_endpoint(
             coverage_level=req.coverage_level, max_cases=req.max_cases,
             use_ddt_matrix=req.use_ddt_matrix, load_profile=req.load_profile,
             business_rules=req.business_rules, role_matrix=req.role_matrix,
-            env_id=req.env_id, probe=req.probe, probe_unsafe_methods=req.probe_unsafe_methods,
+            env_id=req.env_id, default_auth_profile=req.default_auth_profile,
+            probe=req.probe, probe_unsafe_methods=req.probe_unsafe_methods,
             settings=settings, llm_config_id=req.llm_config_id, save=req.save,
             llm_client=llm_client, cases_dir=resolve_cases_dir(settings),
             user_id=principal.user_id,

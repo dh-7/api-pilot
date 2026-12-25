@@ -257,7 +257,7 @@ def list_cases(
     hydrate_yaml: Annotated[
         bool, Query(description="Hydrate each case from disk YAML")
     ] = True,
-) -> list[TestCase]:
+) -> list[TestCaseRead]:
     """List test cases belonging to a project with optional pagination (viewer+)."""
     require_project_access(db, principal, pid, min_role="viewer")
     base_where: list[Any] = [TestCase.project_id == pid]
@@ -309,7 +309,32 @@ def list_cases(
     if limit is not None:
         stmt = stmt.limit(limit)
     cases = list(db.scalars(stmt).all())
-    return cases
+    return _serialize_cases_with_db_risk(db, cases)
+
+
+def _serialize_cases_with_db_risk(
+    db: Session,
+    cases: list[TestCase],
+) -> list[TestCaseRead]:
+    """统一用 DB 上下文（endpoint_path / data_file / depends_on）注入精确高危标签。"""
+    if not cases:
+        return []
+    from api_pilot.services.case_risk import assess_cases_risk_with_db
+
+    risk_map = assess_cases_risk_with_db(db, cases)
+    serialized: list[TestCaseRead] = []
+    for tc in cases:
+        item = TestCaseRead.model_validate(tc)
+        key = tc.id if tc.id is not None else id(tc)
+        info = risk_map.get(key)
+        if info is not None:
+            item.apply_db_risk(info.risk_level, info.risk_reasons)
+        serialized.append(item)
+    return serialized
+
+
+def _serialize_single_case_with_db_risk(db: Session, tc: TestCase) -> TestCaseRead:
+    return _serialize_cases_with_db_risk(db, [tc])[0]
 
 
 def _fetch_project_cases_by_ids(
@@ -339,6 +364,27 @@ def _fetch_project_cases_by_ids(
     return unique_ids, rows
 
 
+def _build_high_risk_conflict_detail(
+    high_risk_rows: list[tuple[TestCase, list[str]]],
+) -> dict[str, Any]:
+    return {
+        "code": "HIGH_RISK_CASES_REQUIRE_ACK",
+        "message": (
+            f"所选待审批用例中包含 {len(high_risk_rows)} 条高危破坏性写操作，"
+            "请确认在隔离测试库执行并显式确认风险后再通过。"
+        ),
+        "high_risk_cases": [
+            {
+                "id": tc.id,
+                "case_code": tc.case_code,
+                "name": tc.name,
+                "risk_reasons": reasons,
+            }
+            for tc, reasons in high_risk_rows
+        ],
+    }
+
+
 @router.post(
     "/projects/{pid}/cases/batch-review",
     response_model=TestCaseBatchReviewResponse,
@@ -354,12 +400,38 @@ def batch_review_cases(
     require_project_access(db, principal, pid, min_role="maintainer")
     unique_ids, rows = _fetch_project_cases_by_ids(db, pid, payload.case_ids)
 
+    high_risk_ids: list[int] = []
+    if payload.review_status == "approved":
+        from api_pilot.services.case_risk import assess_cases_risk_with_db
+
+        risk_map = assess_cases_risk_with_db(db, rows)
+        high_risk_rows = [
+            (tc, risk_map[tc.id].risk_reasons)
+            for tc in rows
+            if risk_map[tc.id].risk_level == "high"
+        ]
+        high_risk_ids = [tc.id for tc, _ in high_risk_rows]
+        if high_risk_rows and not payload.acknowledge_high_risk:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=_build_high_risk_conflict_detail(high_risk_rows),
+            )
+
     now = utc_now()
     for tc in rows:
         tc.review_status = payload.review_status
         tc.reviewed_by = principal.user_id
         tc.reviewed_at = now
     db.commit()
+
+    audit_detail: dict[str, Any] = {
+        "case_ids": unique_ids,
+        "review_status": payload.review_status,
+        "comment": payload.comment,
+    }
+    if payload.acknowledge_high_risk and high_risk_ids:
+        audit_detail["acknowledge_high_risk"] = True
+        audit_detail["high_risk_case_ids"] = high_risk_ids
 
     record_audit_log(
         db,
@@ -368,11 +440,7 @@ def batch_review_cases(
         resource_id=",".join(str(i) for i in unique_ids[:20]),
         project_id=pid,
         principal=principal,
-        detail={
-            "case_ids": unique_ids,
-            "review_status": payload.review_status,
-            "comment": payload.comment,
-        },
+        detail=audit_detail,
         request=request,
     )
     return TestCaseBatchReviewResponse(
@@ -458,6 +526,15 @@ def batch_update_cases(
     updates = payload.model_dump(exclude_unset=True)
     unique_ids, rows = _fetch_project_cases_by_ids(db, pid, payload.case_ids)
 
+    from api_pilot.services.case_risk import assess_cases_risk_with_db
+
+    orig_risk_map = assess_cases_risk_with_db(db, rows)
+    orig_high_ids = {
+        tc.id
+        for tc in rows
+        if orig_risk_map.get(tc.id) and orig_risk_map[tc.id].risk_level == "high"
+    }
+
     remove_lower = {k.strip().lower() for k in (payload.remove_header_keys or []) if k.strip()}
     add_headers = {
         str(k).strip(): str(v)
@@ -517,7 +594,35 @@ def batch_update_cases(
             source="batch_update",
         )
 
+    # 校验已审批用例是否因修改 auth_profile / 请求头从安全用例升级为高危写操作
+    approved_promoted_candidates = [
+        tc for tc in rows if tc.review_status == "approved" and tc.id not in orig_high_ids
+    ]
+    elevated_high_risk_rows: list[tuple[TestCase, list[str]]] = []
+    if approved_promoted_candidates:
+        new_risk_map = assess_cases_risk_with_db(db, approved_promoted_candidates)
+        elevated_high_risk_rows = [
+            (tc, new_risk_map[tc.id].risk_reasons)
+            for tc in approved_promoted_candidates
+            if new_risk_map.get(tc.id) and new_risk_map[tc.id].risk_level == "high"
+        ]
+        if elevated_high_risk_rows and not payload.acknowledge_high_risk:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=_build_high_risk_conflict_detail(elevated_high_risk_rows),
+            )
+
     save_cases_yaml_batch(db, rows, cases_dir=resolve_cases_dir(settings))
+    audit_detail: dict[str, Any] = {
+        "case_ids": unique_ids,
+        "fields": sorted(
+            k for k in updates.keys() if k not in {"case_ids", "acknowledge_high_risk"}
+        ),
+    }
+    if elevated_high_risk_rows and payload.acknowledge_high_risk:
+        audit_detail["acknowledge_high_risk"] = True
+        audit_detail["high_risk_case_ids"] = [tc.id for tc, _ in elevated_high_risk_rows]
     record_audit_log(
         db,
         action="case.batch_update",
@@ -525,10 +630,7 @@ def batch_update_cases(
         resource_id=",".join(str(i) for i in unique_ids[:20]),
         project_id=pid,
         principal=principal,
-        detail={
-            "case_ids": unique_ids,
-            "fields": sorted(k for k in updates.keys() if k != "case_ids"),
-        },
+        detail=audit_detail,
         request=request,
     )
     return TestCaseBatchUpdateResponse(updated=len(rows), case_ids=unique_ids)
@@ -577,10 +679,11 @@ def export_selected_cases_pytest(
 def create_case(
     pid: int,
     payload: TestCaseCreate,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
-) -> TestCase:
+) -> TestCaseRead:
     """Create a standardized 8-element test case and persist it to YAML + DB (maintainer+)."""
     require_project_access(db, principal, pid, min_role="maintainer")
     if payload.endpoint_id is not None:
@@ -589,9 +692,41 @@ def create_case(
     test_case = TestCase(project_id=pid, endpoint_id=payload.endpoint_id)
     apply_spec_to_case(test_case, payload, is_ai_generated=payload.is_ai_generated)
     test_case.review_status = payload.review_status
+
+    high_risk_acked = False
+    if test_case.review_status == "approved":
+        from api_pilot.services.case_risk import assess_single_case_risk_with_db
+
+        risk_info = assess_single_case_risk_with_db(db, test_case)
+        if risk_info.risk_level == "high":
+            if not payload.acknowledge_high_risk:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=_build_high_risk_conflict_detail(
+                        [(test_case, risk_info.risk_reasons)]
+                    ),
+                )
+            high_risk_acked = True
+
     db.add(test_case)
     save_case_yaml(db, test_case, cases_dir=resolve_cases_dir(settings))
-    return test_case
+    if high_risk_acked:
+        record_audit_log(
+            db,
+            action="case.approve_high_risk",
+            resource_type="test_case",
+            resource_id=test_case.id,
+            project_id=test_case.project_id,
+            principal=principal,
+            detail={
+                "case_id": test_case.id,
+                "case_code": test_case.case_code,
+                "acknowledge_high_risk": True,
+                "source": "create_case",
+            },
+            request=request,
+        )
+    return _serialize_single_case_with_db_risk(db, test_case)
 
 
 @router.post("/projects/{pid}/cases/debug", response_model=CaseDebugResponse)
@@ -659,7 +794,7 @@ def clone_case(
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
-) -> TestCase:
+) -> TestCaseRead:
     """一键深拷贝已有测试用例为新草稿副本并写入独立 YAML（maintainer+）。"""
     orig = _get_case_or_404(db, cid)
     require_project_access(db, principal, orig.project_id, min_role="maintainer")
@@ -710,7 +845,7 @@ def clone_case(
         detail={"source_case_id": src.id, "case_code": cloned.case_code, "name": cloned.name},
         request=request,
     )
-    return cloned
+    return _serialize_single_case_with_db_risk(db, cloned)
 
 
 @router.get("/cases/{cid}", response_model=TestCaseRead)
@@ -718,11 +853,11 @@ def get_case(
     cid: int,
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
-) -> TestCase:
+) -> TestCaseRead:
     """Get a single standardized test case by ID (viewer+)."""
     tc = _get_case_or_404(db, cid)
     require_project_access(db, principal, tc.project_id, min_role="viewer")
-    return tc
+    return _serialize_single_case_with_db_risk(db, tc)
 
 
 @router.get("/cases/{cid}/yaml")
@@ -780,19 +915,36 @@ def import_project_cases_from_yaml(
             detail=str(exc),
         ) from exc
 
+    from api_pilot.services.case_risk import assess_cases_risk_with_db
+
     rows: list[TestCase] = []
+    ack_flags: list[bool] = []
     for item in parsed_cases:
         if item.endpoint_id is not None:
             _validate_endpoint_ownership(db, pid, item.endpoint_id)
         row = TestCase(project_id=pid, endpoint_id=item.endpoint_id)
         apply_spec_to_case(row, item, is_ai_generated=item.is_ai_generated)
+        row.review_status = item.review_status
         rows.append(row)
+        ack_flags.append(bool(item.acknowledge_high_risk))
+
+    # 防止 YAML 导入绕过高危写操作审批：未显式确认的高危用例强制降级为 draft 待审
+    risk_map = assess_cases_risk_with_db(db, rows)
+    for row, acked in zip(rows, ack_flags, strict=True):
+        info = risk_map.get(id(row))
+        if (
+            row.review_status == "approved"
+            and info is not None
+            and info.risk_level == "high"
+            and not acked
+        ):
+            row.review_status = "draft"
 
     save_cases_yaml_batch(db, rows, cases_dir=resolve_cases_dir(settings))
     return TestCaseYamlImportResult(
         project_id=pid,
         total=len(rows),
-        cases=[TestCaseRead.model_validate(row) for row in rows],
+        cases=_serialize_cases_with_db_risk(db, rows),
     )
 
 
@@ -800,15 +952,21 @@ def import_project_cases_from_yaml(
 def update_case(
     cid: int,
     payload: TestCaseUpdate,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
-) -> TestCase:
+) -> TestCaseRead:
     """Update an existing standardized test case and sync its YAML file (maintainer+)."""
     raw_tc = _get_case_or_404(db, cid)
     require_project_access(db, principal, raw_tc.project_id, min_role="maintainer")
     test_case = raw_tc
     updates = payload.model_dump(exclude_unset=True)
+
+    from api_pilot.services.case_risk import assess_single_case_risk_with_db
+
+    orig_review_status = test_case.review_status
+    orig_was_high = assess_single_case_risk_with_db(db, test_case).risk_level == "high"
 
     old_request_data = dict(test_case.request_data or {})
     old_test_data_was_default = is_default_test_data(test_case.test_data, old_request_data)
@@ -912,13 +1070,49 @@ def update_case(
         test_case.assertions = [rule.model_dump() for rule in payload.assertions]
     if "is_ai_generated" in updates and payload.is_ai_generated is not None:
         test_case.is_ai_generated = payload.is_ai_generated
+    high_risk_acked = False
+    target_review_status = (
+        payload.review_status
+        if ("review_status" in updates and payload.review_status is not None)
+        else orig_review_status
+    )
+    if target_review_status == "approved":
+        new_risk = assess_single_case_risk_with_db(db, test_case)
+        transitioning_to_approved = orig_review_status != "approved"
+        elevated_to_high_risk = not orig_was_high
+        if new_risk.risk_level == "high" and (transitioning_to_approved or elevated_to_high_risk):
+            if not payload.acknowledge_high_risk:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=_build_high_risk_conflict_detail(
+                        [(test_case, new_risk.risk_reasons)]
+                    ),
+                )
+            high_risk_acked = True
+
     if "review_status" in updates and payload.review_status is not None:
         test_case.review_status = payload.review_status
         test_case.reviewed_by = principal.user_id
         test_case.reviewed_at = utc_now()
 
     save_case_yaml(db, test_case, cases_dir=resolve_cases_dir(settings))
-    return test_case
+    if high_risk_acked:
+        record_audit_log(
+            db,
+            action="case.approve_high_risk",
+            resource_type="test_case",
+            resource_id=test_case.id,
+            project_id=test_case.project_id,
+            principal=principal,
+            detail={
+                "case_id": test_case.id,
+                "case_code": test_case.case_code,
+                "acknowledge_high_risk": True,
+            },
+            request=request,
+        )
+    return _serialize_single_case_with_db_risk(db, test_case)
 
 
 @router.get("/projects/{pid}/data-files", response_model=list[DataFileSummary])
@@ -936,7 +1130,7 @@ def list_data_files(
 
 
 @router.post("/projects/{pid}/data-files/import", response_model=DataFileRead)
-async def import_data_file(
+def import_data_file(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],

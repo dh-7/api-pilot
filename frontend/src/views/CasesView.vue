@@ -13,6 +13,7 @@ import {
   NSelect,
   NSpace,
   NTag,
+  NTooltip,
   NUpload,
   useDialog,
   useMessage,
@@ -49,6 +50,7 @@ import CaseModuleTreeSidebar from '@/components/cases/CaseModuleTreeSidebar.vue'
 import CaseBatchUpdateModal from '@/components/cases/CaseBatchUpdateModal.vue';
 import { useProjectStore } from '@/stores/project';
 import { extractApiErrorMessage } from '@/api/client';
+import { extractHighRiskReviewDetail } from '@/utils/caseRisk';
 import { listDataFiles } from '@/api/dataFiles';
 import { listEndpointsPaged } from '@/api/endpoints';
 import { createSuite, getSuite, listSuitesPaged, updateSuite } from '@/api/suites';
@@ -361,19 +363,68 @@ async function openDetailDrawer(row: TestCaseRead): Promise<void> {
   }, { loadingRef: detailYamlLoading });
 }
 
+async function runBatchReviewRequest(
+  caseIds: number[],
+  targetStatus: CaseReviewStatus,
+  acknowledgeHighRisk = false,
+): Promise<void> {
+  if (caseIds.length === 0) return;
+  reviewing.value = true;
+  try {
+    const res = await batchReviewCases(pid.value, {
+      case_ids: caseIds,
+      review_status: targetStatus,
+      acknowledge_high_risk: acknowledgeHighRisk,
+    });
+    message.success(`已完成 ${res.updated} 条用例审核：${formatReviewStatusLabel(res.review_status)}`);
+    await Promise.all([loadCasesPage(), loadModulesOnly()]);
+  } catch (error) {
+    const highRisk = targetStatus === 'approved' ? extractHighRiskReviewDetail(error) : null;
+    if (!highRisk) {
+      message.error(extractApiErrorMessage(error));
+      return;
+    }
+    const riskyIdSet = new Set(highRisk.high_risk_cases.map((item) => item.id));
+    const safeIds = caseIds.filter((id) => !riskyIdSet.has(id));
+    dialog.warning({
+      title: `检测到 ${highRisk.high_risk_cases.length} 条高危写操作用例`,
+      content: () =>
+        h('div', { style: { maxHeight: '280px', overflowY: 'auto' } }, [
+          h('p', { style: { marginBottom: '8px' } }, highRisk.message),
+          h(
+            'ul',
+            { style: { margin: '0', paddingLeft: '18px' } },
+            highRisk.high_risk_cases.map((item) =>
+              h('li', { style: { marginBottom: '6px' } }, [
+                h('strong', null, `${item.case_code || `#${item.id}`} · ${item.name}`),
+                h(
+                  'div',
+                  { style: { fontSize: '12px', opacity: '0.85' } },
+                  item.risk_reasons.join('；'),
+                ),
+              ]),
+            ),
+          ),
+        ]),
+      positiveText: '确认已隔离测试库，强制全部通过',
+      negativeText: safeIds.length > 0 ? `跳过高危，仅通过安全用例 (${safeIds.length})` : '取消',
+      onPositiveClick: () => {
+        void runBatchReviewRequest(caseIds, 'approved', true);
+      },
+      onNegativeClick: () => {
+        if (safeIds.length > 0) {
+          void runBatchReviewRequest(safeIds, 'approved', false);
+        }
+      },
+    });
+  } finally {
+    reviewing.value = false;
+  }
+}
+
 async function handleBatchReview(targetStatus: CaseReviewStatus): Promise<void> {
   if (checkedRowKeys.value.length === 0) return;
-  await runAction(
-    async () => {
-      const res = await batchReviewCases(pid.value, {
-        case_ids: checkedRowKeys.value,
-        review_status: targetStatus,
-      });
-      message.success(`已完成 ${res.updated} 条用例审核：${formatReviewStatusLabel(res.review_status)}`);
-      await Promise.all([loadCasesPage(), loadModulesOnly()]);
-    },
-    { loadingRef: reviewing },
-  );
+  await runBatchReviewRequest([...checkedRowKeys.value], targetStatus, false);
 }
 
 async function handleBatchDelete(): Promise<void> {
@@ -391,17 +442,44 @@ async function handleBatchDelete(): Promise<void> {
   );
 }
 
+async function runBatchUpdateRequest(
+  payload: TestCaseBatchUpdateRequest,
+  acknowledgeHighRisk = false,
+): Promise<void> {
+  batchUpdating.value = true;
+  try {
+    const res = await batchUpdateCases(pid.value, {
+      ...payload,
+      acknowledge_high_risk: acknowledgeHighRisk,
+    });
+    message.success(`已批量更新 ${res.updated} 条用例并生成版本快照`);
+    batchUpdateModalVisible.value = false;
+    checkedRowKeys.value = [];
+    await Promise.all([loadCasesPage(), loadModulesOnly()]);
+  } catch (error) {
+    const highRisk = extractHighRiskReviewDetail(error);
+    if (!highRisk) {
+      message.error(extractApiErrorMessage(error));
+      return;
+    }
+    dialog.warning({
+      title: `批量编辑将升级 ${highRisk.high_risk_cases.length} 条已通过用例为高危写操作`,
+      content: `${highRisk.message}\n${highRisk.high_risk_cases
+        .map((c) => `${c.case_code || `#${c.id}`} ${c.name}：${c.risk_reasons.join('；')}`)
+        .join('\n')}`,
+      positiveText: '确认已隔离测试库并强制应用',
+      negativeText: '取消',
+      onPositiveClick: () => {
+        void runBatchUpdateRequest(payload, true);
+      },
+    });
+  } finally {
+    batchUpdating.value = false;
+  }
+}
+
 async function handleBatchUpdateSubmit(payload: TestCaseBatchUpdateRequest): Promise<void> {
-  await runAction(
-    async () => {
-      const res = await batchUpdateCases(pid.value, payload);
-      message.success(`已批量更新 ${res.updated} 条用例并生成版本快照`);
-      batchUpdateModalVisible.value = false;
-      checkedRowKeys.value = [];
-      await Promise.all([loadCasesPage(), loadModulesOnly()]);
-    },
-    { loadingRef: batchUpdating },
-  );
+  await runBatchUpdateRequest(payload, false);
 }
 
 async function handleExportSelectedPytest(): Promise<void> {
@@ -471,7 +549,21 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
     key: 'name',
     width: 220,
     ellipsis: { tooltip: true },
-    render: (row) => h('span', { style: { fontWeight: '600' } }, row.name),
+    render: (row) =>
+      row.risk_level === 'high'
+        ? h(NSpace, { size: 6, align: 'center', wrap: false }, () => [
+            h('span', { style: { fontWeight: '600' } }, row.name),
+            h(
+              NTooltip,
+              null,
+              {
+                trigger: () =>
+                  h(NTag, { type: 'error', size: 'tiny', bordered: false }, () => '高危写操作'),
+                default: () => (row.risk_reasons ?? []).join('；') || '可能修改密码/权限或删除种子数据',
+              },
+            ),
+          ])
+        : h('span', { style: { fontWeight: '600' } }, row.name),
   },
   {
     title: '模块',

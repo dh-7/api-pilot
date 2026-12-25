@@ -6,6 +6,7 @@ import type {
   CaseDebugDraft,
   CasePhase,
   CasePriority,
+  CaseReviewStatus,
   CaseType,
   DataCheckRule,
   ExtractRule,
@@ -66,6 +67,7 @@ export interface CaseFormState {
   data_file: string | null;
   parameters: Array<Record<string, unknown>>;
   is_ai_generated: boolean;
+  review_status: CaseReviewStatus;
 }
 
 const toOptions = (values: string[], labelFn: (v: string) => string = (v) => v): SelectOption[] =>
@@ -86,6 +88,12 @@ export const PHASE_OPTIONS: SelectOption[] = [
   { label: '主测试 (main)', value: 'main' },
   { label: '前置准备 (setup)', value: 'setup' },
   { label: '后置清理 (teardown)', value: 'teardown' },
+];
+
+export const REVIEW_STATUS_OPTIONS: SelectOption[] = [
+  { label: '已通过 (approved)', value: 'approved' },
+  { label: '待审草稿 (draft)', value: 'draft' },
+  { label: '已驳回 (rejected)', value: 'rejected' },
 ];
 
 export const EXTRACT_SOURCE_OPTIONS: SelectOption[] = [
@@ -192,6 +200,7 @@ export function createEmptyCaseFormState(): CaseFormState {
     data_file: null,
     parameters: [],
     is_ai_generated: false,
+    review_status: 'approved',
   };
 }
 
@@ -286,6 +295,7 @@ export function applySourceDataToFormState(
   form.data_file = src.data_file ?? null;
   form.parameters = (src.parameters ?? []).map((row) => ({ ...row }));
   form.is_ai_generated = Boolean(src.is_ai_generated);
+  form.review_status = src.review_status ?? 'approved';
 }
 
 export function captureCaseFormSnapshot(form: CaseFormState): string {
@@ -408,6 +418,7 @@ export function buildPayloadFromForm(
     extract,
     assertions,
     is_ai_generated: form.is_ai_generated,
+    review_status: form.review_status,
   };
 }
 
@@ -469,7 +480,11 @@ export function extractRequestSpecFromYamlObj(req: Record<string, unknown>) {
 
 export function parseYamlToPayload(
   rawYaml: string,
-  fallback: { endpoint_id: number | null; is_ai_generated: boolean },
+  fallback: {
+    endpoint_id: number | null;
+    is_ai_generated: boolean;
+    review_status?: CaseReviewStatus;
+  },
   opts?: { requireName?: boolean },
 ): TestCaseCreate {
   const requireName = opts?.requireName ?? true;
@@ -519,6 +534,12 @@ export function parseYamlToPayload(
     assertions: Array.isArray(obj.assertions) ? (obj.assertions as AssertionRule[]) : [],
     is_ai_generated:
       typeof obj.is_ai_generated === 'boolean' ? obj.is_ai_generated : fallback.is_ai_generated,
+    review_status:
+      obj.review_status === 'draft' ||
+      obj.review_status === 'approved' ||
+      obj.review_status === 'rejected'
+        ? obj.review_status
+        : (fallback.review_status ?? 'approved'),
   };
 }
 

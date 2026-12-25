@@ -469,6 +469,7 @@ onMounted(() => {
       :target-endpoint="genTargetEndpoint"
       :selected-endpoint-ids="checkedRowKeys"
       :env-options="envOptions"
+      :environments="environments"
       :llm-options="llmOptions"
       :default-env-id="projectStore.activeEnvId"
       :endpoint-coverage-preview="endpointCoveragePreview"

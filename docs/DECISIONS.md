@@ -263,5 +263,14 @@
   3. **非空枚举采样与安全路径渲染**: `sample_valid_value` 优先选取首个非空非纯空白枚举项；`build_baseline_request`/`synthesize_ddt_matrices`/`synthesize_protocol_and_non_functional_cases` 新增向后兼容可选参数 `available_vars`，并通过 `_sample_non_empty_path_segment` 与 `_render_path_with_override` 消除空路径段与裸单花括号残留；Prompt 增补多态路径与 `oneOf` 请求体一致性及 `$` 前缀规范。
   4. **H15 字段冲突豁免（仅 2xx 用例）与 H16 白名单前缀修复**: H15 仅在预期允许 2xx 时移除/裁剪与 2xx Schema/探测合法属性名子串冲突的 `body_not_contains`（长度 ≥ 3，绝不削弱纯 4xx/5xx 负向防泄露断言）；H16 仅对带括号调用形态且命中 `KNOWN_DYNAMIC_FUNCTION_NAMES` 的占位符补齐 `$` 前缀，未知函数发非自动修复告警，无括号变量名（如 `{{uuid}}`）保持原样。
 
+## ADR-037: Phase 23 多角色自动绑定、高危写操作防护（HTTP 409）与套件容错隔离（`V014`）（L3）
+- **背景**: 真实项目 `D:\dh_blog` 全量 `exhaustive` 实测（46 端点、1,035 用例）暴露 ApiPilot 自身 3 个短板：确定性 DDT/合成用例与探测未按角色绑定环境命名 `auth_profiles`（导致 `/api/admin/**` 被网关 `403` 拦截）；缺少高危破坏性写操作识别与审批防线（改密/删种子直接通过审批并污染测试库）；默认 `auth_config` 握手失败全局连坐跳过公开/命名槽位用例，且 `test_suites` 缺少 `setup_failure_policy`。
+- **决策**:
+  1. **L3 数据库迁移（`V014`）**: 通过纯 Alembic 单轨迁移 `0008_v014_suite_setup_failure_policy.py` 为 `test_suites` 新增一列 `setup_failure_policy VARCHAR(32) NOT NULL DEFAULT 'fail_fast'`（ORM 同时配置 `default` 与 `server_default` 兼容历史快照恢复），零新增第三方依赖。
+  2. **多角色自动推断与全链路绑定**: 在 `services/ai_gen/auth_posture.py` 新增 `infer_endpoint_auth_profile`、`resolve_profile_inject_header`、`resolve_profile_managed_auth_headers` 与 `validate_explicit_auth_profile`；硬排除登录/注册/令牌生命周期端点及 `env.auth_config`/`env.auth_profiles` 自身 URL；L3 仅匹配排他语境（含中文 `仅`/`仅限`/`管理员`）且排除联合放行（`owner or admin`）与禁止/403 语境，绝不覆写 LLM 生成的 `security` 用例；`should_refresh_for_case` 改用渲染后 `status_code` 预期值与渲染后请求头判定 401 续期；`case_hygiene.py` H12 通过独立可选参数 `profile_managed_headers` 保持 Phase 21 向后兼容。
+  3. **高危写操作防护 SSOT 与 `409` 审批门禁**: 新建叶子模块 `services/case_risk.py`（R1 改密/凭据轮转、R2 删改账号/权限/启停、R3 无前置删种子/批量清空，双层识别 `{{req_path}}`、`data_file`、`endpoint.path`、`rows_json`，仅沿显式 `depends_on` 收集上游 `POST` 提取变量）；`case_hygiene.py` 仅留薄胶水 H17（仅告警）；`TestCaseRead` 纯内存派生 `risk_level`/`risk_reasons`；`batch-review` 与 `PUT /cases/{cid}`（仅状态跃迁至 `approved` 时）在未传 `acknowledge_high_risk=True` 时返回 HTTP `409 Conflict`（`detail.code = "HIGH_RISK_CASES_REQUIRE_ACK"`）；`auto_approve_on_trial_pass` 跳过高危草稿；前端 `ApiClientError` 新增 `data` 保留原始 `detail` 对象并弹出二次确认弹窗。
+  4. **槽位故障隔离与 `dependents_only` 精准依赖闭包**: `_EnvAuthManager` 锁内缓存 `_init_error` 防重复打登录端点，`_MultiProfileAuthRegistry` 提供 `uses_default_profile` 并跳过 `pre_skip_reason`；`test_executor.py` 覆盖 `setup`/`main`/`teardown` 隔离默认槽位失败、排除并发批次冲突并在命名槽位 DDT 首行失败后折叠后续行为 `skipped`；编写精准 `_extract_referenced_vars` 替代 `var in blob` 子串匹配，杜绝短变量名误杀；全链路透传至 API/Runner/IsolatedExecutor/AIRepairer/PortableYAML/CLI/PytestExporter/SuitesView。
+
+
 
 

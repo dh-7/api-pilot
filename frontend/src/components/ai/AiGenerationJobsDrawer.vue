@@ -135,6 +135,7 @@ async function handleSavePreviewSpecs(job: AiGenerationJobRead): Promise<void> {
         ...spec,
         endpoint_id: endpointId,
         is_ai_generated: true,
+        review_status: 'draft',
       });
     }
     savedPreviewJobIds.value[job.id] = true;

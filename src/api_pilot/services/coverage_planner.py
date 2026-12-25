@@ -251,6 +251,7 @@ def synthesize_ddt_matrices(
     max_ddt_rows: int = _DEFAULT_MAX_DDT_ROWS,
     env_managed_auth_headers: Collection[str] | None = None,
     available_vars: Collection[str] | None = None,
+    auth_profile: str | None = None,
 ) -> list[SynthesizedDdtMatrix]:
     """Build compact DDT YAML matrices covering deep validation, boundaries, and pairwise combos."""
     req_schema = dict(endpoint.request_schema or {})
@@ -351,6 +352,7 @@ def synthesize_ddt_matrices(
             steps=[s.format(data_file=data_file) for s in steps],
             test_data=td, expected_result=expected_result, data_file=data_file,
             coverage_points=cov_pts,
+            auth_profile=auth_profile,
             request=_template_request_for_matrix(include_body=has_body),
             assertions=assertions,
         )
@@ -798,6 +800,8 @@ def synthesize_protocol_and_non_functional_cases(
     role_matrix: Sequence[str] | None = None,
     env_managed_auth_headers: Collection[str] | None = None,
     available_vars: Collection[str] | None = None,
+    auth_profile: str | None = None,
+    profile_inject_header: str | None = None,
 ) -> list[TestCaseSpec]:
     """Synthesize protocol-negative, inline security DDT, performance, and idempotency cases."""
     req_schema = dict(endpoint.request_schema or {})
@@ -836,7 +840,8 @@ def synthesize_protocol_and_non_functional_cases(
             name=f"{method} {endpoint.path} - {name}", case_type=case_type, priority=priority,
             preconditions=preconditions or ["目标服务可达且鉴权前置变量已就绪"],
             steps=steps, test_data=test_data, expected_result=expected_result,
-            coverage_points=coverage_points, request=request, assertions=assertions,
+            coverage_points=coverage_points, auth_profile=auth_profile,
+            request=request, assertions=assertions,
             parameters=parameters or [], load_profile=lp,
         )
 
@@ -897,7 +902,19 @@ def synthesize_protocol_and_non_functional_cases(
         sec_rows: list[dict[str, Any]] = []
         query_keys = list((req_schema.get("query_params") or {}).keys())
         sec_auth_header_keys = [h for h, _kind in sec_auth_headers]
+        prof_inj_clean = str(profile_inject_header or "").strip() or None
+        existing_hdr_lowers = {
+            str(k).lower() for k in [*baseline["headers"].keys(), *sec_auth_header_keys]
+        }
         all_header_keys = list(dict.fromkeys([*baseline["headers"].keys(), *sec_auth_header_keys]))
+        if prof_inj_clean and prof_inj_clean.lower() not in existing_hdr_lowers:
+            all_header_keys.append(prof_inj_clean)
+        prof_inj_key: str | None = None
+        if prof_inj_clean:
+            prof_inj_key = next(
+                (k for k in all_header_keys if k.lower() == prof_inj_clean.lower()),
+                prof_inj_clean,
+            )
         has_body = baseline["body_payload"] is not None
 
         def _sec_row(**kw: Any) -> dict[str, Any]:
@@ -906,11 +923,14 @@ def synthesize_protocol_and_non_functional_cases(
                 cookie_keys=[], has_body=has_body, include_req_path=False, **kw,
             )
 
-        if req_schema.get("security"):
-            # 显式置空安全认证头以清除环境 auth_config / default_headers，不误清普通业务头
+        if req_schema.get("security") or prof_inj_key:
+            # 显式置空安全认证头以清除 auth_config / auth_profiles / default_headers，
+            # 不误清普通业务头
             no_auth_h = dict(baseline["headers"])
             for hname in sec_auth_header_keys:
                 no_auth_h[hname] = ""
+            if prof_inj_key:
+                no_auth_h[prof_inj_key] = ""
             for k in list(no_auth_h):
                 if k.lower() in {"authorization", "x-api-key"}:
                     no_auth_h[k] = ""
@@ -927,14 +947,21 @@ def synthesize_protocol_and_non_functional_cases(
                 for k in list(tampered_h):
                     if "key" in k.lower() or "token" in k.lower():
                         tampered_h[k] = "invalid_tampered_key"
+            if prof_inj_key:
+                if prof_inj_key.lower() == "authorization":
+                    tampered_h[prof_inj_key] = "Bearer invalid.tampered.token"
+                else:
+                    tampered_h[prof_inj_key] = "invalid_apipilot_token_000"
             sec_rows.extend([
                 _sec_row(row_name="未携带认证凭据", probe_point="security:missing_auth",
                          expected_status=[401, 403], header_override=no_auth_h),
                 _sec_row(row_name="篡改或无效Token", probe_point="security:invalid_token",
                          expected_status=[401, 403], header_override=tampered_h),
             ])
-            has_bearer_or_auth = any(kind == "bearer" for _h, kind in sec_auth_headers) or any(
-                k.lower() == "authorization" for k in baseline["headers"]
+            has_bearer_or_auth = (
+                any(kind == "bearer" for _h, kind in sec_auth_headers)
+                or any(k.lower() == "authorization" for k in baseline["headers"])
+                or (prof_inj_key is not None and prof_inj_key.lower() == "authorization")
             )
             if has_bearer_or_auth:
                 expired_h = {
@@ -944,6 +971,8 @@ def synthesize_protocol_and_non_functional_cases(
                         "eyJzdWIiOiIxIiwiZXhwIjoxfQ.invalid_sig"
                     ),
                 }
+                if prof_inj_key and prof_inj_key.lower() != "authorization":
+                    expired_h[prof_inj_key] = ""
                 sec_rows.append(_sec_row(
                     row_name="过期JWT令牌拦截", probe_point="security:invalid_token",
                     expected_status=[401, 403], header_override=expired_h,

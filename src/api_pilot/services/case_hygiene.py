@@ -25,7 +25,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -54,6 +54,7 @@ from api_pilot.services.ai_gen.auth_posture import (
     AuthPosture,
 )
 from api_pilot.services.ai_gen.models import _TEMPLATE_VAR_RE
+from api_pilot.services.case_risk import assess_case_risk
 from api_pilot.services.coverage_planner import (
     build_baseline_request,
     default_load_profile_for_method,
@@ -1409,18 +1410,27 @@ def _apply_h12_env_managed_auth_header(
     *,
     managed_auth_headers: Collection[str] | None,
     extracted_vars: Collection[str] | None,
+    profile_managed_headers: Mapping[str, Collection[str]] | None = None,
 ) -> tuple[TestCaseSpec, list[HygieneWarning]]:
     """H12：移除环境已接管的冗余 {{auth_token}}/{{api_key}} 头，并固化拼接篡改头。"""
-    if not managed_auth_headers:
-        return spec, []
     if spec.parameters or spec.data_file:
-        return spec, []
-    if (spec.auth_profile or "").strip():
         return spec, []
     if not spec.request.headers:
         return spec, []
 
-    managed_lower = {str(h).strip().lower() for h in managed_auth_headers if str(h).strip()}
+    profile_key = (spec.auth_profile or "").strip()
+    active_managed: Collection[str] | None
+    if profile_key:
+        if not profile_managed_headers or profile_key not in profile_managed_headers:
+            return spec, []
+        active_managed = profile_managed_headers[profile_key]
+    else:
+        active_managed = managed_auth_headers
+
+    if not active_managed:
+        return spec, []
+
+    managed_lower = {str(h).strip().lower() for h in active_managed if str(h).strip()}
     if not managed_lower:
         return spec, []
     ext_set = {str(v).strip() for v in (extracted_vars or ()) if str(v).strip()}
@@ -1881,6 +1891,7 @@ def apply_case_hygiene(
     inject_header: str = "Authorization",
     managed_auth_headers: Collection[str] | None = None,
     extracted_vars: Collection[str] | None = None,
+    profile_managed_headers: Mapping[str, Collection[str]] | None = None,
 ) -> tuple[list[TestCaseSpec], list[HygieneWarning]]:
     """对生成用例顺序执行 H1~H6、H12 卫生规则；endpoint 缺失时仍执行 H3/H6/H12/H5。"""
     if not specs:
@@ -1935,11 +1946,30 @@ def apply_case_hygiene(
             current,
             managed_auth_headers=managed_auth_headers,
             extracted_vars=extracted_vars,
+            profile_managed_headers=profile_managed_headers,
         )
         all_warnings.extend(w12)
 
         current, w5 = _apply_h5_unauth_header_guard(current, inject_header=inject_header)
         all_warnings.extend(w5)
+
+        risk_info = assess_case_risk(
+            current,
+            endpoint_path=endpoint.path if endpoint is not None else None,
+            upstream_extracted_vars=(
+                extracted_vars if (mode == "flow" or current.depends_on) else None
+            ),
+        )
+        if risk_info.risk_level == "high":
+            all_warnings.append(
+                HygieneWarning(
+                    rule="H17_high_risk_mutation",
+                    case_code=current.case_code,
+                    case_name=current.name,
+                    message="；".join(risk_info.risk_reasons),
+                    auto_fixed=False,
+                )
+            )
 
         cleaned.append(current)
 

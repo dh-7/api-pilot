@@ -16,6 +16,7 @@ import {
   CASE_TYPE_OPTIONS,
   PHASE_OPTIONS,
   PRIORITY_OPTIONS,
+  REVIEW_STATUS_OPTIONS,
   type CaseFormState,
 } from '@/utils/caseFormCodec';
 
@@ -105,12 +106,21 @@ const secondaryCollapseTitle = computed(() => {
         />
       </NFormItem>
     </div>
-    <NFormItem label="AI 生成标记">
-      <NSwitch
-        :value="form.is_ai_generated"
-        @update:value="(val) => emit('patch', { is_ai_generated: val })"
-      />
-    </NFormItem>
+    <div class="grid-3">
+      <NFormItem label="审核状态 (review_status)">
+        <NSelect
+          :value="form.review_status"
+          :options="REVIEW_STATUS_OPTIONS"
+          @update:value="(val) => emit('patch', { review_status: val })"
+        />
+      </NFormItem>
+      <NFormItem label="AI 生成标记">
+        <NSwitch
+          :value="form.is_ai_generated"
+          @update:value="(val) => emit('patch', { is_ai_generated: val })"
+        />
+      </NFormItem>
+    </div>
 
     <NCollapse style="margin-top: 4px">
       <NCollapseItem :title="secondaryCollapseTitle" name="secondary-elements">

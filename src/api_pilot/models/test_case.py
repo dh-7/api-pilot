@@ -122,6 +122,12 @@ class TestSuite(Base):
         nullable=True,
     )
     persist_cookies: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    setup_failure_policy: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="fail_fast",
+        server_default="fail_fast",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,

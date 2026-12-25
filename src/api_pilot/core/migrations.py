@@ -339,6 +339,12 @@ MIGRATIONS: tuple[MigrationSpec, ...] = (
         ),
         upgrade_fn=None,
     ),
+    MigrationSpec(
+        version="V014",
+        name="suite_setup_failure_policy",
+        description="Add test_suites.setup_failure_policy column (fail_fast | dependents_only)",
+        upgrade_fn=None,
+    ),
 )
 
 HEAD_MIGRATION_VERSION = MIGRATIONS[-1].version

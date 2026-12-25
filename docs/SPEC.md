@@ -312,6 +312,25 @@ assertions:
   - **H15（后置，H4 后）**：仅当用例预期允许 2xx 时，移除或裁剪与 2xx 响应 Schema/探测对象属性名子串冲突（长度 ≥ 3）的 `body_not_contains` 项（绝不削弱纯 4xx/5xx 负向用例）。
   - **H16（前置，H14 后）**：基于 `engine/functions.py` 导出的 `KNOWN_DYNAMIC_FUNCTION_NAMES` 单一事实源，为带括号函数调用形态占位符（如 `{{random_str(6)}}`）补齐缺失 `$` 前缀；未知函数仅告警不强改；无括号变量名（如 `{{uuid}}`）原样保留。
 
+### 4.17 Phase 23 多角色自动绑定、高危写操作防护与套件容错隔离（`V014`，ADR-037）
+- **多角色自动推断与全链路绑定**：
+  - `services/ai_gen/auth_posture.py`：`infer_endpoint_auth_profile` 遵循「显式 `default_auth_profile` 优先 → 认证/登录端点硬排除 → `public` 硬排除 → L1 静态路径段 / L2 OpenAPI `tags` / L3 排他角色声明（排除联合放行与 403/禁止语境）」三层匹配，单层多槽位歧义返回 `None`。
+  - `GenerateCasesRequest` 与 `BatchGenerateEndpointsRequest` 新增可选 `default_auth_profile`，三入口（单接口同步/异步、批量异步）统一校验并返回 HTTP `400`。
+  - `coverage_planner.py`（DDT/协议/SEC/PERF/IDEM）、`response_probe.py`（启用命名槽位时剥离基线默认 `authorization`/`x-api-key` 占位符并注入 `auth_profile`）、`single_endpoint.py`、`flow.py`、`prompts.py` 全链路联动；`env_auth.should_refresh_for_case` 依据渲染后 `status_code` 预期值与渲染后请求头判定 401 自动续期。
+- **高危破坏性写操作识别与审批 `409` 防线**：
+  - `services/case_risk.py` 为单一事实源（R1 改密/凭据轮转、R2 删改账号/权限/启停、R3 无前置删种子/批量清空），支持纯内存与 DB 批量上下文双层路径识别（`parameters`/`name`/`data_file`/`endpoint.path`/`rows_json`）、有界递归嵌套体键名收集、静态 UUID 路径识别与 8 位无效 ID 哨兵，排除登录/令牌签发类 `POST` 上游变量并仅依据路径变量豁免 R2/R3；不因业务负向 `400`/`422` 豁免 R1/R2。
+  - `case_hygiene.py` 新增 `H17_high_risk_mutation`（`auto_fixed=False`）；用例列表/详情/创建/更新/导入统一注入 DB 上下文精确 `risk_level` 与 `risk_reasons`。
+  - `POST /projects/{pid}/cases`（`review_status="approved"`）、`POST /projects/{pid}/cases/batch-review`、`PUT /cases/{cid}`（跃迁至 `approved` 或已通过用例从安全变异为高危）与 `POST /projects/{pid}/cases/batch-update`（已通过用例从安全升级为高危）命中高危且未传 `acknowledge_high_risk=True` 时均返回 HTTP `409 Conflict`（`detail.code = "HIGH_RISK_CASES_REQUIRE_ACK"`）；`import-yaml` 未确认高危自动降级为 `draft`；AI 预览保存显式落 `draft`；`auto_approve_on_trial_pass` 跳过高危草稿；前端 `CaseFormDrawer`/`CasesView` 全链路弹窗确认。
+- **生产安全止血与静态托管加固（Phase 23.1）**：
+  - `data_checker.py` 拒绝 PostgreSQL `E'...'` / `U&` 扩展字面量、强制连接级 `default_transaction_read_only=on` + `standard_conforming_strings=on` + `conn.read_only=True`、新增 SQLite `set_progress_handler` 超时中断并禁止指向平台自身 PG/Redis 实例；
+  - `templates.py` 与 `redact.py` 禁止嵌套动态函数失败保留已展开明文并强制擦除 `actual_request.unresolved_vars` 中的敏感密钥；
+  - `tabular_ddt.py` 接入 `safe_load_yaml_bounded` 与流式 `.xlsx` ZIP 防爆预检，`import_data_file` 改同步路由免阻塞事件循环；
+  - `WEBHOOK_SECRET` 纳入生产基线校验并补齐 `/webhooks/trigger` 限流与同步等待并发保护；`serve_spa_frontend` 对缺失静态资源返 `404` 并下发分域 `Cache-Control`（前端监听 `vite:preloadError` 单次刷新）；`configure_logging` 生产模式显式设 `INFO` 级保障 Worker 运维日志可见。
+- **鉴权槽位故障隔离与 `TestSuite.setup_failure_policy`（`V014`）**：
+  - `test_suites` 新增列 `setup_failure_policy VARCHAR(32) NOT NULL DEFAULT 'fail_fast'`（合法值：`fail_fast | dependents_only`）。
+  - 默认 `auth_config` 握手失败在锁内缓存 `_init_error`，仅影响 `uses_default_profile` 用例（首条 `error`、其余 `skipped`），`auth_profile="none"` 与健康命名槽位照常执行并并发；命名槽位 DDT 首行握手失败后其余行折叠为 `skipped`。
+  - `dependents_only` 基于精准 `_extract_referenced_vars`（`{{var}}` / `{var}` / `for_each.items_var` / `skip_if.left`）维护显式 `depends_on` 与隐式缺失 `extract` 变量的双重传递闭包，`teardown` 阶段始终执行；能力全链路透传至 REST API、`context_builder`、`isolated_executor`、`ai_repairer`、`portable_yaml`、`cli`（同步补 `auth_profile` 与 `data_checks`）、`pytest_exporter` 及前端 `SuitesView.vue`。
+
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。
 - 不包含前端 UI 自动化（Playwright / Selenium / Appium）。

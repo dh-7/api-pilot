@@ -508,6 +508,7 @@ def _run_project_yaml_dir(
     selected_entries: list[tuple[Any, str | None]]
     persist_cookies = False
     parallelism = 1
+    setup_failure_policy = "fail_fast"
     if suite_name:
         suites_file = project_dir / "suites.yaml"
         if not suites_file.is_file():
@@ -523,6 +524,10 @@ def _run_project_yaml_dir(
             raise LookupError(f"Suite {suite_name!r} not found in {suites_file}")
 
         persist_cookies = bool(matched_suite.get("persist_cookies", False))
+        raw_policy = str(matched_suite.get("setup_failure_policy") or "fail_fast").strip()
+        setup_failure_policy = (
+            raw_policy if raw_policy in {"fail_fast", "dependents_only"} else "fail_fast"
+        )
         parallelism = (
             1
             if persist_cookies
@@ -611,6 +616,13 @@ def _run_project_yaml_dir(
             case_item["for_each"] = spec.for_each.model_dump()
         if spec.load_profile is not None:
             case_item["load_profile"] = spec.load_profile.model_dump()
+        if getattr(spec, "auth_profile", None):
+            case_item["auth_profile"] = spec.auth_profile
+        if getattr(spec, "data_checks", None):
+            case_item["data_checks"] = [
+                r.model_dump() if hasattr(r, "model_dump") else dict(r)
+                for r in spec.data_checks
+            ]
         matched_resp_schema = _resolve_contract_response_schema(
             spec,
             contracts_exact,
@@ -635,6 +647,7 @@ def _run_project_yaml_dir(
             "max_response_bytes": settings.max_executor_response_bytes,
             "parallelism": parallelism,
             "persist_cookies": persist_cookies,
+            "setup_failure_policy": setup_failure_policy,
             "verify_tls": verify_tls,
             "default_headers": default_headers,
             "service_urls": service_urls,

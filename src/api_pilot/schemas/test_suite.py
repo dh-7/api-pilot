@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+SetupFailurePolicy = Literal["fail_fast", "dependents_only"]
+
 
 class TestSuiteCreate(BaseModel):
     """Payload to create an ordered test suite under a project."""
@@ -17,6 +19,7 @@ class TestSuiteCreate(BaseModel):
     timeout_seconds: int | None = Field(default=None, ge=10, le=86400)
     setup_suite_id: int | None = None
     persist_cookies: bool = False
+    setup_failure_policy: SetupFailurePolicy = "fail_fast"
 
 
 class TestSuiteUpdate(BaseModel):
@@ -30,6 +33,7 @@ class TestSuiteUpdate(BaseModel):
     timeout_seconds: int | None = Field(default=None, ge=10, le=86400)
     setup_suite_id: int | None = None
     persist_cookies: bool | None = None
+    setup_failure_policy: SetupFailurePolicy | None = None
 
 
 class TestSuiteRead(BaseModel):
@@ -46,6 +50,7 @@ class TestSuiteRead(BaseModel):
     timeout_seconds: int | None = None
     setup_suite_id: int | None = None
     persist_cookies: bool = False
+    setup_failure_policy: SetupFailurePolicy = "fail_fast"
     created_at: datetime
 
 

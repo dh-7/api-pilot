@@ -19,9 +19,11 @@ from api_pilot.schemas.test_case import (
 )
 from api_pilot.services.ai_gen.auth_posture import (
     classify_auth_posture,
+    infer_endpoint_auth_profile,
     project_declares_security,
     resolve_env_managed_auth_headers,
     resolve_primary_auth_header,
+    resolve_profile_managed_auth_headers,
 )
 from api_pilot.services.ai_gen.models import (
     AIFlowGenerationResult,
@@ -105,8 +107,25 @@ async def generate_flow_for_endpoints(
     clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
     env_context_text, env_var_names = format_environment_context(target_env)
     flow_managed_auth_headers = resolve_env_managed_auth_headers(target_env)
+    flow_profile_managed_map: dict[str, frozenset[str]] = {}
+    if target_env is not None and isinstance(getattr(target_env, "auth_profiles", None), dict):
+        for raw_pname in target_env.auth_profiles:
+            pname = str(raw_pname).strip()
+            if pname:
+                flow_profile_managed_map[pname] = resolve_profile_managed_auth_headers(
+                    target_env, pname
+                )
 
     proj_has_security = project_declares_security(db, project_id)
+    ep_auth_profiles: dict[int, str] = {}
+    if target_env is not None:
+        for ep in ordered_eps:
+            ep_posture = classify_auth_posture(ep, project_declares_security=proj_has_security)
+            inferred = infer_endpoint_auth_profile(
+                ep, target_env, auth_posture=ep_posture, role_matrix=clean_roles
+            )
+            if inferred:
+                ep_auth_profiles[ep.id] = inferred
     if db.in_transaction():
         db.commit()
 
@@ -125,6 +144,7 @@ async def generate_flow_for_endpoints(
             target_env,
             allow_unsafe=probe_unsafe_methods,
             settings=settings,
+            endpoint_auth_profiles=ep_auth_profiles or None,
         )
         for ep in ordered_eps:
             obs = obs_map.get(ep.id)
@@ -232,6 +252,7 @@ async def generate_flow_for_endpoints(
             inject_header=step_inject_header,
             managed_auth_headers=flow_managed_auth_headers,
             extracted_vars=upstream_extracted_vars,
+            profile_managed_headers=flow_profile_managed_map or None,
         )
         for s_item in step_specs:
             for ext in s_item.extract:

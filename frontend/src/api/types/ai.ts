@@ -36,6 +36,7 @@ export interface GenerateCasesRequest {
   business_rules?: string[];
   role_matrix?: string[];
   env_id?: number | null;
+  default_auth_profile?: string | null;
   probe?: boolean;
   probe_unsafe_methods?: boolean;
   llm_config_id?: number | null;

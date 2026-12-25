@@ -518,34 +518,57 @@ def auth_cache() -> dict[str, tuple[str, str] | None]:
 
 
 @pytest.fixture(scope="session")
+def setup_state(bundle_config: dict[str, Any]) -> dict[str, Any]:
+    raw_policy = str(bundle_config.get("setup_failure_policy") or "fail_fast").strip()
+    policy = raw_policy if raw_policy in {"fail_fast", "dependents_only"} else "fail_fast"
+    return {
+        "policy": policy,
+        "failed_setup": None,
+        "failed_codes": set(),
+        "missing_vars": set(),
+    }
+
+
+@pytest.fixture(scope="session")
 def get_auth_header(
     http_client: httpx.Client,
     bundle_config: dict[str, Any],
     base_url: str,
     shared_ctx: dict[str, Any],
-    auth_cache: dict[str, tuple[str, str] | None],
+    auth_cache: dict[str, Any],
 ):
     def _resolve(profile: str | None) -> tuple[str, str] | None:
         if profile == "none":
             return None
         cache_key = profile or "__default__"
         if cache_key in auth_cache:
-            return auth_cache[cache_key]
+            entry = auth_cache[cache_key]
+            if isinstance(entry, dict) and entry.get("_auth_failed"):
+                pytest.skip(
+                    f"Skipped due to failed auth profile '{cache_key}': {entry.get('error')}"
+                )
+            return entry
         if profile is None:
             cfg = bundle_config.get("auth_config")
         else:
             profiles = bundle_config.get("auth_profiles") or {}
             if profile not in profiles:
-                raise RuntimeError(f"Unknown auth_profile: {profile}")
+                err_msg = f"Unknown auth_profile: {profile}"
+                auth_cache[cache_key] = {"_auth_failed": True, "error": err_msg}
+                raise RuntimeError(err_msg)
             cfg = profiles[profile]
         local_ctx = dict(shared_ctx) if profile is not None else shared_ctx
-        hdr = acquire_auth_token(
-            http_client,
-            cfg,
-            base_url,
-            bundle_config.get("service_urls") or {},
-            local_ctx,
-        )
+        try:
+            hdr = acquire_auth_token(
+                http_client,
+                cfg,
+                base_url,
+                bundle_config.get("service_urls") or {},
+                local_ctx,
+            )
+        except Exception as exc:
+            auth_cache[cache_key] = {"_auth_failed": True, "error": str(exc)}
+            raise
         auth_cache[cache_key] = hdr
         return hdr
 
@@ -639,6 +662,7 @@ def _case_to_export_dict(
         "case_code": case.case_code,
         "name": case.name,
         "phase": case.phase or "main",
+        "depends_on": list(case.depends_on or []),
         "auth_profile": getattr(case, "auth_profile", None),
         "skip_if": case.skip_if,
         "for_each": case.for_each,
@@ -687,6 +711,7 @@ def _build_test_suite_py(func_entries: list[tuple[str, int, bool]]) -> str:
         "from __future__ import annotations",
         "",
         "import json",
+        "import re",
         "from pathlib import Path",
         "from typing import Any",
         "",
@@ -695,12 +720,72 @@ def _build_test_suite_py(func_entries: list[tuple[str, int, bool]]) -> str:
         "",
         "from helpers import run_case",
         "",
-        '_CASES_BY_ID: dict[int, dict[str, Any]] = {',
+        '_VAR_REF_RE = re.compile(r"\\{\\{\\s*([a-zA-Z_][a-zA-Z0-9_]*)(?:\\.[^}]*)?\\s*\\}\\}")',
+        '_PATH_BRACE_RE = re.compile(r"\\{([a-zA-Z_][a-zA-Z0-9_]*)\\}")',
+        "",
+        "_CASES_BY_ID: dict[int, dict[str, Any]] = {",
         '    int(item["case_id"]): item',
         '    for item in json.loads(',
         '        (Path(__file__).resolve().parent / "cases_data.json").read_text(encoding="utf-8")',
         '    )',
         "}",
+        "",
+        "",
+        "def _collect_ref_vars(case_def: dict[str, Any]) -> set[str]:",
+        "    found: set[str] = set()",
+        "",
+        "    def _walk(node: Any) -> None:",
+        "        if isinstance(node, str):",
+        "            found.update(_VAR_REF_RE.findall(node))",
+        "        elif isinstance(node, dict):",
+        "            for v in node.values():",
+        "                _walk(v)",
+        "        elif isinstance(node, list):",
+        "            for item in node:",
+        "                _walk(item)",
+        "",
+        '    req = case_def.get("request") or {}',
+        "    _walk(req)",
+        '    _walk(case_def.get("assertions") or [])',
+        '    _walk(case_def.get("dataset_rows") or [])',
+        '    _walk(case_def.get("data_checks") or [])',
+        '    for_each_cfg = case_def.get("for_each")',
+        "    if isinstance(for_each_cfg, dict):",
+        '        items_var = str(for_each_cfg.get("items_var") or "").strip()',
+        "        if items_var:",
+        "            found.add(items_var)",
+        '    skip_if_cfg = case_def.get("skip_if")',
+        "    if isinstance(skip_if_cfg, dict):",
+        "        _walk(skip_if_cfg)",
+        '        raw_left = str(skip_if_cfg.get("left") or "").strip()',
+        '        if raw_left and "{{" not in raw_left:',
+        "            found.add(raw_left)",
+        '    if isinstance(req, dict) and isinstance(req.get("path"), str):',
+        '        found.update(_PATH_BRACE_RE.findall(req["path"]))',
+        "    return found",
+        "",
+        "",
+        "def _record_failure(",
+        "    case_def: dict[str, Any], setup_state: dict[str, Any], ctx: dict[str, Any]",
+        ") -> None:",
+        '    code = str(case_def.get("case_code") or "").strip()',
+        '    phase = str(case_def.get("phase") or "main").lower()',
+        '    if phase == "setup" and setup_state["failed_setup"] is None:',
+        '        setup_state["failed_setup"] = code or str(case_def.get("name") or "setup")',
+        "    if code:",
+        '        setup_state["failed_codes"].add(code)',
+        '    for rule in case_def.get("extract") or []:',
+        "        if isinstance(rule, dict):",
+        '            vname = str(rule.get("var_name") or "").strip()',
+        "            if vname and vname not in ctx:",
+        '                setup_state["missing_vars"].add(vname)',
+        '    for dc_rule in case_def.get("data_checks") or []:',
+        "        if isinstance(dc_rule, dict):",
+        '            for ext in dc_rule.get("extract") or []:',
+        "                if isinstance(ext, dict):",
+        '                    vname = str(ext.get("var_name") or "").strip()',
+        "                    if vname and vname not in ctx:",
+        '                        setup_state["missing_vars"].add(vname)',
         "",
     ]
     for func_name, case_id, has_data_checks in func_entries:
@@ -714,29 +799,68 @@ def _build_test_suite_py(func_entries: list[tuple[str, int, bool]]) -> str:
                 "    base_url: str,",
                 "    shared_ctx: dict[str, Any],",
                 "    get_auth_header: Any,",
+                "    setup_state: dict[str, Any],",
                 ") -> None:",
                 f"    case_def = _CASES_BY_ID[{case_id}]",
+                '    phase = str(case_def.get("phase") or "main").lower()',
+                '    if phase != "teardown":',
+                '        if setup_state["policy"] == "fail_fast" and setup_state["failed_setup"]:',
+                '            failed_name = setup_state["failed_setup"]',
+                '            pytest.skip(f"Skipped due to setup failure: {failed_name}")',
+                "        deps = [",
+                "            str(d).strip()",
+                '            for d in (case_def.get("depends_on") or [])',
+                "            if str(d).strip()",
+                "        ]",
+                '        bad_deps = [d for d in deps if d in setup_state["failed_codes"]]',
+                "        if bad_deps:",
+                "            _record_failure(case_def, setup_state, shared_ctx)",
+                '            pytest.skip(f"Skipped due to failed dependency: {bad_deps[0]}")',
+                '        if (',
+                '            setup_state["policy"] == "dependents_only"',
+                '            and setup_state["missing_vars"]',
+                "        ):",
+                '            ref_vars = _collect_ref_vars(case_def)',
+                '            miss = sorted(',
+                '                v',
+                '                for v in (ref_vars & setup_state["missing_vars"])',
+                '                if v not in shared_ctx',
+                '            )',
+                "            if miss:",
+                "                _record_failure(case_def, setup_state, shared_ctx)",
+                '                pytest.skip(f"Skipped due to missing extracted var: {miss[0]}")',
                 '    rows = case_def.get("dataset_rows") or [{}]',
-                '    auth_hdr = get_auth_header(case_def.get("auth_profile"))',
-                "    for row in rows:",
-                "        local_ctx = (",
-                "            {**shared_ctx, **row} if isinstance(row, dict) else dict(shared_ctx)",
-                "        )",
-                "        run_case(",
-                "            http_client,",
-                "            case_def,",
-                "            base_url=base_url,",
-                '            service_urls=bundle_config.get("service_urls") or {},',
-                '            default_headers=bundle_config.get("default_headers") or {},',
-                "            ctx=local_ctx,",
-                "            auth_header=auth_hdr,",
-                "        )",
-                "        if isinstance(row, dict):",
-                "            for k, v in local_ctx.items():",
-                "                if k not in row:",
-                "                    shared_ctx[k] = v",
-                "        else:",
-                "            shared_ctx.update(local_ctx)",
+                "    try:",
+                '        auth_hdr = get_auth_header(case_def.get("auth_profile"))',
+                "        for row in rows:",
+                "            local_ctx = (",
+                "                {**shared_ctx, **row}",
+                "                if isinstance(row, dict)",
+                "                else dict(shared_ctx)",
+                "            )",
+                "            run_case(",
+                "                http_client,",
+                "                case_def,",
+                "                base_url=base_url,",
+                '                service_urls=bundle_config.get("service_urls") or {},',
+                '                default_headers=bundle_config.get("default_headers") or {},',
+                "                ctx=local_ctx,",
+                "                auth_header=auth_hdr,",
+                "            )",
+                "            if isinstance(row, dict):",
+                "                for k, v in local_ctx.items():",
+                "                    if k not in row:",
+                "                        shared_ctx[k] = v",
+                '                        setup_state["missing_vars"].discard(k)',
+                "            else:",
+                "                shared_ctx.update(local_ctx)",
+                "                for k in local_ctx:",
+                '                    setup_state["missing_vars"].discard(k)',
+                "    except BaseException as exc:",
+                "        if isinstance(exc, pytest.skip.Exception):",
+                "            raise",
+                "        _record_failure(case_def, setup_state, shared_ctx)",
+                "        raise",
                 "",
             ]
         )
@@ -753,6 +877,7 @@ def export_cases_as_pytest_zip(
     env: Environment | None = None,
     bundle_name: str = "apipilot_pytest_bundle",
     cases_dir: Path | None = None,
+    setup_failure_policy: str = "fail_fast",
 ) -> tuple[bytes, str]:
     """将测试用例列表打包为自包含可执行 pytest + httpx ZIP 字节流。"""
     exported_cases = [_case_to_export_dict(tc, db, cases_dir=cases_dir) for tc in cases]
@@ -787,6 +912,11 @@ def export_cases_as_pytest_zip(
         ),
         "auth_config": getattr(env, "auth_config", None) if env is not None else None,
         "auth_profiles": dict(getattr(env, "auth_profiles", None) or {}) if env is not None else {},
+        "setup_failure_policy": (
+            setup_failure_policy
+            if setup_failure_policy in {"fail_fast", "dependents_only"}
+            else "fail_fast"
+        ),
     }
 
     env_example_lines = [
@@ -843,4 +973,7 @@ def export_suite_as_pytest_zip(
         env=env,
         bundle_name=f"suite_{suite.id}_{suite.name[:32]}",
         cases_dir=cases_dir,
+        setup_failure_policy=(
+            getattr(suite, "setup_failure_policy", "fail_fast") or "fail_fast"
+        ),
     )

@@ -263,6 +263,9 @@ def build_run_execution_context(
         "max_load_requests_limit": runtime_settings.max_load_requests_limit,
         "parallelism": parallelism,
         "persist_cookies": persist_cookies,
+        "setup_failure_policy": (
+            getattr(suite, "setup_failure_policy", "fail_fast") or "fail_fast"
+        ),
         "verify_tls": verify_tls,
         "default_headers": default_headers,
         "service_urls": service_urls,
@@ -271,6 +274,7 @@ def build_run_execution_context(
         "data_sources": dict(data_sources) if isinstance(data_sources, dict) else {},
         "data_source_sqlite_root": runtime_settings.data_source_sqlite_root,
         "platform_db_path": runtime_settings.database_url,
+        "platform_redis_url": runtime_settings.redis_url,
         "run_data_checks": True,
         "cases": execution_cases,
     }
@@ -294,6 +298,7 @@ def build_run_execution_context(
         "data_sources": sanitized_ds,
         "data_source_sqlite_root": "",
         "platform_db_path": None,
+        "platform_redis_url": None,
     }
     planned_items = build_planned_items(execution_cases)
     return input_payload, sanitized_payload, planned_items, secret_keys_tuple

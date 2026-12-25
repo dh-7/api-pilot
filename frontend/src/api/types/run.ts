@@ -1,10 +1,13 @@
 import type { AssertionType, CaseResultStatus, TestRunStatus } from './common';
 
+export type SetupFailurePolicy = 'fail_fast' | 'dependents_only';
+
 export interface TestSuiteCreate {
   name: string;
   case_ids?: number[];
   setup_suite_id?: number | null;
   persist_cookies?: boolean;
+  setup_failure_policy?: SetupFailurePolicy;
   parallelism?: number;
   timeout_seconds?: number | null;
 }
@@ -14,6 +17,7 @@ export interface TestSuiteUpdate {
   case_ids?: number[] | null;
   setup_suite_id?: number | null;
   persist_cookies?: boolean | null;
+  setup_failure_policy?: SetupFailurePolicy | null;
   parallelism?: number | null;
   timeout_seconds?: number | null;
 }
@@ -25,6 +29,7 @@ export interface TestSuiteRead {
   case_ids: number[];
   setup_suite_id?: number | null;
   persist_cookies?: boolean;
+  setup_failure_policy?: SetupFailurePolicy;
   parallelism?: number;
   timeout_seconds?: number | null;
   created_at: string;

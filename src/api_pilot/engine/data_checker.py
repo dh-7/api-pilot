@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -40,11 +41,17 @@ _DISALLOWED_SQL_KEYWORDS_RE = re.compile(
 _DISALLOWED_PG_FUNCTIONS_RE = re.compile(
     r"\b("
     r"pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|"
-    r"lo_get|lo_import|lo_export|lo_open|lo_unlink|"
+    r"pg_ls_waldir|pg_ls_logdir|pg_ls_tmpdir|pg_ls_archive_statusdir|"
+    r"pg_ls_logicalmapdir|pg_ls_logicalsnapdir|pg_ls_replslotdir|"
+    r"lo_get|lo_import|lo_export|lo_open|lo_unlink|lo_from_bytea|lo_put|lo_create|"
     r"dblink|dblink_exec|dblink_connect|"
     r"pg_sleep|pg_sleep_for|pg_sleep_until|"
     r"pg_terminate_backend|pg_cancel_backend|"
-    r"set_config|pg_reload_conf|query_to_xml|"
+    r"pg_advisory_lock|pg_advisory_xact_lock|pg_try_advisory_lock|"
+    r"pg_try_advisory_xact_lock|pg_advisory_unlock|pg_advisory_unlock_all|"
+    r"set_config|current_setting|pg_reload_conf|"
+    r"query_to_xml|query_to_xml_and_xmlschema|table_to_xml|database_to_xml|schema_to_xml|"
+    r"pg_switch_wal|pg_create_restore_point|pg_backup_start|pg_backup_stop|"
     r"copy_to|pg_execute_server_program"
     r")\b",
     re.IGNORECASE,
@@ -88,7 +95,19 @@ def _strip_sql_comments_and_literals(sql: str) -> str:
             i = end + 2
             out.append(" ")
             continue
-        # 单引号字符串字面量（处理 '' 转义）
+        # 拒绝 PG 扩展转义字符串 E'...' 与 Unicode 字面量 U&'...'，防反斜杠转义脱同步
+        prev_ch = sql[i - 1] if i > 0 else ""
+        if ch in {"e", "E"} and nxt == "'" and not (prev_ch.isalnum() or prev_ch == "_"):
+            raise DataCheckError("SQL escaped string literals (E'...') are forbidden")
+        if (
+            ch in {"u", "U"}
+            and nxt == "&"
+            and i + 2 < n
+            and sql[i + 2] in {"'", '"'}
+            and not (prev_ch.isalnum() or prev_ch == "_")
+        ):
+            raise DataCheckError("SQL unicode escaped literals (U&'...' / U&\"...\") are forbidden")
+        # 单引号字符串字面量（标准 SQL '' 转义）
         if ch == "'":
             i += 1
             closed = False
@@ -248,6 +267,12 @@ def _execute_sqlite_check(
     conn = sqlite3.connect(ro_uri, uri=True, timeout=timeout_sec)
     try:
         conn.row_factory = sqlite3.Row
+        deadline = time.monotonic() + timeout_sec
+
+        def _check_timeout() -> int:
+            return 1 if time.monotonic() > deadline else 0
+
+        conn.set_progress_handler(_check_timeout, 1000)
 
         def _authorizer(
             action: int,
@@ -261,9 +286,17 @@ def _execute_sqlite_check(
             return sqlite3.SQLITE_DENY
 
         conn.set_authorizer(_authorizer)
-        cursor = conn.execute(validated_sql, params)
-        rows = [dict(row) for row in cursor.fetchmany(MAX_SQL_ROWS)]
+        try:
+            cursor = conn.execute(validated_sql, params)
+            rows = [dict(row) for row in cursor.fetchmany(MAX_SQL_ROWS)]
+        except sqlite3.OperationalError as exc:
+            if "interrupted" in str(exc).lower():
+                raise DataCheckError(
+                    f"SQLite query exceeded timeout ({int(timeout_ms)}ms)"
+                ) from exc
+            raise
     finally:
+        conn.set_progress_handler(None, 0)
         conn.close()
 
     return _coerce_result_size({"rows": rows, "row_count": len(rows)})
@@ -331,6 +364,80 @@ def _convert_named_params_for_psycopg(
     return "".join(out), dict(params)
 
 
+def _hosts_may_alias_same_endpoint(
+    target_host: str,
+    target_ips: Sequence[str],
+    platform_host: str,
+    port: int,
+) -> bool:
+    """判定目标主机与平台自身基础设施主机是否同源（兼顾 localhost/127.0.0.1 与 IP 别名）。"""
+    t_host = target_host.strip().lower().strip("[]")
+    p_host = platform_host.strip().lower().strip("[]")
+    if t_host == p_host:
+        return True
+    loopback_aliases = {"localhost", "127.0.0.1", "::1"}
+    if t_host in loopback_aliases and p_host in loopback_aliases:
+        return True
+    target_ip_set = {ip.strip().lower() for ip in target_ips if ip}
+    if p_host in target_ip_set:
+        return True
+    try:
+        p_ips = resolve_and_pin_host_ips(p_host, port, allow_private_networks=True)
+    except Exception:
+        p_ips = ()
+    return bool(target_ip_set & {ip.strip().lower() for ip in p_ips if ip})
+
+
+def _assert_not_platform_pg_target(
+    host: str,
+    port: int,
+    dbname: str,
+    pinned_ips: Sequence[str],
+    platform_db_url: str | None,
+) -> None:
+    if not platform_db_url or not platform_db_url.strip():
+        return
+    parsed = urlparse(platform_db_url.strip())
+    if parsed.scheme not in {"postgresql", "postgres", "postgresql+psycopg"}:
+        return
+    p_host = parsed.hostname
+    if not p_host:
+        return
+    p_port = int(parsed.port or 5432)
+    p_db = (parsed.path or "").lstrip("/") or "postgres"
+    if port == p_port and dbname == p_db and _hosts_may_alias_same_endpoint(
+        host, pinned_ips, p_host, port
+    ):
+        raise DataCheckError(
+            "PostgreSQL data source is forbidden from querying the platform database"
+        )
+
+
+def _assert_not_platform_redis_target(
+    host: str,
+    port: int,
+    db_index: int,
+    pinned_ips: Sequence[str],
+    platform_redis_url: str | None,
+) -> None:
+    if not platform_redis_url or not platform_redis_url.strip():
+        return
+    parsed = urlparse(platform_redis_url.strip())
+    if parsed.scheme not in {"redis", "rediss"}:
+        return
+    p_host = parsed.hostname
+    if not p_host:
+        return
+    p_port = int(parsed.port or 6379)
+    p_db = int((parsed.path or "/0").lstrip("/") or "0")
+    if port == p_port and db_index == p_db and _hosts_may_alias_same_endpoint(
+        host, pinned_ips, p_host, port
+    ):
+        raise DataCheckError(
+            "Redis data source is forbidden from querying the platform Redis instance"
+        )
+
+
 def _execute_postgres_check(
     dsn: str,
     sql: str,
@@ -339,6 +446,7 @@ def _execute_postgres_check(
     timeout_ms: int,
     allow_private_networks: bool,
     allowed_target_hosts: Sequence[str],
+    platform_db_url: str | None = None,
 ) -> dict[str, Any]:
     host, port, dbname, user, password, safe_opts = _validate_and_parse_pg_dsn(dsn)
     try:
@@ -350,6 +458,7 @@ def _execute_postgres_check(
         )
     except SSRFBlockedError as exc:
         raise DataCheckError(f"PostgreSQL host blocked by security policy: {exc}") from exc
+    _assert_not_platform_pg_target(host, port, dbname, pinned_ips, platform_db_url)
 
     validated_sql = validate_readonly_sql(sql, dialect="postgres")
     bound_sql, bound_params = _convert_named_params_for_psycopg(validated_sql, params)
@@ -362,12 +471,18 @@ def _execute_postgres_check(
     except ImportError as exc:
         raise DataCheckError("psycopg driver is not installed") from exc
 
+    # 会话级强只读 + 强制标准字符串语义（禁反斜杠转义）+ 语句超时，叠加 conn.read_only=True
     conn_kwargs: dict[str, Any] = {
         "host": host,
         "hostaddr": pinned_ips[0],
         "port": port,
         "dbname": dbname,
         "connect_timeout": connect_timeout,
+        "options": (
+            "-c default_transaction_read_only=on "
+            "-c standard_conforming_strings=on "
+            f"-c statement_timeout={bounded_timeout_ms}"
+        ),
     }
     if user is not None:
         conn_kwargs["user"] = user
@@ -376,11 +491,10 @@ def _execute_postgres_check(
     if "sslmode" in safe_opts:
         conn_kwargs["sslmode"] = safe_opts["sslmode"]
 
-    with psycopg.connect(**conn_kwargs, row_factory=dict_row) as conn:
+    with psycopg.connect(**conn_kwargs, autocommit=False, row_factory=dict_row) as conn:
+        conn.read_only = True
         with conn.cursor() as cur:
-            cur.execute("BEGIN TRANSACTION READ ONLY")
-            cur.execute(f"SET LOCAL statement_timeout = {bounded_timeout_ms}")
-            cur.execute(bound_sql, bound_params)
+            cur.execute(bound_sql, bound_params or None)
             rows = [dict(r) for r in cur.fetchmany(MAX_SQL_ROWS)]
         conn.rollback()
 
@@ -395,6 +509,7 @@ def _execute_redis_check(
     timeout_ms: int,
     allow_private_networks: bool,
     allowed_target_hosts: Sequence[str],
+    platform_redis_url: str | None = None,
 ) -> dict[str, Any]:
     upper_cmd = (cmd or "").strip().upper()
     if upper_cmd not in _ALLOWED_REDIS_CMDS:
@@ -420,6 +535,7 @@ def _execute_redis_check(
         )
     except SSRFBlockedError as exc:
         raise DataCheckError(f"Redis host blocked by security policy: {exc}") from exc
+    _assert_not_platform_redis_target(host, port, db_index, pinned_ips, platform_redis_url)
 
     try:
         import redis
@@ -495,6 +611,7 @@ def run_data_checks(
     allowed_target_hosts: Sequence[str] = (),
     sqlite_root: str = "",
     platform_db_path: str | None = None,
+    platform_redis_url: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """顺序执行用例级只读 data_checks，返回 (断言结果列表, 错误列表)。"""
     if not rules:
@@ -594,6 +711,9 @@ def run_data_checks(
                         platform_db_path=platform_db_path,
                     )
                 elif ds_type in {"postgres", "postgresql"}:
+                    pg_extra: dict[str, Any] = (
+                        {"platform_db_url": platform_db_path} if platform_db_path else {}
+                    )
                     result_payload = _execute_postgres_check(
                         str(rendered_dsn),
                         raw_sql,
@@ -601,6 +721,7 @@ def run_data_checks(
                         timeout_ms=timeout_ms,
                         allow_private_networks=allow_private_networks,
                         allowed_target_hosts=allowed_target_hosts,
+                        **pg_extra,
                     )
                 else:
                     raise DataCheckError(
@@ -624,6 +745,9 @@ def run_data_checks(
                     raise DataCheckError(
                         f"Unresolved placeholders in data_check '{rule_name}' redis_args"
                     )
+                redis_extra: dict[str, Any] = (
+                    {"platform_redis_url": platform_redis_url} if platform_redis_url else {}
+                )
                 result_payload = _execute_redis_check(
                     str(rendered_dsn),
                     str(rule["redis_cmd"]),
@@ -631,6 +755,7 @@ def run_data_checks(
                     timeout_ms=timeout_ms,
                     allow_private_networks=allow_private_networks,
                     allowed_target_hosts=allowed_target_hosts,
+                    **redis_extra,
                 )
             else:
                 raise DataCheckError(f"data_check '{rule_name}' missing sql or redis_cmd")

@@ -75,6 +75,10 @@ class AiJobValidationError(ValueError):
     """请求参数违反业务约束（如空接口列表或超出单次批量上限）。"""
 
 
+class AiJobAuthProfileError(ValueError):
+    """显式传入的 default_auth_profile 非法或缺少关联环境。"""
+
+
 class AiJobActiveLimitError(RuntimeError):
     """单项目活跃异步任务数已达上限。"""
 
@@ -141,13 +145,22 @@ def _validate_common_submit_preconditions(
     env_id: int | None,
     llm_config_id: int | None,
     settings: Settings,
+    default_auth_profile: str | None = None,
 ) -> None:
+    env_row: Environment | None = None
     if env_id is not None:
         env_row = db.get(Environment, env_id)
         if env_row is None or env_row.project_id != project_id:
             raise AiJobResourceNotFoundError(
                 f"Environment {env_id} not found in project {project_id}"
             )
+    if default_auth_profile is not None:
+        from api_pilot.services.ai_gen.auth_posture import validate_explicit_auth_profile
+
+        try:
+            validate_explicit_auth_profile(env_row, default_auth_profile)
+        except ValueError as exc:
+            raise AiJobAuthProfileError(str(exc)) from exc
     if llm_config_id is not None:
         cfg_row = db.get(LLMConfig, llm_config_id)
         if cfg_row is None:
@@ -268,6 +281,7 @@ def submit_endpoint_generation_job(
     _validate_common_submit_preconditions(
         db, project_id=endpoint.project_id, env_id=req.env_id,
         llm_config_id=req.llm_config_id, settings=active_settings,
+        default_auth_profile=req.default_auth_profile,
     )
     level_label = _LEVEL_LABELS.get(req.coverage_level, req.coverage_level)
     return _persist_and_schedule_job(
@@ -287,6 +301,7 @@ def submit_endpoint_generation_job(
             "business_rules": list(req.business_rules),
             "role_matrix": list(req.role_matrix),
             "env_id": req.env_id,
+            "default_auth_profile": req.default_auth_profile,
             "probe": req.probe,
             "probe_unsafe_methods": req.probe_unsafe_methods,
             "llm_config_id": req.llm_config_id,
@@ -363,6 +378,7 @@ def submit_batch_endpoints_generation_job(
     _validate_common_submit_preconditions(
         db, project_id=project_id, env_id=req.env_id,
         llm_config_id=req.llm_config_id, settings=active_settings,
+        default_auth_profile=req.default_auth_profile,
     )
     _assert_project_endpoints(db, project_id, deduped_ids)
     cap_conc = max(1, int(active_settings.ai_batch_endpoint_concurrency))
@@ -389,6 +405,7 @@ def submit_batch_endpoints_generation_job(
             "business_rules": list(req.business_rules),
             "role_matrix": list(req.role_matrix),
             "env_id": req.env_id,
+            "default_auth_profile": req.default_auth_profile,
             "probe": req.probe,
             "probe_unsafe_methods": req.probe_unsafe_methods,
             "llm_config_id": req.llm_config_id,
@@ -809,6 +826,7 @@ def _build_ep_gen_kwargs(payload: dict[str, Any]) -> dict[str, Any]:
         "business_rules": payload.get("business_rules"),
         "role_matrix": payload.get("role_matrix"),
         "env_id": payload.get("env_id"),
+        "default_auth_profile": payload.get("default_auth_profile"),
         "probe": bool(payload.get("probe", True)),
         "probe_unsafe_methods": bool(payload.get("probe_unsafe_methods", False)),
         "llm_config_id": payload.get("llm_config_id"),

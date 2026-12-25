@@ -66,6 +66,7 @@ class _EnvAuthManager:
         self.current_token: str | None = None
         self.last_status_code: int | None = None
         self._initialized = False
+        self._init_error: str | None = None
         self._cached_auth_endpoint_key: tuple[str, str, str, int, str] | None = None
 
     @property
@@ -338,24 +339,28 @@ class _EnvAuthManager:
         return token_val
 
     def ensure_initial(self) -> str | None:
-        """执行初始鉴权握手（幂等单飞）；失败时返回脱敏错误摘要而不抛出异常。"""
+        """执行初始鉴权握手（幂等单飞，锁内缓存失败）；失败时返回脱敏错误摘要而不抛出异常。"""
         if not self.enabled:
             return None
-        try:
-            with self._lock:
-                if self._initialized and self.current_token:
-                    return None
+        with self._lock:
+            if self._initialized and self.current_token:
+                return None
+            if self._init_error is not None:
+                return self._init_error
+            try:
                 self._perform_handshake()
-            return None
-        except Exception as exc:
-            with (self._sensitive_lock or nullcontext()):
-                snap_sens = tuple(self.sensitive_values)
-            safe_msg = redact_sensitive_payload(
-                str(exc),
-                snap_sens,
-                mask_sensitive_keys=True,
-            )
-            return f"Environment auth_config handshake failed: {safe_msg}"
+                return None
+            except Exception as exc:
+                with (self._sensitive_lock or nullcontext()):
+                    snap_sens = tuple(self.sensitive_values)
+                safe_msg = redact_sensitive_payload(
+                    str(exc),
+                    snap_sens,
+                    mask_sensitive_keys=True,
+                )
+                err_msg = f"Environment auth_config handshake failed: {safe_msg}"
+                self._init_error = err_msg
+                return err_msg
 
     def refresh_if_needed(self, seen_epoch: int) -> bool:
         """并发单飞刷新 Token；若已有其他线程完成刷新则直接复用新 epoch。"""
@@ -401,11 +406,27 @@ class _EnvAuthManager:
             if isinstance(exp, list) and any(str(x).strip() == "401" for x in exp):
                 return False
 
-        # 用例显式覆盖注入头时，仅当引用 export_var 才允许自动 401 续期（豁免跨角色与字面量）
+        # 用例显式覆盖注入头时，仅当引用 export_var 或（渲染后）已移除该覆写头才允许自动 401 续期
+        inject_lower = self.inject_header.lower()
+        export_pattern = re.compile(rf"\{{\{{\s*{re.escape(self.export_var)}\s*\}}\}}")
+        if isinstance(rendered_request, dict):
+            rendered_headers = rendered_request.get("headers") or {}
+            if isinstance(rendered_headers, dict):
+                for hk, hv in rendered_headers.items():
+                    if str(hk).strip().lower() == inject_lower:
+                        hv_str = "" if hv is None else str(hv)
+                        # 显式置空或静态非托管令牌（如 invalid/expired）禁止 401 自动续期重试
+                        if not hv_str.strip():
+                            return False
+                        with self._lock:
+                            cur_tok = self.current_token
+                        if cur_tok and cur_tok in hv_str:
+                            return True
+                        return False
+            return True
+
         raw_headers = raw_request.get("headers") or {}
         if isinstance(raw_headers, dict):
-            inject_lower = self.inject_header.lower()
-            export_pattern = re.compile(rf"\{{\{{\s*{re.escape(self.export_var)}\s*\}}\}}")
             for hk, hv in raw_headers.items():
                 if str(hk).strip().lower() == inject_lower:
                     hv_str = "" if hv is None else str(hv)
@@ -478,13 +499,21 @@ class _MultiProfileAuthRegistry:
                 names.add(mgr.export_var)
         return frozenset(names)
 
+    def uses_default_profile(self, case_payload: dict[str, Any]) -> bool:
+        """判定用例是否实际使用默认 auth_config 槽位（排除命名/none 槽位与登录端点自身）。"""
+        if not self.default_manager.enabled or not isinstance(case_payload, dict):
+            return False
+        if str(case_payload.get("auth_profile") or "").strip():
+            return False
+        return not self.default_manager.is_auth_endpoint_request(case_payload.get("request"))
+
     def ensure_default_if_needed(self, cases: list[dict[str, Any]]) -> str | None:
-        """仅当本次执行集合包含使用默认槽位且非登录端点自身的用例时才执行启动期握手。"""
+        """仅当本次可执行集合包含使用默认槽位且非预跳过的用例时才执行启动期握手。"""
         if not self.default_manager.enabled:
             return None
         uses_default = any(
-            not str(c.get("auth_profile") or "").strip()
-            and not self.default_manager.is_auth_endpoint_request(c.get("request"))
+            not str(c.get("pre_skip_reason") or "").strip()
+            and self.uses_default_profile(c)
             for c in cases
             if isinstance(c, dict)
         )

@@ -51,6 +51,7 @@ def build_raw_env_execution_payload(
     mask_request_headers: bool | None = None,
     allow_private_network_urls: bool | None = None,
     persist_cookies: bool = False,
+    setup_failure_policy: str = "fail_fast",
     include_extracted_vars: bool = False,
     mode: str | None = None,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
@@ -89,6 +90,11 @@ def build_raw_env_execution_payload(
         "max_load_requests_limit": active_settings.max_load_requests_limit,
         "parallelism": 1,
         "persist_cookies": bool(persist_cookies),
+        "setup_failure_policy": (
+            setup_failure_policy
+            if setup_failure_policy in {"fail_fast", "dependents_only"}
+            else "fail_fast"
+        ),
         "verify_tls": bool(verify_tls),
         "default_headers": dict(default_headers or {}),
         "service_urls": dict(service_urls or {}),
@@ -97,6 +103,7 @@ def build_raw_env_execution_payload(
         "data_sources": dict(data_sources) if isinstance(data_sources, dict) else {},
         "data_source_sqlite_root": active_settings.data_source_sqlite_root,
         "platform_db_path": active_settings.database_url,
+        "platform_redis_url": active_settings.redis_url,
         "run_data_checks": bool(data_sources),
         "cases": cases,
     }
@@ -117,6 +124,7 @@ def build_env_execution_payload(
     mask_request_headers: bool | None = None,
     allow_private_network_urls: bool | None = None,
     persist_cookies: bool = False,
+    setup_failure_policy: str = "fail_fast",
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """按项目环境与全局安全配置组装与正式执行一致的隔离执行器载荷。"""
     decrypted_secrets = env.decrypted_secret_vars
@@ -141,6 +149,7 @@ def build_env_execution_payload(
         mask_request_headers=mask_request_headers,
         allow_private_network_urls=allow_private_network_urls,
         persist_cookies=persist_cookies,
+        setup_failure_policy=setup_failure_policy,
     )
 
 

@@ -410,7 +410,15 @@ def _render_string(
                 rep = str(resolved)
                 changed = True
             else:
-                rep = rendered[abs_start:abs_end]
+                stripped_tok = token.strip()
+                if stripped_tok.startswith("$"):
+                    # 动态函数失败时严禁保留已展开内层变量的原文（可能含 secret_vars 明文）
+                    fn_head = stripped_tok.split("(", 1)[0].strip()
+                    safe_fn = fn_head if re.fullmatch(r"\$[a-zA-Z0-9_]{1,64}", fn_head) else "$fn"
+                    rep = f"{{{{<fn_error:{safe_fn}>}}}}"
+                    changed = True
+                else:
+                    rep = rendered[abs_start:abs_end]
             if total_len + len(rep) > _MAX_RENDERED_STRING_CHARS:
                 exceeded = True
                 out_parts.append(rep[: max(0, _MAX_RENDERED_STRING_CHARS - total_len)])

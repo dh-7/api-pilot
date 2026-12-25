@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import {
   NAlert,
   NButton,
@@ -26,6 +26,7 @@ import type {
   CoverageLevel,
   EndpointCoverageReport,
   EndpointRead,
+  EnvironmentRead,
 } from '@/api/types';
 import { useAiJobsStore } from '@/stores/aiJobs';
 
@@ -36,12 +37,15 @@ interface Props {
   targetEndpoint: EndpointRead | null;
   selectedEndpointIds: number[];
   envOptions: SelectOption[];
+  environments?: EnvironmentRead[];
   llmOptions: SelectOption[];
   defaultEnvId: number | null;
   endpointCoveragePreview: EndpointCoverageReport | null;
 }
 
-const props = defineProps<Props>();
+const props = withDefaults(defineProps<Props>(), {
+  environments: () => [],
+});
 
 const emit = defineEmits<{
   'update:showSingle': [value: boolean];
@@ -78,6 +82,7 @@ const genForm = reactive({
   business_rules: [] as string[],
   role_matrix: [] as string[],
   env_id: null as number | null,
+  default_auth_profile: null as string | null,
   probe: true,
   probe_unsafe_methods: false,
   llm_config_id: null as number | null,
@@ -90,6 +95,7 @@ const batchForm = reactive({
   max_cases: null as number | null,
   use_ddt_matrix: false,
   env_id: null as number | null,
+  default_auth_profile: null as string | null,
   probe: true,
   probe_unsafe_methods: false,
   llm_config_id: null as number | null,
@@ -98,6 +104,42 @@ const batchForm = reactive({
   create_suite: false,
   suite_name: '',
 });
+
+function buildAuthProfileOptions(envId: number | null): SelectOption[] {
+  const opts: SelectOption[] = [{ label: 'none（不注入鉴权）', value: 'none' }];
+  if (envId === null) return opts;
+  const env = props.environments.find((item) => item.id === envId);
+  const profiles = env?.auth_profiles ?? {};
+  for (const name of Object.keys(profiles).sort()) {
+    opts.push({ label: `${name}（环境身份槽位）`, value: name });
+  }
+  return opts;
+}
+
+const singleAuthProfileOptions = computed(() => buildAuthProfileOptions(genForm.env_id));
+const batchAuthProfileOptions = computed(() => buildAuthProfileOptions(batchForm.env_id));
+
+watch(
+  () => genForm.env_id,
+  (nextEnvId) => {
+    if (!genForm.default_auth_profile || genForm.default_auth_profile === 'none') return;
+    const env = props.environments.find((item) => item.id === nextEnvId);
+    if (!env?.auth_profiles || !(genForm.default_auth_profile in env.auth_profiles)) {
+      genForm.default_auth_profile = null;
+    }
+  },
+);
+
+watch(
+  () => batchForm.env_id,
+  (nextEnvId) => {
+    if (!batchForm.default_auth_profile || batchForm.default_auth_profile === 'none') return;
+    const env = props.environments.find((item) => item.id === nextEnvId);
+    if (!env?.auth_profiles || !(batchForm.default_auth_profile in env.auth_profiles)) {
+      batchForm.default_auth_profile = null;
+    }
+  },
+);
 
 watch(
   () => genForm.coverage_level,
@@ -128,6 +170,7 @@ watch(
     genForm.business_rules = [];
     genForm.role_matrix = [];
     genForm.env_id = props.defaultEnvId;
+    genForm.default_auth_profile = null;
     genForm.probe = true;
     genForm.probe_unsafe_methods = false;
     genForm.llm_config_id = null;
@@ -144,6 +187,7 @@ watch(
     batchForm.max_cases = null;
     batchForm.use_ddt_matrix = false;
     batchForm.env_id = props.defaultEnvId;
+    batchForm.default_auth_profile = null;
     batchForm.probe = true;
     batchForm.probe_unsafe_methods = false;
     batchForm.llm_config_id = null;
@@ -180,6 +224,7 @@ async function handleGenerateCases(): Promise<void> {
         business_rules: genForm.business_rules,
         role_matrix: genForm.role_matrix,
         env_id: genForm.env_id,
+        default_auth_profile: genForm.default_auth_profile,
         probe: genForm.env_id !== null ? genForm.probe : false,
         probe_unsafe_methods:
           genForm.env_id !== null && genForm.probe ? genForm.probe_unsafe_methods : false,
@@ -211,6 +256,7 @@ async function handleBatchGenerateCases(): Promise<void> {
         max_cases: batchForm.max_cases,
         use_ddt_matrix: batchForm.use_ddt_matrix,
         env_id: batchForm.env_id,
+        default_auth_profile: batchForm.default_auth_profile,
         probe: batchForm.env_id !== null ? batchForm.probe : false,
         probe_unsafe_methods:
           batchForm.env_id !== null && batchForm.probe ? batchForm.probe_unsafe_methods : false,
@@ -311,18 +357,27 @@ async function handleBatchGenerateCases(): Promise<void> {
         <NFormItem label="目标测试环境（可选）">
           <NSelect v-model:value="genForm.env_id" :options="envOptions" clearable placeholder="不选则仅基于契约生成" />
         </NFormItem>
-        <NFormItem label="生成前实测探测设置">
-          <NSpace align="center" :size="12" wrap>
-            <NSwitch v-model:value="genForm.probe" :disabled="genForm.env_id === null" />
-            <span>探测真实响应</span>
-            <NSwitch
-              v-model:value="genForm.probe_unsafe_methods"
-              :disabled="genForm.env_id === null || !genForm.probe"
-            />
-            <span>允许写探测</span>
-          </NSpace>
+        <NFormItem label="默认身份槽位（可选，留空自动推断）">
+          <NSelect
+            v-model:value="genForm.default_auth_profile"
+            :options="singleAuthProfileOptions"
+            :disabled="genForm.env_id === null"
+            clearable
+            placeholder="自动按路径/标签推断"
+          />
         </NFormItem>
       </div>
+      <NFormItem label="生成前实测探测设置">
+        <NSpace align="center" :size="12" wrap>
+          <NSwitch v-model:value="genForm.probe" :disabled="genForm.env_id === null" />
+          <span>探测真实响应</span>
+          <NSwitch
+            v-model:value="genForm.probe_unsafe_methods"
+            :disabled="genForm.env_id === null || !genForm.probe"
+          />
+          <span>允许写探测</span>
+        </NSpace>
+      </NFormItem>
       <div class="gen-grid-2">
         <NFormItem label="指定 LLM 配置（可选）">
           <NSelect v-model:value="genForm.llm_config_id" :options="llmOptions" clearable />
@@ -406,18 +461,27 @@ async function handleBatchGenerateCases(): Promise<void> {
         <NFormItem label="目标测试环境（可选）">
           <NSelect v-model:value="batchForm.env_id" :options="envOptions" clearable placeholder="不选则仅基于契约生成" />
         </NFormItem>
-        <NFormItem label="生成前实测探测">
-          <NSpace align="center" :size="12" wrap>
-            <NSwitch v-model:value="batchForm.probe" :disabled="batchForm.env_id === null" />
-            <span>探测只读响应</span>
-            <NSwitch
-              v-model:value="batchForm.probe_unsafe_methods"
-              :disabled="batchForm.env_id === null || !batchForm.probe"
-            />
-            <span>允许写探测</span>
-          </NSpace>
+        <NFormItem label="默认身份槽位（可选，留空自动推断）">
+          <NSelect
+            v-model:value="batchForm.default_auth_profile"
+            :options="batchAuthProfileOptions"
+            :disabled="batchForm.env_id === null"
+            clearable
+            placeholder="自动按路径/标签推断"
+          />
         </NFormItem>
       </div>
+      <NFormItem label="生成前实测探测">
+        <NSpace align="center" :size="12" wrap>
+          <NSwitch v-model:value="batchForm.probe" :disabled="batchForm.env_id === null" />
+          <span>探测只读响应</span>
+          <NSwitch
+            v-model:value="batchForm.probe_unsafe_methods"
+            :disabled="batchForm.env_id === null || !batchForm.probe"
+          />
+          <span>允许写探测</span>
+        </NSpace>
+      </NFormItem>
       <div class="gen-grid-2">
         <NFormItem label="立即入库并自动建测试集">
           <NSpace align="center" :size="12" wrap>

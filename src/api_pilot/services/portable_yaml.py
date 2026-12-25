@@ -409,6 +409,9 @@ def build_suites_yaml_payload(
             "case_codes": case_codes,
             "parallelism": int(getattr(suite, "parallelism", 1) or 1),
             "persist_cookies": bool(getattr(suite, "persist_cookies", False)),
+            "setup_failure_policy": (
+                getattr(suite, "setup_failure_policy", "fail_fast") or "fail_fast"
+            ),
         }
         if getattr(suite, "timeout_seconds", None) is not None:
             suite_doc["timeout_seconds"] = suite.timeout_seconds
@@ -537,6 +540,17 @@ def _upsert_suites_from_items(
                     f"suites[{idx}].timeout_seconds must be an integer"
                 ) from exc
         persist_cookies = bool(item.get("persist_cookies", False))
+        raw_policy = item.get("setup_failure_policy", "fail_fast")
+        if raw_policy is None:
+            setup_failure_policy = "fail_fast"
+        else:
+            policy_str = str(raw_policy).strip()
+            if policy_str not in {"fail_fast", "dependents_only"}:
+                raise PortableYamlError(
+                    f"suites[{idx}].setup_failure_policy must be 'fail_fast' or "
+                    f"'dependents_only', got {raw_policy!r}"
+                )
+            setup_failure_policy = policy_str
 
         existing = suites_by_name.get(clean_name)
         if existing is not None:
@@ -544,6 +558,7 @@ def _upsert_suites_from_items(
             existing.parallelism = parallelism
             existing.timeout_seconds = timeout_seconds
             existing.persist_cookies = persist_cookies
+            existing.setup_failure_policy = setup_failure_policy
             updated += 1
             touched.append(existing)
         else:
@@ -554,6 +569,7 @@ def _upsert_suites_from_items(
                 parallelism=parallelism,
                 timeout_seconds=timeout_seconds,
                 persist_cookies=persist_cookies,
+                setup_failure_policy=setup_failure_policy,
             )
             db.add(suite)
             suites_by_name[clean_name] = suite

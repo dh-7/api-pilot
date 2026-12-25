@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 from typing import Annotated, cast
+from weakref import WeakKeyDictionary
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
@@ -14,6 +16,7 @@ from api_pilot.api.deps import require_project_access
 from api_pilot.api.suites import _resolve_runs_dir
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db, session_factory_from_db
+from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.core.security import parse_csv_list
 from api_pilot.models import Environment, TestSuite
 from api_pilot.schemas import TestRunStatus, WebhookTriggerRequest, WebhookTriggerResponse
@@ -25,12 +28,51 @@ from api_pilot.services import (
 )
 from api_pilot.services.auth_service import (
     AuthPrincipal,
+    get_client_ip,
     record_audit_log,
     resolve_bearer_principal,
 )
 from api_pilot.services.notification_service import parse_and_validate_webhook_url
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
+
+_WEBHOOK_RATE_LIMIT_PER_MINUTE = 60
+_MAX_CONCURRENT_WEBHOOK_WAITS = 16
+_WEBHOOK_WAIT_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakKeyDictionary()
+)
+
+
+def _get_webhook_wait_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _WEBHOOK_WAIT_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_MAX_CONCURRENT_WEBHOOK_WAITS)
+        _WEBHOOK_WAIT_SEMAPHORES[loop] = sem
+    return sem
+
+
+def _enforce_webhook_rate_limit(
+    request: Request,
+    principal: AuthPrincipal | None,
+    settings: Settings,
+) -> None:
+    proxies = parse_csv_list(settings.trusted_proxy_ips)
+    client_ip = get_client_ip(request, trusted_proxies=proxies) or "local"
+    coord = get_coordinator(settings)
+    actor_key = (
+        f"actor:{principal.user_id if principal.user_id is not None else principal.username}"
+        if principal is not None
+        else "actor:webhook_secret"
+    )
+    coord.check_rate_limit(
+        "webhook_trigger", actor_key, limit_per_minute=_WEBHOOK_RATE_LIMIT_PER_MINUTE
+    )
+    coord.check_rate_limit(
+        "webhook_trigger_ip",
+        f"ip:{client_ip}",
+        limit_per_minute=_WEBHOOK_RATE_LIMIT_PER_MINUTE * 2,
+    )
 
 
 def _authenticate_webhook_caller(
@@ -149,6 +191,7 @@ async def trigger_suite_webhook(
     verified_secret, principal = _authenticate_webhook_caller(
         db, settings, x_webhook_token, authorization
     )
+    await asyncio.to_thread(_enforce_webhook_rate_limit, request, principal, settings)
     if payload.callback_url and payload.callback_url.strip():
         try:
             parse_and_validate_webhook_url(
@@ -238,11 +281,18 @@ async def trigger_suite_webhook(
     # 进入异步轮询等待前确保释放请求级数据库连接池事务
     if db.in_transaction():
         db.commit()
-    final_run = await wait_for_run_completion(
-        session_factory,
-        run_id,
-        timeout_seconds=float(payload.timeout_seconds),
-    )
+    wait_sem = _get_webhook_wait_semaphore()
+    if wait_sem.locked():
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many concurrent synchronous webhook wait requests; use wait=false and poll",
+        )
+    async with wait_sem:
+        final_run = await wait_for_run_completion(
+            session_factory,
+            run_id,
+            timeout_seconds=float(payload.timeout_seconds),
+        )
     if final_run is not None:
         resp_total = int(final_run.total)
         resp_passed = int(final_run.passed)

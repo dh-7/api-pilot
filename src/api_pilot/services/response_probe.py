@@ -26,7 +26,7 @@ from api_pilot.engine.extractor import (
 )
 from api_pilot.models import ApiEndpoint, Environment
 from api_pilot.services.ai_gen.auth_posture import (
-    resolve_env_managed_auth_headers,
+    resolve_profile_managed_auth_headers,
     strip_managed_auth_placeholders,
 )
 from api_pilot.services.coverage_planner import build_baseline_request
@@ -389,6 +389,7 @@ async def probe_endpoints(
     settings: Settings | None = None,
     max_endpoints: int = MAX_PROBE_ENDPOINTS,
     timeout_seconds: float = 60.0,
+    endpoint_auth_profiles: dict[int, str] | None = None,
 ) -> dict[int, ProbeObservation]:
     """对一组接口在目标环境执行隔离基线探测，返回 endpoint_id -> ProbeObservation。"""
     active_settings = settings or get_settings()
@@ -414,11 +415,12 @@ async def probe_endpoints(
                 if ev:
                     runtime_auth_vars.add(ev)
     sensitive_values = [v for v in env.decrypted_secret_vars.values() if v]
-    managed_auth_headers = resolve_env_managed_auth_headers(env)
 
     for idx, ep in enumerate(endpoints):
         ep_by_id[ep.id] = ep
         method = ep.method.upper()
+        ep_profile = (endpoint_auth_profiles or {}).get(ep.id)
+        managed_auth_headers = resolve_profile_managed_auth_headers(env, ep_profile)
         if idx >= max_endpoints:
             observations[ep.id] = ProbeObservation(
                 endpoint_id=ep.id,
@@ -440,9 +442,19 @@ async def probe_endpoints(
             continue
 
         baseline = build_baseline_request(ep)
-        if managed_auth_headers and isinstance(baseline.get("headers"), dict):
+        effective_strip_headers = set(managed_auth_headers)
+        if ep_profile and str(ep_profile).strip().lower() != "none":
+            prof_cfg = (
+                auth_profiles_map.get(ep_profile)
+                if isinstance(auth_profiles_map, dict)
+                else None
+            )
+            if isinstance(prof_cfg, dict) and str(prof_cfg.get("type") or "").strip():
+                # 命名槽位已接管鉴权时，一并剥离基线从 OpenAPI security 合成的默认占位符头
+                effective_strip_headers.update({"authorization", "x-api-key"})
+        if effective_strip_headers and isinstance(baseline.get("headers"), dict):
             baseline["headers"] = strip_managed_auth_placeholders(
-                baseline["headers"], managed_auth_headers
+                baseline["headers"], effective_strip_headers
             )
         probe_req = _baseline_to_probe_request(baseline)
         # 预渲染检查是否存在未解析占位符（运行期由 auth_config 产出的 export_var 不算缺失）
@@ -473,18 +485,19 @@ async def probe_endpoints(
             )
             continue
 
-        probe_cases.append(
-            {
-                "case_id": ep.id,
-                "case_code": f"PROBE_EP_{ep.id}",
-                "name": f"Probe {method} {ep.path}",
-                "case_type": "positive",
-                "phase": "main",
-                "request": probe_req,
-                "extract": [],
-                "assertions": [],
-            }
-        )
+        probe_case: dict[str, Any] = {
+            "case_id": ep.id,
+            "case_code": f"PROBE_EP_{ep.id}",
+            "name": f"Probe {method} {ep.path}",
+            "case_type": "positive",
+            "phase": "main",
+            "request": probe_req,
+            "extract": [],
+            "assertions": [],
+        }
+        if ep_profile:
+            probe_case["auth_profile"] = ep_profile
+        probe_cases.append(probe_case)
 
     if not probe_cases:
         return observations

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -536,6 +537,7 @@ def _execute_single_request_core(
                 allowed_target_hosts=allowed_target_hosts,
                 sqlite_root=str(dc_runtime.get("sqlite_root") or ""),
                 platform_db_path=dc_runtime.get("platform_db_path"),
+                platform_redis_url=dc_runtime.get("platform_redis_url"),
             )
             assert_results.extend(dc_assertions)
             extra_errs.extend(dc_errs)
@@ -695,11 +697,22 @@ def _execute_single_request_core(
     poll_cfg = rendered_request.get("poll_until")
     repeat_count = max(1, int(rendered_request.get("repeat") or 1))
     repeat_rerender = bool(rendered_request.get("repeat_rerender", False))
+    rendered_assertions_for_auth: list[dict[str, Any]] = []
+    for rule in assertions:
+        if isinstance(rule, dict) and rule.get("type") == "status_code":
+            rendered_exp = render_template(
+                rule.get("expected"),
+                context_vars=effective_context,
+                global_vars=effective_global_vars,
+            )
+            rendered_assertions_for_auth.append({**rule, "expected": rendered_exp})
+        else:
+            rendered_assertions_for_auth.append(rule)
     allow_401_refresh = (
         auth_manager is not None
         and auth_manager.should_refresh_for_case(
             raw_request,
-            assertions,
+            rendered_assertions_for_auth,
             poll_cfg if isinstance(poll_cfg, dict) else None,
             rendered_request=rendered_request,
         )
@@ -1381,6 +1394,9 @@ def _execute_case_entry(
         return str(result["status"])
 
     base_name = str(case_payload.get("name", ""))
+    case_profile_name = str(case_payload.get("auth_profile") or "").strip()
+    is_named_case_profile = bool(case_profile_name and case_profile_name.lower() != "none")
+    named_profile_init_err: str | None = None
     statuses: list[str] = []
     for idx, row in enumerate(dataset_rows):
         row_label = str(
@@ -1389,15 +1405,20 @@ def _execute_case_entry(
             or row.get("name")
             or f"row#{idx + 1}"
         )
-        if effective_skip is not None:
-            pts = (
-                [str(row["probe_point"])]
-                if isinstance(row.get("probe_point"), str)
-                else list(case_payload.get("coverage_points") or [])
-            )
+        pts = (
+            [str(row["probe_point"])]
+            if isinstance(row.get("probe_point"), str)
+            else list(case_payload.get("coverage_points") or [])
+        )
+        row_skip_reason = effective_skip or (
+            f"Skipped due to auth_profile '{case_profile_name}' failure: {named_profile_init_err}"
+            if named_profile_init_err is not None
+            else None
+        )
+        if row_skip_reason is not None:
             res = _make_skipped_result(
                 case_payload,
-                reason=effective_skip,
+                reason=row_skip_reason,
                 case_name_override=f"{base_name} [{row_label}]",
                 dataset_row_index=idx,
                 coverage_points=pts,
@@ -1407,6 +1428,11 @@ def _execute_case_entry(
                 on_result(res)
             statuses.append("skipped")
             continue
+
+        if is_named_case_profile and auth_registry is not None and idx == 0:
+            _mgr, prof_err, _is_named = auth_registry.resolve_for_case(case_profile_name)
+            if prof_err is not None:
+                named_profile_init_err = prof_err
 
         result = execute_single_case(
             client=client,
@@ -1447,6 +1473,71 @@ def _execute_case_entry(
     return "passed"
 
 
+_REF_TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)(?:\.[^}]*)?\s*\}\}")
+_REF_PATH_BRACE_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+
+
+def _extract_referenced_vars(case_payload: dict[str, Any]) -> set[str]:
+    """精准提取用例引用的上下文根变量名（杜绝 json.dumps 子串匹配误杀短变量名）。"""
+    found: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            for m in _REF_TEMPLATE_VAR_RE.findall(node):
+                found.add(m)
+        elif isinstance(node, dict):
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    req = case_payload.get("request") or {}
+    _walk(req)
+    _walk(case_payload.get("assertions") or [])
+    _walk(case_payload.get("dataset_rows") or [])
+    _walk(case_payload.get("data_checks") or [])
+
+    if isinstance(req, dict) and isinstance(req.get("path"), str):
+        for m in _REF_PATH_BRACE_RE.findall(req["path"]):
+            found.add(m)
+
+    for_each = case_payload.get("for_each")
+    if isinstance(for_each, dict):
+        items_var = str(for_each.get("items_var") or "").strip()
+        if items_var:
+            found.add(items_var)
+
+    skip_if = case_payload.get("skip_if")
+    if isinstance(skip_if, dict):
+        left_val = skip_if.get("left")
+        if isinstance(left_val, str):
+            cleaned_left = left_val.strip()
+            if cleaned_left.isidentifier() and "{{" not in cleaned_left:
+                found.add(cleaned_left)
+            else:
+                _walk(cleaned_left)
+
+    return found
+
+
+def _extract_case_declared_vars(case_payload: dict[str, Any]) -> set[str]:
+    declared: set[str] = set()
+    for er in case_payload.get("extract") or []:
+        if isinstance(er, dict):
+            vname = str(er.get("var_name") or "").strip()
+            if vname:
+                declared.add(vname)
+    for dc in case_payload.get("data_checks") or []:
+        if isinstance(dc, dict):
+            for er in dc.get("extract") or []:
+                if isinstance(er, dict):
+                    vname = str(er.get("var_name") or "").strip()
+                    if vname:
+                        declared.add(vname)
+    return declared
+
+
 def _is_stateless_independent(
     case_payload: dict[str, Any],
     extracted_vars: set[str],
@@ -1458,17 +1549,15 @@ def _is_stateless_independent(
         return False
     if case_payload.get("for_each") or case_payload.get("skip_if"):
         return False
+    data_checks = case_payload.get("data_checks") or []
+    if isinstance(data_checks, list):
+        for dc in data_checks:
+            if isinstance(dc, dict) and dc.get("extract"):
+                return False
     if not extracted_vars:
         return True
-    blob = json.dumps(
-        {
-            "request": case_payload.get("request") or {},
-            "assertions": case_payload.get("assertions") or [],
-            "dataset_rows": case_payload.get("dataset_rows") or [],
-        },
-        ensure_ascii=False,
-    )
-    return not any(var in blob for var in extracted_vars)
+    referenced = _extract_referenced_vars(case_payload)
+    return not (referenced & extracted_vars)
 
 
 def execute_run(
@@ -1482,6 +1571,7 @@ def execute_run(
             "enabled": bool(input_payload.get("run_data_checks", True)),
             "sqlite_root": str(input_payload.get("data_source_sqlite_root") or ""),
             "platform_db_path": input_payload.get("platform_db_path"),
+            "platform_redis_url": input_payload.get("platform_redis_url"),
         }
     )
     try:
@@ -1628,11 +1718,7 @@ def _execute_run_inner(
 
     extracted_vars: set[str] = set()
     for c_item in cases:
-        for rule in c_item.get("extract") or []:
-            if isinstance(rule, dict):
-                vname = str(rule.get("var_name") or "").strip()
-                if vname:
-                    extracted_vars.add(vname)
+        extracted_vars.update(_extract_case_declared_vars(c_item))
     if isinstance(auth_config, dict) and auth_config.get("type"):
         exp_var = str(auth_config.get("export_var") or "access_token").strip()
         if exp_var:
@@ -1655,10 +1741,17 @@ def _execute_run_inner(
             lp["concurrency"] = min(per_case_concurrency_cap, max(1, raw_conc))
             raw_reqs = int(lp.get("total_requests", 10) or 10)
             lp["total_requests"] = min(max_load_requests, max(1, raw_reqs))
+    raw_policy = str(input_payload.get("setup_failure_policy") or "fail_fast").strip()
+    setup_failure_policy = (
+        raw_policy if raw_policy in {"fail_fast", "dependents_only"} else "fail_fast"
+    )
     case_results: list[dict[str, Any]] = []
     status_by_code: dict[str, str] = {}
+    failed_or_skipped_codes: dict[str, str] = {}
+    missing_extracted_vars: dict[str, str] = {}
     setup_failed_name: str | None = None
-    pending_init_error: str | None = None
+    default_auth_init_err: str | None = None
+    default_auth_err_reported = False
     suite_started = time.perf_counter()
 
     client_limits = httpx.Limits(
@@ -1699,18 +1792,74 @@ def _execute_run_inner(
         )
         auth_manager = auth_registry.default_manager
         auth_export_vars_set = auth_registry.all_export_vars
-        auth_init_err = auth_registry.ensure_default_if_needed(cases)
-        if auth_init_err is not None:
-            pending_init_error = auth_init_err
-            setup_failed_name = auth_init_err
+        default_auth_init_err = auth_registry.ensure_default_if_needed(cases)
         active_data_sources = data_sources if isinstance(data_sources, dict) else None
+
+        def _resolve_default_auth_failure(
+            case_payload: dict[str, Any],
+            existing_skip_reason: str | None,
+        ) -> tuple[str | None, str | None]:
+            nonlocal default_auth_err_reported
+            if (
+                default_auth_init_err is None
+                or existing_skip_reason is not None
+                or str(case_payload.get("pre_skip_reason") or "").strip()
+                or not auth_registry.uses_default_profile(case_payload)
+            ):
+                return None, None
+            if not default_auth_err_reported:
+                default_auth_err_reported = True
+                return default_auth_init_err, None
+            return None, f"Skipped due to default auth failure: {default_auth_init_err}"
+
+        def _record_case_outcome(case_payload: dict[str, Any], agg_status: str) -> None:
+            code = str(case_payload.get("case_code") or "").strip()
+            if code:
+                status_by_code[code] = agg_status
+            declared_vars = _extract_case_declared_vars(case_payload)
+            if agg_status in {"failed", "error", "skipped"}:
+                if code:
+                    failed_or_skipped_codes[code] = agg_status
+                owner_label = code or str(case_payload.get("name") or "upstream")
+                for vname in declared_vars:
+                    if vname not in context_vars and vname not in global_vars:
+                        missing_extracted_vars.setdefault(vname, owner_label)
+            else:
+                for vname in declared_vars:
+                    if vname in context_vars:
+                        missing_extracted_vars.pop(vname, None)
+
+        def _find_dependency_skip_reason(case_payload: dict[str, Any]) -> str | None:
+            raw_deps = case_payload.get("depends_on") or []
+            if isinstance(raw_deps, list):
+                for dep in raw_deps:
+                    dep_code = str(dep).strip()
+                    if not dep_code:
+                        continue
+                    dep_status = status_by_code.get(dep_code)
+                    if dep_status in {"failed", "error", "skipped"}:
+                        return f"Skipped due to dependency '{dep_code}' ({dep_status})"
+            if setup_failure_policy == "dependents_only" and missing_extracted_vars:
+                referenced = _extract_referenced_vars(case_payload)
+                unresolved_missing = sorted(
+                    v
+                    for v in (referenced & set(missing_extracted_vars.keys()))
+                    if v not in context_vars and v not in global_vars
+                )
+                if unresolved_missing:
+                    first_var = unresolved_missing[0]
+                    src_code = missing_extracted_vars[first_var]
+                    return (
+                        f"Skipped due to missing extracted var '{first_var}' "
+                        f"from failed/skipped '{src_code}'"
+                    )
+            return None
 
         def _flush_parallel_batch(batch: list[dict[str, Any]]) -> None:
             if not batch:
                 return
             if len(batch) == 1 or parallelism <= 1:
                 for item in batch:
-                    code = str(item.get("case_code") or "").strip()
                     agg = _execute_case_entry(
                         client,
                         base_url,
@@ -1737,8 +1886,7 @@ def _execute_run_inner(
                         auth_export_vars=auth_export_vars_set,
                         data_sources=active_data_sources,
                     )
-                    if code:
-                        status_by_code[code] = agg
+                    _record_case_outcome(item, agg)
                 return
 
             frozen_ctx = dict(context_vars)
@@ -1778,22 +1926,22 @@ def _execute_run_inner(
                 for item, fut in zip(batch, futures, strict=True):
                     agg, local_results = fut.result()
                     case_results.extend(local_results)
-                    code = str(item.get("case_code") or "").strip()
-                    if code:
-                        status_by_code[code] = agg
+                    _record_case_outcome(item, agg)
 
         try:
-            # 1. Setup phase (if a setup step fails, fail-fast remaining setup & main cases)
+            # 1. Setup phase (fail_fast vs dependents_only)
             for case_payload in setup_cases:
-                code = str(case_payload.get("case_code") or "").strip()
-                consumed_init_err = pending_init_error
-                if consumed_init_err is not None:
-                    pending_init_error = None
-                skip_reason = (
-                    f"Skipped due to setup failure: {setup_failed_name}"
-                    if consumed_init_err is None and setup_failed_name is not None
-                    else None
+                skip_reason: str | None = None
+                if setup_failure_policy == "fail_fast" and setup_failed_name is not None:
+                    skip_reason = f"Skipped due to setup failure: {setup_failed_name}"
+                elif setup_failure_policy == "dependents_only":
+                    skip_reason = _find_dependency_skip_reason(case_payload)
+
+                init_err_arg, auth_skip_arg = _resolve_default_auth_failure(
+                    case_payload, skip_reason
                 )
+                effective_skip_arg = skip_reason or auth_skip_arg
+
                 agg_status = _execute_case_entry(
                     client,
                     base_url,
@@ -1803,7 +1951,7 @@ def _execute_run_inner(
                     case_results,
                     mask_request_headers=mask_request_headers,
                     sensitive_values=sensitive_values,
-                    skip_reason=skip_reason,
+                    skip_reason=effective_skip_arg,
                     allow_private_networks=allow_private_networks,
                     allowed_target_hosts=allowed_target_hosts,
                     max_response_bytes=max_response_bytes,
@@ -1814,7 +1962,7 @@ def _execute_run_inner(
                     auth_manager=auth_manager,
                     auth_registry=auth_registry,
                     on_result=_emit_stream_result,
-                    init_error_reason=consumed_init_err,
+                    init_error_reason=init_err_arg,
                     sensitive_lock=sensitive_lock,
                     include_extracted_vars=include_extracted_vars,
                     secret_keys=secret_keys_set,
@@ -1822,18 +1970,33 @@ def _execute_run_inner(
                     auth_export_vars=auth_export_vars_set,
                     data_sources=active_data_sources,
                 )
-                if code:
-                    status_by_code[code] = agg_status
-                if setup_failed_name is None and agg_status in {"failed", "error"}:
+                _record_case_outcome(case_payload, agg_status)
+                if (
+                    setup_failure_policy == "fail_fast"
+                    and setup_failed_name is None
+                    and agg_status in {"failed", "error"}
+                ):
+                    code = str(case_payload.get("case_code") or "").strip()
                     setup_failed_name = str(case_payload.get("name") or code or "setup")
 
-            # 2. Main phase (respect setup Fail-Fast, depends_on, and safe parallelism)
+            # 2. Main phase (respect policy, isolated auth failure, depends_on & parallelism)
             parallel_batch: list[dict[str, Any]] = []
             for case_payload in main_cases:
+                uses_failed_default_auth = (
+                    default_auth_init_err is not None
+                    and auth_registry.uses_default_profile(case_payload)
+                )
+                dep_skip_preview = (
+                    _find_dependency_skip_reason(case_payload)
+                    if setup_failure_policy == "dependents_only"
+                    else None
+                )
                 if (
                     parallelism > 1
                     and setup_failed_name is None
-                    and pending_init_error is None
+                    and not uses_failed_default_auth
+                    and dep_skip_preview is None
+                    and not str(case_payload.get("pre_skip_reason") or "").strip()
                     and _is_stateless_independent(case_payload, extracted_vars)
                 ):
                     parallel_batch.append(case_payload)
@@ -1843,27 +2006,16 @@ def _execute_run_inner(
                     _flush_parallel_batch(parallel_batch)
                     parallel_batch.clear()
 
-                code = str(case_payload.get("case_code") or "").strip()
-                consumed_init_err = pending_init_error
-                if consumed_init_err is not None:
-                    pending_init_error = None
                 skip_reason = None
-                if consumed_init_err is None:
-                    if setup_failed_name is not None:
-                        skip_reason = f"Skipped due to setup failure: {setup_failed_name}"
-                    else:
-                        raw_deps = case_payload.get("depends_on") or []
-                        if isinstance(raw_deps, list):
-                            for dep in raw_deps:
-                                dep_code = str(dep).strip()
-                                if not dep_code:
-                                    continue
-                                dep_status = status_by_code.get(dep_code)
-                                if dep_status in {"failed", "error", "skipped"}:
-                                    skip_reason = (
-                                        f"Skipped due to dependency '{dep_code}' ({dep_status})"
-                                    )
-                                    break
+                if setup_failure_policy == "fail_fast" and setup_failed_name is not None:
+                    skip_reason = f"Skipped due to setup failure: {setup_failed_name}"
+                else:
+                    skip_reason = _find_dependency_skip_reason(case_payload)
+
+                init_err_arg, auth_skip_arg = _resolve_default_auth_failure(
+                    case_payload, skip_reason
+                )
+                effective_skip_arg = skip_reason or auth_skip_arg
 
                 agg_status = _execute_case_entry(
                     client,
@@ -1874,7 +2026,7 @@ def _execute_run_inner(
                     case_results,
                     mask_request_headers=mask_request_headers,
                     sensitive_values=sensitive_values,
-                    skip_reason=skip_reason,
+                    skip_reason=effective_skip_arg,
                     allow_private_networks=allow_private_networks,
                     allowed_target_hosts=allowed_target_hosts,
                     max_response_bytes=max_response_bytes,
@@ -1885,7 +2037,7 @@ def _execute_run_inner(
                     auth_manager=auth_manager,
                     auth_registry=auth_registry,
                     on_result=_emit_stream_result,
-                    init_error_reason=consumed_init_err,
+                    init_error_reason=init_err_arg,
                     sensitive_lock=sensitive_lock,
                     include_extracted_vars=include_extracted_vars,
                     secret_keys=secret_keys_set,
@@ -1893,35 +2045,16 @@ def _execute_run_inner(
                     auth_export_vars=auth_export_vars_set,
                     data_sources=active_data_sources,
                 )
-                if code:
-                    status_by_code[code] = agg_status
+                _record_case_outcome(case_payload, agg_status)
 
             if parallel_batch:
                 _flush_parallel_batch(parallel_batch)
                 parallel_batch.clear()
-
-            if pending_init_error is not None:
-                # 兜底：当套件无任何 setup/main 用例（如空套件或纯 teardown）时仍记录明确 error
-                fallback_err_item: dict[str, Any] = {
-                    "case_id": None,
-                    "case_name": "[Environment Auth Setup]",
-                    "status": "error",
-                    "duration_ms": 0,
-                    "actual_request": {},
-                    "actual_response": {},
-                    "assertion_results": [],
-                    "coverage_points": [],
-                    "attempts": 1,
-                    "dataset_row_index": None,
-                    "error_msg": pending_init_error,
-                }
-                case_results.append(fallback_err_item)
-                _emit_stream_result(fallback_err_item)
-                pending_init_error = None
         finally:
             # 3. Teardown phase ALWAYS runs regardless of setup/main failures
             for case_payload in teardown_cases:
                 try:
+                    td_init_err, td_auth_skip = _resolve_default_auth_failure(case_payload, None)
                     _execute_case_entry(
                         client,
                         base_url,
@@ -1931,6 +2064,7 @@ def _execute_run_inner(
                         case_results,
                         mask_request_headers=mask_request_headers,
                         sensitive_values=sensitive_values,
+                        skip_reason=td_auth_skip,
                         allow_private_networks=allow_private_networks,
                         allowed_target_hosts=allowed_target_hosts,
                         max_response_bytes=max_response_bytes,
@@ -1941,6 +2075,7 @@ def _execute_run_inner(
                         auth_manager=auth_manager,
                         auth_registry=auth_registry,
                         on_result=_emit_stream_result,
+                        init_error_reason=td_init_err,
                         sensitive_lock=sensitive_lock,
                         include_extracted_vars=include_extracted_vars,
                         secret_keys=secret_keys_set,
@@ -1971,6 +2106,25 @@ def _execute_run_inner(
                     }
                     case_results.append(err_item)
                     _emit_stream_result(err_item)
+
+            if default_auth_init_err is not None and not default_auth_err_reported:
+                # 兜底：当套件无任何可执行默认槽位用例时仍记录明确 error
+                fallback_err_item: dict[str, Any] = {
+                    "case_id": None,
+                    "case_name": "[Environment Auth Setup]",
+                    "status": "error",
+                    "duration_ms": 0,
+                    "actual_request": {},
+                    "actual_response": {},
+                    "assertion_results": [],
+                    "coverage_points": [],
+                    "attempts": 1,
+                    "dataset_row_index": None,
+                    "error_msg": default_auth_init_err,
+                }
+                case_results.append(fallback_err_item)
+                _emit_stream_result(fallback_err_item)
+                default_auth_err_reported = True
 
     total_duration_ms = max(0, int(round((time.perf_counter() - suite_started) * 1000)))
     passed_count = sum(1 for item in case_results if item["status"] == "passed")

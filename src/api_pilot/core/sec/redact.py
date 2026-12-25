@@ -235,11 +235,8 @@ def sanitize_request_snapshot(
             }
     mask_pairs = _build_snapshot_mask_pairs(sensitive_values)
     if mask_pairs:
-        # Preserve unresolved_vars metadata untouched
-        saved_unresolved = snapshot.pop("unresolved_vars", None)
+        # 强制对全量快照（含 unresolved_vars）执行密钥擦除，杜绝嵌套函数失败将密文明文带入诊断字段
         snapshot = _mask_values_in_obj(snapshot, mask_pairs)
-        if saved_unresolved is not None:
-            snapshot["unresolved_vars"] = saved_unresolved
     return snapshot
 
 

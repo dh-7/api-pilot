@@ -10,6 +10,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     field_validator,
     model_validator,
 )
@@ -596,6 +597,7 @@ class TestCaseCreate(TestCaseSpec):
     endpoint_id: int | None = None
     is_ai_generated: bool = False
     review_status: CaseReviewStatus = "approved"
+    acknowledge_high_risk: bool = False
 
 
 class TestCaseUpdate(BaseModel):
@@ -628,6 +630,7 @@ class TestCaseUpdate(BaseModel):
     assertions: list[AssertionRule] | None = None
     is_ai_generated: bool | None = None
     review_status: CaseReviewStatus | None = None
+    acknowledge_high_risk: bool = False
 
     @field_validator("data_file")
     @classmethod
@@ -680,6 +683,26 @@ class TestCaseRead(BaseModel):
     reviewed_by: int | None = None
     reviewed_at: datetime | None = None
     updated_at: datetime
+    risk_level: Literal["none", "high"] = "none"
+    risk_reasons: list[str] = Field(default_factory=list)
+    _risk_resolved_from_db: bool = PrivateAttr(default=False)
+
+    @model_validator(mode="after")
+    def _populate_case_risk(self) -> "TestCaseRead":
+        if self._risk_resolved_from_db:
+            return self
+        from api_pilot.services.case_risk import assess_case_risk
+
+        assessment = assess_case_risk(self)
+        self.risk_level = assessment.risk_level
+        self.risk_reasons = assessment.risk_reasons
+        return self
+
+    def apply_db_risk(self, risk_level: Literal["none", "high"], risk_reasons: list[str]) -> None:
+        """注入结合 DB 端点/DDT/前置依赖计算的高危风险标签，防止二次校验回退为纯内存估计。"""
+        self.risk_level = risk_level
+        self.risk_reasons = list(risk_reasons)
+        self._risk_resolved_from_db = True
 
 
 class TestCaseBatchReviewRequest(BaseModel):
@@ -690,6 +713,7 @@ class TestCaseBatchReviewRequest(BaseModel):
     case_ids: list[int] = Field(min_length=1)
     review_status: Literal["approved", "rejected"]
     comment: str | None = Field(default=None, max_length=500)
+    acknowledge_high_risk: bool = False
 
 
 class TestCaseBatchReviewResponse(BaseModel):
@@ -769,10 +793,19 @@ class GenerateCasesRequest(BaseModel):
     business_rules: list[str] = Field(default_factory=list)
     role_matrix: list[str] = Field(default_factory=list)
     env_id: int | None = None
+    default_auth_profile: str | None = Field(default=None, max_length=64)
     probe: bool = True
     probe_unsafe_methods: bool = False
     llm_config_id: int | None = None
     save: bool = True
+
+    @field_validator("default_auth_profile")
+    @classmethod
+    def _normalize_default_auth_profile(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("strategies")
     @classmethod
@@ -983,6 +1016,7 @@ class TestCaseBatchUpdateRequest(BaseModel):
     auth_profile: str | None = Field(default=None, max_length=64)
     add_headers: dict[str, str] = Field(default_factory=dict)
     remove_header_keys: list[str] = Field(default_factory=list, max_length=50)
+    acknowledge_high_risk: bool = False
 
     @field_validator("module")
     @classmethod

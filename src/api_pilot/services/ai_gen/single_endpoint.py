@@ -24,10 +24,14 @@ from api_pilot.schemas.test_case import (
 )
 from api_pilot.services.ai_gen.auth_posture import (
     classify_auth_posture,
+    infer_endpoint_auth_profile,
     project_declares_security,
     resolve_env_managed_auth_headers,
     resolve_primary_auth_header,
+    resolve_profile_inject_header,
+    resolve_profile_managed_auth_headers,
     strip_managed_auth_placeholders,
+    validate_explicit_auth_profile,
 )
 from api_pilot.services.ai_gen.models import (
     AIGenerationResult,
@@ -86,6 +90,7 @@ async def generate_test_cases_for_endpoint(
     business_rules: Sequence[str] | None = None,
     role_matrix: Sequence[str] | None = None,
     env_id: int | None = None,
+    default_auth_profile: str | None = None,
     probe: bool = True,
     probe_unsafe_methods: bool = False,
     settings: Settings | None = None,
@@ -117,6 +122,10 @@ async def generate_test_cases_for_endpoint(
                 f"Environment {env_id} not found in project {endpoint.project_id}"
             )
 
+    clean_rules = [str(r).strip() for r in (business_rules or []) if str(r).strip()]
+    clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
+    validated_explicit_profile = validate_explicit_auth_profile(target_env, default_auth_profile)
+
     env_context_text, env_var_names = format_environment_context(target_env)
     managed_auth_headers = resolve_env_managed_auth_headers(target_env)
     env_inject_header = resolve_primary_auth_header(target_env, endpoint)
@@ -138,6 +147,26 @@ async def generate_test_cases_for_endpoint(
         endpoint,
         project_declares_security=proj_has_security,
     )
+    resolved_auth_profile = infer_endpoint_auth_profile(
+        endpoint,
+        target_env,
+        auth_posture=auth_posture,
+        role_matrix=clean_roles,
+        explicit_profile=validated_explicit_profile,
+    )
+    profile_inject_header = resolve_profile_inject_header(target_env, resolved_auth_profile)
+    effective_inject_header = profile_inject_header or env_inject_header
+    effective_managed_headers = resolve_profile_managed_auth_headers(
+        target_env, resolved_auth_profile
+    )
+    profile_managed_map: dict[str, frozenset[str]] = {}
+    if target_env is not None and isinstance(getattr(target_env, "auth_profiles", None), dict):
+        for raw_pname in target_env.auth_profiles:
+            pname = str(raw_pname).strip()
+            if pname:
+                profile_managed_map[pname] = resolve_profile_managed_auth_headers(
+                    target_env, pname
+                )
 
     active_settings = settings or get_settings()
     raw_schema_weight = measure_schema_weight(endpoint)
@@ -169,19 +198,19 @@ async def generate_test_cases_for_endpoint(
             target_env,
             allow_unsafe=probe_unsafe_methods,
             settings=settings,
+            endpoint_auth_profiles=(
+                {endpoint.id: resolved_auth_profile} if resolved_auth_profile else None
+            ),
         )
         probe_obs = obs_map.get(endpoint.id)
         if probe_obs is not None:
             probe_observations_summary.append(probe_obs.to_summary_dict())
 
-    clean_rules = [str(r).strip() for r in (business_rules or []) if str(r).strip()]
-    clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
-
     active_client = llm_client or LLMClient()
     baseline = build_baseline_request(endpoint, available_vars=merged_available_vars or None)
-    if managed_auth_headers and isinstance(baseline.get("headers"), dict):
+    if effective_managed_headers and isinstance(baseline.get("headers"), dict):
         baseline["headers"] = strip_managed_auth_placeholders(
-            baseline["headers"], managed_auth_headers
+            baseline["headers"], effective_managed_headers
         )
     planned_points = plan_endpoint_coverage(
         endpoint,
@@ -232,6 +261,7 @@ async def generate_test_cases_for_endpoint(
         probe_context_text=probe_prompt_text,
         auth_posture=auth_posture,
         giant_schema_mode=is_giant,
+        recommended_auth_profile=resolved_auth_profile,
     )
     mock_context: dict[str, Any] = {
         "task": "generate_cases",
@@ -286,7 +316,7 @@ async def generate_test_cases_for_endpoint(
         auth_posture=auth_posture,
         observation=probe_obs,
         load_profile=load_profile,
-        inject_header=env_inject_header,
+        inject_header=effective_inject_header,
     )
     if implicit_budget is not None:
         specs = enforce_single_endpoint_case_budget(specs, active_strategies, implicit_budget)
@@ -297,8 +327,9 @@ async def generate_test_cases_for_endpoint(
         matrices = synthesize_ddt_matrices(
             endpoint,
             strategies=active_strategies,
-            env_managed_auth_headers=managed_auth_headers,
+            env_managed_auth_headers=effective_managed_headers,
             available_vars=merged_available_vars or None,
+            auth_profile=resolved_auth_profile,
         )
         for matrix in matrices:
             if save:
@@ -322,8 +353,10 @@ async def generate_test_cases_for_endpoint(
             load_profile=load_profile.model_dump() if load_profile else None,
             business_rules=clean_rules,
             role_matrix=clean_roles,
-            env_managed_auth_headers=managed_auth_headers,
+            env_managed_auth_headers=effective_managed_headers,
             available_vars=merged_available_vars or None,
+            auth_profile=resolved_auth_profile,
+            profile_inject_header=profile_inject_header,
         )
         existing_points = {pt for s in specs for pt in s.coverage_points}
         has_perf_load = any(
@@ -360,9 +393,10 @@ async def generate_test_cases_for_endpoint(
         baseline=baseline,
         observation=probe_obs,
         mode="single",
-        inject_header=env_inject_header,
+        inject_header=effective_inject_header,
         managed_auth_headers=managed_auth_headers,
         extracted_vars=batch_extracted_vars,
+        profile_managed_headers=profile_managed_map or None,
     )
     if max_cases is not None or coverage_level == "fast":
         budget = (

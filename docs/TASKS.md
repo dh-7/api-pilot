@@ -481,6 +481,24 @@
   - **Scope**: `tests/test_phase22_exists_path_leak_template_hardening.py`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`
   - **Acceptance Criteria**: 专项测试与 Grocy 离线路演全绿；`scripts/verify.ps1` 退出码 `0`。
 
+## Phase 23 多角色自动推断、高危写操作防护与套件容错隔离（V014，ADR-037）
+
+- [x] **T23-1: 命名 `auth_profile` 自动推断、显式透传、DDT/探测绑定与 401 刷新联动**
+  - **Scope**: `src/api_pilot/services/ai_gen/{auth_posture,single_endpoint,flow,prompts}.py`、`src/api_pilot/services/{coverage_planner,response_probe,case_hygiene,ai_job_service}.py`、`src/api_pilot/schemas/{test_case,ai_job}.py`、`src/api_pilot/api/{endpoints,ai_jobs}.py`、`src/api_pilot/engine/{env_auth,test_executor}.py`、`frontend/src/api/types/ai.ts`、`frontend/src/views/EndpointsView.vue`、`frontend/src/components/endpoints/EndpointGenerateModal.vue`
+  - **Acceptance Criteria**: 硬排除登录/认证端点、排他语境匹配且保护 `rbac` 越权反例、三入口校验返回 HTTP `400`、`SEC_DDT` 自定义头与渲染后 401 续期联动、H12 兼容 Phase 21、命名槽位探测剥离默认占位符。
+
+- [x] **T23-2: 高危破坏性写操作识别 SSOT、H17 与审批 `409` 防线**
+  - **Scope**: `src/api_pilot/services/case_risk.py`、`src/api_pilot/services/case_hygiene.py`、`src/api_pilot/schemas/test_case.py`、`src/api_pilot/api/cases.py`、`src/api_pilot/services/runner/finalize.py`、`frontend/src/api/{client.ts,types/case.ts}`、`frontend/src/utils/caseRisk.ts`、`frontend/src/views/CasesView.vue`、`frontend/src/components/cases/CaseFormDrawer.vue`
+  - **Acceptance Criteria**: R1/R2/R3 覆盖改密、账号权限与无前置删种子（含 `{{req_path}}` / `data_file`），`batch-review` 与 `PUT /cases/{cid}` 跃迁 `approved` 阻断 `409 HIGH_RISK_CASES_REQUIRE_ACK`，禁高危草稿自动转正，前端二次确认弹窗完整接住 `409`。
+
+- [x] **T23-3: 鉴权槽位故障隔离、`TestSuite.setup_failure_policy` 与 `V014` 全链路透传**
+  - **Scope**: `alembic/versions/0008_v014_suite_setup_failure_policy.py`、`src/api_pilot/core/migrations.py`、`src/api_pilot/models/test_case.py`、`src/api_pilot/schemas/test_suite.py`、`src/api_pilot/api/suites.py`、`src/api_pilot/engine/{env_auth,test_executor}.py`、`src/api_pilot/services/{isolated_executor,ai_repairer,portable_yaml,pytest_exporter}.py`、`src/api_pilot/services/runner/context_builder.py`、`src/api_pilot/cli.py`、`frontend/src/api/types/run.ts`、`frontend/src/views/SuitesView.vue`
+  - **Acceptance Criteria**: 默认槽位失败不连坐公开与命名槽位，命名 DDT 首行失败后其余行 `skipped`，`dependents_only` 精准变量依赖传递闭包，SQLite/PG 双库离线 SQL 均含 `V014` 且零 `VALUES (NULL`，全入口与导出 Pytest 包真实支持。
+
+- [x] **T23-4: 前后端专项测试、`dh_blog` 离线实战回放、文档同步与全量验收门禁**
+  - **Scope**: `tests/test_phase23_role_risk_and_resilience.py`、`frontend/src/__tests__/phase23RoleRiskResilience.test.ts`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`
+  - **Acceptance Criteria**: 新增测试与全量回归全绿；`dh_blog_exhaustive`（46 接口 / 1,035 用例）回放达成 `9/9` 绑定 `0` 误绑、`160` 条高危 `0` 漏检 `0` 误报、模拟 Suite D 零连坐；`scripts/verify.ps1` 退出码 `0`。
+
 ### 后续独立待办（不纳入 Phase 20/21/22）
-- [ ] **Suite 级 `setup_failure_policy`**：为 `test_suites` 新增 `setup_failure_policy`（`fail_fast` | `dependents_only`）列、Alembic 迁移及 API/前端开关（L3）。
+- [x] **Suite 级 `setup_failure_policy`**：已纳入 Phase 23（`V014`，ADR-037）完成。
 - [ ] **OpenAPI 可选鉴权 `[{}, {bearer: []}]` 解析**：在解析器区分可选鉴权与强制鉴权（注意会改变 `contract_hash`）。

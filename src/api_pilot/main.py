@@ -57,6 +57,27 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _DEFAULT_DEV_SECRET = "apipilot-dev-secret-key-change-in-production-32bytes"
 _DEFAULT_ADMIN_PASSWORD = "Admin@123456"
 _DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
+_STATIC_ASSET_EXTS = frozenset(
+    {
+        ".js",
+        ".mjs",
+        ".css",
+        ".map",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".svg",
+        ".ico",
+        ".webp",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".eot",
+        ".json",
+        ".wasm",
+    }
+)
 _GLOBAL_CSP = (
     "default-src 'self'; "
     "script-src 'self'; "
@@ -130,6 +151,17 @@ def validate_production_baseline(
         raise RuntimeError(
             "Production startup blocked: METRICS_AUTH_TOKEN must be >=16 chars "
             "and must not use CHANGE_ME placeholders"
+        )
+    webhook_secret = settings.webhook_secret.strip()
+    if webhook_secret:
+        if len(webhook_secret) < 32 or webhook_secret.upper().startswith("CHANGE_ME"):
+            raise RuntimeError(
+                "Production startup blocked: WEBHOOK_SECRET must be >=32 chars "
+                "and must not use CHANGE_ME placeholders (prefer project-scoped API tokens)"
+            )
+        logger.warning(
+            "Production security warning: global WEBHOOK_SECRET bypasses per-project RBAC; "
+            "prefer issuing project-scoped CI API tokens instead"
         )
     cors_origins = parse_csv_list(settings.cors_allowed_origins)
     if "*" in cors_origins:
@@ -712,6 +744,24 @@ async def serve_spa_frontend(
     if normalized:
         candidate = (dist_dir / normalized).resolve()
         if candidate.is_relative_to(dist_dir) and candidate.is_file():
-            return FileResponse(candidate)
+            headers = (
+                {"Cache-Control": "public, max-age=31536000, immutable"}
+                if normalized.startswith("assets/")
+                else None
+            )
+            return FileResponse(candidate, headers=headers)
+        is_static_path = (
+            normalized.startswith("assets/")
+            or Path(normalized).suffix.lower() in _STATIC_ASSET_EXTS
+        )
+        if is_static_path:
+            # 缺失的静态资源必须返回 404，严禁回退 index.html 导致发版后 ES Module MIME 错误白屏
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Static asset not found",
+            )
 
-    return FileResponse(index_file)
+    return FileResponse(
+        index_file,
+        headers={"Cache-Control": "no-cache, must-revalidate"},
+    )
