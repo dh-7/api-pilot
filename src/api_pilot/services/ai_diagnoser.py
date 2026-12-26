@@ -6,7 +6,8 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -60,9 +61,16 @@ real_bug 与 outdated_case / invalid_test_data 的严格分界铁律：
      终态不可回退或未授权禁止访问）；
   3. 服务端返回 2xx 业务成功并实质执行了被禁止的读取、修改或删除操作
      （请结合 "Auth Profile" 与 "Environment Auth Roles" 确认实际发包身份为低权限或匿名）。
-- 显式豁免：
+  4. 按主键路径 ID 访问或操作资源（如 GET/DELETE /resource/{id}）且传入 0 或负整数时，
+     若服务端返回 2xx 且响应 JSON 呈现零值/默认结构体逃逸（如 id=0、空标识字段或
+     0001-01-01 零值时间），必须归类为 "real_bug"（is_repairable_by_case_update=false）。
+- 显式豁免与防放宽护栏：
   * 批量赋值探测附加未知字段后服务端静默忽略（特权字段未生效）返回 2xx → 归为 "outdated_case"；
-  * 用例对文档未声明限制的字段或合法临界值误写 4xx 断言 → 归为 "outdated_case"；
+  * 用例对文档未声明限制的普通非主键字段或合法临界值误写 4xx 断言 → 归为 "outdated_case"；
+  * 对 OpenAPI 响应契约已显式声明 404（或 400）的主键按 ID 操作接口，若边界/负向用例传入
+    id=0 或负整数主键却返回 2xx 空响应（且文档未声明“删除不存在资源幂等返回 200”），
+    严禁草率归为 "outdated_case" 诱导将断言放宽为 200；无明确证据证明刻意幂等时应归为
+    "indeterminate"（is_repairable_by_case_update=false）或 "real_bug"；
   * "invalid_test_data" 仅适用于正向用例/前置依赖数据错误、存在未解析占位符或无关背景字段
     写错导致非预期 4xx 报错的场景。
 
@@ -675,12 +683,112 @@ def _try_parse_diagnosis_dict(raw_content: str) -> tuple[dict[str, Any] | None, 
     return None, cleaned, last_err or "Invalid JSON diagnosis output"
 
 
+_ID_PARAM_NAME_RE = re.compile(r"^(?:id|.+_id|.+Id)$")
+_INT_LITERAL_RE = re.compile(r"^-?\d+$")
+_ZERO_TIME_PREFIX = "0001-01-01"
+
+
+def _response_schema_declares_status(response_schema: dict[str, Any] | None, code: str) -> bool:
+    if not isinstance(response_schema, dict):
+        return False
+    for key in ("responses", "error_responses"):
+        mapping = response_schema.get(key)
+        if isinstance(mapping, dict) and any(str(k).strip() == code for k in mapping):
+            return True
+    err_codes = response_schema.get("error_codes")
+    if isinstance(err_codes, list) and any(str(c).strip() == code for c in err_codes):
+        return True
+    return False
+
+
+def _detect_non_positive_id_2xx_anomaly(
+    context: DiagnosisContext,
+) -> Literal["real_bug", "indeterminate"] | None:
+    """检测主键路径参数 <= 0 却返回 2xx 的异常（区分零值对象逃逸与契约含 404 空响应）。"""
+    if not context.endpoint_known:
+        return None
+    unresolved = context.actual_request.get("unresolved_vars")
+    if isinstance(unresolved, list) and unresolved:
+        return None
+    if find_unresolved_placeholders(context.actual_request):
+        return None
+
+    status_code = context.actual_response.get("status_code")
+    if not isinstance(status_code, int) or isinstance(status_code, bool):
+        return None
+    if not (200 <= status_code < 300):
+        return None
+
+    expected_codes: list[int] = []
+    for rule in context.expected_assertions:
+        if not isinstance(rule, dict) or rule.get("type") != "status_code":
+            continue
+        exp = rule.get("expected")
+        if isinstance(exp, int) and not isinstance(exp, bool):
+            expected_codes.append(exp)
+        elif isinstance(exp, list):
+            expected_codes.extend(
+                x for x in exp if isinstance(x, int) and not isinstance(x, bool)
+            )
+    if not expected_codes or not all(400 <= c < 500 for c in expected_codes):
+        return None
+
+    raw_actual_path = context.actual_request.get("path")
+    if not isinstance(raw_actual_path, str) or not raw_actual_path.strip():
+        raw_url = context.actual_request.get("url")
+        if isinstance(raw_url, str) and raw_url.strip():
+            raw_actual_path = urlsplit(raw_url).path
+        else:
+            return None
+    actual_path = raw_actual_path.split("?", 1)[0].strip("/")
+    template_path = context.endpoint_path.strip("/")
+    actual_segs = actual_path.split("/") if actual_path else []
+    template_segs = template_path.split("/") if template_path else []
+    if len(actual_segs) != len(template_segs):
+        return None
+
+    has_non_positive_id = False
+    for tpl_seg, act_seg in zip(template_segs, actual_segs, strict=True):
+        if not (tpl_seg.startswith("{") and tpl_seg.endswith("}")):
+            continue
+        param_name = tpl_seg[1:-1].strip()
+        if not _ID_PARAM_NAME_RE.match(param_name):
+            continue
+        if _INT_LITERAL_RE.match(act_seg) and int(act_seg) <= 0:
+            has_non_positive_id = True
+            break
+    if not has_non_positive_id:
+        return None
+
+    resp_json = context.actual_response.get("json")
+    if isinstance(resp_json, dict):
+        raw_id = resp_json.get("id")
+        is_zero_id = (
+            raw_id == 0 and not isinstance(raw_id, bool) and isinstance(raw_id, int)
+        )
+        is_zero_time = any(
+            isinstance(v, str) and v.startswith(_ZERO_TIME_PREFIX)
+            for v in resp_json.values()
+        )
+        if is_zero_id or is_zero_time:
+            return "real_bug"
+
+    if context.case_type in {"boundary", "negative"} and _response_schema_declares_status(
+        context.response_schema, "404"
+    ):
+        doc_text = f"{context.endpoint_summary or ''} {context.endpoint_description or ''}"
+        if "idempotent" not in doc_text.lower() and "幂等" not in doc_text:
+            return "indeterminate"
+    return None
+
+
 def _normalize_diagnosis_output(
     raw_content: str,
     *,
     contract_verified_unchanged: bool = False,
+    non_positive_id_anomaly: Literal["real_bug", "indeterminate"] | None = None,
 ) -> tuple[str, str]:
-    """规范化诊断输出并强制执行 real_bug/非自修类别护栏及契约未变更防误判护栏。"""
+    """规范化诊断输出并强制执行 real_bug/非自修类别、契约未变更与非正主键边界护栏。"""
     parsed, cleaned, parse_err = _try_parse_diagnosis_dict(raw_content)
     if parse_err is not None or parsed is None:
         return cleaned, "indeterminate"
@@ -691,14 +799,8 @@ def _normalize_diagnosis_output(
         return cleaned, "indeterminate"
 
     category = raw_cat.strip()
-    # 确定性护栏：用例基线指纹与当前契约哈希一致时，契约未变更，不得误判为 contract_change
-    if category == "contract_change" and contract_verified_unchanged:
-        category = "outdated_case"
-        parsed["category"] = "outdated_case"
-        note = (
-            "[系统护栏改判] 用例 contract_fingerprint 与接口当前 contract_hash 一致，"
-            "OpenAPI 契约未发生变更，已由 contract_change 改判为 outdated_case。"
-        )
+
+    def _append_guardrail_note(note: str) -> None:
         orig_root = str(parsed.get("root_cause") or "").strip()
         parsed["root_cause"] = f"{orig_root} {note}".strip()
         orig_evidence = parsed.get("evidence")
@@ -708,6 +810,36 @@ def _normalize_diagnosis_output(
             parsed["evidence"] = f"{orig_evidence.strip()}\n{note}"
         else:
             parsed["evidence"] = note
+
+    # 确定性护栏：用例基线指纹与当前契约哈希一致时，契约未变更，不得误判为 contract_change
+    if category == "contract_change" and contract_verified_unchanged:
+        category = "outdated_case"
+        parsed["category"] = "outdated_case"
+        _append_guardrail_note(
+            "[系统护栏改判] 用例 contract_fingerprint 与接口当前 contract_hash 一致，"
+            "OpenAPI 契约未发生变更，已由 contract_change 改判为 outdated_case。"
+        )
+
+    # 确定性护栏：非正主键路径参数返回 2xx（防止零值逃逸漏报或诱导自动放宽边界断言为 200）
+    if non_positive_id_anomaly == "real_bug" and category in {
+        "outdated_case",
+        "invalid_test_data",
+        "indeterminate",
+    }:
+        prev_cat = category
+        category = "real_bug"
+        parsed["category"] = "real_bug"
+        _append_guardrail_note(
+            "[系统护栏改判] 检测到路径主键 ID <= 0 且期望 4xx 时服务端返回 2xx 零值对象逃逸"
+            f"（如 id=0 或 0001-01-01 零值时间），已由 {prev_cat} 改判为 real_bug 并禁止自修。"
+        )
+    elif non_positive_id_anomaly == "indeterminate" and category == "outdated_case":
+        category = "indeterminate"
+        parsed["category"] = "indeterminate"
+        _append_guardrail_note(
+            "[系统护栏改判] 契约显式声明 404 且未注明幂等删除，路径主键 ID <= 0 边界返回 2xx，"
+            "已由 outdated_case 改判为 indeterminate 并禁止自动放宽断言为 200，请人工核实。"
+        )
 
     # 强制护栏：real_bug / env_issue / network_error / indeterminate 严禁自动修改用例
     if category in NON_REPAIRABLE_CATEGORIES:
@@ -737,6 +869,7 @@ async def _complete_and_normalize_diagnosis(
     project_id: int | None,
     user_id: int | None,
     contract_verified_unchanged: bool,
+    non_positive_id_anomaly: Literal["real_bug", "indeterminate"] | None = None,
 ) -> tuple[str, str]:
     """调用 LLM 诊断并执行单次精简 JSON 语法修复重试（仅在语法损坏且非 mock 时触发）。"""
     completion = await active_client.chat_completion(
@@ -753,6 +886,7 @@ async def _complete_and_normalize_diagnosis(
         return _normalize_diagnosis_output(
             completion.content,
             contract_verified_unchanged=contract_verified_unchanged,
+            non_positive_id_anomaly=non_positive_id_anomaly,
         )
 
     if completion.mode != "mock":
@@ -791,6 +925,7 @@ async def _complete_and_normalize_diagnosis(
                 return _normalize_diagnosis_output(
                     repaired_completion.content,
                     contract_verified_unchanged=contract_verified_unchanged,
+                    non_positive_id_anomaly=non_positive_id_anomaly,
                 )
         except asyncio.CancelledError:
             raise
@@ -801,6 +936,7 @@ async def _complete_and_normalize_diagnosis(
     return _normalize_diagnosis_output(
         completion.content,
         contract_verified_unchanged=contract_verified_unchanged,
+        non_positive_id_anomaly=non_positive_id_anomaly,
     )
 
 
@@ -848,6 +984,7 @@ async def diagnose_case_result(
         project_id=project_id_val,
         user_id=user_id,
         contract_verified_unchanged=context.contract_verified_unchanged,
+        non_positive_id_anomaly=_detect_non_positive_id_2xx_anomaly(context),
     )
     case_result.ai_diagnosis = diagnosis_text
     case_result.diagnosis_category = category
@@ -950,6 +1087,7 @@ async def diagnose_run_failed_cases(
                         project_id=batch_project_id,
                         user_id=user_id,
                         contract_verified_unchanged=context.contract_verified_unchanged,
+                        non_positive_id_anomaly=_detect_non_positive_id_2xx_anomaly(context),
                     )
                 return case_result, norm_text, cat, None
             except Exception as exc:

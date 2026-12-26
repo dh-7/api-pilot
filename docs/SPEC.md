@@ -337,6 +337,14 @@ assertions:
 - **CAS 状态机与灾备原子化**：`TestRun` 取消走条件 `UPDATE`（先 CAS 再广播取消），流式入库校验 `status == "running"` 与 `worker_id`；优雅停机将 Run/AI Job 统一置 `interrupted`；`pg_dump`/`pg_restore` 双端启用 `--no-comments` 且恢复启用 `--single-transaction --exit-on-error`；手工备份复用带自动续期的分布式互斥锁（冲突返 `409`）。
 - **异步 DNS、安全基线与前后端收尾**：全库 `async def` 出站校验经工作线程卸载（`oidc_service` 保持模块符号兼容）；AI 自愈三阶段统一锁定高敏字段/方法并阻断未确认高危升级；SSRF 禁用 `trust_env` 与代理环境变量、禁止普通/泛域名豁免回环 IP；导出前后端默认 `mask_secrets=true` 且 `viewer` 强制脱敏、`pytest_exporter` 与 `portable_yaml` 覆盖连字符头/Cookie/Redis DSN/`auth_config`/`auth_profiles`；`ApiToken` 禁止治理操作且生产禁永不过期/超 365 天；生产启动基线补齐 4 项 Fail-Fast；Alembic 全链前向不可假降级且 `/health/ready` 只读校验双账本；前端完善登出/401/跨 Tab 清场、`quickDebugStorage` 分级脱敏、`useAiJobsStore` 链式轮询退避熔断并显式锁定 `@codemirror/commands`。
 
+### 4.19 Phase 25 Gotify 实战暴露短板加固与修复上下文对齐（零迁移，ADR-039）
+- **Swagger 2.0 单文件上传路径统一**：`import_openapi_for_project` 非 ZIP 分支与 ZIP/URL/Diff 路径对齐，统一调用 `parse_swagger_or_openapi_bytes`（支持 OpenAPI 3.x 与 Swagger 2.0 JSON/YAML 自动转换）；底层 `parse_openapi_bytes`/`parse_openapi_json` 仍严格限定 OpenAPI 3.x。
+- **非正主键边界诊断护栏与修复根因透传**：`ai_diagnoser._detect_non_positive_id_2xx_anomaly` 在无未解析占位符、主键路径段 `<= 0`、期望全 `4xx` 且实得 `2xx` 时触发确定性护栏——命中零值对象逃逸（`id == 0` 或 `0001-01-01` 时间前缀）强制改判 `real_bug` 并禁自修；契约显式声明 `404` 且未注明幂等删除的 `boundary`/`negative` 用例返 `200` 时将 `outdated_case` 改判为 `indeterminate` 并禁自修；`ai_repairer.generate_repair_proposal` 仅透传脱敏限长的 `root_cause`/`suggestion` 作为只读参考背景，不放松任何字段锁定与防断言放宽护栏。
+- **前置卫生规则 H18 / H19**：`apply_pre_grounding_hygiene` 按 `H7 -> H19 -> H9 -> H10 -> H8 -> H11 -> H13 -> H14 -> H18 -> H16` 执行：
+  - **H18**：对 `body_not_contains` / `body_contains`，在 `expected` 为空且 `target` 非空时自动归位 `target -> expected`，清洗列表空项并移除双空无效规则；
+  - **H19**：传入目标环境 `valid_auth_profiles` 时归一化 `'default' -> None`、`'NONE' -> 'none'`、大小写偏差唯一对齐，并对未声明槽位按未授权意图/`recommended_auth_profile`/默认鉴权安全回退并留痕告警。
+- **基线与只读探测托管鉴权占位符剥离**：`auth_posture.resolve_baseline_strip_auth_headers` 在默认 `auth_config` 或命名 `auth_profiles` 托管自动鉴权时，统一将 `authorization`、`x-api-key` 及端点 `apiKey` 安全头纳入基线剥离集，消除 `response_probe` 与 Prompt `baseline` 误报 `api_key` 缺失；对 `profile_name="none"` 与无托管鉴权环境不做额外剥离。
+
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。
 - 不包含前端 UI 自动化（Playwright / Selenium / Appium）。

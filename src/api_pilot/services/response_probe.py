@@ -26,7 +26,7 @@ from api_pilot.engine.extractor import (
 )
 from api_pilot.models import ApiEndpoint, Environment
 from api_pilot.services.ai_gen.auth_posture import (
-    resolve_profile_managed_auth_headers,
+    resolve_baseline_strip_auth_headers,
     strip_managed_auth_placeholders,
 )
 from api_pilot.services.coverage_planner import build_baseline_request
@@ -420,7 +420,6 @@ async def probe_endpoints(
         ep_by_id[ep.id] = ep
         method = ep.method.upper()
         ep_profile = (endpoint_auth_profiles or {}).get(ep.id)
-        managed_auth_headers = resolve_profile_managed_auth_headers(env, ep_profile)
         if idx >= max_endpoints:
             observations[ep.id] = ProbeObservation(
                 endpoint_id=ep.id,
@@ -442,16 +441,7 @@ async def probe_endpoints(
             continue
 
         baseline = build_baseline_request(ep)
-        effective_strip_headers = set(managed_auth_headers)
-        if ep_profile and str(ep_profile).strip().lower() != "none":
-            prof_cfg = (
-                auth_profiles_map.get(ep_profile)
-                if isinstance(auth_profiles_map, dict)
-                else None
-            )
-            if isinstance(prof_cfg, dict) and str(prof_cfg.get("type") or "").strip():
-                # 命名槽位已接管鉴权时，一并剥离基线从 OpenAPI security 合成的默认占位符头
-                effective_strip_headers.update({"authorization", "x-api-key"})
+        effective_strip_headers = resolve_baseline_strip_auth_headers(env, ep, ep_profile)
         if effective_strip_headers and isinstance(baseline.get("headers"), dict):
             baseline["headers"] = strip_managed_auth_placeholders(
                 baseline["headers"], effective_strip_headers

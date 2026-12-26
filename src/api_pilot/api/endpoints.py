@@ -92,7 +92,7 @@ def import_openapi(
         bool, Query(description="Delete endpoints absent from the incoming spec")
     ] = False,
 ) -> OpenAPIImportResult:
-    """Import an OpenAPI 3.x file and upsert endpoint definitions for a project."""
+    """Import an OpenAPI 3.x or Swagger 2.0 file (JSON/YAML/ZIP) and upsert endpoints."""
     require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
 

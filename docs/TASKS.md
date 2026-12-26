@@ -521,3 +521,16 @@
   - **Scope**: `alembic/env.py`、`alembic/versions/0001~0008`、`src/api_pilot/core/migrations.py`
 - [x] **T24-8: 前端生产收尾、默认脱敏对齐、显式依赖锁定与专项回归验收（WP8）**
   - **Scope**: `frontend/src/*`、`frontend/{package.json,package-lock.json,vite.config.ts}`、`tests/test_phase24_prod_stability_and_security.py`、`frontend/src/__tests__/phase24ProductionPolish.test.ts`、`.github/workflows/ci.yml`、`docs/*`
+
+## Phase 25 Gotify v3.2.0 实战暴露的 4 项平台短板加固（ADR-039）
+
+- [x] **T25-1: Swagger 2.0 单文件上传路径统一**
+  - **Scope**: `src/api_pilot/services/openapi_service.py`、`src/api_pilot/api/endpoints.py`、`tests/test_t03_openapi_import.py`
+- [x] **T25-2: AI 诊断非正主键边界防误判护栏与修复根因脱敏透传**
+  - **Scope**: `src/api_pilot/services/{ai_diagnoser,ai_repairer}.py`
+- [x] **T25-3: 前置卫生规则 H18（文本断言归位清洗）与 H19（鉴权槽位归一化）**
+  - **Scope**: `src/api_pilot/services/case_hygiene.py`、`src/api_pilot/services/ai_gen/{single_endpoint,flow}.py`
+- [x] **T25-4: 只读探测与 Prompt 基线统一剥离托管鉴权占位符**
+  - **Scope**: `src/api_pilot/services/ai_gen/auth_posture.py`、`src/api_pilot/services/response_probe.py`、`src/api_pilot/services/ai_gen/single_endpoint.py`
+- [x] **T25-5: 专项测试、全量验收门禁与 Gotify 现场复验**
+  - **Scope**: `tests/test_phase25_gotify_field_hardening.py`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`

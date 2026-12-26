@@ -54,7 +54,10 @@ STRICT GUARDRAILS:
 2. NEVER output executable code or shell commands.
 3. Keep "summary" concise (<= 2 sentences) and output compact JSON only.
 4. For scope='case_spec', return raw JSON: {"summary": "...", "patched_case": {...}}.
-5. For scope='data_file', return raw JSON: {"summary": "...", "dataset_row_patch": {...}}."""
+5. For scope='data_file', return raw JSON: {"summary": "...", "dataset_row_patch": {...}}.
+6. Fields auth_profile, data_checks, load_profile, and request.method are locked by platform
+   guardrails and cannot be changed. When the diagnosis root_cause cites a bound auth_profile
+   mismatch, describe it accurately in "summary" rather than fabricating environment slot bugs."""
 
 
 class RepairNotFoundError(LookupError):
@@ -363,10 +366,36 @@ async def generate_repair_proposal(
         if case_result.error_msg
         else None
     )
+    diagnosis_root_cause: str | None = None
+    diagnosis_suggestion: str | None = None
+    raw_diag_text = (case_result.ai_diagnosis or "").strip()
+    if raw_diag_text:
+        try:
+            diag_obj = json.loads(raw_diag_text)
+        except json.JSONDecodeError:
+            diag_obj = None
+        if isinstance(diag_obj, dict):
+            raw_rc = str(diag_obj.get("root_cause") or "").strip()
+            raw_sg = str(diag_obj.get("suggestion") or "").strip()
+            if raw_rc:
+                diagnosis_root_cause = str(
+                    redact_sensitive_payload(raw_rc, mask_sensitive_keys=True)
+                )[:1000]
+            if raw_sg:
+                diagnosis_suggestion = str(
+                    redact_sensitive_payload(raw_sg, mask_sensitive_keys=True)
+                )[:500]
+        else:
+            diagnosis_root_cause = str(
+                redact_sensitive_payload(raw_diag_text, mask_sensitive_keys=True)
+            )[:1000]
+
     mock_context: dict[str, Any] = {
         "task": "repair_case",
         "target_scope": target_scope,
         "diagnosis_category": category,
+        "diagnosis_root_cause": diagnosis_root_cause,
+        "diagnosis_suggestion": diagnosis_suggestion,
         "case_spec": orig_spec_dict,
         "dataset_row": target_data_row,
         "dataset_row_index": dataset_row_index,
@@ -386,12 +415,24 @@ async def generate_repair_proposal(
         if endpoint is not None
         else {}
     )
+    diag_root_line = (
+        f"Diagnosis root_cause (read-only context): {diagnosis_root_cause}\n"
+        if diagnosis_root_cause
+        else ""
+    )
+    diag_suggest_line = (
+        f"Diagnosis suggestion (read-only context): {diagnosis_suggestion}\n"
+        if diagnosis_suggestion
+        else ""
+    )
     messages = [
         {"role": "system", "content": _REPAIR_SYSTEM_PROMPT},
         {
             "role": "user",
             "content": (
                 f"Diagnosis category: {category}\n"
+                f"{diag_root_line}"
+                f"{diag_suggest_line}"
                 f"Target scope: {target_scope}\n"
                 f"Endpoint contract:\n"
                 f"{json.dumps(prompt_endpoint_ctx, ensure_ascii=False, indent=2)}\n\n"

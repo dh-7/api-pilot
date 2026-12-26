@@ -495,6 +495,43 @@ def validate_explicit_auth_profile(
     return cleaned
 
 
+def resolve_baseline_strip_auth_headers(
+    env: Environment | None,
+    endpoint: ApiEndpoint | None = None,
+    profile_name: str | None = None,
+) -> frozenset[str]:
+    """计算基线/探测请求需剥离的环境托管鉴权占位符头名小写集合。
+
+    覆盖默认 `auth_config` 与命名 `auth_profiles` 托管自定义头（如 `X-Gotify-Key`），
+    避免从多备选 OpenAPI/Swagger 2.0 `security` 合成的 `Authorization: {{api_key}}`
+    被误判为缺失环境变量；对 `profile_name='none'` 或无托管鉴权环境不做额外剥离。
+    """
+    if env is None:
+        return frozenset()
+    managed = set(resolve_profile_managed_auth_headers(env, profile_name))
+    cleaned_profile = str(profile_name).strip() if profile_name is not None else ""
+    if cleaned_profile.lower() == "none":
+        return frozenset(managed)
+
+    auth_managed = False
+    if not cleaned_profile:
+        raw_auth = getattr(env, "auth_config", None)
+        auth_managed = isinstance(raw_auth, dict) and bool(str(raw_auth.get("type") or "").strip())
+    else:
+        raw_profiles = getattr(env, "auth_profiles", None)
+        prof_cfg = raw_profiles.get(cleaned_profile) if isinstance(raw_profiles, dict) else None
+        auth_managed = isinstance(prof_cfg, dict) and bool(str(prof_cfg.get("type") or "").strip())
+
+    ep_apikey_lower = {h.lower() for h in _extract_apikey_header_names(endpoint)}
+    has_managed_auth_header = any(
+        _AUTH_HEADER_RE.match(h) or h in ep_apikey_lower for h in managed
+    )
+    if auth_managed or has_managed_auth_header:
+        managed.update({"authorization", "x-api-key"})
+        managed.update(ep_apikey_lower)
+    return frozenset(managed)
+
+
 __all__ = [
     "AuthPosture",
     "_AUTH_PLACEHOLDER_TOKEN_RE",
@@ -502,6 +539,7 @@ __all__ = [
     "classify_auth_posture",
     "infer_endpoint_auth_profile",
     "project_declares_security",
+    "resolve_baseline_strip_auth_headers",
     "resolve_env_managed_auth_headers",
     "resolve_primary_auth_header",
     "resolve_profile_inject_header",

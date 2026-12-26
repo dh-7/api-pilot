@@ -26,6 +26,7 @@ from api_pilot.services.ai_gen.auth_posture import (
     classify_auth_posture,
     infer_endpoint_auth_profile,
     project_declares_security,
+    resolve_baseline_strip_auth_headers,
     resolve_env_managed_auth_headers,
     resolve_primary_auth_header,
     resolve_profile_inject_header,
@@ -208,9 +209,12 @@ async def generate_test_cases_for_endpoint(
 
     active_client = llm_client or LLMClient()
     baseline = build_baseline_request(endpoint, available_vars=merged_available_vars or None)
-    if effective_managed_headers and isinstance(baseline.get("headers"), dict):
+    baseline_strip_headers = resolve_baseline_strip_auth_headers(
+        target_env, endpoint, resolved_auth_profile
+    )
+    if baseline_strip_headers and isinstance(baseline.get("headers"), dict):
         baseline["headers"] = strip_managed_auth_placeholders(
-            baseline["headers"], effective_managed_headers
+            baseline["headers"], baseline_strip_headers
         )
     planned_points = plan_endpoint_coverage(
         endpoint,
@@ -309,6 +313,23 @@ async def generate_test_cases_for_endpoint(
         "正在执行反幻觉断言清洗与用例卫生检查...",
     )
 
+    valid_auth_profiles: tuple[str, ...] | None = None
+    has_default_auth = False
+    if target_env is not None:
+        raw_env_profiles = getattr(target_env, "auth_profiles", None)
+        valid_auth_profiles = tuple(
+            sorted(
+                str(k).strip()
+                for k in (raw_env_profiles or {}).keys()
+                if str(k).strip()
+            )
+            if isinstance(raw_env_profiles, dict)
+            else ()
+        )
+        raw_env_auth = getattr(target_env, "auth_config", None)
+        has_default_auth = bool(
+            isinstance(raw_env_auth, dict) and str(raw_env_auth.get("type") or "").strip()
+        )
     specs, pre_warnings = apply_pre_grounding_hygiene(
         specs,
         endpoint,
@@ -317,6 +338,9 @@ async def generate_test_cases_for_endpoint(
         observation=probe_obs,
         load_profile=load_profile,
         inject_header=effective_inject_header,
+        valid_auth_profiles=valid_auth_profiles,
+        has_default_auth=has_default_auth,
+        recommended_auth_profile=resolved_auth_profile,
     )
     if implicit_budget is not None:
         specs = enforce_single_endpoint_case_budget(specs, active_strategies, implicit_budget)

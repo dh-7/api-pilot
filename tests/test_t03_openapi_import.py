@@ -360,17 +360,52 @@ async def test_openapi_import_upsert_and_endpoint_queries(
     assert bad_json_resp.status_code == 400
     assert "Invalid JSON" in bad_json_resp.json()["detail"]
 
+    for bad_spec in ({"openapi": "1.0.0", "paths": {}}, {"swagger": "1.2", "paths": {}}):
+        unsupported_resp = await client.post(
+            f"/api/v1/projects/{pid}/openapi/import",
+            files={
+                "file": (
+                    "unsupported.json",
+                    json.dumps(bad_spec).encode("utf-8"),
+                    "application/json",
+                )
+            },
+        )
+        assert unsupported_resp.status_code == 400
+
+    # Single-file Swagger 2.0 JSON upload converts automatically without requiring ZIP
+    swagger_v2_proj_resp = await client.post(
+        "/api/v1/projects",
+        json={"name": "Swagger2 Single Upload", "description": "Swagger 2.0 import parity"},
+    )
+    assert swagger_v2_proj_resp.status_code == 201
+    swagger_v2_pid = swagger_v2_proj_resp.json()["id"]
+    swagger_v2_spec = {
+        "swagger": "2.0",
+        "info": {"title": "Legacy Service", "version": "2.0"},
+        "paths": {
+            "/ping": {
+                "get": {
+                    "summary": "Ping service",
+                    "responses": {"200": {"description": "OK"}},
+                }
+            }
+        },
+    }
     swagger_v2_resp = await client.post(
-        f"/api/v1/projects/{pid}/openapi/import",
+        f"/api/v1/projects/{swagger_v2_pid}/openapi/import",
         files={
             "file": (
                 "swagger.json",
-                json.dumps({"swagger": "2.0", "paths": {}}).encode("utf-8"),
+                json.dumps(swagger_v2_spec).encode("utf-8"),
                 "application/json",
             )
         },
     )
-    assert swagger_v2_resp.status_code == 400
+    assert swagger_v2_resp.status_code == 200
+    assert swagger_v2_resp.json()["total"] == 1
+    assert swagger_v2_resp.json()["created"] == 1
+    assert swagger_v2_resp.json()["endpoints"][0]["path"] == "/ping"
 
     # Import target_app OpenAPI spec
     spec = target_app.openapi()

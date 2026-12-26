@@ -222,6 +222,14 @@ async def generate_flow_for_endpoints(
     sanitized_flow_specs: list[TestCaseSpec] = []
     quality_warnings: list[dict[str, Any]] = []
     upstream_extracted_vars: set[str] = set()
+    flow_valid_auth_profiles: tuple[str, ...] | None = None
+    flow_has_default_auth = False
+    if target_env is not None:
+        flow_valid_auth_profiles = tuple(sorted(flow_profile_managed_map.keys()))
+        raw_flow_auth = getattr(target_env, "auth_config", None)
+        flow_has_default_auth = bool(
+            isinstance(raw_flow_auth, dict) and str(raw_flow_auth.get("type") or "").strip()
+        )
     for spec, ep_id in zip(specs, matched_ep_ids, strict=True):
         ep_obj = ep_by_id.get(ep_id) if ep_id is not None else None
         obs = obs_map.get(ep_id) if ep_id is not None else None
@@ -238,6 +246,11 @@ async def generate_flow_for_endpoints(
             auth_posture=step_posture,
             observation=obs,
             inject_header=step_inject_header,
+            valid_auth_profiles=flow_valid_auth_profiles,
+            has_default_auth=flow_has_default_auth,
+            recommended_auth_profile=(
+                ep_auth_profiles.get(ep_id) if ep_id is not None else None
+            ),
         )
         err_warns: list[dict[str, Any]] = []
         step_specs = sanitize_ungrounded_error_assertions(

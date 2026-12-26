@@ -1,4 +1,4 @@
-"""AI 生成测试用例的后置与前置卫生校验与确定性增强（H1 ~ H16）。
+"""AI 生成测试用例的后置与前置卫生校验与确定性增强（H1 ~ H19）。
 
 规则清单：
 - H1 唯一字段随机化：创建类接口中写死的唯一字段（email/phone/username）替换为安全动态模板；
@@ -17,7 +17,12 @@
 - H13 无消息体状态码保护：HEAD 或期望含 204/205/304 时剥离 json_schema 与正体 JSONPath 断言；
 - H14 exists 断言规范化：将 jsonpath_exists/header_exists 的非布尔 expected 规范为 True/False；
 - H15 防泄露模式冲突豁免：预期含 2xx 时移除与响应 Schema 合法属性名子串冲突的 body_not_contains；
-- H16 模板函数 '$' 前缀修复：自动补齐白名单调用形态的 '$' 前缀并对未知函数发出告警。
+- H16 模板函数 '$' 前缀修复：自动补齐白名单调用形态的 '$' 前缀并对未知函数发出告警；
+- H17 高危破坏性写操作告警（SSOT 委托 case_risk.py）；
+- H18 文本体断言参数清洗：将 body_not_contains/body_contains 错位 target 归位至 expected，
+  过滤列表空项并移除双空无效断言；
+- H19 鉴权槽位归一化：将 'default' 归 None、'NONE' 归 'none'、大小写偏差唯一对齐，
+  并对环境未声明的未知 auth_profile 安全回退并留痕告警。
 """
 
 from __future__ import annotations
@@ -1825,6 +1830,274 @@ def _apply_h16_template_func_prefix_repair(
     return checked, warnings
 
 
+def _apply_h18_body_text_assertion_hygiene(
+    spec: TestCaseSpec,
+) -> tuple[TestCaseSpec, list[HygieneWarning]]:
+    """H18：修复 body_not_contains / body_contains 的错位 target 与空 expected 无效断言。"""
+    warnings: list[HygieneWarning] = []
+    new_assertions: list[AssertionRule] = []
+    changed = False
+
+    for rule in spec.assertions:
+        if rule.type == "body_not_contains":
+            exp = rule.expected
+            target_str = rule.target.strip() if isinstance(rule.target, str) else ""
+            if isinstance(exp, list):
+                cleaned_items = [
+                    str(item) for item in exp if item is not None and str(item) != ""
+                ]
+                if cleaned_items:
+                    if len(cleaned_items) != len(exp):
+                        changed = True
+                        new_assertions.append(rule.model_copy(update={"expected": cleaned_items}))
+                        warnings.append(
+                            HygieneWarning(
+                                rule="H18_body_text_assertion_hygiene",
+                                case_code=spec.case_code,
+                                case_name=spec.name,
+                                message="已过滤 body_not_contains 列表中的空值项",
+                                auto_fixed=True,
+                            )
+                        )
+                    else:
+                        new_assertions.append(rule)
+                    continue
+                # 列表清洗后为空，尝试回退归位非空 target
+                if target_str:
+                    changed = True
+                    new_assertions.append(
+                        rule.model_copy(update={"target": "", "expected": target_str})
+                    )
+                    warnings.append(
+                        HygieneWarning(
+                            rule="H18_body_text_assertion_hygiene",
+                            case_code=spec.case_code,
+                            case_name=spec.name,
+                            message=(
+                                f"body_not_contains expected 为空，已将错位 target {target_str!r} "
+                                "归位至 expected"
+                            ),
+                            auto_fixed=True,
+                        )
+                    )
+                else:
+                    changed = True
+                    warnings.append(
+                        HygieneWarning(
+                            rule="H18_body_text_assertion_hygiene",
+                            case_code=spec.case_code,
+                            case_name=spec.name,
+                            message="已移除无有效禁止子串的空 body_not_contains 断言",
+                            auto_fixed=True,
+                        )
+                    )
+                continue
+
+            has_expected = exp is not None and str(exp) != ""
+            if has_expected:
+                new_assertions.append(rule)
+            elif target_str:
+                changed = True
+                new_assertions.append(
+                    rule.model_copy(update={"target": "", "expected": target_str})
+                )
+                warnings.append(
+                    HygieneWarning(
+                        rule="H18_body_text_assertion_hygiene",
+                        case_code=spec.case_code,
+                        case_name=spec.name,
+                        message=(
+                            f"body_not_contains expected 为空，已将错位 target {target_str!r} "
+                            "归位至 expected"
+                        ),
+                        auto_fixed=True,
+                    )
+                )
+            else:
+                changed = True
+                warnings.append(
+                    HygieneWarning(
+                        rule="H18_body_text_assertion_hygiene",
+                        case_code=spec.case_code,
+                        case_name=spec.name,
+                        message="已移除无有效禁止子串的空 body_not_contains 断言",
+                        auto_fixed=True,
+                    )
+                )
+            continue
+
+        if rule.type == "body_contains":
+            exp = rule.expected
+            target_str = rule.target.strip() if isinstance(rule.target, str) else ""
+            has_expected = exp is not None and str(exp) != ""
+            if has_expected:
+                new_assertions.append(rule)
+            elif target_str:
+                changed = True
+                new_assertions.append(
+                    rule.model_copy(update={"target": "", "expected": target_str})
+                )
+                warnings.append(
+                    HygieneWarning(
+                        rule="H18_body_text_assertion_hygiene",
+                        case_code=spec.case_code,
+                        case_name=spec.name,
+                        message=(
+                            f"body_contains expected 为空，已将错位 target {target_str!r} "
+                            "归位至 expected"
+                        ),
+                        auto_fixed=True,
+                    )
+                )
+            else:
+                changed = True
+                warnings.append(
+                    HygieneWarning(
+                        rule="H18_body_text_assertion_hygiene",
+                        case_code=spec.case_code,
+                        case_name=spec.name,
+                        message="已移除无有效子串的空 body_contains 断言",
+                        auto_fixed=True,
+                    )
+                )
+            continue
+
+        new_assertions.append(rule)
+
+    if not changed:
+        return spec, []
+    if not new_assertions:
+        kept_status = [r for r in spec.assertions if r.type == "status_code"]
+        new_assertions = kept_status or list(spec.assertions[:1])
+    candidate = spec.model_copy(update={"assertions": new_assertions})
+    checked, ok = _validate_or_rollback(
+        spec, candidate, rule="H18_body_text_assertion_hygiene", warnings=[]
+    )
+    if not ok:
+        return spec, []
+    return checked, warnings
+
+
+def _apply_h19_auth_profile_hygiene(
+    spec: TestCaseSpec,
+    *,
+    valid_auth_profiles: Collection[str] | None,
+    has_default_auth: bool = False,
+    recommended_auth_profile: str | None = None,
+) -> tuple[TestCaseSpec, list[HygieneWarning]]:
+    """H19：对照目标环境已声明的 auth_profiles 归一化或回退非法 auth_profile。"""
+    if valid_auth_profiles is None:
+        return spec, []
+    orig_profile = spec.auth_profile
+    if orig_profile is None:
+        return spec, []
+
+    raw_profile = str(orig_profile).strip()
+    if not raw_profile:
+        return spec.model_copy(update={"auth_profile": None}), []
+
+    if raw_profile.lower() == "none":
+        if orig_profile == "none":
+            return spec, []
+        return (
+            spec.model_copy(update={"auth_profile": "none"}),
+            [
+                HygieneWarning(
+                    rule="H19_invalid_auth_profile",
+                    case_code=spec.case_code,
+                    case_name=spec.name,
+                    message=f"已将 auth_profile {orig_profile!r} 规范化为 'none'",
+                    auto_fixed=True,
+                )
+            ],
+        )
+
+    if raw_profile.lower() == "default":
+        return (
+            spec.model_copy(update={"auth_profile": None}),
+            [
+                HygieneWarning(
+                    rule="H19_invalid_auth_profile",
+                    case_code=spec.case_code,
+                    case_name=spec.name,
+                    message=(
+                        f"已将 auth_profile {orig_profile!r} 归一化为默认鉴权（None），"
+                        "避免执行器报 Unknown auth_profile 'default'"
+                    ),
+                    auto_fixed=True,
+                )
+            ],
+        )
+
+    valid_list = [str(p).strip() for p in valid_auth_profiles if str(p).strip()]
+    if raw_profile in valid_list:
+        if orig_profile == raw_profile:
+            return spec, []
+        return spec.model_copy(update={"auth_profile": raw_profile}), []
+
+    lower_matches: dict[str, list[str]] = {}
+    for pname in valid_list:
+        lower_matches.setdefault(pname.lower(), []).append(pname)
+    exact_ci = lower_matches.get(raw_profile.lower(), [])
+    if len(exact_ci) == 1:
+        canonical = exact_ci[0]
+        return (
+            spec.model_copy(update={"auth_profile": canonical}),
+            [
+                HygieneWarning(
+                    rule="H19_invalid_auth_profile",
+                    case_code=spec.case_code,
+                    case_name=spec.name,
+                    message=f"已修正 auth_profile 大小写：{orig_profile!r} -> {canonical!r}",
+                    auto_fixed=True,
+                )
+            ],
+        )
+
+    # 未声明的未知槽位：按用例意图安全回退并留痕提示人工复核
+    intent_text = " ".join(
+        [
+            spec.name,
+            " ".join(spec.preconditions),
+            " ".join(spec.coverage_points),
+        ]
+    )
+    fallback: str | None
+    fallback_desc: str
+    if _UNAUTH_INTENT_RE.search(intent_text) and not _AUTH_EXCLUDE_RE.search(intent_text):
+        fallback = "none"
+        fallback_desc = "'none'（匿名未授权）"
+    elif (
+        recommended_auth_profile
+        and recommended_auth_profile in valid_list
+        and not _RBAC_EXCLUDE_RE.search(intent_text)
+    ):
+        fallback = recommended_auth_profile
+        fallback_desc = repr(recommended_auth_profile)
+    else:
+        fallback = None
+        fallback_desc = (
+            "None（环境默认鉴权）" if has_default_auth else "None（无默认鉴权）"
+        )
+
+    avail_desc = ", ".join(valid_list) if valid_list else "(空)"
+    return (
+        spec.model_copy(update={"auth_profile": fallback}),
+        [
+            HygieneWarning(
+                rule="H19_invalid_auth_profile",
+                case_code=spec.case_code,
+                case_name=spec.name,
+                message=(
+                    f"检测到目标环境未声明的 auth_profile {orig_profile!r}"
+                    f"（可用槽位: [{avail_desc}]），已回退为 {fallback_desc}，请人工确认"
+                ),
+                auto_fixed=True,
+            )
+        ],
+    )
+
+
 def apply_pre_grounding_hygiene(
     specs: list[TestCaseSpec],
     endpoint: ApiEndpoint | None,
@@ -1834,8 +2107,14 @@ def apply_pre_grounding_hygiene(
     observation: ProbeObservation | None = None,
     load_profile: LoadProfile | None = None,
     inject_header: str = "Authorization",
+    valid_auth_profiles: Collection[str] | None = None,
+    has_default_auth: bool = False,
+    recommended_auth_profile: str | None = None,
 ) -> tuple[list[TestCaseSpec], list[HygieneWarning]]:
-    """接地清洗前顺序执行前置卫生规则：H7 -> H9 -> H10 -> H8 -> H11 -> H13 -> H14 -> H16。"""
+    """接地清洗前顺序执行前置卫生规则。
+
+    顺序：H7 -> H19 -> H9 -> H10 -> H8 -> H11 -> H13 -> H14 -> H18 -> H16。
+    """
     if not specs:
         return specs, []
 
@@ -1847,6 +2126,14 @@ def apply_pre_grounding_hygiene(
     cleaned: list[TestCaseSpec] = []
     for spec in current_specs:
         current = spec
+        current, w19 = _apply_h19_auth_profile_hygiene(
+            current,
+            valid_auth_profiles=valid_auth_profiles,
+            has_default_auth=has_default_auth,
+            recommended_auth_profile=recommended_auth_profile,
+        )
+        all_warnings.extend(w19)
+
         current, w9 = _apply_h9_public_endpoint_auth(
             current,
             endpoint,
@@ -1873,6 +2160,9 @@ def apply_pre_grounding_hygiene(
 
         current, w14 = _apply_h14_exists_expected_normalize(current)
         all_warnings.extend(w14)
+
+        current, w18 = _apply_h18_body_text_assertion_hygiene(current)
+        all_warnings.extend(w18)
 
         current, w16 = _apply_h16_template_func_prefix_repair(current)
         all_warnings.extend(w16)

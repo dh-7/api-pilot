@@ -281,6 +281,19 @@
   5. **全链路异步 DNS 与安全 P1 收口（WP5/WP6）**: 新增 `validate_outbound_url_async` 与 `parse_and_validate_webhook_url_async` 卸载全库 `async def` 路径（`oidc_service` 保留模块符号 `validate_outbound_url` 经 `to_thread` 兼容 monkeypatch）；AI 自愈三阶段统一锁定高敏字段/方法并阻断未确认高危升级、非匿名态强制主体审计人；SSRF  clients 默认 `trust_env=False`、剥离代理环境变量、禁普通/泛域名豁免回环 IP（含 `::ffff:127.0.0.1`）、`diff-url` 升至 `maintainer`；扩展 `_SECRET_KEY_RE` 与 `_mask_dsn_userinfo`（覆盖 `redis://:pwd@host`），前后端导出默认 `mask_secrets=true` 且 `viewer` 强制脱敏，`pytest_exporter` 脱敏 `auth_config`/`auth_profiles` 与用例敏感体；`forbid_api_token` 禁调 tokens/members/`PUT`/`DELETE` project，生产禁永不过期/超 365 天令牌，成员更新同步降级关联令牌；`validate_production_baseline` 补齐 4 项 Fail-Fast。
   6. **Alembic 前向护栏与前端生产收尾（WP7/WP8）**: `alembic/env.py` 启 `transaction_per_migration=True` 与 PG 咨询锁/会话级 `lock_timeout`（`finally` 先 `rollback()` 再 `RESET`），`migrations.py` 拆分 `stamp`/`upgrade` 连接，`0006` 使用 `CONCURRENTLY` 并临时放宽 `lock_timeout`，`0001~0008` `downgrade()` 统一抛 `NotImplementedError`，`get_migration_status` 双账本只读校验；前端补全登出/401/跨 Tab 全量清场、`quickDebugStorage` 混合占位符分级脱敏、`useAiJobsStore` 链式 `setTimeout` + 防重入 + `ApiClientError` 停表退避熔断，并显式声明同步锁定 `@codemirror/commands`。
 
+## ADR-039: Phase 25 零迁移修复 Gotify v3.2.0 实战暴露的 4 项平台短板与修复根因透传（L2/L3）
+- **背景**: 在本机生产全栈（PG16 + Redis7 + API + Worker + 真实云端 LLM）对开源项目 `gotify/server v3.2.0`（43 端点 / 8 大模块）开展全量实战测试后，暴露出 4 项平台短板及 1 项修复摘要误归因隐患：
+  1. `POST /api/v1/projects/{pid}/openapi/import` 直传单文件 Swagger 2.0 JSON/YAML 调用了仅支持 3.x 的 `parse_openapi_bytes` 返回 `400`，与 ZIP/URL/Diff 路径割裂；
+  2. AI 诊断对主键路径 `id <= 0` 返回 `200`（`GET /user/0` Go 零值逃逸、`DELETE /user/0` 空响应）过于保守判为 `outdated_case`，可能诱导自动放宽边界断言；
+  3. AI 后置卫生漏网两类缺陷：`body_not_contains` 错位 `target` 且 `expected=null`（`crid=262`），以及 LLM 输出环境未声明的 `auth_profile: "admin"`（`crid=266`）；
+  4. `response_probe` 与 `single_endpoint` 基线仅在命名槽位分支剥离合成鉴权占位符，导致默认 `auth_config` 使用自定义头（`X-Gotify-Key`）时误报 `环境缺少必要变量: api_key` 跳过只读探测；
+  5. `ai_repairer` 未将脱敏后的 `ai_diagnosis.root_cause` 传入修复 Prompt，导致提案摘要误归因（`crid=253/259`）。
+- **决策**:
+  1. **Swagger 2.0 单文件导入统一（L3 测试断言已获人工批准）**: `import_openapi_for_project` 非 ZIP 分支统一切换至 `parse_swagger_or_openapi_bytes`；底层 `parse_openapi_bytes`/`parse_openapi_json` 严格保持仅认 OpenAPI 3.x，历史路由测试 `test_t03_openapi_import.py` 将 `400` 负向断言迁移至非法版本（`1.0.0`/`1.2`）并新增 Swagger 2.0 单文件成功断言。
+  2. **非正主键边界诊断确定性护栏 + 修复根因透传**: 在 `ai_diagnoser.py` 增强 Prompt 并新增 `_detect_non_positive_id_2xx_anomaly`（无未解析占位符 + 主键路径段 `<= 0` + 期望全 `4xx` + 实得 `2xx`）：命中零值对象逃逸（`id == 0` 或 `0001-01-01` 时间）强制改判 `real_bug`（禁自修），契约含 `404` 且未声明幂等删除返 `200` 空体时将 `outdated_case` 改判 `indeterminate`（禁放宽）；在 `ai_repairer.py` 透传脱敏限长的 `diagnosis_root_cause`/`diagnosis_suggestion` 作为只读背景，继续严格锁定 `auth_profile` 等安全不变量。
+  3. **前置卫生规则 H18 / H19**: 在 `case_hygiene.py` 新增 **H18**（修复 `body_not_contains`/`body_contains` 错位 `target`、过滤空列表项、移除双空无效断言）与 **H19**（对照环境槽位归一化 `'default' -> None`、`'NONE' -> 'none'`、大小写唯一对齐及未知槽位安全回退留痕），并在 `single_endpoint.py` 与 `flow.py` 双链路透传。
+  4. **基线托管鉴权占位符统一剥离**: 在 `auth_posture.py` 新增 `resolve_baseline_strip_auth_headers`，于 `response_probe.py` 与 `single_endpoint.py` 统一调用，覆盖默认 `auth_config` 自定义头与多备选 Swagger 2.0 `securityDefinitions`，同时保持 `resolve_profile_managed_auth_headers` 原语义与无鉴权环境报缺行为不变。
+
 
 
 

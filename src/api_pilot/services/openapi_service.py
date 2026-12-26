@@ -21,7 +21,6 @@ from api_pilot.services.contract_impact import analyze_project_diff_impact
 from api_pilot.services.portable_yaml import sync_project_contracts_yaml
 from api_pilot.specs.openapi_parser import (
     ParsedEndpoint,
-    parse_openapi_bytes,
     parse_openapi_zip_bytes,
     parse_swagger_or_openapi_bytes,
 )
@@ -95,11 +94,11 @@ def import_openapi_for_project(
     remove_deprecated: bool = False,
     cases_dir: Path | None = None,
 ) -> EndpointUpsertSummary:
-    """Parse OpenAPI 3.x (or multi-file ZIP) and idempotently upsert project endpoints."""
+    """Parse OpenAPI 3.x, Swagger 2.0 (JSON/YAML), or multi-file ZIP and upsert endpoints."""
     parsed_endpoints = (
         parse_openapi_zip_bytes(raw_bytes)
         if _is_zip_archive(raw_bytes, filename)
-        else parse_openapi_bytes(raw_bytes)
+        else parse_swagger_or_openapi_bytes(raw_bytes)
     )
     return upsert_parsed_endpoints(
         db,
