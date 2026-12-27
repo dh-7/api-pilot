@@ -632,3 +632,12 @@
   - **Scope**: `src/api_pilot/recorder/{proxy,flow_synthesizer,asgi_middleware,__init__}.py`、`src/api_pilot/cli/record_cmd.py`
 - [x] **T33-2: HAR 一键转契约 Mock 桩 API、MCP 第 9 工具 `import_recorded_har` 与全栈验收**
   - **Scope**: `src/api_pilot/{schemas/mock_stub,services/mock_service,api/mocks,api/router,recorder/uploader,mcp_server/*}.py`、`tests/{test_phase33_recorder_pro,test_mcp_server}.py`、`docs/{TASKS,PROGRESS}.md`
+
+## Phase 34 响应后置管道（`V017`）、Helper 脚手架与只读代码仓库业务上下文同步
+
+- [x] **T34-1: 纯 Alembic 单轨 `V017` 迁移、`post_vars` 管道、3 类变量断言（45 类）与 7 个加解密/正则纯函数（44 项）**
+  - **Scope**: `alembic/versions/{0011_v017_case_post_vars,0001_v007_baseline}.py`、`src/api_pilot/{core/migrations,models/test_case,schemas/*,engine/*,services/*,api/cases,cli/yaml_cmd}.py`
+- [x] **T34-2: 本地 Helper 脚手架 `api-pilot init-helper`、纯静态只读 `context_sync/` 扫描器、`sync-context` CLI 与 MCP 第 10 工具 `sync_domain_context`**
+  - **Scope**: `src/api_pilot/context_sync/*`、`src/api_pilot/cli/{helper_cmd,context_cmd,__init__}.py`、`src/api_pilot/mcp_server/*`
+- [x] **T34-3: 前端 `post_vars`/45 类断言同步、`V017` 对比基准刷新与全栈门禁验收**
+  - **Scope**: `frontend/src/{api/types/*,utils/*,components/cases/*,views/*,__tests__/*}`、`tests/test_phase34_post_vars_and_context_sync.py`、`docs/{DOGFOODING_REPORT,TASKS,PROGRESS}.md`

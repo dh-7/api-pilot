@@ -1,4 +1,4 @@
-"""42 类断言评估器（含 5 类 SSE 与 4 类 WebSocket 断言）与 JSON Schema 归一化校验。"""
+"""45 类断言评估器（含 5 类 SSE、4 类 WebSocket 与 3 类变量断言）与 JSON Schema 校验。"""
 
 from __future__ import annotations
 
@@ -25,6 +25,40 @@ def _json_values_equal(actual: Any, expected: Any) -> bool:
     if isinstance(actual, bool) != isinstance(expected, bool):
         return False
     return bool(actual == expected)
+
+
+def _var_values_equal(actual: Any, expected: Any) -> bool:
+    """变量断言比较：布尔严格区分，标量允许字符串/数值等值（如 200 与 "200"）。"""
+    if isinstance(actual, bool) != isinstance(expected, bool):
+        return False
+    if type(actual) is type(expected):
+        return bool(actual == expected)
+    if isinstance(actual, (int, float, str)) and isinstance(expected, (int, float, str)):
+        return str(actual) == str(expected)
+    return bool(actual == expected)
+
+
+def _resolve_context_var(
+    raw_name: str,
+    context_vars: dict[str, Any] | None,
+    global_vars: dict[str, Any] | None,
+) -> tuple[bool, Any]:
+    """从 context_vars（优先）与 global_vars 合并视图中解析变量及点路径。"""
+    merged: dict[str, Any] = {**(global_vars or {}), **(context_vars or {})}
+    key = raw_name.strip()
+    if not key:
+        return False, None
+    if key in merged:
+        return True, merged[key]
+    if "." in key:
+        curr: Any = merged
+        for part in key.split("."):
+            if isinstance(curr, dict) and part in curr:
+                curr = curr[part]
+            else:
+                return False, None
+        return True, curr
+    return False, None
 
 
 def _evaluate_jsonpath_target(
@@ -932,6 +966,91 @@ def evaluate_assertions(
                         error = (
                             f"WebSocket close_code expected {expected!r}, got {actual}"
                         )
+
+        elif assertion_type == "var_eq":
+            matched_var, value = _resolve_context_var(target, context_vars, global_vars)
+            if not matched_var:
+                error = f"Variable '{target}' not found in context"
+            else:
+                actual = value
+                passed = _var_values_equal(actual, expected)
+                if not passed:
+                    error = f"Variable '{target}' expected {expected!r}, got {actual!r}"
+
+        elif assertion_type == "var_contains":
+            matched_var, value = _resolve_context_var(target, context_vars, global_vars)
+            if not matched_var:
+                error = f"Variable '{target}' not found in context"
+            else:
+                actual = value
+                if isinstance(actual, str):
+                    passed = str(expected) in actual
+                elif isinstance(actual, (list, tuple, set)):
+                    passed = any(_json_values_equal(item, expected) for item in actual)
+                elif isinstance(actual, dict):
+                    passed = (
+                        all(
+                            k in actual and _json_values_equal(actual[k], v)
+                            for k, v in expected.items()
+                        )
+                        if isinstance(expected, dict)
+                        else expected in actual
+                    )
+                else:
+                    error = (
+                        f"Variable '{target}' value of type {type(actual).__name__} "
+                        "does not support contains check"
+                    )
+                if not passed and error is None:
+                    error = (
+                        f"Variable '{target}' value {actual!r} does not contain {expected!r}"
+                    )
+
+        elif assertion_type == "var_jsonpath_eq":
+            if ":" not in target:
+                error = (
+                    "var_jsonpath_eq requires target format 'var_name:$.a.b', "
+                    f"got {target!r}"
+                )
+            else:
+                var_name, raw_jsonpath = target.split(":", 1)
+                variable_name = var_name.strip()
+                jsonpath_expr = raw_jsonpath.strip()
+                if not variable_name or not jsonpath_expr:
+                    error = (
+                        "var_jsonpath_eq requires target format 'var_name:$.a.b', "
+                        f"got {target!r}"
+                    )
+                else:
+                    matched_var, raw_value = _resolve_context_var(
+                        variable_name, context_vars, global_vars
+                    )
+                    if not matched_var:
+                        error = f"Variable '{variable_name}' not found in context"
+                    else:
+                        parsed_var = raw_value
+                        if isinstance(raw_value, str):
+                            try:
+                                parsed_var = json.loads(raw_value)
+                            except ValueError:
+                                error = (
+                                    f"Variable '{variable_name}' is not valid JSON"
+                                )
+                        if error is None:
+                            matched_path, value, lookup_err = _evaluate_jsonpath_target(
+                                parsed_var, jsonpath_expr
+                            )
+                            if not matched_path:
+                                error = lookup_err
+                            else:
+                                actual = value
+                                passed = _json_values_equal(actual, expected)
+                                if not passed:
+                                    error = (
+                                        f"Variable '{variable_name}' JSONPath "
+                                        f"'{jsonpath_expr}' expected {expected!r}, "
+                                        f"got {actual!r}"
+                                    )
         else:
             error = f"Unsupported assertion type: {assertion_type}"
 

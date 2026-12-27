@@ -53,7 +53,10 @@ export type AssertionType =
   | 'ws_message_count_gte'
   | 'ws_any_message_contains'
   | 'ws_last_jsonpath_eq'
-  | 'ws_close_code_eq';
+  | 'ws_close_code_eq'
+  | 'var_eq'
+  | 'var_contains'
+  | 'var_jsonpath_eq';
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS';
 export type TestRunStatus =
   | 'pending'

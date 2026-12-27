@@ -217,6 +217,23 @@ defineExpose({ focusPathInput });
           @update:model-value="(val) => emit('patch', { pre_vars: val })"
         />
       </NCollapseItem>
+      <NCollapseItem
+        :title="`后置变量加工（post_vars · ${form.post_vars.length} 步）`"
+        name="case-post-vars"
+      >
+        <NSpace vertical :size="8" style="width: 100%">
+          <NAlert type="info" size="small">
+            收到响应后、断言前执行，可使用 _resp_status / _resp_text / _resp_headers_json 对加密响应解密，并配合 var_jsonpath_eq 断言校验解密结果。
+          </NAlert>
+          <PreVarsEditor
+            :model-value="form.post_vars"
+            :available-variables="availableVariables"
+            :preset-options="preVarPresetOptions"
+            :helper-options="helperHookOptions"
+            @update:model-value="(val) => emit('patch', { post_vars: val })"
+          />
+        </NSpace>
+      </NCollapseItem>
     </NCollapse>
 
     <NFormItem label="Headers">

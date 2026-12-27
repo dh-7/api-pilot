@@ -21,6 +21,8 @@ from api_pilot.cli.common import (
     _write_optional_outputs,
     _write_text_file,
 )
+from api_pilot.cli.context_cmd import _cmd_sync_context, register_context_subparser
+from api_pilot.cli.helper_cmd import _cmd_init_helper, register_helper_subparser
 from api_pilot.cli.mcp_cmd import _cmd_mcp, register_mcp_subparser
 from api_pilot.cli.ops_cmd import (
     _cmd_eval_llm,
@@ -253,6 +255,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     register_mcp_subparser(sub)
     register_record_subparser(sub)
+    register_helper_subparser(sub)
+    register_context_subparser(sub)
 
     return parser
 
@@ -289,6 +293,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_mcp(args)
     if args.command == "record":
         return _cmd_record(args)
+    if args.command == "init-helper":
+        return _cmd_init_helper(args)
+    if args.command == "sync-context":
+        return _cmd_sync_context(args)
     return EXIT_CONFIG_ERROR
 
 
@@ -304,6 +312,7 @@ __all__ = [
     "_cmd_eval_llm",
     "_cmd_export_pytest",
     "_cmd_import_legacy_cases",
+    "_cmd_init_helper",
     "_cmd_mcp",
     "_cmd_migrate",
     "_cmd_record",
@@ -312,6 +321,7 @@ __all__ = [
     "_cmd_run_bundle",
     "_cmd_run_db",
     "_cmd_run_yaml",
+    "_cmd_sync_context",
     "_cmd_trigger_remote",
     "_cmd_worker",
     "_cmd_worker_health",

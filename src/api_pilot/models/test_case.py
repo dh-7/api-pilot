@@ -64,6 +64,12 @@ class TestCase(Base):
         server_default=text("'[]'"),
         nullable=False,
     )
+    post_vars: Mapped[list[dict[str, Any]]] = mapped_column(
+        JsonVariant,
+        default=list,
+        server_default=text("'[]'"),
+        nullable=False,
+    )
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     contract_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     yaml_path: Mapped[str | None] = mapped_column(String(500), nullable=True)

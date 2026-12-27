@@ -886,6 +886,10 @@ def export_project_bundle_yaml(
             payload["pre_vars"] = _mask_pre_vars_for_export(
                 payload["pre_vars"], mask_secrets=mask_secrets
             )
+        if payload.get("post_vars"):
+            payload["post_vars"] = _mask_pre_vars_for_export(
+                payload["post_vars"], mask_secrets=mask_secrets
+            )
         if mask_secrets and isinstance(payload.get("request"), dict):
             req_copy = dict(payload["request"])
             if isinstance(req_copy.get("graphql"), dict):

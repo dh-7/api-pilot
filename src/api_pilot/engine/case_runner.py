@@ -223,6 +223,12 @@ def _execute_single_request_core(
             auth_export_var=auth_export_var,
             auth_export_vars=auth_export_vars,
             pre_var_computed_meta=pre_var_computed_meta,
+            post_var_runtime={
+                "pre_var_presets": pre_var_presets,
+                "helper_hooks": helper_hooks,
+                "verify_tls": verify_tls,
+                "sync_client_factory": active_sync_client_factory,
+            },
             base_errors=base_errors,
             load_metrics=load_metrics,
             extra_resp_fields=extra_resp_fields,

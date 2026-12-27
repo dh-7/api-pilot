@@ -74,6 +74,7 @@ export interface CaseFormState {
   auth_profile: string | null;
   data_checks: DataCheckRule[];
   pre_vars: PreVarStep[];
+  post_vars: PreVarStep[];
   data_file: string | null;
   parameters: Array<Record<string, unknown>>;
   is_ai_generated: boolean;
@@ -135,7 +136,7 @@ const mkGroup = (key: string, label: string, types: AssertionType[]): SelectGrou
   children: toOptions(types, formatAssertionTypeLabel),
 });
 
-/** 42 类断言按高频程度与语义分 6 组（含 5 类 SSE 与 4 类 WebSocket 断言），标签统一复用 format.ts 字典。 */
+/** 45 类断言按高频程度与语义分 7 组（含 3 类变量断言、5 类 SSE 与 4 类 WebSocket 断言），标签统一复用 format.ts 字典。 */
 export const ASSERTION_TYPE_GROUPS: SelectGroupOption[] = [
   mkGroup('common', '常用', [
     'status_code', 'jsonpath_eq', 'jsonpath_ne', 'jsonpath_contains',
@@ -162,6 +163,9 @@ export const ASSERTION_TYPE_GROUPS: SelectGroupOption[] = [
   mkGroup('ws_session', 'WebSocket 会话', [
     'ws_message_count_gte', 'ws_any_message_contains',
     'ws_last_jsonpath_eq', 'ws_close_code_eq',
+  ]),
+  mkGroup('var_and_post_process', '变量与后置加工', [
+    'var_eq', 'var_contains', 'var_jsonpath_eq',
   ]),
 ];
 
@@ -222,6 +226,7 @@ export function createEmptyCaseFormState(): CaseFormState {
     auth_profile: null,
     data_checks: [],
     pre_vars: [],
+    post_vars: [],
     data_file: null,
     parameters: [],
     is_ai_generated: false,
@@ -364,6 +369,7 @@ export function applySourceDataToFormState(
   form.auth_profile = src.auth_profile ? String(src.auth_profile).trim() : null;
   form.data_checks = Array.isArray(src.data_checks) ? clonePlainJson(src.data_checks) : [];
   form.pre_vars = Array.isArray(src.pre_vars) ? clonePlainJson(src.pre_vars) : [];
+  form.post_vars = Array.isArray(src.post_vars) ? clonePlainJson(src.post_vars) : [];
   form.data_file = src.data_file ?? null;
   form.parameters = (src.parameters ?? []).map((row) => ({ ...row }));
   form.is_ai_generated = Boolean(src.is_ai_generated);
@@ -547,6 +553,7 @@ export function buildPayloadFromForm(
     auth_profile: form.auth_profile?.trim() ? form.auth_profile.trim() : null,
     data_checks: clonePlainJson(form.data_checks ?? []),
     pre_vars: clonePlainJson(form.pre_vars ?? []),
+    post_vars: clonePlainJson(form.post_vars ?? []),
     request,
     extract,
     assertions,
@@ -709,6 +716,7 @@ export function parseYamlToPayload(
     auth_profile: typeof obj.auth_profile === 'string' && obj.auth_profile.trim() ? obj.auth_profile.trim() : null,
     data_checks: Array.isArray(obj.data_checks) ? clonePlainJson(obj.data_checks as DataCheckRule[]) : [],
     pre_vars: Array.isArray(obj.pre_vars) ? clonePlainJson(obj.pre_vars as PreVarStep[]) : [],
+    post_vars: Array.isArray(obj.post_vars) ? clonePlainJson(obj.post_vars as PreVarStep[]) : [],
     request: extractRequestSpecFromYamlObj(req),
     extract: Array.isArray(obj.extract) ? (obj.extract as ExtractRule[]) : [],
     assertions: Array.isArray(obj.assertions) ? (obj.assertions as AssertionRule[]) : [],
@@ -761,6 +769,7 @@ export function buildDebugDraftFromYaml(
     auth_profile: typeof obj.auth_profile === 'string' && obj.auth_profile.trim() ? obj.auth_profile.trim() : null,
     data_checks: Array.isArray(obj.data_checks) ? clonePlainJson(obj.data_checks as DataCheckRule[]) : [],
     pre_vars: Array.isArray(obj.pre_vars) ? clonePlainJson(obj.pre_vars as PreVarStep[]) : [],
+    post_vars: Array.isArray(obj.post_vars) ? clonePlainJson(obj.post_vars as PreVarStep[]) : [],
   };
 }
 
@@ -788,6 +797,7 @@ export function buildDebugDraftFromForm(form: CaseFormState): CaseDebugDraft {
     auth_profile: form.auth_profile?.trim() ? form.auth_profile.trim() : null,
     data_checks: clonePlainJson(form.data_checks ?? []),
     pre_vars: clonePlainJson(form.pre_vars ?? []),
+    post_vars: clonePlainJson(form.post_vars ?? []),
   };
 }
 

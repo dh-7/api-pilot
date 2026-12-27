@@ -19,6 +19,7 @@ import httpx
 from api_pilot.core.security import (
     _is_sensitive_key_name,
     create_ssrf_safe_async_httpx_client,
+    create_ssrf_safe_httpx_client,
     redact_sensitive_payload,
     sanitize_request_snapshot,
     sanitize_response_headers_snapshot,
@@ -38,6 +39,7 @@ from api_pilot.engine.http_transport import (
     _prepare_request_kwargs,
 )
 from api_pilot.engine.load_runner import run_concurrent_load
+from api_pilot.engine.pre_vars import evaluate_post_vars
 
 _MAX_TEXT_PREVIEW = 4000
 _DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
@@ -668,6 +670,7 @@ def _build_case_response_result(
     auth_export_var: str,
     auth_export_vars: frozenset[str],
     pre_var_computed_meta: dict[str, dict[str, Any]],
+    post_var_runtime: dict[str, Any] | None = None,
     base_errors: list[str] | None = None,
     load_metrics: dict[str, Any] | None = None,
     extra_resp_fields: dict[str, Any] | None = None,
@@ -762,6 +765,36 @@ def _build_case_response_result(
             except ValueError:
                 resp_json = None
 
+    post_var_computed_meta: dict[str, dict[str, Any]] = {}
+    post_var_err: str | None = None
+    if case_payload.get("post_vars"):
+        post_runtime = post_var_runtime if isinstance(post_var_runtime, dict) else {}
+        post_var_computed_meta, post_var_err = evaluate_post_vars(
+            case_payload.get("post_vars"),
+            env_pre_var_presets=post_runtime.get("pre_var_presets"),
+            env_helper_hooks=post_runtime.get("helper_hooks"),
+            context_vars=effective_context,
+            global_vars=effective_global_vars,
+            response_status=resp_status,
+            response_text=resp_text_full,
+            response_headers=resp_headers,
+            sensitive_snapshot_fn=snapshot_sensitive,
+            record_sensitive_fn=record_sensitive,
+            allow_private_networks=allow_private_networks,
+            allowed_target_hosts=allowed_target_hosts,
+            default_verify_tls=bool(post_runtime.get("verify_tls", True)),
+            sync_client_factory=(
+                post_runtime.get("sync_client_factory")
+                or create_ssrf_safe_httpx_client
+            ),
+            secret_keys=secret_keys,
+        )
+        for pv_name, pv_info in post_var_computed_meta.items():
+            if pv_name in effective_context:
+                extract_context_vars[pv_name] = effective_context[pv_name]
+            else:
+                extract_context_vars[pv_name] = pv_info.get("value")
+
     extraction_errors: list[str] = []
     local_sens: list[str] = []
     extracted = extract_variables(
@@ -830,6 +863,8 @@ def _build_case_response_result(
         ws_metrics=ws_assert_metrics,
     )
     extra_errs: list[str] = [*(base_errors or ()), *extraction_errors]
+    if post_var_err is not None:
+        extra_errs.append(post_var_err)
     data_check_rules = list(case_payload.get("data_checks") or [])
     dc_runtime = _DATA_CHECK_RUNTIME_VAR.get() or {}
     if data_check_rules and dc_runtime.get("enabled", True):
@@ -900,6 +935,15 @@ def _build_case_response_result(
                 {
                     "var_name": pv_name,
                     "source": str(pv_info.get("source") or "pre_var"),
+                    "sensitive": bool(pv_info.get("sensitive", False)),
+                }
+            )
+        for pv_name, pv_info in post_var_computed_meta.items():
+            preview_values[pv_name] = pv_info.get("value")
+            preview_extract_rules.append(
+                {
+                    "var_name": pv_name,
+                    "source": str(pv_info.get("source") or "post_var"),
                     "sensitive": bool(pv_info.get("sensitive", False)),
                 }
             )

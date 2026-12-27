@@ -662,6 +662,8 @@ async def debug_single_case(
                 raw_target["data_checks"] = [r.model_dump() for r in draft.data_checks]
             if draft.pre_vars:
                 raw_target["pre_vars"] = [dump_pre_var_step(s) for s in draft.pre_vars]
+            if draft.post_vars:
+                raw_target["post_vars"] = [dump_pre_var_step(s) for s in draft.post_vars]
             if draft.load_profile is not None:
                 raw_target["load_profile"] = draft.load_profile.model_dump()
             if endpoint_response_schema is not None:

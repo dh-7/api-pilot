@@ -210,6 +210,10 @@ def _case_to_export_dict(
         list(getattr(case, "pre_vars", None) or []),
         mask_secrets=True,
     )
+    sanitized_post_vars = _mask_pre_vars_for_export(
+        list(getattr(case, "post_vars", None) or []),
+        mask_secrets=True,
+    )
 
     return {
         "case_id": case.id,
@@ -221,6 +225,7 @@ def _case_to_export_dict(
         "skip_if": case.skip_if,
         "for_each": case.for_each,
         "pre_vars": sanitized_pre_vars,
+        "post_vars": sanitized_post_vars,
         "request": req,
         "extract": list(case.extract_rules or []),
         "assertions": list(case.assertions or []),

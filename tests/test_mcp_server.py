@@ -424,7 +424,7 @@ async def test_mcp_server_end_to_end_protocol_rbac_tools_and_repair_guardrails(
                 async with ClientSession(client_read, client_write) as session:
                     await session.initialize()
 
-                    # 1) 验证全部 9 个工具注册与注解
+                    # 1) 验证全部 10 个工具注册与注解
                     tools_resp = await session.list_tools()
                     tool_names = {t.name for t in tools_resp.tools}
                     assert tool_names == {
@@ -437,6 +437,7 @@ async def test_mcp_server_end_to_end_protocol_rbac_tools_and_repair_guardrails(
                         "get_run_summary",
                         "diagnose_case_result",
                         "propose_and_verify_repair",
+                        "sync_domain_context",
                     }
 
                     # 2) list_project_resources：发现环境与套件且绝不泄露 secret_vars 明文

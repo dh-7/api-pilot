@@ -119,7 +119,10 @@ def _split_func_args(raw: str) -> list[str]:
                 buf.append("\\r")
             elif ch == "t":
                 buf.append("\\t")
+            elif ch in {"\\\\", "'", '"'}:
+                buf.append(ch)
             else:
+                buf.append("\\\\")
                 buf.append(ch)
             escaped = False
             continue
@@ -274,6 +277,174 @@ def _eval_func(token: str) -> str:
         if isinstance(v, (int, float, str)):
             return str(v)
         return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+    if name == "b64_decode" and len(args) == 1:
+        raw = str(args[0]).strip()
+        padded = raw + "=" * (-len(raw) % 4)
+        return base64.b64decode(
+            padded.encode("ascii"), altchars=b"-_", validate=True
+        ).decode("utf-8")
+    if name == "b64_encode" and len(args) == 1:
+        return base64.b64encode(str(args[0]).encode("utf-8")).decode("ascii")
+    if name == "json_dumps" and len(args) == 1:
+        raw = str(args[0])
+        try:
+            value = json.loads(raw)
+        except Exception:
+            value = raw
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if name == "regex_extract" and len(args) in {2, 3}:
+        text = str(args[0])[:65536]
+        pattern = str(args[1])
+        if not pattern or len(pattern) > 500:
+            raise ValueError("$regex_extract invalid pattern length")
+        match = re.search(pattern, text)
+        if match is None:
+            raise ValueError("$regex_extract pattern matched nothing")
+        group_arg = str(args[2]).strip() if len(args) == 3 else "0"
+        group = int(group_arg) if group_arg.lstrip("-").isdigit() else group_arg
+        return "" if match.group(group) is None else str(match.group(group))
+    if name == "hmac_sha256_b64" and len(args) == 2:
+        digest = hmac.new(
+            str(args[0]).encode("utf-8"),
+            str(args[1]).encode("utf-8"),
+            hashlib.sha256,
+        ).digest()
+        return base64.b64encode(digest).decode("ascii")
+    if name == "hmac_sha512_b64" and len(args) == 2:
+        digest = hmac.new(
+            str(args[0]).encode("utf-8"),
+            str(args[1]).encode("utf-8"),
+            hashlib.sha512,
+        ).digest()
+        return base64.b64encode(digest).decode("ascii")
+    if name == "aes_cbc_decrypt" and len(args) in {2, 3}:
+        from cryptography.hazmat.primitives import padding as _pkcs7
+        from cryptography.hazmat.primitives.ciphers import (
+            Cipher,
+            algorithms as _algo,
+            modes as _modes,
+        )
+        raw_key = str(args[0])
+        try:
+            key = base64.b64decode(raw_key.encode("ascii"), validate=True)
+        except Exception:
+            key = raw_key.encode("utf-8")
+        if len(key) not in {16, 24, 32}:
+            raise ValueError("$aes_cbc_decrypt invalid key")
+        def _iv_from(raw_iv: str) -> bytes:
+            try:
+                iv_b = base64.b64decode(raw_iv.encode("ascii"), validate=True)
+                if len(iv_b) == 16:
+                    return iv_b
+            except Exception:
+                pass
+            if len(raw_iv.encode("utf-8")) == 16:
+                return raw_iv.encode("utf-8")
+            raise ValueError("$aes_cbc_decrypt invalid iv")
+        if len(args) == 2:
+            blob = base64.b64decode(str(args[1]).encode("ascii"), validate=True)
+            if len(blob) <= 16:
+                raise ValueError("$aes_cbc_decrypt ciphertext too short")
+            iv_bytes, ct_bytes = blob[:16], blob[16:]
+        else:
+            a1, a2 = str(args[1]), str(args[2])
+            try:
+                iv_bytes = _iv_from(a1)
+                ct_bytes = base64.b64decode(a2.encode("ascii"), validate=True)
+                if not ct_bytes or len(ct_bytes) % 16 != 0:
+                    raise ValueError("bad block")
+            except Exception:
+                iv_bytes = _iv_from(a2)
+                ct_bytes = base64.b64decode(a1.encode("ascii"), validate=True)
+        decryptor = _algo.Cipher(
+            _algo.AES(key), _modes.CBC(iv_bytes)
+        ).decryptor()
+        padded = decryptor.update(ct_bytes) + decryptor.finalize()
+        unpadder = _pkcs7.PKCS7(128).unpadder()
+        plain = unpadder.update(padded) + unpadder.finalize()
+        return plain.decode("utf-8")
+    if name == "aes_gcm_decrypt" and len(args) in {2, 3, 4}:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        raw_key = str(args[0])
+        try:
+            key = base64.b64decode(raw_key.encode("ascii"), validate=True)
+        except Exception:
+            key = raw_key.encode("utf-8")
+        if len(key) not in {16, 24, 32}:
+            raise ValueError("$aes_gcm_decrypt invalid key")
+        if len(args) == 2:
+            blob = base64.b64decode(str(args[1]).encode("ascii"), validate=True)
+            if len(blob) <= 12:
+                raise ValueError("$aes_gcm_decrypt ciphertext too short")
+            nonce, ct_bytes = blob[:12], blob[12:]
+            aad_bytes = None
+        else:
+            nonce = base64.b64decode(str(args[1]).encode("ascii"), validate=True)
+            ct_bytes = base64.b64decode(str(args[2]).encode("ascii"), validate=True)
+            aad_bytes = (
+                str(args[3]).encode("utf-8")
+                if len(args) == 4 and str(args[3])
+                else None
+            )
+        plain = AESGCM(key).decrypt(nonce, ct_bytes, aad_bytes)
+        return plain.decode("utf-8")
+    if name == "sm4_cbc_decrypt" and len(args) in {2, 3}:
+        from cryptography.hazmat.primitives import padding as _pkcs7
+        from cryptography.hazmat.primitives.ciphers import (
+            Cipher,
+            algorithms as _algo,
+            modes as _modes,
+        )
+        def _sm4_key(raw_key: str) -> bytes:
+            cleaned_key = raw_key.strip()
+            if len(cleaned_key) == 32:
+                try:
+                    key_b = bytes.fromhex(cleaned_key)
+                    if len(key_b) == 16:
+                        return key_b
+                except Exception:
+                    pass
+            try:
+                key_b = base64.b64decode(
+                    cleaned_key.encode("ascii"), validate=True
+                )
+                if len(key_b) == 16:
+                    return key_b
+            except Exception:
+                pass
+            return cleaned_key.encode("utf-8")
+        if len(args) == 2:
+            key = _sm4_key(str(args[0]))
+            blob = base64.b64decode(str(args[1]).encode("ascii"), validate=True)
+            iv_bytes, ct_bytes = blob[:16], blob[16:]
+        else:
+            s1, s2 = str(args[1]).strip(), str(args[2]).strip()
+            is_hex = (
+                len(s1) == 32
+                and all(c in "0123456789abcdefABCDEF" for c in s1)
+                and len(s2) >= 32
+                and len(s2) % 2 == 0
+                and all(c in "0123456789abcdefABCDEF" for c in s2)
+            )
+            if is_hex:
+                key = bytes.fromhex(str(args[0]).strip())
+                iv_bytes = bytes.fromhex(s1)
+                ct_bytes = bytes.fromhex(s2)
+            else:
+                key = _sm4_key(str(args[0]))
+                try:
+                    iv_bytes = _sm4_key(s1)
+                    ct_bytes = base64.b64decode(s2.encode("ascii"), validate=True)
+                except Exception:
+                    iv_bytes = _sm4_key(s2)
+                    ct_bytes = base64.b64decode(s1.encode("ascii"), validate=True)
+        decryptor = _algo.Cipher(
+            _algo.SM4(key), _modes.CBC(iv_bytes)
+        ).decryptor()
+        padded = decryptor.update(ct_bytes) + decryptor.finalize()
+        unpadder = _pkcs7.PKCS7(128).unpadder()
+        plain = unpadder.update(padded) + unpadder.finalize()
+        return plain.decode("utf-8")
     raise ValueError(
         f"Function ${name} requires ApiPilot extended runtime or hooks.register_custom_functions()"
     )
@@ -739,6 +910,69 @@ def _jsonpath_values(data: Any, expr: str) -> list[Any]:
     return [m.value for m in jsonpath_parse(expr).find(data)]
 
 
+def _lookup_ctx_var(ctx: dict[str, Any], raw_key: str) -> tuple[bool, Any]:
+    key = str(raw_key or "").strip()
+    if key in ctx:
+        return True, ctx[key]
+    if "." in key:
+        curr: Any = ctx
+        for part in key.split("."):
+            if isinstance(curr, dict) and part in curr:
+                curr = curr[part]
+            else:
+                return False, None
+        return True, curr
+    return False, None
+
+
+def _when_matches(when: Any, ctx: dict[str, Any]) -> bool:
+    if not isinstance(when, dict):
+        return True
+    raw_left = str(when.get("left") or "").strip()
+    if not raw_left:
+        return True
+    if "{{" in raw_left:
+        left_val = render(raw_left, ctx)
+        if isinstance(left_val, str) and "{{" in left_val:
+            left_val = None
+    else:
+        found, direct = _lookup_ctx_var(ctx, raw_left)
+        left_val = direct if found else None
+    right_val = render(when.get("right", ""), ctx)
+    op = str(when.get("operator") or "eq").strip().lower()
+    def _empty(val: Any) -> bool:
+        if val is None:
+            return True
+        if isinstance(val, str):
+            return val.strip() == ""
+        if isinstance(val, (list, dict, set, tuple)):
+            return len(val) == 0
+        return False
+    def _eq(a: Any, b: Any) -> bool:
+        return a == b if type(a) is type(b) else str(a) == str(b)
+    if op == "empty":
+        return _empty(left_val)
+    if op == "not_empty":
+        return not _empty(left_val)
+    if op == "eq":
+        return _eq(left_val, right_val)
+    if op == "ne":
+        return not _eq(left_val, right_val)
+    if op == "contains":
+        if isinstance(left_val, (list, tuple, set)):
+            return right_val in left_val
+        if isinstance(left_val, dict):
+            return str(right_val) in left_val
+        return left_val is not None and str(right_val) in str(left_val)
+    if op == "not_contains":
+        if isinstance(left_val, (list, tuple, set)):
+            return right_val not in left_val
+        if isinstance(left_val, dict):
+            return str(right_val) not in left_val
+        return left_val is None or str(right_val) not in str(left_val)
+    return False
+
+
 def extract_vars(
     rules: list[dict[str, Any]],
     resp: httpx.Response,
@@ -1011,6 +1245,61 @@ def check_assertions(
             assert matched_close, (
                 f"WebSocket close_code expected {expected!r}, got {actual_close}"
             )
+        elif a_type == "var_eq":
+            found_var, actual_var = _lookup_ctx_var(ctx, target)
+            assert found_var, f"Variable '{target}' not found in context"
+            same_var = (
+                type(actual_var) is type(expected) and actual_var == expected
+            ) or (
+                not isinstance(actual_var, bool)
+                and not isinstance(expected, bool)
+                and isinstance(actual_var, (int, float, str))
+                and isinstance(expected, (int, float, str))
+                and str(actual_var) == str(expected)
+            )
+            assert same_var, (
+                f"Variable '{target}' expected {expected!r}, got {actual_var!r}"
+            )
+        elif a_type == "var_contains":
+            found_var, actual_var = _lookup_ctx_var(ctx, target)
+            assert found_var, f"Variable '{target}' not found in context"
+            if isinstance(actual_var, str):
+                contains_ok = str(expected) in actual_var
+            elif isinstance(actual_var, (list, tuple, set)):
+                contains_ok = any(item == expected for item in actual_var)
+            elif isinstance(actual_var, dict):
+                contains_ok = (
+                    all(k in actual_var and actual_var[k] == v for k, v in expected.items())
+                    if isinstance(expected, dict)
+                    else expected in actual_var
+                )
+            else:
+                contains_ok = False
+            assert contains_ok, (
+                f"Variable '{target}' value {actual_var!r} does not contain {expected!r}"
+            )
+        elif a_type == "var_jsonpath_eq":
+            assert ":" in target, (
+                "var_jsonpath_eq requires target format 'var_name:$.a.b'"
+            )
+            var_name_raw, expr_raw = target.split(":", 1)
+            found_var, raw_var_val = _lookup_ctx_var(ctx, var_name_raw)
+            assert found_var, f"Variable '{var_name_raw.strip()}' not found in context"
+            parsed_var = raw_var_val
+            if isinstance(raw_var_val, str):
+                try:
+                    parsed_var = json.loads(raw_var_val)
+                except ValueError:
+                    raise AssertionError(
+                        f"Variable '{var_name_raw.strip()}' is not valid JSON"
+                    ) from None
+            path_vals = _jsonpath_values(parsed_var, expr_raw.strip())
+            assert path_vals and path_vals[0] == expected and not (
+                isinstance(path_vals[0], bool) ^ isinstance(expected, bool)
+            ), (
+                f"Variable '{var_name_raw.strip()}' JSONPath '{expr_raw.strip()}' "
+                f"expected {expected!r}, got {path_vals!r}"
+            )
 
 
 def _should_skip(skip_if: dict[str, Any] | None, ctx: dict[str, Any]) -> str | None:
@@ -1116,6 +1405,8 @@ def eval_pre_vars(
                 raise RuntimeError(f"Unknown pre_var preset: {pname}")
             for st in pobj.get("steps") or []:
                 if isinstance(st, dict):
+                    if raw_st.get("when") is not None and st.get("when") is None:
+                        st = {**st, "when": raw_st["when"]}
                     steps.append(st)
         else:
             steps.append(raw_st)
@@ -1128,6 +1419,8 @@ def eval_pre_vars(
         "_req_path": str(req.get("path") or "/"),
     }
     for st in steps:
+        if not _when_matches(st.get("when"), step_ctx):
+            continue
         kind = str(st.get("kind") or ("helper" if "helper" in st else "expr"))
         if kind == "expr":
             name = str(st.get("name") or "").strip()
@@ -1158,6 +1451,110 @@ def eval_pre_vars(
             merged_hdrs = {
                 **{str(k): str(v) for k, v in hdr_items},
                 **{str(k): str(v) for k, v in sec_items},
+            }
+            req_kw: dict[str, Any] = {
+                "headers": merged_hdrs or None,
+                "params": render(st.get("query") or {}, step_ctx) or None,
+                "timeout": timeout_s,
+            }
+            if method == "POST" and st.get("json_body") is not None:
+                req_kw["json"] = render(st["json_body"], step_ctx)
+            h_resp = client.request(method, hurl, **req_kw)
+            if len(h_resp.content) > _MAX_HELPER_RESPONSE_BYTES:
+                raise RuntimeError(f"Helper hook '{hname}' response exceeded 256 KiB limit")
+            h_resp.raise_for_status()
+            try:
+                h_json = h_resp.json()
+            except ValueError:
+                h_json = None
+            extract_vars(st.get("extract") or [], h_resp, h_json, ctx)
+            step_ctx.update(ctx)
+
+
+def eval_post_vars(
+    client: httpx.Client,
+    case_def: dict[str, Any],
+    bundle_config: dict[str, Any],
+    ctx: dict[str, Any],
+    resp: httpx.Response,
+    resp_json: Any,
+) -> None:
+    presets = bundle_config.get("pre_var_presets") or {}
+    hooks_cfg = bundle_config.get("helper_hooks") or {}
+    steps: list[dict[str, Any]] = []
+    for raw_st in case_def.get("post_vars") or []:
+        if not isinstance(raw_st, dict):
+            continue
+        inferred = (
+            "preset" if "preset" in raw_st else "helper" if "helper" in raw_st else "expr"
+        )
+        kind = str(raw_st.get("kind") or inferred)
+        if kind == "preset":
+            pname = str(raw_st.get("preset") or "")
+            pobj = presets.get(pname)
+            if not isinstance(pobj, dict):
+                raise RuntimeError(f"Unknown post_var preset: {pname}")
+            for st in pobj.get("steps") or []:
+                if isinstance(st, dict):
+                    if raw_st.get("when") is not None and st.get("when") is None:
+                        st = {**st, "when": raw_st["when"]}
+                    steps.append(st)
+        else:
+            steps.append(raw_st)
+    if not steps:
+        return
+    headers_json = json.dumps(
+        {str(k): str(v) for k, v in resp.headers.items()},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    step_ctx = {
+        **ctx,
+        "_resp_status": resp.status_code,
+        "_resp_text": resp.text,
+        "_resp_headers_json": headers_json,
+    }
+    for st in steps:
+        if not _when_matches(st.get("when"), step_ctx):
+            continue
+        kind = str(st.get("kind") or ("helper" if "helper" in st else "expr"))
+        if kind == "expr":
+            name = str(st.get("name") or "").strip()
+            if not name or name.startswith("_resp_"):
+                raise RuntimeError(f"Invalid post_var name: {name}")
+            val = render(st.get("expr", ""), step_ctx)
+            ctx[name] = val
+            step_ctx[name] = val
+        elif kind == "helper":
+            hname = str(st.get("helper") or "").strip()
+            hcfg = hooks_cfg.get(hname)
+            if not isinstance(hcfg, dict):
+                raise RuntimeError(f"Unknown helper_hook: {hname}")
+            base_hurl = str(hcfg.get("url") or "")
+            rel = str(st.get("path") or "").strip()
+            if rel:
+                if rel.startswith("/"):
+                    parts = urlsplit(base_hurl)
+                    hurl = f"{parts.scheme}://{parts.netloc}{rel}"
+                else:
+                    hurl = urljoin(
+                        base_hurl if base_hurl.endswith("/") else f"{base_hurl}/", rel
+                    )
+            else:
+                hurl = base_hurl
+            method = str(hcfg.get("method") or "POST").upper()
+            timeout_s = min(
+                _MAX_HELPER_TIMEOUT_SECONDS,
+                float(hcfg.get("timeout_seconds") or 5.0),
+            )
+            hdrs = render(hcfg.get("headers") or {}, step_ctx)
+            sec_hdrs = render(hcfg.get("secret_headers") or {}, step_ctx)
+            merged_hdrs = {
+                **{str(k): str(v) for k, v in (hdrs.items() if isinstance(hdrs, dict) else [])},
+                **{
+                    str(k): str(v)
+                    for k, v in (sec_hdrs.items() if isinstance(sec_hdrs, dict) else [])
+                },
             }
             req_kw: dict[str, Any] = {
                 "headers": merged_hdrs or None,
@@ -1254,6 +1651,7 @@ def run_case(
             content=str(ws_result.get("text") or "").encode("utf-8"),
         )
         ws_duration = float(ws_result.get("duration_ms") or 0)
+        eval_post_vars(client, case_def, active_cfg, ctx, ws_resp, ws_result.get("json"))
         extract_vars(
             case_def.get("extract") or [],
             ws_resp,
@@ -1472,6 +1870,7 @@ def run_case(
         except ValueError:
             resp_json = None
 
+    eval_post_vars(client, case_def, active_cfg, ctx, resp, resp_json)
     extract_vars(
         case_def.get("extract") or [],
         resp,

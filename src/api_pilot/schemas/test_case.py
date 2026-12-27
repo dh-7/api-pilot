@@ -18,8 +18,10 @@ from pydantic import (
 )
 
 from api_pilot.schemas.pre_vars import (
+    MAX_CASE_POST_VARS,
     MAX_CASE_PRE_VARS,
     PreVarStep,
+    validate_case_post_vars,
     validate_case_pre_vars,
 )
 
@@ -72,6 +74,9 @@ AssertionType = Literal[
     "ws_any_message_contains",
     "ws_last_jsonpath_eq",
     "ws_close_code_eq",
+    "var_eq",
+    "var_contains",
+    "var_jsonpath_eq",
 ]
 ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
 _PRIORITY_BY_CASE_TYPE: dict[CaseType, CasePriority] = {
@@ -286,6 +291,12 @@ def build_default_expected_result(assertions: Sequence["AssertionRule"]) -> str:
             parts.append(f"WebSocket 末帧 JSONPath {rule.target} 等于 {rule.expected!r}")
         elif rule.type == "ws_close_code_eq":
             parts.append(f"WebSocket 关闭码为 {rule.expected}")
+        elif rule.type == "var_eq":
+            parts.append(f"变量 {rule.target} 等于 {rule.expected!r}")
+        elif rule.type == "var_contains":
+            parts.append(f"变量 {rule.target} 包含 {rule.expected!r}")
+        elif rule.type == "var_jsonpath_eq":
+            parts.append(f"变量 {rule.target} JSONPath 等于 {rule.expected!r}")
     return "；".join(parts)
 
 
@@ -730,6 +741,7 @@ class TestCaseSpec(BaseModel):
     auth_profile: str | None = Field(default=None, max_length=64)
     data_checks: list[DataCheckRule] = Field(default_factory=list, max_length=10)
     pre_vars: list[PreVarStep] = Field(default_factory=list, max_length=MAX_CASE_PRE_VARS)
+    post_vars: list[PreVarStep] = Field(default_factory=list, max_length=MAX_CASE_POST_VARS)
     contract_key: str | None = Field(default=None, max_length=255)
     request: RequestSpec
     extract: list[ExtractRule] = Field(default_factory=list)
@@ -739,6 +751,11 @@ class TestCaseSpec(BaseModel):
     @classmethod
     def _check_pre_vars(cls, value: list[PreVarStep]) -> list[PreVarStep]:
         return validate_case_pre_vars(value)
+
+    @field_validator("post_vars")
+    @classmethod
+    def _check_post_vars(cls, value: list[PreVarStep]) -> list[PreVarStep]:
+        return validate_case_post_vars(value)
 
     @field_validator("data_file")
     @classmethod
@@ -851,6 +868,7 @@ class TestCaseUpdate(BaseModel):
     auth_profile: str | None = Field(default=None, max_length=64)
     data_checks: list[DataCheckRule] | None = Field(default=None, max_length=10)
     pre_vars: list[PreVarStep] | None = Field(default=None, max_length=MAX_CASE_PRE_VARS)
+    post_vars: list[PreVarStep] | None = Field(default=None, max_length=MAX_CASE_POST_VARS)
     request: RequestSpec | None = None
 
     @field_validator("pre_vars")
@@ -859,6 +877,13 @@ class TestCaseUpdate(BaseModel):
         if value is None:
             return None
         return validate_case_pre_vars(value)
+
+    @field_validator("post_vars")
+    @classmethod
+    def _check_update_post_vars(cls, value: list[PreVarStep] | None) -> list[PreVarStep] | None:
+        if value is None:
+            return None
+        return validate_case_post_vars(value)
     extract: list[ExtractRule] | None = None
     assertions: list[AssertionRule] | None = None
     is_ai_generated: bool | None = None
@@ -907,6 +932,7 @@ class TestCaseRead(BaseModel):
     auth_profile: str | None = None
     data_checks: list[DataCheckRule] = Field(default_factory=list)
     pre_vars: list[PreVarStep] = Field(default_factory=list)
+    post_vars: list[PreVarStep] = Field(default_factory=list)
     version: int = 1
     yaml_path: str | None = None
     request: RequestSpec = Field(validation_alias=AliasChoices("request", "request_data"))
@@ -1134,12 +1160,18 @@ class CaseDebugDraft(BaseModel):
     auth_profile: str | None = Field(default=None, max_length=64)
     data_checks: list[DataCheckRule] = Field(default_factory=list, max_length=10)
     pre_vars: list[PreVarStep] = Field(default_factory=list, max_length=MAX_CASE_PRE_VARS)
+    post_vars: list[PreVarStep] = Field(default_factory=list, max_length=MAX_CASE_POST_VARS)
     parameters: list[dict[str, Any]] = Field(default_factory=list)
 
     @field_validator("pre_vars")
     @classmethod
     def _check_draft_pre_vars(cls, value: list[PreVarStep]) -> list[PreVarStep]:
         return validate_case_pre_vars(value)
+
+    @field_validator("post_vars")
+    @classmethod
+    def _check_draft_post_vars(cls, value: list[PreVarStep]) -> list[PreVarStep]:
+        return validate_case_post_vars(value)
     data_file: str | None = Field(default=None, max_length=500)
     load_profile: LoadProfile | None = None
 

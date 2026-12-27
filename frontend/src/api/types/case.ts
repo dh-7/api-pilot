@@ -199,6 +199,7 @@ export interface TestCaseSpec {
   auth_profile?: string | null;
   data_checks?: DataCheckRule[];
   pre_vars?: PreVarStep[];
+  post_vars?: PreVarStep[];
   request: RequestSpec;
   extract: ExtractRule[];
   assertions: AssertionRule[];
@@ -214,6 +215,7 @@ export interface TestCaseCreate extends Omit<TestCaseSpec, 'case_code' | 'module
   expected_result?: string;
   parameters?: Array<Record<string, unknown>>;
   data_file?: string | null;
+  post_vars?: PreVarStep[];
   extract?: ExtractRule[];
   assertions?: AssertionRule[];
   endpoint_id?: number | null;
@@ -244,6 +246,7 @@ export interface TestCaseUpdate {
   auth_profile?: string | null;
   data_checks?: DataCheckRule[] | null;
   pre_vars?: PreVarStep[] | null;
+  post_vars?: PreVarStep[] | null;
   request?: RequestSpec | null;
   extract?: ExtractRule[] | null;
   assertions?: AssertionRule[] | null;
@@ -276,6 +279,7 @@ export interface TestCaseRead {
   auth_profile?: string | null;
   data_checks?: DataCheckRule[];
   pre_vars?: PreVarStep[];
+  post_vars?: PreVarStep[];
   yaml_path: string | null;
   request: RequestSpec;
   extract: ExtractRule[];
@@ -337,6 +341,7 @@ export interface CaseDebugDraft {
   auth_profile?: string | null;
   data_checks?: DataCheckRule[];
   pre_vars?: PreVarStep[];
+  post_vars?: PreVarStep[];
 }
 
 export interface CaseDebugRequest {

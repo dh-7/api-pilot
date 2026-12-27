@@ -583,7 +583,7 @@ onBeforeUnmount(() => {
           </div>
 
           <NTabs v-else v-model:value="activeTab" type="line">
-            <NTabPane name="request" :tab="`请求与提取${form.extract.length + form.pre_vars.length > 0 ? ` (${form.pre_vars.length > 0 ? `${form.pre_vars.length}+` : ''}${form.extract.length})` : ''}`">
+            <NTabPane name="request" :tab="`请求与提取${form.extract.length + form.pre_vars.length + form.post_vars.length > 0 ? ` (前置${form.pre_vars.length} / 后置${form.post_vars.length} / 提取${form.extract.length})` : ''}`">
               <CaseRequestExtractTab
                 ref="requestTabRef" :form="form" :available-variables="availableVariables"
                 :auth-profile-options="authProfileOptions"

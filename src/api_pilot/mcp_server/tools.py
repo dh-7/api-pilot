@@ -1,4 +1,4 @@
-"""9 个核心 MCP Tools 业务逻辑与严格安全护栏实现（绝不自动 apply 修复）。"""
+"""10 个核心 MCP Tools 业务逻辑与严格安全护栏实现（绝不自动 apply 修复）。"""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from api_pilot.mcp_server.schemas import (
     ListProjectResourcesInput,
     ProposeAndVerifyRepairInput,
     RunSuiteInput,
+    SyncDomainContextInput,
     summarize_endpoint,
     summarize_environment,
     summarize_failed_case_result,
@@ -368,6 +369,50 @@ async def tool_import_recorded_har(
                 "cases_created": int(raw.get("cases_created", 0) or 0),
                 "suite": raw.get("suite"),
                 "cases_preview": case_items[:30],
+            },
+        )
+    except ApiPilotApiError as exc:
+        return _error_result(
+            client,
+            error_code=exc.error_code,
+            message=exc.message,
+            hint=exc.hint,
+            http_status=exc.http_status,
+            detail=exc.detail,
+        )
+
+
+async def tool_sync_domain_context(
+    client: ApiPilotHttpClient,
+    params: SyncDomainContextInput,
+) -> CallToolResult:
+    """将结构化领域上下文幂等同步到项目级或指定端点级。"""
+    try:
+        if params.endpoint_id is not None:
+            raw = await client.put_endpoint_domain_context(
+                params.endpoint_id,
+                params.domain_context,
+            )
+            return _ok_result(
+                client,
+                {
+                    "scope": "endpoint",
+                    "endpoint_id": raw.get("endpoint_id", params.endpoint_id),
+                    "project_id": raw.get("project_id", params.project_id),
+                    "domain_context": raw.get("domain_context", params.domain_context),
+                    "stats": raw.get("stats"),
+                    "budget_preview": raw.get("budget_preview"),
+                },
+            )
+        pid = _resolve_project_id(client, params.project_id)
+        raw = await client.put_project_domain_context(pid, params.domain_context)
+        return _ok_result(
+            client,
+            {
+                "scope": "project",
+                "project_id": raw.get("project_id", pid),
+                "domain_context": raw.get("domain_context", params.domain_context),
+                "stats": raw.get("stats"),
             },
         )
     except ApiPilotApiError as exc:

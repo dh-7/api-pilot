@@ -66,11 +66,19 @@ _ALLOWED_KWARGS: dict[str, frozenset[str]] = {
     "hmac_sha1": frozenset({"key", "msg"}),
     "hmac_sha256": frozenset({"key", "msg"}),
     "hmac_sha512": frozenset({"key", "msg"}),
+    "hmac_sha256_b64": frozenset({"secret", "message", "key", "msg"}),
+    "hmac_sha512_b64": frozenset({"secret", "message", "key", "msg"}),
+    "json_dumps": frozenset({"value"}),
     "aes_gcm_encrypt": frozenset({"key", "plaintext"}),
+    "aes_gcm_decrypt": frozenset(
+        {"key", "nonce_b64", "cipher_b64", "ciphertext", "aad"}
+    ),
     "aes_cbc_encrypt": frozenset({"key", "plaintext", "iv"}),
-    "aes_cbc_decrypt": frozenset({"key", "ciphertext", "iv"}),
+    "aes_cbc_decrypt": frozenset({"key", "ciphertext", "iv", "cipher_b64"}),
     "sm4_cbc_encrypt": frozenset({"key", "plaintext", "iv"}),
-    "sm4_cbc_decrypt": frozenset({"key", "ciphertext", "iv"}),
+    "sm4_cbc_decrypt": frozenset(
+        {"key", "ciphertext", "iv", "key_hex", "iv_hex", "cipher_hex"}
+    ),
     "rsa_oaep_encrypt": frozenset({"public_key_pem", "plaintext"}),
     "rsa_pss_sign": frozenset({"private_key_pem", "message"}),
     "rsa_pkcs1_sign": frozenset({"private_key_pem", "message"}),
@@ -255,7 +263,10 @@ def _split_args(
                 buf.append("\r")
             elif ch == "t":
                 buf.append("\t")
+            elif ch in {"\\", "'", '"'}:
+                buf.append(ch)
             else:
+                buf.append("\\")
                 buf.append(ch)
             escaped = False
             continue
@@ -370,11 +381,20 @@ def _decode_symmetric_key(
     *,
     allowed_sizes: set[int],
     func_name: str,
+    allow_hex: bool = False,
 ) -> bytes:
-    """解析对称加密密钥（优先严格 Base64 解码，否则校验 UTF-8 原始字节长度）。"""
+    """解析对称加密密钥（优先 Base64/可选 Hex，否则校验 UTF-8 原始字节长度）。"""
     _check_len(raw_key, name="key")
+    cleaned = raw_key.strip()
+    if allow_hex and len(cleaned) % 2 == 0 and cleaned:
+        try:
+            decoded_hex = bytes.fromhex(cleaned)
+            if len(decoded_hex) in allowed_sizes:
+                return decoded_hex
+        except ValueError:
+            pass
     try:
-        decoded = base64.b64decode(raw_key.encode("ascii"), validate=True)
+        decoded = base64.b64decode(cleaned.encode("ascii"), validate=True)
         if len(decoded) in allowed_sizes:
             return decoded
     except Exception:
@@ -386,10 +406,18 @@ def _decode_symmetric_key(
     raise TemplateFunctionError(f"${func_name} key must be {sizes_text} bytes (base64 or utf-8)")
 
 
-def _decode_iv(raw_iv: str, *, func_name: str) -> bytes:
+def _decode_iv(raw_iv: str, *, func_name: str, allow_hex: bool = False) -> bytes:
     _check_len(raw_iv, name="iv")
+    cleaned = raw_iv.strip()
+    if allow_hex and len(cleaned) == 32:
+        try:
+            decoded_hex = bytes.fromhex(cleaned)
+            if len(decoded_hex) == 16:
+                return decoded_hex
+        except ValueError:
+            pass
     try:
-        decoded = base64.b64decode(raw_iv.encode("ascii"), validate=True)
+        decoded = base64.b64decode(cleaned.encode("ascii"), validate=True)
         if len(decoded) == 16:
             return decoded
     except Exception:
@@ -467,14 +495,17 @@ def _cbc_decrypt(
     ciphertext_b64: str,
     explicit_iv: str | None,
     func_name: str,
+    allow_hex: bool = False,
 ) -> str:
     """执行 CBC+PKCS7 解密：省略 IV 时自动拆取 Base64 解码后的前 16 字节作为 IV。"""
     try:
-        raw_blob = base64.b64decode(ciphertext_b64.encode("ascii"), validate=True)
+        raw_blob = base64.b64decode(
+            ciphertext_b64.strip().encode("ascii"), validate=True
+        )
     except Exception as exc:
         raise TemplateFunctionError(f"${func_name} invalid base64 ciphertext") from exc
     if explicit_iv is not None and explicit_iv != "":
-        iv_bytes = _decode_iv(explicit_iv, func_name=func_name)
+        iv_bytes = _decode_iv(explicit_iv, func_name=func_name, allow_hex=allow_hex)
         ct_bytes = raw_blob
     else:
         if len(raw_blob) <= 16:
@@ -802,10 +833,575 @@ def _fn_aes_gcm_encrypt(pos: list[str], kw: dict[str, str]) -> str:
     return base64.b64encode(nonce + cipher).decode("ascii")
 
 
+def _b64_decode_text(raw: str) -> str:
+    """Base64 解码为 UTF-8 明文，兼容 URL-safe 字符集与省略填充。"""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    normalized = cleaned.replace("-", "+").replace("_", "/")
+    remainder = len(normalized) % 4
+    if remainder == 1:
+        raise ValueError("invalid base64 length")
+    if remainder:
+        normalized = normalized + "=" * (4 - remainder)
+    decoded = base64.b64decode(normalized.encode("ascii"), validate=True)
+    return decoded.decode("utf-8")
+
+
+_fn_b64_decode = _make_unary_fn(
+    "b64_decode",
+    _b64_decode_text,
+    error_msg="$b64_decode failed: invalid base64 or UTF-8 input",
+)
+_fn_b64_encode = _make_unary_fn(
+    "b64_encode",
+    lambda s: base64.b64encode(s.encode("utf-8")).decode("ascii"),
+)
+
+
+def _parse_literal_ast(node: ast.AST) -> Any:
+    """解析纯 JSON/Python 字面量 AST（零 eval/exec，仅白名单字面量节点）。"""
+    if isinstance(node, ast.Constant):
+        if node.value is None or isinstance(node.value, (str, int, float, bool)):
+            return node.value
+        raise ValueError("unsupported literal constant")
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        operand = _parse_literal_ast(node.operand)
+        if isinstance(operand, (int, float)) and not isinstance(operand, bool):
+            return -operand if isinstance(node.op, ast.USub) else +operand
+        raise ValueError("unsupported unary literal")
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [_parse_literal_ast(elt) for elt in node.elts]
+    if isinstance(node, ast.Dict):
+        mapping: dict[str, Any] = {}
+        for key_node, val_node in zip(node.keys, node.values, strict=True):
+            if key_node is None:
+                raise ValueError("unsupported dict unpacking")
+            key_val = _parse_literal_ast(key_node)
+            if not isinstance(key_val, str):
+                raise ValueError("literal dict keys must be strings")
+            mapping[key_val] = _parse_literal_ast(val_node)
+        return mapping
+    raise ValueError("unsupported literal node")
+
+
+def _fn_json_dumps(pos: list[str], kw: dict[str, str]) -> str:
+    """将 JSON 对象/值序列化为紧凑 JSON 字符串（零敏感原文回显）。"""
+    if len(pos) == 1 and not kw:
+        raw = pos[0]
+    elif not pos and "value" in kw and len(kw) == 1:
+        raw = kw["value"]
+    else:
+        raise TemplateFunctionError("$json_dumps requires exactly 1 value argument")
+    _check_len(raw, name="value")
+    cleaned = raw.strip()
+    value: Any
+    try:
+        value = json.loads(cleaned)
+    except ValueError:
+        try:
+            value = _parse_literal_ast(ast.parse(cleaned, mode="eval").body)
+        except (SyntaxError, ValueError, MemoryError):
+            if cleaned[:1] in {"{", "[", '"'}:
+                raise TemplateFunctionError("$json_dumps invalid JSON value") from None
+            value = raw
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise TemplateFunctionError("$json_dumps value is not JSON serializable") from exc
+    if len(encoded) > _MAX_ARG_LEN:
+        raise TemplateFunctionError(
+            f"$json_dumps output exceeds maximum length {_MAX_ARG_LEN}"
+        )
+    return encoded
+
+
+def _fn_regex_extract(pos: list[str], kw: dict[str, str]) -> str:
+    """按防 ReDoS 白名单校验后提取正则匹配分组（默认第 0 组）。"""
+    if kw or len(pos) not in {2, 3}:
+        raise TemplateFunctionError("$regex_extract requires (text, pattern[, group])")
+    text = _check_len(pos[0], name="text")
+    pattern = _check_len(pos[1], name="pattern")
+    group_raw = "0"
+    if len(pos) == 3:
+        raw_group = pos[2].strip()
+        if raw_group.startswith("group="):
+            raw_group = raw_group.split("=", 1)[1].strip()
+        group_raw = raw_group or "0"
+    from api_pilot.engine.extraction.templates import (  # noqa: PLC0415
+        _MAX_REGEX_EXPRESSION_LEN,
+        _MAX_REGEX_INPUT_CHARS,
+        _is_unsafe_regex_pattern,
+    )
+
+    if not pattern:
+        raise TemplateFunctionError("$regex_extract pattern must not be empty")
+    if len(pattern) > _MAX_REGEX_EXPRESSION_LEN:
+        raise TemplateFunctionError(
+            f"$regex_extract pattern exceeds max length ({_MAX_REGEX_EXPRESSION_LEN})"
+        )
+    if _is_unsafe_regex_pattern(pattern):
+        raise TemplateFunctionError("$regex_extract rejected unsafe regex pattern")
+    try:
+        match = re.search(pattern, text[:_MAX_REGEX_INPUT_CHARS])
+    except re.error as exc:
+        raise TemplateFunctionError("$regex_extract invalid regex pattern") from exc
+    if match is None:
+        raise TemplateFunctionError("$regex_extract pattern matched nothing")
+    group: int | str
+    if group_raw.lstrip("-").isdigit():
+        group = int(group_raw)
+        if group < 0:
+            raise TemplateFunctionError("$regex_extract group must be non-negative")
+    else:
+        group = group_raw
+    try:
+        result = match.group(group)
+    except (IndexError, KeyError) as exc:
+        raise TemplateFunctionError("$regex_extract group not found") from exc
+    return "" if result is None else str(result)
+
+
+def _make_hmac_b64_fn(
+    func_name: str, digest_mod: Any
+) -> Callable[[list[str], dict[str, str]], str]:
+    def _impl(pos: list[str], kw: dict[str, str]) -> str:
+        secret: str
+        msg: str
+        if len(pos) == 2 and not kw:
+            secret, msg = pos
+        elif not pos and kw:
+            raw_secret: str | None = kw.get("secret")
+            if raw_secret is None:
+                raw_secret = kw.get("key")
+            raw_msg: str | None = kw.get("message")
+            if raw_msg is None:
+                raw_msg = kw.get("msg")
+            if raw_secret is None or raw_msg is None:
+                raise TemplateFunctionError(f"${func_name} requires (secret, message)")
+            secret, msg = raw_secret, raw_msg
+        else:
+            raise TemplateFunctionError(f"${func_name} requires (secret, message)")
+        _check_len(secret, name="secret")
+        _check_len(msg, name="message")
+        digest = hmac.new(
+            secret.encode("utf-8"), msg.encode("utf-8"), digest_mod
+        ).digest()
+        return base64.b64encode(digest).decode("ascii")
+
+    return _impl
+
+
+_fn_hmac_sha256_b64 = _make_hmac_b64_fn("hmac_sha256_b64", hashlib.sha256)
+_fn_hmac_sha512_b64 = _make_hmac_b64_fn("hmac_sha512_b64", hashlib.sha512)
+
+
+def _fn_aes_gcm_decrypt(pos: list[str], kw: dict[str, str]) -> str:
+    """AES-GCM 认证解密（支持 nonce+cipher 分离与 12B nonce 封装两种形态）。"""
+    func_name = "aes_gcm_decrypt"
+    aad_raw = ""
+    key_raw = ""
+    blob_raw = ""
+    nonce_raw: str | None = None
+    if not pos and "key" in kw:
+        key_raw = kw["key"]
+        if "nonce_b64" in kw and "cipher_b64" in kw:
+            nonce_raw = _check_len(kw["nonce_b64"], name="nonce_b64").strip()
+            blob_raw = _check_len(kw["cipher_b64"], name="cipher_b64").strip()
+        elif "ciphertext" in kw or "cipher_b64" in kw:
+            nonce_raw = None
+            blob_raw = _check_len(
+                kw.get("ciphertext", kw.get("cipher_b64", "")),
+                name="cipher_b64",
+            ).strip()
+        else:
+            raise TemplateFunctionError(f"${func_name} requires ciphertext/cipher_b64")
+        aad_raw = kw.get("aad", "")
+    elif len(pos) == 4 and not kw:
+        key_raw = pos[0]
+        nonce_raw = _check_len(pos[1], name="nonce_b64").strip()
+        blob_raw = _check_len(pos[2], name="cipher_b64").strip()
+        aad_raw = pos[3]
+    elif len(pos) == 3 and not (set(kw) - {"aad"}):
+        key_raw = pos[0]
+        nonce_raw = _check_len(pos[1], name="nonce_b64").strip()
+        blob_raw = _check_len(pos[2], name="cipher_b64").strip()
+        aad_raw = kw.get("aad", "")
+    elif len(pos) == 2 and not kw:
+        key_raw = pos[0]
+        nonce_raw = None
+        blob_raw = _check_len(pos[1], name="cipher_b64").strip()
+    else:
+        raise TemplateFunctionError(
+            f"${func_name} requires (key, ciphertext_b64) or "
+            "(key, nonce_b64, cipher_b64[, aad])"
+        )
+    key_bytes = _decode_symmetric_key(
+        key_raw, allowed_sizes={16, 24, 32}, func_name=func_name, allow_hex=True
+    )
+    try:
+        blob = base64.b64decode(blob_raw.encode("ascii"), validate=True)
+    except Exception as exc:
+        raise TemplateFunctionError(f"${func_name} invalid base64 input") from exc
+    if nonce_raw is None:
+        if len(blob) <= 12:
+            raise TemplateFunctionError(f"${func_name} ciphertext payload too short")
+        nonce, cipher_bytes = blob[:12], blob[12:]
+    else:
+        try:
+            nonce = base64.b64decode(nonce_raw.encode("ascii"), validate=True)
+        except Exception as exc:
+            raise TemplateFunctionError(f"${func_name} invalid nonce") from exc
+        if not nonce:
+            raise TemplateFunctionError(f"${func_name} nonce must not be empty")
+        cipher_bytes = blob
+    if not cipher_bytes:
+        raise TemplateFunctionError(f"${func_name} ciphertext must not be empty")
+    aad_bytes = None if aad_raw == "" else str(aad_raw).encode("utf-8")
+    try:
+        plain = AESGCM(key_bytes).decrypt(nonce, cipher_bytes, aad_bytes)
+        return plain.decode("utf-8")
+    except Exception as exc:
+        raise TemplateFunctionError(f"${func_name} decryption failed") from exc
+
+
+def _fn_aes_cbc_decrypt_custom(pos: list[str], kw: dict[str, str]) -> str:
+    """AES-CBC+PKCS7 解密：兼容 (key, ciphertext_b64[, iv]) 与 (key, iv, cipher_b64)。"""
+    func_name = "aes_cbc_decrypt"
+    key_raw = ""
+    cipher_raw = ""
+    iv_raw: str | None = None
+    if len(pos) == 2 and not kw:
+        key_raw, cipher_raw = pos
+    elif len(pos) == 2 and not (set(kw) - {"iv"}):
+        key_raw, cipher_raw = pos
+        iv_raw = kw.get("iv")
+    elif len(pos) == 3 and not kw:
+        key_raw, first_arg, second_arg = pos
+        key_bytes = _decode_symmetric_key(
+            key_raw, allowed_sizes={16, 24, 32}, func_name=func_name, allow_hex=True
+        )
+        first_err: TemplateFunctionError | None = None
+        try:
+            return _cbc_decrypt(
+                algorithms.AES,
+                key_bytes=key_bytes,
+                ciphertext_b64=_check_len(second_arg, name="cipher_b64"),
+                explicit_iv=_check_len(first_arg, name="iv"),
+                func_name=func_name,
+                allow_hex=True,
+            )
+        except TemplateFunctionError as exc:
+            first_err = exc
+        try:
+            return _cbc_decrypt(
+                algorithms.AES,
+                key_bytes=key_bytes,
+                ciphertext_b64=_check_len(first_arg, name="ciphertext"),
+                explicit_iv=_check_len(second_arg, name="iv"),
+                func_name=func_name,
+                allow_hex=True,
+            )
+        except TemplateFunctionError:
+            assert first_err is not None
+            raise first_err from None
+    elif not pos and "key" in kw:
+        key_raw = kw["key"]
+        if "iv" in kw and "cipher_b64" in kw:
+            iv_raw = kw["iv"]
+            cipher_raw = kw["cipher_b64"]
+        elif "iv" in kw and "ciphertext" in kw:
+            iv_raw = kw["iv"]
+            cipher_raw = kw["ciphertext"]
+        elif "ciphertext" in kw:
+            iv_raw = kw.get("iv")
+            cipher_raw = kw["ciphertext"]
+        elif "cipher_b64" in kw:
+            iv_raw = kw.get("iv")
+            cipher_raw = kw["cipher_b64"]
+        else:
+            raise TemplateFunctionError(
+                f"${func_name} requires key and ciphertext/cipher_b64"
+            )
+    else:
+        raise TemplateFunctionError(
+            f"${func_name} requires (key, ciphertext_b64[, iv]) or (key, iv, cipher_b64)"
+        )
+    key_bytes = _decode_symmetric_key(
+        key_raw, allowed_sizes={16, 24, 32}, func_name=func_name, allow_hex=True
+    )
+    return _cbc_decrypt(
+        algorithms.AES,
+        key_bytes=key_bytes,
+        ciphertext_b64=_check_len(cipher_raw, name="cipher_b64"),
+        explicit_iv=iv_raw,
+        func_name=func_name,
+        allow_hex=True,
+    )
+
+
+_SM4_SBOX = (
+    0xD6, 0x90, 0xE9, 0xFE, 0xCC, 0xE1, 0x3D, 0xB7, 0x16, 0xB6, 0x14, 0xC2, 0x28, 0xFB, 0x2C,
+    0x05, 0x2B, 0x67, 0x9A, 0x76, 0x2A, 0xBE, 0x04, 0xC3, 0xAA, 0x44, 0x13, 0x26, 0x49, 0x86,
+    0x06, 0x99, 0x9C, 0x42, 0x50, 0xF4, 0x91, 0xEF, 0x98, 0x7A, 0x33, 0x54, 0x0B, 0x43, 0xED,
+    0xCF, 0xAC, 0x62, 0xE4, 0xB3, 0x1C, 0xA9, 0xC9, 0x08, 0xE8, 0x95, 0x80, 0xDF, 0x94, 0xFA,
+    0x75, 0x8F, 0x3F, 0xA6, 0x47, 0x07, 0xA7, 0xFC, 0xF3, 0x73, 0x17, 0xBA, 0x83, 0x59, 0x3C,
+    0x19, 0xE6, 0x85, 0x4F, 0xA8, 0x68, 0x6B, 0x81, 0xB2, 0x71, 0x64, 0xDA, 0x8B, 0xF8, 0xEB,
+    0x0F, 0x4B, 0x70, 0x56, 0x9D, 0x35, 0x1E, 0x24, 0x0E, 0x5E, 0x63, 0x58, 0xD1, 0xA2, 0x25,
+    0x22, 0x7C, 0x3B, 0x01, 0x21, 0x78, 0x87, 0xD4, 0x00, 0x46, 0x57, 0x9F, 0xD3, 0x27, 0x52,
+    0x4C, 0x36, 0x02, 0xE7, 0xA0, 0xC4, 0xC8, 0x9E, 0xEA, 0xBF, 0x8A, 0xD2, 0x40, 0xC7, 0x38,
+    0xB5, 0xA3, 0xF7, 0xF2, 0xCE, 0xF9, 0x61, 0x15, 0xA1, 0xE0, 0xAE, 0x5D, 0xA4, 0x9B, 0x34,
+    0x1A, 0x55, 0xAD, 0x93, 0x32, 0x30, 0xF5, 0x8C, 0xB1, 0xE3, 0x1D, 0xF6, 0xE2, 0x2E, 0x82,
+    0x66, 0xCA, 0x60, 0xC0, 0x29, 0x23, 0xAB, 0x0D, 0x53, 0x4E, 0x6F, 0xD5, 0xDB, 0x37, 0x45,
+    0xDE, 0xFD, 0x8E, 0x2F, 0x03, 0xFF, 0x6A, 0x72, 0x6D, 0x6C, 0x5B, 0x51, 0x8D, 0x1B, 0xAF,
+    0x92, 0xBB, 0xDD, 0xBC, 0x7F, 0x11, 0xD9, 0x5C, 0x41, 0x1F, 0x10, 0x5A, 0xD8, 0x0A, 0xC1,
+    0x31, 0x88, 0xA5, 0xCD, 0x7B, 0xBD, 0x2D, 0x74, 0xD0, 0x12, 0xB8, 0xE5, 0xB4, 0xB0, 0x89,
+    0x69, 0x97, 0x4A, 0x0C, 0x96, 0x77, 0x7E, 0x65, 0xB9, 0xF1, 0x09, 0xC5, 0x6E, 0xC6, 0x84,
+    0x18, 0xF0, 0x7D, 0xEC, 0x3A, 0xDC, 0x4D, 0x20, 0x79, 0xEE, 0x5F, 0x3E, 0xD7, 0xCB, 0x39,
+    0x48,
+)
+_SM4_FK = (0xA3B1BAC6, 0x56AA3350, 0x677D9197, 0xB27022DC)
+
+
+def _build_sm4_ck() -> tuple[int, ...]:
+    out: list[int] = []
+    for i in range(32):
+        word = 0
+        for j in range(4):
+            word = (word << 8) | (((i * 4 + j) * 7) & 0xFF)
+        out.append(word)
+    return tuple(out)
+
+
+_SM4_CK = _build_sm4_ck()
+
+
+def _sm4_rotl(value: int, bits: int) -> int:
+    return ((value << bits) | (value >> (32 - bits))) & 0xFFFFFFFF
+
+
+def _sm4_tau(value: int) -> int:
+    return (
+        (_SM4_SBOX[(value >> 24) & 0xFF] << 24)
+        | (_SM4_SBOX[(value >> 16) & 0xFF] << 16)
+        | (_SM4_SBOX[(value >> 8) & 0xFF] << 8)
+        | _SM4_SBOX[value & 0xFF]
+    )
+
+
+def _sm4_round_keys(key: bytes) -> list[int]:
+    if len(key) != 16:
+        raise ValueError("SM4 key must be 16 bytes")
+    mk = [int.from_bytes(key[i : i + 4], "big") for i in range(0, 16, 4)]
+    k = [mk[i] ^ _SM4_FK[i] for i in range(4)]
+    round_keys: list[int] = []
+    for i in range(32):
+        t = k[i + 1] ^ k[i + 2] ^ k[i + 3] ^ _SM4_CK[i]
+        t = _sm4_tau(t)
+        t = t ^ _sm4_rotl(t, 13) ^ _sm4_rotl(t, 23)
+        k_next = k[i] ^ t
+        k.append(k_next)
+        round_keys.append(k_next)
+    return round_keys
+
+
+def _sm4_crypt_block(block: bytes, round_keys: list[int]) -> bytes:
+    if len(block) != 16:
+        raise ValueError("SM4 block must be 16 bytes")
+    x = [int.from_bytes(block[i : i + 4], "big") for i in range(0, 16, 4)]
+    for i in range(32):
+        t = x[i + 1] ^ x[i + 2] ^ x[i + 3] ^ round_keys[i]
+        t = _sm4_tau(t)
+        t = (
+            t
+            ^ _sm4_rotl(t, 2)
+            ^ _sm4_rotl(t, 10)
+            ^ _sm4_rotl(t, 18)
+            ^ _sm4_rotl(t, 24)
+        )
+        x.append(x[i] ^ t)
+    return b"".join(v.to_bytes(4, "big") for v in (x[35], x[34], x[33], x[32]))
+
+
+def _sm4_cbc_decrypt_bytes(key: bytes, iv: bytes, cipher: bytes) -> str:
+    if len(key) != 16 or len(iv) != 16:
+        raise ValueError("SM4 key/iv must be 16 bytes")
+    if not cipher or len(cipher) % 16 != 0:
+        raise ValueError("SM4 ciphertext length must be a positive multiple of 16")
+    round_keys = list(reversed(_sm4_round_keys(key)))
+    prev = iv
+    plain = bytearray()
+    for offset in range(0, len(cipher), 16):
+        block = cipher[offset : offset + 16]
+        decrypted = _sm4_crypt_block(block, round_keys)
+        plain.extend(a ^ b for a, b in zip(decrypted, prev, strict=True))
+        prev = block
+    pad_len = plain[-1]
+    if pad_len < 1 or pad_len > 16:
+        raise ValueError("invalid PKCS7 padding")
+    if any(byte != pad_len for byte in plain[-pad_len:]):
+        raise ValueError("invalid PKCS7 padding")
+    return bytes(plain[:-pad_len]).decode("utf-8")
+
+
+def _decode_hex_exact(
+    raw: str,
+    *,
+    byte_length: int | None,
+    label: str,
+    func_name: str,
+) -> bytes:
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) % 2 != 0:
+        raise TemplateFunctionError(f"${func_name} invalid {label}")
+    try:
+        decoded = bytes.fromhex(cleaned)
+    except ValueError as exc:
+        raise TemplateFunctionError(f"${func_name} invalid {label}") from exc
+    if byte_length is not None and len(decoded) != byte_length:
+        raise TemplateFunctionError(f"${func_name} invalid {label} length")
+    return decoded
+
+
+def _is_hex_string(raw: str, *, exact_bytes: int | None = None, min_bytes: int = 1) -> bool:
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) % 2 != 0:
+        return False
+    if any(ch not in "0123456789abcdefABCDEF" for ch in cleaned):
+        return False
+    byte_len = len(cleaned) // 2
+    if exact_bytes is not None and byte_len != exact_bytes:
+        return False
+    return byte_len >= min_bytes
+
+
+def _fn_sm4_cbc_decrypt_custom(pos: list[str], kw: dict[str, str]) -> str:
+    """国密 SM4-CBC+PKCS7 解密：兼容 hex 三元组与 Base64 旧格式。"""
+    func_name = "sm4_cbc_decrypt"
+    if len(pos) == 2 and not kw:
+        key_raw, cipher_raw = pos
+        key_bytes = _decode_symmetric_key(
+            key_raw, allowed_sizes={16}, func_name=func_name
+        )
+        return _cbc_decrypt(
+            algorithms.SM4,
+            key_bytes=key_bytes,
+            ciphertext_b64=_check_len(cipher_raw, name="ciphertext"),
+            explicit_iv=None,
+            func_name=func_name,
+        )
+    if len(pos) == 2 and not (set(kw) - {"iv"}):
+        key_raw, cipher_raw = pos
+        key_bytes = _decode_symmetric_key(
+            key_raw, allowed_sizes={16}, func_name=func_name
+        )
+        return _cbc_decrypt(
+            algorithms.SM4,
+            key_bytes=key_bytes,
+            ciphertext_b64=_check_len(cipher_raw, name="ciphertext"),
+            explicit_iv=kw.get("iv"),
+            func_name=func_name,
+        )
+    if len(pos) == 3 and not kw:
+        key_raw, arg1, arg2 = pos
+        if (
+            _is_hex_string(key_raw, exact_bytes=16)
+            and _is_hex_string(arg1, exact_bytes=16)
+            and _is_hex_string(arg2, min_bytes=16)
+        ):
+            try:
+                key_bytes = _decode_hex_exact(
+                    key_raw, byte_length=16, label="key_hex", func_name=func_name
+                )
+                iv_bytes = _decode_hex_exact(
+                    arg1, byte_length=16, label="iv_hex", func_name=func_name
+                )
+                cipher_bytes = _decode_hex_exact(
+                    arg2, byte_length=None, label="cipher_hex", func_name=func_name
+                )
+                return _sm4_cbc_decrypt_bytes(key_bytes, iv_bytes, cipher_bytes)
+            except TemplateFunctionError:
+                raise
+            except Exception as exc:
+                raise TemplateFunctionError(
+                    f"${func_name} decryption failed"
+                ) from exc
+        key_bytes = _decode_symmetric_key(
+            key_raw, allowed_sizes={16}, func_name=func_name
+        )
+        first_err: TemplateFunctionError | None = None
+        try:
+            return _cbc_decrypt(
+                algorithms.SM4,
+                key_bytes=key_bytes,
+                ciphertext_b64=_check_len(arg2, name="cipher_b64"),
+                explicit_iv=_check_len(arg1, name="iv"),
+                func_name=func_name,
+            )
+        except TemplateFunctionError as exc:
+            first_err = exc
+        try:
+            return _cbc_decrypt(
+                algorithms.SM4,
+                key_bytes=key_bytes,
+                ciphertext_b64=_check_len(arg1, name="ciphertext"),
+                explicit_iv=_check_len(arg2, name="iv"),
+                func_name=func_name,
+            )
+        except TemplateFunctionError:
+            assert first_err is not None
+            raise first_err from None
+    if not pos and kw:
+        if "key_hex" in kw and "iv_hex" in kw and "cipher_hex" in kw:
+            try:
+                key_bytes = _decode_hex_exact(
+                    kw["key_hex"], byte_length=16, label="key_hex", func_name=func_name
+                )
+                iv_bytes = _decode_hex_exact(
+                    kw["iv_hex"], byte_length=16, label="iv_hex", func_name=func_name
+                )
+                cipher_bytes = _decode_hex_exact(
+                    kw["cipher_hex"],
+                    byte_length=None,
+                    label="cipher_hex",
+                    func_name=func_name,
+                )
+                return _sm4_cbc_decrypt_bytes(key_bytes, iv_bytes, cipher_bytes)
+            except TemplateFunctionError:
+                raise
+            except Exception as exc:
+                raise TemplateFunctionError(
+                    f"${func_name} decryption failed"
+                ) from exc
+        kw_key: str | None = kw.get("key")
+        kw_cipher: str | None = kw.get("ciphertext")
+        if kw_cipher is None:
+            kw_cipher = kw.get("cipher_b64")
+        kw_iv = kw.get("iv")
+        if kw_key is None or kw_cipher is None:
+            raise TemplateFunctionError(
+                f"${func_name} requires key/ciphertext or key_hex/iv_hex/cipher_hex"
+            )
+        key_bytes = _decode_symmetric_key(
+            kw_key, allowed_sizes={16}, func_name=func_name
+        )
+        return _cbc_decrypt(
+            algorithms.SM4,
+            key_bytes=key_bytes,
+            ciphertext_b64=_check_len(kw_cipher, name="ciphertext"),
+            explicit_iv=kw_iv,
+            func_name=func_name,
+        )
+    raise TemplateFunctionError(
+        f"${func_name} requires (key, ciphertext_b64[, iv]) or "
+        "(key_hex, iv_hex, cipher_hex)"
+    )
+
+
 _fn_aes_cbc_encrypt = _make_cbc_fn("aes_cbc_encrypt", algorithms.AES, {16, 24, 32}, encrypt=True)
-_fn_aes_cbc_decrypt = _make_cbc_fn("aes_cbc_decrypt", algorithms.AES, {16, 24, 32}, encrypt=False)
+_fn_aes_cbc_decrypt = _fn_aes_cbc_decrypt_custom
 _fn_sm4_cbc_encrypt = _make_cbc_fn("sm4_cbc_encrypt", algorithms.SM4, {16}, encrypt=True)
-_fn_sm4_cbc_decrypt = _make_cbc_fn("sm4_cbc_decrypt", algorithms.SM4, {16}, encrypt=False)
+_fn_sm4_cbc_decrypt = _fn_sm4_cbc_decrypt_custom
 
 
 def _fn_rsa_oaep_encrypt(pos: list[str], kw: dict[str, str]) -> str:
@@ -932,11 +1528,18 @@ _FUNCTION_REGISTRY: dict[str, Callable[[list[str], dict[str, str]], str]] = {
     "hmac_sha1": _make_hmac_fn("hmac_sha1", hashlib.sha1),
     "hmac_sha256": _make_hmac_fn("hmac_sha256", hashlib.sha256),
     "hmac_sha512": _make_hmac_fn("hmac_sha512", hashlib.sha512),
+    "hmac_sha256_b64": _fn_hmac_sha256_b64,
+    "hmac_sha512_b64": _fn_hmac_sha512_b64,
     "url_encode": _fn_url_encode,
     "url_decode": _fn_url_decode,
     "base64_encode": _fn_base64_encode,
     "base64_decode": _fn_base64_decode,
+    "b64_decode": _fn_b64_decode,
+    "b64_encode": _fn_b64_encode,
+    "json_dumps": _fn_json_dumps,
+    "regex_extract": _fn_regex_extract,
     "aes_gcm_encrypt": _fn_aes_gcm_encrypt,
+    "aes_gcm_decrypt": _fn_aes_gcm_decrypt,
     "aes_cbc_encrypt": _fn_aes_cbc_encrypt,
     "aes_cbc_decrypt": _fn_aes_cbc_decrypt,
     "sm4_cbc_encrypt": _fn_sm4_cbc_encrypt,

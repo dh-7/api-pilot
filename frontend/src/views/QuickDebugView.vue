@@ -99,6 +99,7 @@ function makeDefaultTab(seq: number): QuickDebugTabDraft {
     websocket: createDefaultWebSocketSpec(),
     authProfile: null,
     preVars: [],
+    postVars: [],
     dataChecks: [],
     runDataChecks: false,
   };
@@ -321,6 +322,7 @@ async function handleSend(): Promise<void> {
   try {
     const checks = tab.dataChecks ?? [];
     const preVars = tab.preVars ?? [];
+    const postVars = tab.postVars ?? [];
     const res = await debugCase(requestPid, {
       env_id: envId,
       draft_case: {
@@ -330,6 +332,7 @@ async function handleSend(): Promise<void> {
         assertions: [],
         extract: [],
         pre_vars: preVars,
+        post_vars: postVars,
         data_checks: checks,
       },
       run_data_checks: Boolean(tab.runDataChecks && checks.length > 0),
@@ -385,6 +388,7 @@ function handleSaveAsCase(): void {
     assertions: [{ type: 'status_code', target: '', expected: tab.websocketEnabled ? 101 : 200 }],
     extract: [],
     pre_vars: JSON.parse(JSON.stringify(tab.preVars ?? [])),
+    post_vars: JSON.parse(JSON.stringify(tab.postVars ?? [])),
     data_checks: JSON.parse(JSON.stringify(tab.dataChecks ?? [])),
   };
   saveDrawerOpen.value = true;
@@ -501,6 +505,23 @@ onMounted(() => {
                     :helper-options="helperHookOptions"
                     @update:model-value="(v) => (tab.preVars = v)"
                   />
+                </NCollapseItem>
+                <NCollapseItem
+                  :title="`后置变量加工 (post_vars · ${(tab.postVars ?? []).length} 步)`"
+                  name="qd-post-vars"
+                >
+                  <NSpace vertical :size="8" style="width: 100%">
+                    <NAlert type="info" size="small">
+                      收到响应后、断言前执行，可使用 _resp_status / _resp_text / _resp_headers_json 对加密响应解密，并配合 var_jsonpath_eq 断言校验解密结果。
+                    </NAlert>
+                    <PreVarsEditor
+                      :model-value="tab.postVars ?? []"
+                      :available-variables="availableVariables"
+                      :preset-options="preVarPresetOptions"
+                      :helper-options="helperHookOptions"
+                      @update:model-value="(v) => (tab.postVars = v)"
+                    />
+                  </NSpace>
                 </NCollapseItem>
               </NCollapse>
               <div class="kv-grid">

@@ -44,6 +44,8 @@ const STRING_LITERAL_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
   'sse_any_data_contains',
   'sse_concat_contains',
   'ws_any_message_contains',
+  'var_eq',
+  'var_contains',
 ]);
 
 // 混合类型断言：需要保留 string vs number/bool/null/object 差异的断言类型
@@ -56,6 +58,7 @@ const TYPED_VALUE_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
   'jsonpath_in',
   'sse_last_jsonpath_eq',
   'ws_last_jsonpath_eq',
+  'var_jsonpath_eq',
 ]);
 
 function looksLikeNonStringLiteral(raw: string): boolean {

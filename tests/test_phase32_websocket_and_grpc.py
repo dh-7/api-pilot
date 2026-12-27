@@ -76,7 +76,7 @@ def _basic_ws_spec() -> WebSocketSpec:
 
 
 def test_websocket_schema_validation_mutual_exclusion_and_expected_result() -> None:
-    """校验 WebSocketSpec 强制 GET、全部互斥模式拦截与 42 类断言默认预期渲染。"""
+    """校验 WebSocketSpec 强制 GET、全部互斥模式拦截与 45 类断言默认预期渲染。"""
     ws_spec = _basic_ws_spec()
     assert ws_spec.max_messages == 100
 
@@ -180,14 +180,17 @@ def test_websocket_schema_validation_mutual_exclusion_and_expected_result() -> N
         AssertionRule(type="ws_any_message_contains", expected="hello"),
         AssertionRule(type="ws_last_jsonpath_eq", target="$.seq", expected=2),
         AssertionRule(type="ws_close_code_eq", expected=1000),
+        AssertionRule(type="var_eq", target="resp_status", expected=200),
+        AssertionRule(type="var_contains", target="decrypted_body", expected="ok"),
+        AssertionRule(type="var_jsonpath_eq", target="decoded:$.code", expected=0),
     ]
     all_types = set(get_args(AssertionType))
-    assert len(all_types) == 42
+    assert len(all_types) == 45
     assert {rule.type for rule in all_assertions} == all_types
 
     rendered = build_default_expected_result(all_assertions)
     parts = rendered.split("；")
-    assert len(parts) == 42
+    assert len(parts) == 45
     assert all(part.strip() for part in parts)
     assert "WebSocket 消息数不少于 2" in rendered
     assert "WebSocket 任一条消息包含 'hello'" in rendered

@@ -363,6 +363,14 @@ MIGRATIONS: tuple[MigrationSpec, ...] = (
         ),
         upgrade_fn=None,
     ),
+    MigrationSpec(
+        version="V017",
+        name="case_post_vars",
+        description=(
+            "Add test_cases.post_vars JSON/JSONB column for post-response variable pipeline"
+        ),
+        upgrade_fn=None,
+    ),
 )
 
 HEAD_MIGRATION_VERSION = MIGRATIONS[-1].version

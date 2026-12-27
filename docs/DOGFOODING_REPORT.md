@@ -89,3 +89,18 @@
    - **配额计费修复**：SSRF 校验失败前不扣减 / 失败即清零 `llm_usage_logs` 的 `prompt_tokens`；
    - **`repair` 提速控量**：为 `ai_repairer` 收紧默认推理/输出预算，目标把单次提案耗时从 `120s` 降至 `< 25s`；
    - **HAR 与 OpenAPI 冲突保护 + 多角色 Prompt 模板**：HAR 导入更新既有 OpenAPI 端点时默认保留非空 `summary`/`tags`/`schema`；将 `WorkFlowHub` 风格的多角色 + 状态机 + 契约漂移场景纳入 `api-pilot eval-llm` 黄金评测集。
+
+---
+
+## 6. `V017` 演进后复测与领域上下文消融对比（2026-12-28）
+
+> **验证基线**：数据库 `V017`（Phase 18~34 全部收口：多角色 `auth_profiles` + H1~H20 卫生管线 + 持久化 `domain_context` + 只读仓库扫描器 `api-pilot sync-context` + 5 槽位模型分层路由 + 异步自愈 + 安全草稿试跑分流）。
+> **复测命令**：`uv run api-pilot eval-llm --scenario all --llm-mode mock --domain-context-mode compare --min-score 0.90`
+
+| 评估维度 | `V011` 历史实战痛点 | `V017` 演进后机制与复测结果 |
+| --- | --- | --- |
+| **健康版误报率（FPR）** | `26.7%`（4 条未授权覆盖 + 3 条单角色 403） | 通过 `H5` / `H12` / `H19` 与多角色 `auth_profiles` 自动绑定，全场景（`ecommerce` / `ticketing` / `rbac`）差分基准 **`false_positive_rate = 0.0%`**（22/22 可执行） |
+| **复杂状态机缺陷召回（F3）** | 仅黑盒 OpenAPI 时漏测终态跃迁，且诊断将 `F3` 误判为 `invalid_test_data` | `ticketing` 领域上下文消融对比：**`defect_recall` 由 `0.50 → 1.00`（`+0.50`）**，精准检出 `T2_ticket_closed_transition`；F3 状态机归因由 `invalid_test_data` 确定性收敛至 **`real_bug`**（禁自修），`overall_score` 达 **`1.00`**（`+0.125`） |
+| **领域规则维护成本** | 需手工撰写状态机与错误码上下文 | 新增纯静态 `api-pilot sync-context --repo <path>`（Python AST + TS/Java/Go 通用扫描器，绝不执行目标代码）与 MCP Tool `sync_domain_context`，自动提取路由、状态机守卫、鉴权依赖与错误码并推送同步 |
+| **自愈等待阻塞与草稿审核成本** | `repair` 同步卡等 120s；20 条草稿需逐条人工核查 8~12 分钟 | 5 槽位 `llm_task_routes` 独立控量 + `POST /repair-proposals/async` 异步化接入任务中心 + `POST /cases/triage-trial` 安全草稿分流（R1~R3 高危零发包隔离，`ready_to_approve` 一键批量通过） |
+| **协议与无脚本定制边界** | 仅同步 REST；响应私有加密难断言 | 扩展至 45 类断言（原生 SSE / GraphQL / WebSocket + 可选 gRPC）、`pre_vars` + `post_vars` + 44 项纯函数 + `api-pilot init-helper` 本地 Helper 脚手架 + 导出 `hooks.py` 代码逃生舱 |

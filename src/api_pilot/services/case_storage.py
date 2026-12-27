@@ -182,6 +182,8 @@ def build_yaml_payload(
         payload["data_checks"] = [dict(r) for r in (case.data_checks or [])]
     if getattr(case, "pre_vars", None):
         payload["pre_vars"] = [dict(s) for s in (case.pre_vars or [])]
+    if getattr(case, "post_vars", None):
+        payload["post_vars"] = [dict(s) for s in (case.post_vars or [])]
     return payload
 
 
@@ -727,6 +729,8 @@ def load_case_execution_payload(
         payload["data_checks"] = [dict(r) for r in (case.data_checks or [])]
     if getattr(case, "pre_vars", None):
         payload["pre_vars"] = [dict(s) for s in (case.pre_vars or [])]
+    if getattr(case, "post_vars", None):
+        payload["post_vars"] = [dict(s) for s in (case.post_vars or [])]
     if endpoint_response_schema:
         payload["endpoint_response_schema"] = dict(endpoint_response_schema)
     return payload
@@ -851,6 +855,7 @@ def apply_spec_to_case(
     )
     case.data_checks = [rule.model_dump() for rule in spec.data_checks]
     case.pre_vars = [dump_pre_var_step(step) for step in spec.pre_vars]
+    case.post_vars = [dump_pre_var_step(step) for step in spec.post_vars]
     case.request_data = dump_request_spec(spec.request)
     case.extract_rules = [dump_extract_rule(rule) for rule in spec.extract]
     case.assertions = [rule.model_dump() for rule in spec.assertions]

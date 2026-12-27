@@ -43,6 +43,7 @@ export interface QuickDebugTabDraft {
   websocket?: WebSocketSpec | null;
   authProfile: string | null;
   preVars?: PreVarStep[];
+  postVars?: PreVarStep[];
   dataChecks?: DataCheckRule[];
   runDataChecks?: boolean;
 }
@@ -180,7 +181,11 @@ function sanitizePreVarsForSession(steps: PreVarStep[] | undefined): PreVarStep[
   return steps.map((step) => {
     const kind = step.kind ?? ('preset' in step ? 'preset' : 'helper' in step ? 'helper' : 'expr');
     if (kind === 'preset' && 'preset' in step) {
-      return { kind: 'preset', preset: step.preset };
+      return {
+        kind: 'preset',
+        preset: step.preset,
+        ...(step.when ? { when: step.when } : {}),
+      };
     }
     if (kind === 'helper' && 'helper' in step) {
       return {
@@ -210,6 +215,7 @@ function sanitizePreVarsForSession(steps: PreVarStep[] | undefined): PreVarStep[
       name: exprStep.name,
       expr: safeExpr,
       ...(exprStep.sensitive ? { sensitive: true } : {}),
+      ...(step.when ? { when: step.when } : {}),
     };
   });
 }
@@ -292,6 +298,7 @@ export function sanitizeDraftForSession(draft: QuickDebugTabDraft): QuickDebugTa
       : {}),
     authProfile: draft.authProfile,
     preVars: sanitizePreVarsForSession(draft.preVars),
+    postVars: sanitizePreVarsForSession(draft.postVars),
     dataChecks: safeDataChecks,
     runDataChecks: Boolean(draft.runDataChecks),
   };

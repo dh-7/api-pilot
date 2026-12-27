@@ -24,6 +24,7 @@ from api_pilot.mcp_server.schemas import (
     ListProjectResourcesInput,
     ProposeAndVerifyRepairInput,
     RunSuiteInput,
+    SyncDomainContextInput,
 )
 from api_pilot.mcp_server.tools import (
     tool_debug_case,
@@ -35,13 +36,15 @@ from api_pilot.mcp_server.tools import (
     tool_list_project_resources,
     tool_propose_and_verify_repair,
     tool_run_suite,
+    tool_sync_domain_context,
 )
 
 MCP_SERVER_NAME = "apipilot_mcp"
 
 _SERVER_INSTRUCTIONS = (
     "ApiPilot MCP Server（Thin HTTP Wrapper）提供只读资产发现、OpenAPI 变更影响预览、"
-    "HAR 录制流量导入、单用例/草稿隔离试跑、测试集执行汇总、7 类 AI 根因诊断与受控沙箱补丁预览。"
+    "HAR 录制流量导入、领域业务上下文同步、单用例/草稿隔离试跑、测试集执行汇总、"
+    "7 类 AI 根因诊断与受控沙箱补丁预览。"
     "安全边界：严禁自动应用修复补丁；遇 real_bug 归因请修复被测业务代码而非放宽断言。"
 )
 
@@ -97,7 +100,7 @@ def create_mcp_server(
     *,
     http_transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[MCPServer[ApiPilotHttpClient], ApiPilotHttpClient]:
-    """创建注册好 9 个核心工具的 ApiPilot MCPServer 与共享 Thin HTTP Client。"""
+    """创建注册好 10 个核心工具的 ApiPilot MCPServer 与共享 Thin HTTP Client。"""
     client = ApiPilotHttpClient(config, transport=http_transport)
 
     @asynccontextmanager
@@ -254,6 +257,21 @@ def create_mcp_server(
     async def propose_and_verify_repair(params: ProposeAndVerifyRepairInput) -> CallToolResult:
         """仅对可自修归因生成 Unified Diff 并可选沙箱验证；硬锁 real_bug 且禁自动 apply。"""
         return await tool_propose_and_verify_repair(client, params)
+
+    @server.tool(
+        name="sync_domain_context",
+        title="同步代码仓库领域业务上下文",
+        annotations=ToolAnnotations(
+            title="同步代码仓库领域业务上下文",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def sync_domain_context(params: SyncDomainContextInput) -> CallToolResult:
+        """幂等提交符合 DomainContextSpec 的结构化领域上下文至项目级或端点级。"""
+        return await tool_sync_domain_context(client, params)
 
     return server, client
 

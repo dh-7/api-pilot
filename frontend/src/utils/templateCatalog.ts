@@ -229,6 +229,55 @@ export const DYNAMIC_FUNCTION_CATALOG: readonly DynamicFunctionMeta[] = [
     snippet: '{{$hex_to_base64({{hmac_hex}})}}',
     description: '将十六进制摘要转换为 Base64 编码',
   },
+  {
+    name: 'b64_decode',
+    category: 'string',
+    signature: '$b64_decode(b64)',
+    snippet: '{{$b64_decode({{encoded_b64}})}}',
+    description: 'Base64 解码为 UTF-8 明文（兼容 URL-safe 与省略填充）',
+  },
+  {
+    name: 'json_dumps',
+    category: 'calc',
+    signature: '$json_dumps(value)',
+    snippet: '{{$json_dumps({"b":2,"a":1})}}',
+    description: '将对象或 JSON 字符串序列化为紧凑 JSON 文本',
+  },
+  {
+    name: 'regex_extract',
+    category: 'string',
+    signature: '$regex_extract(text, pattern, group?)',
+    snippet: '{{$regex_extract({{raw_text}}, id=(\\d+))}}',
+    description: '对文本执行正则匹配并提取首个匹配或指定分组',
+  },
+  {
+    name: 'aes_cbc_decrypt',
+    category: 'crypto',
+    signature: '$aes_cbc_decrypt(key_b64, ciphertext_b64, iv_b64?)',
+    snippet: '{{$aes_cbc_decrypt({{aes_key_b64}}, {{_resp_text}})}}',
+    description: 'AES-CBC 对称解密并输出 UTF-8 明文（自动去除 PKCS7 填充）',
+  },
+  {
+    name: 'aes_gcm_decrypt',
+    category: 'crypto',
+    signature: '$aes_gcm_decrypt(key_b64, ciphertext_b64)',
+    snippet: '{{$aes_gcm_decrypt({{aes_key_b64}}, {{_resp_text}})}}',
+    description: 'AES-GCM 对称解密 Base64(12B nonce + cipher) 并输出 UTF-8 明文',
+  },
+  {
+    name: 'sm4_cbc_decrypt',
+    category: 'crypto',
+    signature: '$sm4_cbc_decrypt(key, ciphertext_b64, iv?)',
+    snippet: '{{$sm4_cbc_decrypt({{sm4_key}}, {{_resp_text}})}}',
+    description: '国密 SM4-CBC 对称解密并输出 UTF-8 明文',
+  },
+  {
+    name: 'hmac_sha256_b64',
+    category: 'crypto',
+    signature: '$hmac_sha256_b64(key, msg)',
+    snippet: '{{$hmac_sha256_b64({{api_secret}}, payload)}}',
+    description: '计算 HMAC-SHA256 签名并输出 Base64 编码结果',
+  },
 ];
 
 export type VariableOrigin = 'global' | 'secret' | 'auth' | 'service_url' | 'extracted' | 'pre_var';

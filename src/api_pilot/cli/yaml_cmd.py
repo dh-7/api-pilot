@@ -361,6 +361,11 @@ def _run_project_yaml_dir(
                 dump_pre_var_step(s) if not isinstance(s, dict) else dict(s)
                 for s in spec.pre_vars
             ]
+        if getattr(spec, "post_vars", None):
+            case_item["post_vars"] = [
+                dump_pre_var_step(s) if not isinstance(s, dict) else dict(s)
+                for s in spec.post_vars
+            ]
         matched_resp_schema = _resolve_contract_response_schema(
             spec,
             contracts_exact,

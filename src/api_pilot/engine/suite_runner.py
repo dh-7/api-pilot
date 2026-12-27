@@ -32,6 +32,7 @@ from api_pilot.engine.env_auth import _EnvAuthManager, _MultiProfileAuthRegistry
 from api_pilot.engine.http_transport import _disable_cookie_persistence
 from api_pilot.engine.pre_vars import (
     case_uses_helper_hook,
+    expand_case_post_var_steps,
     expand_case_pre_var_steps,
     run_test_helper_probe,
 )
@@ -84,6 +85,25 @@ def _extract_referenced_vars(
 
     req = case_payload.get("request") or {}
     _walk(req, exclude=produced_by_pre_vars)
+    expanded_post, _post_err = expand_case_post_var_steps(
+        case_payload.get("post_vars"),
+        env_pre_var_presets,
+    )
+    for step in expanded_post:
+        kind = str(step.get("kind") or "expr").strip().lower()
+        if kind == "expr":
+            _walk(step.get("expr"), exclude=produced_by_pre_vars)
+            vname = str(step.get("name") or "").strip()
+            if vname:
+                produced_by_pre_vars.add(vname)
+        elif kind == "helper":
+            _walk(step.get("query"), exclude=produced_by_pre_vars)
+            _walk(step.get("json_body"), exclude=produced_by_pre_vars)
+            for ext in step.get("extract") or []:
+                if isinstance(ext, dict):
+                    vname = str(ext.get("var_name") or "").strip()
+                    if vname:
+                        produced_by_pre_vars.add(vname)
     _walk(case_payload.get("assertions") or [], exclude=produced_by_pre_vars)
     _walk(case_payload.get("dataset_rows") or [], exclude=produced_by_pre_vars)
     _walk(case_payload.get("data_checks") or [], exclude=produced_by_pre_vars)
@@ -113,13 +133,22 @@ def _extract_referenced_vars(
                 if root and root.isidentifier() and root not in produced_by_pre_vars:
                     found.add(root)
 
-    # 剥离引擎内置只读请求元变量
-    found.discard("_req_method")
-    found.discard("_req_path")
+    # 剥离引擎内置只读请求/响应元变量
+    for meta_var in (
+        "_req_method",
+        "_req_path",
+        "_resp_status",
+        "_resp_text",
+        "_resp_headers_json",
+    ):
+        found.discard(meta_var)
     return found
 
 
-def _extract_case_declared_vars(case_payload: dict[str, Any]) -> set[str]:
+def _extract_case_declared_vars(
+    case_payload: dict[str, Any],
+    env_pre_var_presets: dict[str, Any] | None = None,
+) -> set[str]:
     declared: set[str] = set()
     for er in case_payload.get("extract") or []:
         if isinstance(er, dict):
@@ -131,6 +160,22 @@ def _extract_case_declared_vars(case_payload: dict[str, Any]) -> set[str]:
             for er in dc.get("extract") or []:
                 if isinstance(er, dict):
                     vname = str(er.get("var_name") or "").strip()
+                    if vname:
+                        declared.add(vname)
+    post_steps, _post_err = expand_case_post_var_steps(
+        case_payload.get("post_vars"),
+        env_pre_var_presets,
+    )
+    for step in post_steps:
+        kind = str(step.get("kind") or "expr").strip().lower()
+        if kind == "expr":
+            vname = str(step.get("name") or "").strip()
+            if vname:
+                declared.add(vname)
+        elif kind == "helper":
+            for ext in step.get("extract") or []:
+                if isinstance(ext, dict):
+                    vname = str(ext.get("var_name") or "").strip()
                     if vname:
                         declared.add(vname)
     return declared
@@ -148,6 +193,8 @@ def _is_stateless_independent(
     if case_payload.get("extract"):
         return False
     if case_payload.get("for_each") or case_payload.get("skip_if"):
+        return False
+    if _extract_case_declared_vars(case_payload, env_pre_var_presets):
         return False
     if case_uses_helper_hook(case_payload, env_pre_var_presets):
         return False
@@ -353,7 +400,7 @@ def execute_suite_run(
 
     extracted_vars: set[str] = set()
     for c_item in cases:
-        extracted_vars.update(_extract_case_declared_vars(c_item))
+        extracted_vars.update(_extract_case_declared_vars(c_item, active_pre_var_presets))
     if isinstance(auth_config, dict) and auth_config.get("type"):
         exp_var = str(auth_config.get("export_var") or "access_token").strip()
         if exp_var:
@@ -452,7 +499,9 @@ def execute_suite_run(
             code = str(case_payload.get("case_code") or "").strip()
             if code:
                 status_by_code[code] = agg_status
-            declared_vars = _extract_case_declared_vars(case_payload)
+            declared_vars = _extract_case_declared_vars(
+                case_payload, active_pre_var_presets
+            )
             if agg_status in {"failed", "error", "skipped"}:
                 if code:
                     failed_or_skipped_codes[code] = agg_status

@@ -87,7 +87,12 @@ class ApiPilotHttpClient:
         self._config = config
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
-        self._sensitive_values: tuple[str, ...] = tuple(config.extra_redacted_values)
+        sensitive_values = list(config.extra_redacted_values)
+        if config.api_token is not None:
+            token_value = config.api_token.get_secret_value()
+            if token_value and token_value not in sensitive_values:
+                sensitive_values.append(token_value)
+        self._sensitive_values: tuple[str, ...] = tuple(sensitive_values)
 
     @property
     def config(self) -> McpServerConfig:
@@ -435,6 +440,32 @@ class ApiPilotHttpClient:
                 "har_text": har_json,
                 "preserve_existing_metadata": True,
             },
+        )
+        return dict(data) if isinstance(data, dict) else {}
+
+    async def put_project_domain_context(
+        self,
+        project_id: int,
+        domain_context: dict[str, Any],
+    ) -> dict[str, Any]:
+        """幂等更新项目级持久化领域业务上下文（走服务端 RBAC/脱敏/预算校验）。"""
+        data, _ = await self._request_json(
+            "PUT",
+            f"/api/v1/projects/{project_id}/domain-context",
+            json_body=domain_context,
+        )
+        return dict(data) if isinstance(data, dict) else {}
+
+    async def put_endpoint_domain_context(
+        self,
+        endpoint_id: int,
+        domain_context: dict[str, Any],
+    ) -> dict[str, Any]:
+        """幂等更新端点级持久化领域业务上下文（不修改 contract_hash）。"""
+        data, _ = await self._request_json(
+            "PUT",
+            f"/api/v1/endpoints/{endpoint_id}/domain-context",
+            json_body=domain_context,
         )
         return dict(data) if isinstance(data, dict) else {}
 

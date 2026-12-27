@@ -64,10 +64,10 @@ STRICT GUARDRAILS:
 3. Keep "summary" concise (<= 2 sentences) and output compact JSON only.
 4. For scope='case_spec', return raw JSON: {"summary": "...", "patched_case": {...}}.
 5. For scope='data_file', return raw JSON: {"summary": "...", "dataset_row_patch": {...}}.
-6. Fields auth_profile, data_checks, load_profile, pre_vars (including external helper hooks),
-   and request.method are locked by platform guardrails and cannot be changed. When the diagnosis
-   root_cause cites a bound auth_profile mismatch, describe it accurately in "summary" rather than
-   fabricating environment slot bugs."""
+6. Fields auth_profile, data_checks, load_profile, pre_vars, post_vars (including external helper
+   hooks), and request.method are locked by platform guardrails and cannot be changed. When the
+   diagnosis root_cause cites a bound auth_profile mismatch, describe it accurately in "summary"
+   rather than fabricating environment slot bugs."""
 
 
 class RepairNotFoundError(LookupError):
@@ -145,6 +145,9 @@ _ASSERTION_STRENGTH_WEIGHT: dict[str, int] = {
     "json_schema": 3,
     "binary_sha256_eq": 3,
     "repeat_consistent_jsonpath": 3,
+    "var_eq": 3,
+    "var_contains": 3,
+    "var_jsonpath_eq": 3,
 }
 
 
@@ -207,9 +210,15 @@ def _enforce_repair_invariants(
     orig_spec: dict[str, Any],
     patched_spec: dict[str, Any],
 ) -> dict[str, Any]:
-    """锁定 AI 修复补丁的高敏字段（含 pre_vars/外部 Helper Hook）与 HTTP 方法，三阶段一致生效。"""
+    """锁定 AI 修复补丁的高敏字段（含 pre_vars/post_vars/Helper Hook）与 HTTP 方法。"""
     enforced = dict(patched_spec)
-    for locked_key in ("auth_profile", "data_checks", "load_profile", "pre_vars"):
+    for locked_key in (
+        "auth_profile",
+        "data_checks",
+        "load_profile",
+        "pre_vars",
+        "post_vars",
+    ):
         if locked_key in orig_spec:
             enforced[locked_key] = orig_spec[locked_key]
         else:
@@ -747,7 +756,7 @@ async def verify_repair_proposal(
         target_payload["for_each"] = (
             patched_spec.for_each.model_dump() if patched_spec.for_each is not None else None
         )
-        # 保留原用例 auth_profile、data_checks、load_profile 与 pre_vars，严禁补丁篡改外部 Hook
+        # 保留原用例高敏与前置/后置管道字段，严禁补丁篡改外部 Hook
         orig_auth_profile = getattr(test_case, "auth_profile", None)
         if orig_auth_profile:
             target_payload["auth_profile"] = orig_auth_profile
@@ -762,6 +771,11 @@ async def verify_repair_proposal(
             target_payload["pre_vars"] = orig_pre_vars
         else:
             target_payload.pop("pre_vars", None)
+        orig_post_vars = list(getattr(test_case, "post_vars", None) or [])
+        if orig_post_vars:
+            target_payload["post_vars"] = orig_post_vars
+        else:
+            target_payload.pop("post_vars", None)
 
     execution_cases.append(target_payload)
 

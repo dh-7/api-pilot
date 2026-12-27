@@ -192,6 +192,9 @@ const ASSERTION_TYPE_LABEL_MAP: Record<string, string> = {
   ws_any_message_contains: 'WebSocket 任意消息包含 (ws_any_message_contains)',
   ws_last_jsonpath_eq: 'WebSocket 末帧 JSONPath 等于 (ws_last_jsonpath_eq)',
   ws_close_code_eq: 'WebSocket 关闭码等于 (ws_close_code_eq)',
+  var_eq: '变量等于 (var_eq)',
+  var_contains: '变量包含 (var_contains)',
+  var_jsonpath_eq: '变量 JSONPath 等于 (var_jsonpath_eq)',
 };
 
 const ASSERTION_TYPE_DESCRIPTION_MAP: Record<string, string> = {
@@ -199,6 +202,9 @@ const ASSERTION_TYPE_DESCRIPTION_MAP: Record<string, string> = {
   ws_any_message_contains: '校验任意一条已接收的 WebSocket 文本/JSON 消息包含期望关键字。',
   ws_last_jsonpath_eq: '对 WebSocket 末帧可解析 JSON 执行 JSONPath 取值并与期望值严格比较。',
   ws_close_code_eq: '校验 WebSocket 会话结束时的关闭码（close_code），默认正常关闭为 1000。',
+  var_eq: '将前置/后置变量或提取变量的值与期望字符串严格比较。',
+  var_contains: '校验变量值包含期望关键字子串。',
+  var_jsonpath_eq: '将变量中的 JSON 文本按 JSONPath 取值并与期望值严格比较。',
 };
 
 export function formatCaseTypeLabel(caseType: string): string {

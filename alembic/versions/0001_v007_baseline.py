@@ -21,7 +21,7 @@ down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-# V008~V016 增量迁移独立创建的表、列与索引，在离线 --sql 基线中剥离，确保全链脚本可顺序执行
+# V008~V017 增量迁移独立创建的表、列与索引，在离线 --sql 基线中剥离，确保全链脚本可顺序执行
 _POST_V007_TABLES: frozenset[str] = frozenset(
     {
         "project_data_files",
@@ -59,6 +59,7 @@ _POST_V007_COLUMNS: dict[str, frozenset[str]] = {
             "auth_profile",
             "data_checks",
             "pre_vars",
+            "post_vars",
         }
     ),
     "test_suites": frozenset(

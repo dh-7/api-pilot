@@ -118,10 +118,13 @@ const emit = defineEmits<{
             <NDescriptionsItem label="优先级">{{ detailCase.priority }}</NDescriptionsItem>
             <NDescriptionsItem label="鉴权槽位">{{ detailCase.auth_profile || '默认环境 auth_config' }}</NDescriptionsItem>
             <NDescriptionsItem label="数据校验 / 预处理">
-              {{ detailCase.data_checks?.length ?? 0 }} 条校验 · {{ detailCase.pre_vars?.length ?? 0 }} 步预处理
+              {{ detailCase.data_checks?.length ?? 0 }} 条校验 · {{ detailCase.pre_vars?.length ?? 0 }} 步前置 · {{ detailCase.post_vars?.length ?? 0 }} 步后置
             </NDescriptionsItem>
             <NDescriptionsItem v-if="(detailCase.pre_vars?.length ?? 0) > 0" label="前置变量 (pre_vars)" :span="2">
               <PreVarsEditor :model-value="detailCase.pre_vars ?? []" readonly />
+            </NDescriptionsItem>
+            <NDescriptionsItem v-if="(detailCase.post_vars?.length ?? 0) > 0" label="后置变量加工 (post_vars)" :span="2">
+              <PreVarsEditor :model-value="detailCase.post_vars ?? []" readonly />
             </NDescriptionsItem>
             <NDescriptionsItem label="前置条件" :span="2">
               <ul class="compact-list">

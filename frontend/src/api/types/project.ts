@@ -1,3 +1,4 @@
+import type { SkipCondition } from './case';
 import type { ReasoningEffort } from './common';
 
 export interface DomainStateMachine {
@@ -147,11 +148,14 @@ export interface PreVarExprStep {
   name: string;
   expr: string;
   sensitive?: boolean;
+  /** 可选步骤执行条件：条件不满足时跳过该步骤（pre_vars 与 post_vars 共用）。 */
+  when?: SkipCondition | null;
 }
 
 export interface PreVarPresetStep {
   kind: 'preset';
   preset: string;
+  when?: SkipCondition | null;
 }
 
 export interface PreVarHelperStep {
@@ -162,6 +166,7 @@ export interface PreVarHelperStep {
   json_body?: unknown;
   extract: HelperExtractRule[];
   sensitive?: boolean;
+  when?: SkipCondition | null;
 }
 
 export type PreVarStep = PreVarExprStep | PreVarPresetStep | PreVarHelperStep;

@@ -5,7 +5,19 @@ from __future__ import annotations
 import json
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from api_pilot.schemas.domain_context import (
+    DOMAIN_CONTEXT_MAX_TOTAL_CHARS,
+    DomainContextSpec,
+)
 
 PositiveInt32 = Annotated[int, Field(ge=1, le=2_147_483_647)]
 HttpMethodFilter = Literal["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
@@ -154,6 +166,48 @@ class ImportRecordedHarInput(_BaseToolInput):
         if not isinstance(parsed, dict) or not isinstance(parsed.get("log"), dict):
             raise ValueError("har_json 必须为包含 log 对象的 HAR 1.2 JSON")
         return stripped
+
+
+class SyncDomainContextInput(_BaseToolInput):
+    """将只读扫描出的领域业务上下文幂等同步至项目级或端点级持久化配置。"""
+
+    project_id: PositiveInt32 | None = Field(
+        default=None,
+        description="目标项目 ID；未传 endpoint_id 时必须提供或使用默认 APIPILOT_PROJECT_ID。",
+    )
+    endpoint_id: PositiveInt32 | None = Field(
+        default=None,
+        description="可选端点 ID；传入时仅更新该端点的 domain_context，否则更新项目级。",
+    )
+    domain_context: dict[str, Any] = Field(
+        description=(
+            "符合 DomainContextSpec 的结构化领域上下文 JSON 对象"
+            "（business_rules/state_machines/error_codes/role_matrix/code_summary，"
+            "序列化总字符数上限 16,000）。"
+        ),
+    )
+
+    @field_validator("domain_context")
+    @classmethod
+    def _validate_domain_context_payload(cls, value: dict[str, Any]) -> dict[str, Any]:
+        try:
+            serialized = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("domain_context 必须为可 JSON 序列化的对象") from exc
+        if len(serialized) > DOMAIN_CONTEXT_MAX_TOTAL_CHARS:
+            raise ValueError(
+                f"domain_context 总长度（{len(serialized)} 字符）超出上限 "
+                f"{DOMAIN_CONTEXT_MAX_TOTAL_CHARS} 字符"
+            )
+        try:
+            spec = DomainContextSpec.model_validate(value)
+        except ValidationError as exc:
+            raise ValueError(f"domain_context 不符合 DomainContextSpec 规范: {exc}") from exc
+        if spec.serialized_chars() > DOMAIN_CONTEXT_MAX_TOTAL_CHARS:
+            raise ValueError(
+                f"domain_context 总长度超出上限 {DOMAIN_CONTEXT_MAX_TOTAL_CHARS} 字符"
+            )
+        return value
 
 
 class DebugDraftRequestInput(_BaseToolInput):

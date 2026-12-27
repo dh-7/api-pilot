@@ -18,6 +18,7 @@ from pydantic import (
 PRE_VAR_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 PRESET_OR_HOOK_KEY_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
 MAX_CASE_PRE_VARS = 30
+MAX_CASE_POST_VARS = MAX_CASE_PRE_VARS
 MAX_ENV_PRE_VAR_PRESETS = 20
 MAX_PRESET_STEPS = 20
 MAX_EFFECTIVE_PRE_VAR_STEPS = 40
@@ -47,7 +48,8 @@ _SECRET_HEADER_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _TEMPLATE_REF_RE = re.compile(r"\{\{.+?\}\}")
-_RESERVED_VAR_PREFIXES = ("_req_",)
+_RESERVED_VAR_PREFIXES = ("_req_", "_resp_")
+_WHEN_OPERATORS = frozenset({"eq", "ne", "empty", "not_empty", "contains", "not_contains"})
 
 HelperExtractSource = Literal["json", "header", "cookie", "regex", "text"]
 HelperExtractMatchMode = Literal["first", "all", "count", "last"]
@@ -59,11 +61,26 @@ def _validate_var_name(raw: str) -> str:
         raise ValueError(
             f"Invalid pre_var name {raw!r}: must match ^[a-zA-Z_][a-zA-Z0-9_]{{0,63}}$"
         )
-    if cleaned.startswith(_RESERVED_VAR_PREFIXES):
-        raise ValueError(
-            f"pre_var name {cleaned!r} uses reserved prefix '_req_'"
-        )
+    for reserved in _RESERVED_VAR_PREFIXES:
+        if cleaned.startswith(reserved):
+            raise ValueError(
+                f"pre_var name {cleaned!r} uses reserved prefix '{reserved}'"
+            )
     return cleaned
+
+
+def _validate_when_condition(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    """校验复用的 SkipCondition 结构条件开关：left 必填且 operator 在安全白名单内。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("when condition must be a mapping")
+    if not str(raw.get("left") or "").strip():
+        raise ValueError("when condition requires non-empty 'left'")
+    operator = str(raw.get("operator") or "eq").strip().lower()
+    if operator not in _WHEN_OPERATORS:
+        raise ValueError(f"Unsupported when condition operator: {operator!r}")
+    return raw
 
 
 def _validate_preset_or_hook_key(raw: str, *, label: str) -> str:
@@ -137,11 +154,17 @@ class PreVarExprStep(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     expr: str = Field(min_length=1, max_length=MAX_PRE_VAR_EXPR_CHARS)
     sensitive: bool = False
+    when: dict[str, Any] | None = None
 
     @field_validator("name")
     @classmethod
     def _check_name(cls, value: str) -> str:
         return _validate_var_name(value)
+
+    @field_validator("when")
+    @classmethod
+    def _check_when(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return _validate_when_condition(value)
 
     @field_validator("expr")
     @classmethod
@@ -158,11 +181,17 @@ class PreVarPresetStep(BaseModel):
 
     kind: Literal["preset"] = "preset"
     preset: str = Field(min_length=1, max_length=32)
+    when: dict[str, Any] | None = None
 
     @field_validator("preset")
     @classmethod
     def _check_preset(cls, value: str) -> str:
         return _validate_preset_or_hook_key(value, label="pre_var preset")
+
+    @field_validator("when")
+    @classmethod
+    def _check_when(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return _validate_when_condition(value)
 
 
 class PreVarHelperStep(BaseModel):
@@ -177,11 +206,17 @@ class PreVarHelperStep(BaseModel):
     json_body: Any = None
     extract: list[HelperExtractRule] = Field(min_length=1, max_length=10)
     sensitive: bool = False
+    when: dict[str, Any] | None = None
 
     @field_validator("helper")
     @classmethod
     def _check_helper(cls, value: str) -> str:
         return _validate_preset_or_hook_key(value, label="helper hook")
+
+    @field_validator("when")
+    @classmethod
+    def _check_when(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return _validate_when_condition(value)
 
     @field_validator("path")
     @classmethod
@@ -246,12 +281,17 @@ def dump_pre_var_step(step: PreVarStep) -> dict[str, Any]:
         }
         if step.sensitive:
             out["sensitive"] = True
+        if step.when is not None:
+            out["when"] = dict(step.when)
         return out
     if isinstance(step, PreVarPresetStep):
-        return {
+        out_preset: dict[str, Any] = {
             "kind": "preset",
             "preset": step.preset,
         }
+        if step.when is not None:
+            out_preset["when"] = dict(step.when)
+        return out_preset
     out_helper: dict[str, Any] = {
         "kind": "helper",
         "helper": step.helper,
@@ -265,19 +305,43 @@ def dump_pre_var_step(step: PreVarStep) -> dict[str, Any]:
         out_helper["json_body"] = step.json_body
     if step.sensitive:
         out_helper["sensitive"] = True
+    if step.when is not None:
+        out_helper["when"] = dict(step.when)
     return out_helper
+
+
+def _validate_case_var_steps(
+    steps: list[PreVarStep],
+    *,
+    label: str,
+    max_steps: int,
+) -> list[PreVarStep]:
+    if len(steps) > max_steps:
+        raise ValueError(f"{label} cannot exceed {max_steps} steps")
+    helper_count = sum(1 for item in steps if isinstance(item, PreVarHelperStep))
+    if helper_count > MAX_HELPER_CALLS_PER_CASE:
+        raise ValueError(
+            f"{label} cannot contain more than {MAX_HELPER_CALLS_PER_CASE} helper calls"
+        )
+    return steps
 
 
 def validate_case_pre_vars(steps: list[PreVarStep]) -> list[PreVarStep]:
     """校验单用例 pre_vars 总步数与外部 Helper 调用次数上限。"""
-    if len(steps) > MAX_CASE_PRE_VARS:
-        raise ValueError(f"pre_vars cannot exceed {MAX_CASE_PRE_VARS} steps")
-    helper_count = sum(1 for item in steps if isinstance(item, PreVarHelperStep))
-    if helper_count > MAX_HELPER_CALLS_PER_CASE:
-        raise ValueError(
-            f"pre_vars cannot contain more than {MAX_HELPER_CALLS_PER_CASE} helper calls"
-        )
-    return steps
+    return _validate_case_var_steps(
+        steps,
+        label="pre_vars",
+        max_steps=MAX_CASE_PRE_VARS,
+    )
+
+
+def validate_case_post_vars(steps: list[PreVarStep]) -> list[PreVarStep]:
+    """校验单用例 post_vars 总步数与外部 Helper 调用次数上限。"""
+    return _validate_case_var_steps(
+        steps,
+        label="post_vars",
+        max_steps=MAX_CASE_POST_VARS,
+    )
 
 
 class PreVarPresetConfig(BaseModel):

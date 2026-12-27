@@ -865,6 +865,7 @@ def clone_case(
         auth_profile=getattr(src, "auth_profile", None),
         data_checks=copy.deepcopy(list(getattr(src, "data_checks", None) or [])),
         pre_vars=copy.deepcopy(list(getattr(src, "pre_vars", None) or [])),
+        post_vars=copy.deepcopy(list(getattr(src, "post_vars", None) or [])),
         version=1,
         contract_fingerprint=None,
         yaml_path=None,
@@ -1079,6 +1080,12 @@ def update_case(
         test_case.pre_vars = (
             [dump_pre_var_step(step) for step in payload.pre_vars]
             if payload.pre_vars is not None
+            else []
+        )
+    if "post_vars" in updates:
+        test_case.post_vars = (
+            [dump_pre_var_step(step) for step in payload.post_vars]
+            if payload.post_vars is not None
             else []
         )
     if getattr(test_case, "for_each", None) is not None:
