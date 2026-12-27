@@ -605,3 +605,14 @@
   - **Scope**: `frontend/src/{api/*,utils/*,components/cases/*,components/endpoints/EndpointImportModal.vue,views/{QuickDebugView,RunDetailView}.vue}`
 - [x] **T30-6: 前后端 SSE/GraphQL 全链路专项测试、文档同步与全栈唯一门禁 `scripts/verify.ps1`**
   - **Scope**: `tests/test_phase30_sse_and_graphql.py`、`frontend/src/__tests__/{phase30SseGraphql,caseFormCodec}.test.ts`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`
+
+## Phase 31 核心千行巨石文件二次绞杀者拆包（零迁移 / 零新依赖）
+
+- [x] **T31-1: `ai_job_service.py` 拆包为 `services/ai_jobs/` 子包（门面 111 行）**
+  - **Scope**: `src/api_pilot/services/ai_job_service.py`、`src/api_pilot/services/ai_jobs/{__init__,exceptions,locks,lifecycle,submitters,executors}.py`
+- [x] **T31-2: `case_runner.py` 抽离 `case_helpers.py` 与 `case_loops.py`（主文件 736 行）**
+  - **Scope**: `src/api_pilot/engine/{case_runner,case_helpers,case_loops}.py`
+- [x] **T31-3: `pytest_exporter.py` 拆包为 `services/pytest_export/` 子包（门面 50 行）**
+  - **Scope**: `src/api_pilot/services/pytest_exporter.py`、`src/api_pilot/services/pytest_export/{__init__,templates,sanitizer,packager}.py`
+- [x] **T31-4: 拆包契约回归单测与全栈唯一门禁 `scripts/verify.ps1` 验收**
+  - **Scope**: `tests/test_phase31_strangler_contracts.py`、`docs/{TASKS,PROGRESS}.md`
