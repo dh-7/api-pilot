@@ -1,68 +1,177 @@
 # ApiPilot
 
-AI 驱动的企业级自动化接口测试生成、执行、根因诊断与受控自愈平台（FastAPI 无状态 API 集群 + 独立 `api-pilot worker` 执行池 + PostgreSQL 16 + Redis 7 + Vue 3 工作台 + 无头 CI/CD 工具链）。
+<p align="center">
+  <strong>AI 驱动的企业级接口自动化测试生成、隔离执行、根因诊断与受控自愈平台</strong>
+</p>
 
-## 核心能力
-- **多源接口资产导入与字段级契约影响分析**：支持 OpenAPI 3.x（`.json` / `.yaml` / `.yml`）与 Swagger 2.0 文件上传或 HTTP(S) URL 导入，内置 SSRF 逐跳重定向拦截与上传限流（`413`）；支持 `/openapi/diff` 输出字段级 Diff、破坏性变更标记及受影响用例分析，并支持 cURL 与 Postman Collection v2.0/v2.1 导入。
-- **AI 用例生成、实测响应探测、用例卫生与双版本差分评测**：支持单接口多策略生成、深层递归 Schema 遍历 + 纯 Python IPOG Pairwise 组合、DDT 参数矩阵与 7 态双指标覆盖率（`design_coverage_rate` + `verified_pass_rate`）；生成时可结合接口 `description`、合法基线请求、脱敏环境上下文及隔离实测响应骨架，支持逐条局部定向修复、2xx/4xx 反幻觉清洗、H1~H4 用例卫生检查与 `draft` 审核门禁，并内置 `api-pilot eval-llm` 双版本差分评测基准（支持 `--report-md` 导出中文 Markdown 报告）。
-- **双引擎数据库 SSOT 与纯 Alembic `V014` 迁移体系**：支持 PostgreSQL 16（`psycopg[binary]` + `JSONB`）与 SQLite 3.x，`V008+` 全量收敛为纯 Alembic 单轨托管；用例与 DDT 数据集（`ProjectDataFile`）统一以数据库为单一事实源（DB SSOT），新增支持 `.csv`（UTF-8/BOM/GBK）与 `.xlsx`（流式防 Zip Bomb 与防公式注入）表格化 DDT 导入导出，以及防代码注入的独立 `pytest + httpx` ZIP 代码包导出（`api-pilot export-pytest`）。
-- **专业 QA 核心能力（`V013` ~ `V014`）**：支持环境多角色身份槽位 `auth_profiles` 与自动角色推断绑定（惰性握手、并行零串权、`auth_profile="none"`、默认槽位故障隔离）；高危破坏性写操作识别（R1/R2/R3）与全入口审批 `409` 防线；`TestSuite.setup_failure_policy`（`fail_fast | dependents_only` 精准变量依赖传递闭包）；10 个零新依赖企业加密/签名动态函数（AES-CBC/SM3/SM4-CBC/RSA-OAEP/RSA-PSS/RSA-PKCS1/JWT/canonical_json，随机 IV、异常零私钥回显）；声明式只读 PostgreSQL/SQLite/Redis 数据校验 `data_checks`（IP Pinning、会话级 `default_transaction_read_only=on`、词法防 `E'...'` 绕过、`set_authorizer` + 进度超时中断、禁自读平台库、9 命令白名单）；批量编辑/删除（含套件行锁清理与 `CaseRevision` 快照）；独立多 Tab 快速调试工作台（`/projects/:pid/debug`，`sessionStorage` 全字段脱敏）。
-- **生产稳定性与安全加固（`V012`）**：执行流式回传采用 `"rb"` 字节偏移增量读与 `RunDetailView` 服务端分页；持久化可独立轮转/吊销项目 Mock Token（移除 `?mock_token=` Query 明文）；`/metrics?scope=process|cluster|all` 无 DB 依赖进程监控分离；批量失败诊断异步化（`diagnose_run` 去重 `409`）；`APP_ENV=prod` + `RUN_DISPATCH_MODE=worker` 禁止 SQLite；Prompt 专用 OpenAPI Schema 智能裁剪器与前后端巨石文件绞杀者拆包。
-- **分布式 Worker 执行池、NDJSON 流式上报与增量重跑**：支持 `RUN_DISPATCH_MODE=worker` 多实例 API + `api-pilot worker` 进程池（PostgreSQL `SKIP LOCKED` 抢占、租约心跳与过期孤儿收割）、Redis 7 分布式锁/Lua 限流/Pub-Sub 取消广播、`stdin` 安全传参（磁盘不留密钥）、NDJSON 实时增量落库（保留 `timed_out`/`interrupted` 前已完成结果）、`POST /runs/{rid}/rerun-incomplete` 增量续跑与无状态独立用例并发执行。
-- **7 类 AI 根因诊断与受控自愈回滚闭环**：输出 7 类归因并硬锁 `real_bug` 禁止修改用例；对可自修类别生成 Unified Diff 提案，经反放宽校验与带前置回放的隔离沙箱验证后由人工审核应用，并留存 `case_revisions` 历史快照支持一键回滚。
-- **企业级安全、OIDC SSO、增强报告与集群可观测性**：
-  - **认证与鉴权**：默认开启 `AUTH_ENABLED=true` 与 `ALLOW_PRIVATE_NETWORK_URLS=false`；支持本地 JWT（`token_version` 即时吊销）、企业 OIDC / OAuth2 + PKCE 单点登录、项目级 RBAC、`ap_live_` CI Token 与不可变审计日志。
-  - **加密与备份恢复**：支持 `enc:v2:` AES-256-GCM 静态加密与 `api-pilot rotate-key` 单事务密钥轮转；支持 SQLite 在线热备、`pg_dump`/`pg_restore` 与跨方言 `logical_snapshot.tar.gz` 备份及校验恢复。
-  - **可观测性与报告**：全链路 `X-Request-ID`、`/health/ready`（含 DB 迁移版本与 Redis 探活）、`/metrics` Prometheus 集群指标（排队数、运行数、在线 Worker、待审核草稿数）及预置 Grafana 大盘模板 [grafana-dashboard-apipilot.json](deploy/monitoring/grafana-dashboard-apipilot.json)；支持 JUnit XML、简体中文增强交互 HTML 报告（七态覆盖率与历史回归对比）及 `GET /runs/{rid}/compare`。
-- **Web 可视化工作台**：基于 Vue 3 + TypeScript + Naive UI，涵盖登录与 OIDC SSO、项目概览、资产/用例审核门禁、DDT、测试集并发与草稿试跑、流式运行报告与历史回归对比、自愈回滚、RBAC/审计/运维面板。
+<p align="center">
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-0D9488.svg" /></a>
+  <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-3776AB.svg" />
+  <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-0.115%2B-009688.svg" />
+  <img alt="Vue 3 + Naive UI" src="https://img.shields.io/badge/Frontend-Vue%203%20%2B%20Naive%20UI-42B883.svg" />
+  <img alt="Zero eval/exec" src="https://img.shields.io/badge/Security-Zero%20eval%2Fexec-1E293B.svg" />
+</p>
 
-## 环境要求
-- Windows / Linux
-- Python 3.12+ & [`uv`](https://docs.astral.sh/uv/)
-- Node.js 20+ & `npm`（开发或构建前端时使用）
-- Docker & Docker Compose（生产集群容器化部署：PostgreSQL 16 + Redis 7）或 Kubernetes 1.26+（参考 `deploy/k8s/`）
+<p align="center">
+  <strong>简体中文</strong> | <a href="README_EN.md">English</a>
+</p>
 
-## 快速开始
+---
 
-### 1. 本地开发与一体化运行（离线 SQLite + 内存协同回退）
+**ApiPilot** 面向真实研发与 QA 团队，解决传统 AI 测试工具“**幻觉多、误报高、生成代码不安全、平台强锁定**”四大痛点。平台基于声明式标准化中间协议 `TestCaseSpec`，打通 **OpenAPI / Swagger / HAR / Postman / cURL 资产导入 → 实测探测与 AI 用例生成 → 19 条确定性卫生护栏 → 隔离子进程执行与只读数据校验 → 7 类 AI 根因诊断 → 受控自愈回滚 → 独立 `pytest` 导出** 全生命周期闭环。
+
+## 为什么选择 ApiPilot（4 大核心差异化能力）
+
+1. **AI 受控自愈与 7 类根因诊断（绝不放宽断言掩盖真 Bug）**
+   - 聚合契约变更、执行快照、历史趋势与响应体给出 7 类归因（`real_bug | outdated_case | invalid_test_data | env_issue | network_error | contract_change | indeterminate`）。
+   - **硬核护栏**：对 `real_bug`、非正主键零值逃逸（如 `GET /user/0` 返回 200 零值对象）等真实缺陷**强制禁修**；对可自愈条目输出 Unified Diff、锁定高敏字段/防断言放宽、经**带前置链路回放的隔离沙箱验证**后由人工确认应用，并留存 `case_revisions` 版本快照一键回滚。
+2. **19 条声明式反幻觉卫生护栏（H1 ~ H19）+ 双版本差分评测**
+   - `services/hygiene/` 采用声明式管线（`pre` 10 条 + 2xx/4xx 接地清洗 + `post` 9 条），系统性根治大模型常见幻觉：单接口误标 `setup`、公开接口机械断言 401/403、标量候选列表误用 `jsonpath_eq`、重放序列错配、`HEAD/204/304` 误加 `json_schema`、冗余鉴权头污染、未授权安全用例被自动鉴权覆盖、错位文本断言与非法角色槽位等。
+   - 内置 `api-pilot eval-llm` 双版本差分基准（健康版测误报率、缺陷版测真实检出率，支持 `ecommerce` / `ticketing` / `rbac` / `all` 场景与 `--report-md` 中文报告）。
+3. **零 `eval/exec` 企业级纵深安全基线**
+   - 严禁执行大模型生成的任意代码；全部用例以声明式协议经 Pydantic v2 校验并在独立隔离子进程（`-B`、`stdin` 内存注入凭据、最小白名单环境变量、POSIX `RLIMIT`）中运行，支持只读容器根文件系统。
+   - 内置 `httpcore` 建连期 IP Pinning SSRF 防护、AES-256-GCM（`enc:v2:`）静态加密与密钥轮转、项目级 RBAC + OIDC/PKCE SSO、只读 PostgreSQL/SQLite/Redis 数据校验器（`data_checks`）与高危破坏性写操作审批 HTTP `409` 防线。
+4. **无厂商锁定的独立 `pytest + httpx` 导出与 GitOps 无头 CLI**
+   - 一键将任意测试集导出为防代码注入、纯数据驱动的独立 `pytest + httpx` ZIP 工程包（`api-pilot export-pytest`），解压即跑，彻底消除平台锁定顾虑。
+   - 原生支持无数据库 GitOps CLI（`run-yaml` / `run-bundle`）、远程 CI Token 触发（`trigger`）及 JUnit XML / 离线中文 HTML 报告。
+
+---
+
+## 与同类开源项目定位对比
+
+| 维度 | **ApiPilot** | MeterSphere | Bruno / Hoppscotch | Schemathesis | HttpRunner |
+| --- | --- | --- | --- | --- | --- |
+| **核心定位** | AI 驱动全生命周期接口测试与受控自愈平台 | 重型一站式企业测试管理平台 | 开发者手工 API 调试与协作客户端 | 基于属性（PBT）的 OpenAPI 模糊测试工具 | 面向开发/测开的声明式测试框架 |
+| **AI 生成反幻觉能力** | 实测探测 + 19 条声明式卫生护栏 + 双版本差分 `eval-llm` | 基础辅助生成 | 无或基础补全 | 无（纯契约 Fuzzing） | 有限实验性能力 |
+| **失败诊断与受控自愈** | 7 类归因 + `real_bug` 硬锁禁修 + 沙箱回放验证 + 版本回滚 | 无内置受控自愈闭环 | 无 | 仅报错与复现样例 | 无 |
+| **执行安全与隔离** | 零 `eval/exec` + 独立子进程 + IP Pinning SSRF + 只读 `data_checks` | JVM 脚本执行（配置较重） | 客户端本地 JS 脚本 | Python 进程内执行 | 支持 Python/Go 钩子代码 |
+| **反平台锁定导出** | 原生一键导出可独立运行 `pytest + httpx` ZIP + GitOps YAML | 强绑定平台生态 | 原生 Git 文件友好 | CLI/库直接集成 | 原生脚本/YAML 仓库 |
+| **部署与运维体量** | 轻量单机 SQLite 到 PG16+Redis7+Worker 平滑扩展 | 需 MySQL/Kafka/MinIO 等重组件 | 桌面端/轻量静态站 | 单 CLI 包 | 单 CLI 包 |
+
+---
+
+## 3 分钟快速体验（内置 `target_app` 靶场）
+
+仓库内置了带有典型业务缺陷（下单库存/非法数量未校验、订单越权查询）的电商靶场服务 `target_app`，可在完全离线（`LLM_MODE=mock`）或接入 DeepSeek / OpenAI 兼容模型下 3 分钟跑通完整闭环。
+
+### Windows（PowerShell 5.1）
 ```powershell
+# 1. 安装依赖并初始化本地 SQLite 数据库（约 1 分钟）
 copy .env.example .env
 uv sync
-cd frontend && npm install && npm run build && cd ..
 uv run alembic upgrade head
-uv run python -m uvicorn api_pilot.main:app --app-dir src --reload
-```
-默认访问 `http://127.0.0.1:8000`；如需前端 HMR 可另开终端在 `frontend/` 执行 `npm run dev`（访问 `http://127.0.0.1:5173`）。
 
-### 2. 企业级生产 Docker Compose 部署（PostgreSQL 16 + Redis 7 + API + Worker）
+# 2. 终端 A：启动内置靶场服务（http://127.0.0.1:8001/openapi.json）
+uv run python -m uvicorn target_app.main:app --app-dir src --port 8001
+
+# 3. 终端 B：构建前端（首次）并启动 ApiPilot 工作台（http://127.0.0.1:8000）
+Push-Location frontend; npm ci; npm run build; Pop-Location
+$env:LLM_MODE = "mock"; $env:AUTH_ENABLED = "false"; $env:ALLOW_PRIVATE_NETWORK_URLS = "true"
+uv run python -m uvicorn api_pilot.main:app --app-dir src --port 8000
+
+# 4. 终端 C：直接体验离线双版本差分 AI 黄金评测（30 秒内生成中文 Markdown 报告）
+uv run api-pilot eval-llm --scenario ecommerce --llm-mode mock --min-score 0.90 --report-md reports/eval.md
+```
+
+### Linux / macOS
+```bash
+# 1. 安装依赖并初始化本地 SQLite 数据库
+cp .env.example .env
+uv sync
+uv run alembic upgrade head
+
+# 2. 后台启动内置靶场服务（http://127.0.0.1:8001/openapi.json）
+uv run python -m uvicorn target_app.main:app --app-dir src --port 8001 &
+
+# 3. 构建前端并启动 ApiPilot（访问 http://127.0.0.1:8000）
+(cd frontend && npm ci && npm run build)
+LLM_MODE=mock AUTH_ENABLED=false ALLOW_PRIVATE_NETWORK_URLS=true \
+  uv run python -m uvicorn api_pilot.main:app --app-dir src --port 8000
+
+# 4. 运行双版本差分 AI 黄金评测并导出中文报告
+uv run api-pilot eval-llm --scenario ecommerce --llm-mode mock --min-score 0.90 --report-md reports/eval.md
+```
+
+> **快速上手路径**：打开 `http://127.0.0.1:8000` → 新建项目 → 在「环境配置」添加 `http://127.0.0.1:8001` → 在「接口资产 & AI」通过 URL 导入 `http://127.0.0.1:8001/openapi.json` → 一键 AI 生成用例并勾选实测探测 → 编排测试集执行，触发预埋缺陷并体验 7 类根因诊断与受控自愈！
+
+---
+
+## 界面预览（UI Screenshots）
+
+> 提示：可将以下 4 张实机截图（建议 `1440×900` 浅/深主题）保存至 `docs/assets/` 目录，即可自动在 GitHub 首页渲染展示：
+
+| 工作台视图 | 截图占位路径 | 展示重点 |
+| --- | --- | --- |
+| **精密工程工作台与 `Ctrl+K` 命令面板** | `docs/assets/01-workbench-command-palette.png` | 四大生命周期侧边栏、浅/深双主题令牌、全局命令面板与七态契约覆盖率总览 |
+| **双栏用例即时试跑与响应树点选** | `docs/assets/02-case-debug-json-picker.png` | `Ctrl+Enter` 隔离子进程试跑、悬停响应 JSON 树一键生成提取/33 类断言与 21 动态函数 |
+| **7 类 AI 根因诊断与受控 Diff 自愈** | `docs/assets/03-ai-diagnosis-repair-diff.png` | 左侧色条结构化诊断面板、`real_bug` 禁修标识、Unified Diff 审核与隔离前置回放验证 |
+| **流式执行报告、趋势与 Flaky 雷达** | `docs/assets/04-run-report-flaky-radar.png` | NDJSON 实时执行进度、历史回归差异对比、独立 `pytest` 导出与飞书/钉钉/企微通知 |
+
+---
+
+## 核心能力全景
+
+- **多源资产与契约 Mock**：OpenAPI 3.x / Swagger 2.0（单文件 / 多文件 `.zip` 跨文件 `$ref` / URL）、HAR 1.2 流量录制、Postman v2.0/v2.1、cURL 导入；字段级契约 Diff 影响分析；项目级无状态契约 Mock 网关（`/mock/{pid}/...`）与可轮转持久化 Mock Token。
+- **专业 QA 执行能力**：33 类响应断言、6 源 4 模式提取、多角色身份槽位 `auth_profiles`（并发单飞 401 刷新 + 故障隔离）、`setup`/`main`/`teardown` 编排与 `setup_failure_policy`（`fail_fast | dependents_only`）、DDT（YAML / CSV / Excel `.xlsx`）、`for_each` / `skip_if` / `repeat` / `poll_until` / 固定协程池压测 `load_profile`、10 个企业加密/签名函数（国密 SM3/SM4、AES-CBC、RSA、JWT）及只读 PG/SQLite/Redis `data_checks`。
+- **企业生产与集群部署**：PostgreSQL 16 + Redis 7 + 无状态 FastAPI API + 独立 `api-pilot worker` 进程池；OIDC / OAuth2 + PKCE 单点登录、项目 RBAC 与不可变审计；`/metrics?scope=process|cluster|all` 与预置 Grafana 大盘；SQLite 热备、PG 事务级备份恢复与跨方言逻辑快照。
+
+---
+
+## 生产集群部署（Docker Compose & Kubernetes）
+
 ```bash
 cp .env.production.example .env.production
-# 修改 .env.production 中的 POSTGRES_PASSWORD、APIPILOT_SECRET_KEY、APIPILOT_ENCRYPTION_KEY、INITIAL_ADMIN_PASSWORD 与 LLM_API_KEY
+# 修改 POSTGRES_PASSWORD、REDIS_PASSWORD、APIPILOT_SECRET_KEY、APIPILOT_ENCRYPTION_KEY、INITIAL_ADMIN_PASSWORD 与 LLM_API_KEY
 docker compose --env-file .env.production up -d --build
 ```
-- `migrate` 服务自动执行 `alembic upgrade head`；`api` 服务以 `RUN_DISPATCH_MODE=worker`（固定 `--workers 1` 对齐进程内指标，横向扩多副本）无状态启动；`worker` 服务运行 `api-pilot worker --concurrency 4 --enable-scheduler`。
-- Kubernetes 生产清单模板见 `deploy/k8s/`（含 ConfigMap/Secret 模板、API/Worker Deployment、HPA 与 TLS Ingress）。
-- 完整上线配置、密钥轮转、备份恢复、监控告警与故障排查步骤见 [生产部署与运维 Runbook](docs/PRODUCTION_RUNBOOK.md)。
 
-### 3. 启动内置电商靶场服务（可选演示/联调）
-```powershell
-uv run python -m uvicorn target_app.main:app --app-dir src --port 8001
-```
+- `migrate` 一次性容器自动执行 `alembic upgrade head`；
+- `api` 无状态服务以 `RUN_DISPATCH_MODE=worker` 启动（可水平扩展多副本）；
+- `worker` 运行 `api-pilot worker --concurrency 4 --enable-scheduler` 承载分布式执行、定时回归与自动维护；
+- Kubernetes 生产清单（含 `Deployment`、`HPA`、`PDB`、`NetworkPolicy`、`Ingress`、`ServiceMonitor`）见 `deploy/k8s/`，完整上线与运维指南见 [生产部署与运维手册](docs/PRODUCTION_RUNBOOK.md)。
 
-### 4. 无头 CLI 与 CI/CD 集成
-支持零数据库 GitOps 模式（`run-yaml` / `run-bundle`）、远程 API Token 触发模式（`trigger --api-token`）与 LLM 质量基准评测（`eval-llm`），详见 [CI/CD 集成指南](docs/CI_CD.md)：
+---
+
+## 无头 CLI 与 CI/CD 集成
+
 ```powershell
-uv run api-pilot run-yaml --project-dir ./cases/project_1 --suite "Smoke Suite" --base-url http://127.0.0.1:8001 --var env_tag=ci --timeout 120 --junit-out reports/junit.xml --html-out reports/report.html
-uv run api-pilot trigger --server http://127.0.0.1:8000 --suite-id 1 --env-id 1 --api-token ap_live_xxx --junit-out reports/junit.xml
+# 1. 零数据库 GitOps 模式直接执行项目 YAML 目录并产出 JUnit / HTML 报告
+uv run api-pilot run-yaml --project-dir ./cases/project_1 --suite "Smoke Suite" `
+  --base-url http://127.0.0.1:8001 --var env_tag=ci --timeout 120 `
+  --junit-out reports/junit.xml --html-out reports/report.html
+
+# 2. 远程触发 ApiPilot 服务并等待结果（退出码 0 通过 / 1 失败 / 2 配置错 / 3 超时中止）
+uv run api-pilot trigger --server http://127.0.0.1:8000 --suite-id 1 --env-id 1 `
+  --api-token ap_live_xxx --junit-out reports/junit.xml
+
+# 3. 导出脱离平台可独立运行的 pytest + httpx ZIP 代码包
+uv run api-pilot export-pytest --suite-id 1 --env-id 1 --out reports/suite_pytest.zip
+
+# 4. 数据库迁移检查与多场景 AI 黄金评测
 uv run api-pilot migrate --status
-uv run api-pilot eval-llm --min-score 0.80 --report-out reports/eval.json --report-md reports/eval.md
-uv run api-pilot eval-llm --scenario rbac --llm-mode mock --min-score 0.95
 uv run api-pilot eval-llm --scenario all --llm-mode mock --min-score 0.95
 ```
 
-## 质量检查与验收
+---
 
-一键运行全套检查（`ruff` + `mypy` + `pytest` + 前端 `lint` / `test` / `typecheck` / `build`）：
+## 本地质量验收门禁
+
 ```powershell
+# Windows 一键验收（ruff + mypy + pytest + 前端 eslint / vitest / vue-tsc / vite build）
 powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 ```
+
+## 文档导航
+
+- 系统架构与安全纵深：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 需求规格与 API 契约：[docs/SPEC.md](docs/SPEC.md)
+- 架构决策账本（ADR）：[docs/DECISIONS.md](docs/DECISIONS.md)
+- 生产部署与运维 Runbook：[docs/PRODUCTION_RUNBOOK.md](docs/PRODUCTION_RUNBOOK.md)
+- CI/CD 与无头 CLI 指南：[docs/CI_CD.md](docs/CI_CD.md)
+- 安全政策与漏洞披露：[SECURITY.md](SECURITY.md)
+- 参与贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 版本更新日志：[CHANGELOG.md](CHANGELOG.md)
+
+## 开源协议
+
+本项目基于 [Apache License 2.0](LICENSE) 开源发布。

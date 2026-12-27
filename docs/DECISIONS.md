@@ -294,6 +294,15 @@
   3. **前置卫生规则 H18 / H19**: 在 `case_hygiene.py` 新增 **H18**（修复 `body_not_contains`/`body_contains` 错位 `target`、过滤空列表项、移除双空无效断言）与 **H19**（对照环境槽位归一化 `'default' -> None`、`'NONE' -> 'none'`、大小写唯一对齐及未知槽位安全回退留痕），并在 `single_endpoint.py` 与 `flow.py` 双链路透传。
   4. **基线托管鉴权占位符统一剥离**: 在 `auth_posture.py` 新增 `resolve_baseline_strip_auth_headers`，于 `response_probe.py` 与 `single_endpoint.py` 统一调用，覆盖默认 `auth_config` 自定义头与多备选 Swagger 2.0 `securityDefinitions`，同时保持 `resolve_profile_managed_auth_headers` 原语义与无鉴权环境报缺行为不变。
 
+## ADR-040: Phase 26 核心巨石文件绞杀者拆包、声明式卫生管线与开源社区化完备包（L2）
+- **状态**: Accepted（2026-12-27）
+- **背景**: 经过 Phase 20~25 快速演进后，`case_hygiene.py`（2274 行，19 条 H1~H19 规则耦合）、`test_executor.py`（2283 行）、`cli.py`（1450 行）与 `AppShell.vue`（1181 行）成为主要代码债集中点；同时仓库缺少开源社区发布所需的 `LICENSE`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`docs/ARCHITECTURE.md` 及英文 `README_EN.md`。
+- **决策**:
+  1. **零 DB Schema 变更、零新增第三方依赖**: 数据库保持纯 Alembic 单轨 `V014`。
+  2. **声明式卫生规则管线（`services/hygiene/`）**: 将 `case_hygiene.py` 拆分为 `helpers.py`、`auth_rules.py`（H5/H9/H12/H19）、`assertion_rules.py`（H3/H4/H10/H11/H13/H14/H15/H18）、`payload_rules.py`（H1/H2/H6/H16）、`structure_rules.py`（H7/H8/H17）与 `pipeline.py`（显式声明 `HYGIENE_RULES` 的 `id`/`stage`/`order`/`scope`/`requires_endpoint`/`modes`，连续 `case` 段按外层用例遍历确保与原告警顺序 100% 等价）；原 `case_hygiene.py` 保留薄 Facade 重导出全部既有公开/私有符号。
+  3. **执行器与 CLI 扁平拆包 + `monkeypatch` 穿透**: 沿用 ADR-029/030 扁平无相对导入规范，将 `test_executor.py` 拆离 `engine/case_runner.py` 与 `engine/suite_runner.py`（主入口瘦身至 266 行，动态注入客户端工厂/单用例入口保障 `monkeypatch` 穿透与只读 `-B` 双入口兼容）；将 `cli.py` 替换为 `cli/{common,run_cmd,yaml_cmd,ops_cmd,__init__,__main__}.py` 包（薄包装透传 `_execute_run_with_timeout` 并保持 `python -m api_pilot.cli`）；将 `AppShell.vue` 拆出 `AppEnvSwitcher.vue`、`AppUserMenu.vue`、`AppSidebar.vue` 三个高内聚子组件。
+  4. **开源社区化最小完备包**: 补齐 Apache-2.0 `LICENSE`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`（覆盖 `v0.8.0-single-node` 至 `v1.0.0` 与当前里程碑）、含 3 张 Mermaid 图的 `docs/ARCHITECTURE.md` 以及中英双语 `README.md` / `README_EN.md`（突出 4 大核心差异、竞品对比、3 分钟 `target_app` 体验与 UI 截图位）。
+
 
 
 

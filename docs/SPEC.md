@@ -345,6 +345,11 @@ assertions:
   - **H19**：传入目标环境 `valid_auth_profiles` 时归一化 `'default' -> None`、`'NONE' -> 'none'`、大小写偏差唯一对齐，并对未声明槽位按未授权意图/`recommended_auth_profile`/默认鉴权安全回退并留痕告警。
 - **基线与只读探测托管鉴权占位符剥离**：`auth_posture.resolve_baseline_strip_auth_headers` 在默认 `auth_config` 或命名 `auth_profiles` 托管自动鉴权时，统一将 `authorization`、`x-api-key` 及端点 `apiKey` 安全头纳入基线剥离集，消除 `response_probe` 与 Prompt `baseline` 误报 `api_key` 缺失；对 `profile_name="none"` 与无托管鉴权环境不做额外剥离。
 
+### 4.20 Phase 26 核心巨石文件绞杀者拆包与开源社区化完备包（零迁移，ADR-040）
+- **声明式用例卫生管线（`src/api_pilot/services/hygiene/`）**：`case_hygiene.py` 收缩为薄 Facade，`HYGIENE_RULES` 统一声明全部 19 条规则（`H1`~`H19`）的 `id`、`stage: pre|post`、`order`、`scope: batch|case`、`requires_endpoint` 与 `modes`，按 `helpers` / `auth_rules` / `assertion_rules` / `payload_rules` / `structure_rules` / `pipeline` 模块化组织并保持与历史行为及告警顺序 100% 等价。
+- **执行引擎与 CLI/前端布局瘦身**：`engine/test_executor.py` 拆离 `engine/case_runner.py`（DDT / `for_each` / `repeat` / `poll_until` / `load_profile` / `skip_if` / 脱敏提取预览）与 `engine/suite_runner.py`（阶段编排、依赖传递闭包、槽位隔离与无状态并发循环），主入口瘦身至 `< 300` 行且零相对导入，保持 `monkeypatch` 穿透与只读 `-B` 双入口兼容；`cli.py` 拆为 `src/api_pilot/cli/` 子命令包（含 `__main__.py` 支持 `python -m api_pilot.cli`）；`AppShell.vue` 拆出 `AppEnvSwitcher.vue`、`AppUserMenu.vue` 与 `AppSidebar.vue`。
+- **开源治理与双语文档完备包**：根目录新增 Apache-2.0 `LICENSE`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`README_EN.md` 及 `docs/ARCHITECTURE.md`（含 Mermaid 总体部署、AI 自愈与纵深安全防御图），重写 `README.md` 突出 4 大差异化能力、同类项目对比与 3 分钟 `target_app` 快速体验。
+
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。
 - 不包含前端 UI 自动化（Playwright / Selenium / Appium）。

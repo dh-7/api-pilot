@@ -1,0 +1,73 @@
+# 更新日志（Changelog）
+
+本文件遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
+
+## [Unreleased]
+
+### Added
+- **全站前端设计系统升级与全局命令面板**：引入 `tokens.css` 浅/深双主题精密工程令牌、`PageHeader` / `HttpMethodBadge` / `EmptyState` 高复用基础组件及 `Ctrl+K` / `Cmd+K` 全局命令面板（支持跨页面、项目、环境与快捷操作检索及 IME 防误触）。
+- **声明式用例卫生规则管线（`services/hygiene/`）**：显式注册全部 19 条卫生规则（`H1`~`H19`）的 `id`、`stage: pre|post`、`order`、`scope: batch|case` 与适用条件，并补齐规则顺序与不变量契约单测。
+- **全栈审计回归安全网**：新增后端全栈审计回归套件 `tests/test_audit_remediation_regressions.py` 与浏览器 E2E 回归 `frontend/e2e/audit_remediation.spec.ts`，纳入 CI PostgreSQL 16 回归流水线。
+- **开源发布最小完备包**：补齐 `LICENSE`（Apache-2.0）、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`docs/ARCHITECTURE.md`（含 Mermaid 总体部署、AI 自愈管线与安全纵深图）及中英双语 `README.md` / `README_EN.md`。
+
+### Changed
+- **核心巨石文件绞杀者拆包（100% 保持外部符号与测试兼容）**：
+  - `src/api_pilot/services/case_hygiene.py`（原 2274 行）拆包为 `src/api_pilot/services/hygiene/{helpers,auth_rules,assertion_rules,payload_rules,structure_rules,pipeline}.py`，原文件保留薄 Facade 重导出。
+  - `src/api_pilot/engine/test_executor.py`（原 2283 行）抽离 `case_runner.py`（单用例与 DDT/`for_each`/`repeat`/`poll_until` 迭代编排）与 `suite_runner.py`（套件依赖调度与无状态并发循环），主入口瘦身至 266 行并保持 `monkeypatch` 穿透与只读 `-B` 双入口兼容。
+  - `src/api_pilot/cli.py`（原 1450 行）按子命令域拆为 `src/api_pilot/cli/{common,run_cmd,yaml_cmd,ops_cmd,__init__,__main__}.py`。
+  - `frontend/src/components/layout/AppShell.vue`（原 1181 行）抽离 `AppEnvSwitcher.vue`、`AppUserMenu.vue`、`AppSidebar.vue` 三个高内聚子组件。
+- **全站 16 个前端视图与信息架构重构**：统一 4 大测试生命周期侧边栏分组、重构 `LoginView` 与 `DiagnosisCard`、增补项目广场实时检索与响应式吸右列守卫。
+
+### Fixed
+- **全栈安全、并发状态机与 CI/运维加固**：
+  - 拦截 PostgreSQL 嵌套块注释词法脱同步攻击并强制 `prepare_threshold=0` Extended Query；修复深层 YAML/JSON 递归、有界嵌套量词 ReDoS 与 SIIT/NAT64 IPv6 嵌入地址 SSRF；
+  - 修复嵌入式调度器线程池派发竞态、完善 `TestRun` / `AiGenerationJob` 终态 CAS 防复活与孤儿 Worker 写回护栏；
+  - 修复前端冷启动 `/login?oidc_code=...` 闪现、尾页删空自动回退有效末页与筛选重置防双发；
+  - 加固 `release.yml` 最小权限与发版前安全审计、消除 `llm-eval.yml` 表达式注入、对齐容器只读根文件系统冒烟与 Alembic `0001` 离线基线 SQL。
+
+---
+
+## [1.0.0] - 2026-12-26
+
+首个生产可用企业级正式版（Tag: `v1.0.0`，数据库迁移收敛至纯 Alembic 单轨 `V014`）。
+
+### Added
+- **分布式架构与数据库双引擎（`V008` ~ `V014`）**：
+  - 支持 PostgreSQL 16（`JSONB` + `SELECT ... FOR UPDATE SKIP LOCKED`）与 SQLite 3.x 双引擎；用例与 DDT 数据文件收敛为数据库单一事实源（DB SSOT）；
+  - 独立 `api-pilot worker` 分布式执行与定时调度进程池、Redis 7 Lua 滑动窗口限流/分布式锁/Pub-Sub 取消广播、NDJSON 字节偏移流式增量入库、增量续跑（`rerun-incomplete`）与无状态并发执行；
+  - 持久化异步 AI 生成与批量失败诊断任务中心（`ai_generation_jobs`）、模型级推理治理参数（`timeout_seconds`、`reasoning_effort`、`max_tokens`、`temperature`）与跨请求 LLM 断路器。
+- **专业 QA 核心能力与极致调试工作台**：
+  - 断言体系扩展至 **33 类**（含列表/集合/正则/类型/二进制 SHA-256/重放一致/`jsonpath_in`）；提取扩展至 6 源与 4 种匹配模式；内置 10 个零新依赖企业级加密/签名函数（AES-CBC、SM3、SM4-CBC、RSA-OAEP/PSS/PKCS1、JWT、`$canonical_json`）与纯 AST `$calc`；
+  - 多角色身份槽位 `auth_profiles`（惰性握手、并发单飞 401 刷新、并行零串权与自动角色推断绑定）；
+  - 声明式只读 PostgreSQL / SQLite / Redis 数据校验器 `data_checks`；
+  - HAR 1.2 流量导入、多文件 OpenAPI `.zip` 跨文件 `$ref` 合并、CSV/Excel `.xlsx` 表格化 DDT 导入导出、项目级无状态契约 Mock 网关（`/mock/{pid}/...` + 可轮转持久化 Mock Token）；
+  - 防代码注入的独立 `pytest + httpx` ZIP 代码包导出（`api-pilot export-pytest`）；
+  - 交互式单用例双栏试跑、响应 JSON 树点选提取/断言、独立多 Tab 快速调试工作台（`/projects/:pid/debug`）、飞书/钉钉/企业微信机器人通知卡片与多级模块目录树。
+- **AI 反幻觉质量体系与双版本差分评测**：
+  - 上线隔离实测响应探测（`response_probe`）、逐条校验定向局部修复、Prompt 专用巨型 Schema 智能裁剪器、三态鉴权姿态判定与 **19 条确定性卫生护栏（H1 ~ H19）**；
+  - 高危破坏性写操作识别 SSOT（R1/R2/R3）与全入口审批 HTTP `409` 防线；
+  - 套件级 `setup_failure_policy`（`fail_fast | dependents_only` 精准变量依赖传递闭包）与默认鉴权槽位故障隔离；
+  - 多场景双版本差分黄金评测基准 `api-pilot eval-llm`（覆盖 `ecommerce`、`ticketing`、`rbac`、`all` 及 `--report-md` 中文报告）。
+- **企业级安全、OIDC SSO 与集群可观测运维**：
+  - OIDC / OAuth2 + PKCE 单点登录（一次性 `oidc_code` 交换 + Cookie 防 Login CSRF）；
+  - 建连期 `httpcore` IP Pinning SSRF 防护、全链路响应/报错/LLM/导出脱敏、POSIX 子进程 `RLIMIT` 资源边界与压测防 OOM 工作池；
+  - `/metrics?scope=process|cluster|all` 分域指标与预置 Grafana 监控大盘模板；跨方言逻辑快照与 PG `--single-transaction` 灾备恢复；完整 Docker Compose、Kubernetes 清单、Playwright 黄金路径安全网与生产运维手册（`docs/PRODUCTION_RUNBOOK.md`）。
+
+### Changed
+- `V008+` 彻底收敛为纯 Alembic 单轨迁移，并启用 `transaction_per_migration=True`、PG 咨询锁与不可假降级前向护栏。
+- 统一 Swagger 2.0 单文件上传解析路径与 URL/ZIP/Diff 保持一致。
+- 生产态默认开启 `AUTH_ENABLED=true`、`ALLOW_PRIVATE_NETWORK_URLS=false` 与完整启动基线 Fail-Fast 门禁。
+
+---
+
+## [0.8.0-single-node] - 2026-12-08
+
+单机生产基线版本（Tag: `v0.8.0-single-node`，涵盖 MVP 至 Phase 7 全部核心能力）。
+
+### Added
+- **核心引擎与多源资产**：OpenAPI 3.x / Swagger 2.0 / cURL / Postman 导入与字段级契约 Diff 影响分析；八大要素标准化 `TestCaseSpec`；Pytest 隔离子进程执行引擎、安全白名单动态函数、5 源变量提取与 `setup`/`main`/`teardown` 阶段编排；深层 Schema 遍历 + IPOG Pairwise DDT 与 7 态双指标覆盖率。
+- **AI 闭环**：动态云端 `llm_configs`（兼容 DeepSeek 等 OpenAI 协议）与离线 `LLM_MODE=mock`；7 类根因 AI 诊断（`real_bug` 硬锁禁修）与受控增量修复提案（Unified Diff + 隔离前置回放验证 + `case_revisions` 一键回滚）。
+- **单机生产化与前端工作台**：Vue 3 + TypeScript + Naive UI 完整工作台；多用户认证、JWT `token_version` 即时吊销、项目级 RBAC、CI API Token 与不可变审计日志；AES-256-GCM（`enc:v2:`）静态加密与 `rotate-key`；SQLite 在线热备与 `restore-backup` 恢复闭环；单机 5 段 Cron 定时回归、趋势/Flaky 雷达、无头 CLI（`run`/`run-yaml`/`run-bundle`/`trigger`）、JUnit XML/离线 HTML 报告与多阶段 `Dockerfile`。
+
+### Fixed
+- 修复 Windows `ProactorEventLoop` 子进程传输关闭告警并启用 `PytestUnraisableExceptionWarning` 报错门禁。

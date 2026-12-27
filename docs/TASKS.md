@@ -534,3 +534,16 @@
   - **Scope**: `src/api_pilot/services/ai_gen/auth_posture.py`、`src/api_pilot/services/response_probe.py`、`src/api_pilot/services/ai_gen/single_endpoint.py`
 - [x] **T25-5: 专项测试、全量验收门禁与 Gotify 现场复验**
   - **Scope**: `tests/test_phase25_gotify_field_hardening.py`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`
+
+## Phase 26 代码债清理、巨石文件绞杀者拆包与开源社区化完备包（ADR-040）
+
+- [x] **T26-1: 存量工作区全量审计与三组原子化收口提交**
+  - **Scope**: 运维/CI/Alembic 离线基线（14 文件）、后端全栈审计整改与回归测试（46 文件）、前端精密工程设计系统与命令面板及分页/冷启动修复（36 文件）
+- [x] **T26-2: `case_hygiene.py` 拆包为声明式 `services/hygiene/` 19 规则管线包**
+  - **Scope**: `src/api_pilot/services/hygiene/{__init__,helpers,auth_rules,assertion_rules,payload_rules,structure_rules,pipeline}.py`、`src/api_pilot/services/case_hygiene.py`
+- [x] **T26-3: `test_executor.py` 抽离 `case_runner.py` 与 `suite_runner.py`（主文件 `< 600` 行）**
+  - **Scope**: `src/api_pilot/engine/{case_runner,suite_runner,test_executor}.py`
+- [x] **T26-4: `cli.py` 拆为 `cli/` 子命令包、`AppShell.vue` 三子组件化及拆包契约单测**
+  - **Scope**: `src/api_pilot/cli/*`、`frontend/src/components/layout/{AppShell,AppEnvSwitcher,AppUserMenu,AppSidebar}.vue`、`tests/test_hygiene_pipeline_and_strangler.py`
+- [x] **T26-5: 开源发布最小完备包、中英双语 README、架构文档同步与全量终验**
+  - **Scope**: `LICENSE`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`README.md`、`README_EN.md`、`docs/{ARCHITECTURE,DECISIONS,SPEC,TASKS,PROGRESS}.md`
