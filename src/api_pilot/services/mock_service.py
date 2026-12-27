@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import secrets
 import threading
@@ -10,6 +11,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, status
 from sqlalchemy import select, update
@@ -19,10 +21,12 @@ from sqlalchemy.orm import Session
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import db_utc_datetime
 from api_pilot.core.redis_coord import get_coordinator
+from api_pilot.core.sec.redact import redact_sensitive_payload
 from api_pilot.engine.functions import TemplateFunctionError, evaluate_dynamic_function
 from api_pilot.models import ApiEndpoint, MockStub, Project, ProjectMockToken
 from api_pilot.models.base import utc_now
-from api_pilot.schemas.mock_stub import MockStubCreate, MockStubUpdate
+from api_pilot.schemas.mock_stub import MockStubCreate, MockStubRead, MockStubUpdate
+from api_pilot.specs.har_parser import ParsedHarArchive, parse_har_bytes
 from api_pilot.specs.schema_utils import extract_primary_2xx_status, sample_valid_value
 
 _PATH_PARAM_SEGMENT_RE = re.compile(r"^\{([A-Za-z_][A-Za-z0-9_]*)\}$")
@@ -66,6 +70,52 @@ _BLOCKED_MOCK_RESPONSE_HEADERS: frozenset[str] = frozenset(
 _LAST_USED_TOUCH_INTERVAL_SECONDS = 60.0
 _last_used_touch_lock = threading.Lock()
 _last_used_touch_cache: dict[int, float] = {}
+
+_MAX_HAR_MOCK_ENTRIES = 500
+# 严格白名单：仅保留无害响应元数据头，杜绝 Set-Cookie / Authorization / X-Api-Key 落库
+_HAR_MOCK_SAFE_RESPONSE_HEADERS: frozenset[str] = frozenset(
+    {
+        "content-type",
+        "content-language",
+        "cache-control",
+        "etag",
+        "last-modified",
+        "vary",
+        "x-request-id",
+        "x-trace-id",
+        "x-correlation-id",
+        "x-ratelimit-limit",
+        "x-ratelimit-remaining",
+        "x-ratelimit-reset",
+    }
+)
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_HAR_UUID_SEGMENT_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_HAR_INT_SEGMENT_RE = re.compile(r"^\d+$")
+_HAR_HEX_ID_SEGMENT_RE = re.compile(r"^[0-9a-fA-F]{24,64}$")
+
+
+def _normalize_har_path(path: str) -> str:
+    """将 HAR 路径中的整数/UUID/长十六进制动态段归一化为 {id}/{uuid} 模板。"""
+    raw = (path or "/").strip()
+    if not raw.startswith("/"):
+        raw = "/" + raw
+    parts = [segment for segment in raw.split("/") if segment != ""]
+    if not parts:
+        return "/"
+    normalized: list[str] = []
+    for segment in parts:
+        if _HAR_UUID_SEGMENT_RE.match(segment):
+            normalized.append("{uuid}")
+        elif _HAR_INT_SEGMENT_RE.match(segment):
+            normalized.append("{id}")
+        elif _HAR_HEX_ID_SEGMENT_RE.match(segment):
+            normalized.append("{id}")
+        else:
+            normalized.append(segment)
+    return "/" + "/".join(normalized)
 
 
 def _hash_mock_token(raw_token: str) -> str:
@@ -293,6 +343,198 @@ def delete_mock_stub(db: Session, project_id: int, stub_id: int) -> None:
     stub = get_mock_stub_or_404(db, project_id, stub_id)
     db.delete(stub)
     db.commit()
+
+
+def _decode_raw_har_entries(raw_bytes: bytes) -> list[dict[str, Any]]:
+    """提取原始 HAR log.entries 以便读取响应头与响应体（parse_har_bytes 已完成格式校验）。"""
+    try:
+        document = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(document, dict):
+        return []
+    log = document.get("log")
+    if not isinstance(log, dict):
+        return []
+    entries = log.get("entries")
+    if not isinstance(entries, list):
+        return []
+    return [entry for entry in entries if isinstance(entry, dict)]
+
+
+def _align_har_entries(
+    raw_entries: list[dict[str, Any]],
+    archive: ParsedHarArchive,
+) -> list[tuple[Any, dict[str, Any]]]:
+    """按原始顺序对齐解析后的条目与原始 HAR entry（过滤条目自动跳过）。"""
+    raw_iter = iter(raw_entries)
+    matched: list[tuple[Any, dict[str, Any]]] = []
+    for parsed in archive.entries:
+        for raw in raw_iter:
+            req = raw.get("request")
+            if not isinstance(req, dict):
+                continue
+            method = str(req.get("method") or "GET").strip().upper()
+            raw_url = str(req.get("url") or "").strip()
+            if not raw_url:
+                continue
+            path = urlsplit(raw_url).path or "/"
+            if not path.startswith("/"):
+                path = "/" + path
+            if method == parsed.method and path == parsed.path:
+                matched.append((parsed, raw))
+                break
+    return matched
+
+
+def _filter_har_response_headers(raw_headers: Any) -> dict[str, str]:
+    """按严格白名单清洗 HAR 响应头，仅保留无敏感凭据风险的安全元数据头。"""
+    pairs: list[tuple[str, Any]] = []
+    if isinstance(raw_headers, list):
+        for item in raw_headers:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if name:
+                pairs.append((name, item.get("value")))
+    elif isinstance(raw_headers, dict):
+        for raw_key, raw_val in raw_headers.items():
+            name = str(raw_key).strip()
+            if name:
+                pairs.append((name, raw_val))
+
+    safe: dict[str, str] = {}
+    for name, raw_val in pairs:
+        lowered = name.lower()
+        if lowered not in _HAR_MOCK_SAFE_RESPONSE_HEADERS:
+            continue
+        if not _HEADER_NAME_RE.match(name):
+            continue
+        value = str(raw_val if raw_val is not None else "")
+        value = value.replace("\r", "").replace("\n", "").replace("\x00", "")
+        safe[lowered] = value
+    return safe
+
+
+def _sanitize_har_mock_body(content: Any, response_headers: dict[str, str]) -> Any:
+    """对 HAR 响应体执行敏感字段脱敏，JSON 保留结构、非 JSON 保持文本。"""
+    if not isinstance(content, dict):
+        return None
+    raw_text = content.get("text")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return None
+    mime = str(
+        content.get("mimeType") or response_headers.get("content-type") or ""
+    ).lower()
+    stripped = raw_text.strip()
+    if "json" in mime or stripped.startswith(("{", "[")):
+        try:
+            parsed_body = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed_body = None
+        if parsed_body is not None:
+            sanitized = redact_sensitive_payload(parsed_body, mask_sensitive_keys=True)
+            return sanitized
+    redacted = redact_sensitive_payload(raw_text, mask_sensitive_keys=True)
+    return redacted if isinstance(redacted, str) else raw_text
+
+
+def import_har_to_mock_stubs(db: Session, project_id: int, raw_bytes: bytes) -> dict[str, Any]:
+    """解析 HAR 1.2 录制流量并幂等 upsert 为项目级契约 Mock 桩。"""
+    archive: ParsedHarArchive = parse_har_bytes(raw_bytes, max_entries=_MAX_HAR_MOCK_ENTRIES)
+    raw_entries = _decode_raw_har_entries(raw_bytes)
+    matched = _align_har_entries(raw_entries, archive)
+    skipped = len(raw_entries) - len(matched)
+
+    drafts: dict[tuple[str, str], dict[str, Any]] = {}
+    for parsed, raw in matched:
+        raw_response = raw.get("response")
+        response_obj: dict[str, Any] = (
+            raw_response if isinstance(raw_response, dict) else {}
+        )
+        raw_status = response_obj.get("status")
+        try:
+            status_code = (
+                int(raw_status) if raw_status is not None else int(parsed.expected_status)
+            )
+        except (TypeError, ValueError):
+            status_code = int(parsed.expected_status)
+        if not (200 <= status_code < 300):
+            skipped += 1
+            continue
+
+        method = parsed.method.upper()
+        path_pattern = _normalize_har_path(parsed.path)
+        key = (method, path_pattern)
+        if key in drafts:
+            skipped += 1
+            continue
+        response_headers = _filter_har_response_headers(response_obj.get("headers"))
+        response_body = _sanitize_har_mock_body(
+            response_obj.get("content"),
+            response_headers,
+        )
+        drafts[key] = {
+            "name": f"[HAR] {method} {path_pattern}"[:200],
+            "method": method,
+            "path_pattern": path_pattern,
+            "status_code": status_code,
+            "response_headers": response_headers,
+            "response_body": response_body,
+        }
+
+    created = 0
+    updated = 0
+    stubs: list[MockStub] = []
+    for (method, path_pattern), draft in drafts.items():
+        existing = db.scalar(
+            select(MockStub)
+            .where(
+                MockStub.project_id == project_id,
+                MockStub.method == method,
+                MockStub.path_pattern == path_pattern,
+            )
+            .order_by(MockStub.id.asc())
+            .limit(1)
+        )
+        if existing is None:
+            stub = MockStub(
+                project_id=project_id,
+                endpoint_id=None,
+                delay_ms=0,
+                enabled=True,
+                match_query={},
+                match_headers={},
+                name=draft["name"],
+                method=method,
+                path_pattern=path_pattern,
+                status_code=draft["status_code"],
+                response_headers=draft["response_headers"],
+                response_body=draft["response_body"],
+            )
+            db.add(stub)
+            created += 1
+            stubs.append(stub)
+        else:
+            existing.name = draft["name"]
+            existing.status_code = draft["status_code"]
+            existing.response_headers = draft["response_headers"]
+            existing.response_body = draft["response_body"]
+            existing.enabled = True
+            updated += 1
+            stubs.append(existing)
+
+    db.flush()
+    payload_stubs = [
+        MockStubRead.model_validate(stub).model_dump(mode="json") for stub in stubs
+    ]
+    db.commit()
+    return {
+        "created": created,
+        "updated": updated,
+        "skipped": skipped,
+        "stubs": payload_stubs,
+    }
 
 
 def _normalize_sub_path(sub_path: str) -> str:

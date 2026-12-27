@@ -19,6 +19,7 @@ from api_pilot.mcp_server.schemas import (
     DiagnoseCaseResultInput,
     GetRunSummaryInput,
     ImportOrDiffOpenApiInput,
+    ImportRecordedHarInput,
     ListProjectEndpointsInput,
     ListProjectResourcesInput,
     ProposeAndVerifyRepairInput,
@@ -29,6 +30,7 @@ from api_pilot.mcp_server.tools import (
     tool_diagnose_case_result,
     tool_get_run_summary,
     tool_import_or_diff_openapi,
+    tool_import_recorded_har,
     tool_list_project_endpoints,
     tool_list_project_resources,
     tool_propose_and_verify_repair,
@@ -39,7 +41,7 @@ MCP_SERVER_NAME = "apipilot_mcp"
 
 _SERVER_INSTRUCTIONS = (
     "ApiPilot MCP Server（Thin HTTP Wrapper）提供只读资产发现、OpenAPI 变更影响预览、"
-    "单用例/草稿隔离试跑、测试集执行汇总、7 类 AI 根因诊断与受控沙箱补丁预览。"
+    "HAR 录制流量导入、单用例/草稿隔离试跑、测试集执行汇总、7 类 AI 根因诊断与受控沙箱补丁预览。"
     "安全边界：严禁自动应用修复补丁；遇 real_bug 归因请修复被测业务代码而非放宽断言。"
 )
 
@@ -95,7 +97,7 @@ def create_mcp_server(
     *,
     http_transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[MCPServer[ApiPilotHttpClient], ApiPilotHttpClient]:
-    """创建注册好 8 个核心工具的 ApiPilot MCPServer 与共享 Thin HTTP Client。"""
+    """创建注册好 9 个核心工具的 ApiPilot MCPServer 与共享 Thin HTTP Client。"""
     client = ApiPilotHttpClient(config, transport=http_transport)
 
     @asynccontextmanager
@@ -162,6 +164,21 @@ def create_mcp_server(
     async def import_or_diff_openapi(params: ImportOrDiffOpenApiInput) -> CallToolResult:
         """预览 OpenAPI 字段级变更及受影响用例（默认 diff）或增量导入接口契约（绝不硬删除）。"""
         return await tool_import_or_diff_openapi(client, params)
+
+    @server.tool(
+        name="import_recorded_har",
+        title="导入 HAR 录制流量为用例或 Mock 桩",
+        annotations=ToolAnnotations(
+            title="导入 HAR 录制流量为用例或 Mock 桩",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=True,
+        ),
+    )
+    async def import_recorded_har(params: ImportRecordedHarInput) -> CallToolResult:
+        """导入内联 HAR 1.2 文本为测试用例（保护权威 OpenAPI）或项目契约 Mock 桩。"""
+        return await tool_import_recorded_har(client, params)
 
     @server.tool(
         name="debug_case",

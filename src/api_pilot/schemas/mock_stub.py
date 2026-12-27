@@ -139,6 +139,15 @@ class MockStubRead(BaseModel):
     updated_at: datetime
 
 
+class HarToMocksResponse(BaseModel):
+    """HAR 1.2 录制流量转换为项目 Mock 桩的结果摘要。"""
+
+    created: int
+    updated: int
+    skipped: int
+    stubs: list[MockStubRead]
+
+
 class MockTokenRead(BaseModel):
     """项目级 Mock 网关访问令牌脱敏状态响应模型（不含明文）。"""
 

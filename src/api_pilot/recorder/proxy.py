@@ -1,10 +1,12 @@
-"""轻量本地回环 HTTP 反向代理录制器（基于 Starlette + Uvicorn + httpx，零新增依赖）。"""
+"""轻量本地回环 HTTP 录制代理：支持反向代理与显式正向代理（零新增依赖）。"""
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import json
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from urllib.parse import urlsplit, urlunsplit
@@ -15,6 +17,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
 
 from api_pilot.core.sec.ssrf import SSRFBlockedError, validate_static_outbound_url
 from api_pilot.mcp_server.config import is_loopback_host
@@ -47,6 +50,19 @@ _HOP_BY_HOP_RESPONSE_HEADERS = frozenset(
         "content-encoding",
         "content-length",
     }
+)
+_FORWARD_ALLOWED_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+_ALWAYS_BLOCKED_TARGET_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata",
+        "metadata.azure.internal",
+        "instance-data",
+    }
+)
+_CONNECT_REJECTION_DETAIL = (
+    "CONNECT/HTTPS 隧道已被安全基线拒绝：ApiPilot 录制代理不生成也不劫持自签 CA 证书；"
+    "HTTPS 场景请使用 ApiPilotRecorderMiddleware 或反向代理至 TLS 终止后端。"
 )
 
 
@@ -129,17 +145,161 @@ def validate_proxy_target_url(
     return urlunsplit((parsed.scheme.lower(), parsed.netloc, normalized_path, "", ""))
 
 
-def create_recorder_proxy_app(
+def _entry_matches_host(entry: str, host: str, port: int) -> bool:
+    """判断单条 --allow-host 白名单项（host / host:port / *.domain / CIDR）是否命中目标。"""
+    cleaned = (entry or "").strip().lower()
+    if not cleaned:
+        return False
+    if "://" in cleaned:
+        cleaned = urlsplit(cleaned).netloc
+    host_part = cleaned
+    entry_port: int | None = None
+    if cleaned.startswith("["):
+        if "]:" in cleaned:
+            inner, port_text = cleaned[1:].split("]:", 1)
+            host_part = inner
+            if port_text.isdigit():
+                entry_port = int(port_text)
+        else:
+            host_part = cleaned.strip("[]")
+    elif cleaned.count(":") == 1:
+        maybe_host, maybe_port = cleaned.rsplit(":", 1)
+        if maybe_port.isdigit():
+            host_part = maybe_host
+            entry_port = int(maybe_port)
+
+    if entry_port is not None and entry_port != port:
+        return False
+    host_part = host_part.strip().rstrip(".")
+    if not host_part:
+        return False
+    if host_part.startswith("*."):
+        suffix = host_part[1:]
+        return host.endswith(suffix) and host != suffix.lstrip(".")
+    if host == host_part:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    try:
+        network = ipaddress.ip_network(host_part, strict=False)
+    except ValueError:
+        return False
+    target_ip = (
+        ip_obj.ipv4_mapped
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+        else ip_obj
+    )
+    return target_ip in network
+
+
+def validate_forward_target_url(
+    raw_url: str,
+    *,
+    listen_host: str = "127.0.0.1",
+    listen_port: int = 0,
+    allow_hosts: Sequence[str] = (),
+) -> str:
+    """校验正向代理的明文绝对请求 URI：仅回环/白名单主机，永久封禁元数据与自环。"""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        raise RecorderProxyError("正向代理请求缺少目标 URL")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() != "http" or not parsed.netloc:
+        raise RecorderProxyError(
+            f"正向代理仅支持明文 http:// 绝对请求 URI，收到: {cleaned!r}"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise RecorderProxyError("正向代理目标 URL 禁止嵌入 userinfo 凭据")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise RecorderProxyError(f"正向代理目标 URL 缺少主机名: {cleaned!r}")
+    try:
+        port = parsed.port or 80
+    except ValueError as exc:
+        raise RecorderProxyError(f"正向代理目标端口非法: {cleaned!r}") from exc
+    if not (1 <= port <= 65535):
+        raise RecorderProxyError(f"正向代理目标端口必须在 1~65535 之间: {port}")
+
+    if host in _ALWAYS_BLOCKED_TARGET_HOSTS:
+        raise RecorderProxyError(f"目标主机被安全策略永久封禁: {host!r}")
+    try:
+        validate_static_outbound_url(cleaned, allow_private_networks=True)
+    except SSRFBlockedError as exc:
+        raise RecorderProxyError(f"目标地址被安全策略永久封禁: {exc}") from exc
+
+    if is_loopback_host(host) and listen_port and port == listen_port:
+        raise RecorderProxyError(
+            f"目标 {host}:{port} 指向代理自身监听端口（{listen_host}:{listen_port}），已阻断自环"
+        )
+    if not is_loopback_host(host):
+        if not any(_entry_matches_host(entry, host, port) for entry in allow_hosts):
+            raise RecorderProxyError(
+                f"目标主机 {host}:{port} 不在正向代理白名单内（默认仅放行回环主机；"
+                f"如确需访问请显式传入 --allow-host {host}）"
+            )
+    return urlunsplit(("http", parsed.netloc, parsed.path or "/", parsed.query, ""))
+
+
+def _extract_forward_request_url(request: Request) -> str | None:
+    """从 ASGI 请求中还原正向代理绝对请求 URI（兼容绝对 raw_path 与 Host 头重建）。"""
+    raw_path = request.scope.get("raw_path")
+    if isinstance(raw_path, (bytes, bytearray)):
+        raw_text = bytes(raw_path).decode("latin-1")
+        if raw_text.lower().startswith(("http://", "https://")):
+            if request.url.query and "?" not in raw_text:
+                raw_text = f"{raw_text}?{request.url.query}"
+            return raw_text
+    host_header = (request.headers.get("host") or "").strip()
+    if not host_header:
+        return None
+    path = request.url.path or "/"
+    if not path.startswith("/"):
+        path = "/" + path
+    query = request.url.query
+    url = f"http://{host_header}{path}"
+    if query:
+        url = f"{url}?{query}"
+    return url
+
+
+async def _send_json_raw(send: Send, status_code: int, payload: dict[str, str]) -> None:
+    """在纯 ASGI 层直接返回 JSON 响应（用于 CONNECT 等方法拦截）。"""
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = [
+        (b"content-type", b"application/json; charset=utf-8"),
+        (b"content-length", str(len(body)).encode("ascii")),
+    ]
+    await send({"type": "http.response.start", "status": status_code, "headers": headers})
+    await send({"type": "http.response.body", "body": body})
+
+
+class _ForwardProxyApp(Starlette):
+    """拦截 CONNECT 并返回 501 的正向代理 Starlette 应用。"""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") == "http" and str(scope.get("method", "")).upper() == "CONNECT":
+            await _send_json_raw(
+                send,
+                501,
+                {"detail": _CONNECT_REJECTION_DETAIL, "code": "https_connect_not_supported"},
+            )
+            return
+        await super().__call__(scope, receive, send)
+
+
+def _create_reverse_proxy_app(
     target_url: str,
     store: TrafficRecorderStore,
     *,
-    max_record_body_bytes: int = 2 * 1024 * 1024,
-    max_passthrough_body_bytes: int = 20 * 1024 * 1024,
-    request_timeout: float = 30.0,
-    upstream_transport: httpx.AsyncBaseTransport | None = None,
-    on_unique_recorded: Callable[[int], None] | None = None,
+    max_record_body_bytes: int,
+    max_passthrough_body_bytes: int,
+    request_timeout: float,
+    upstream_transport: httpx.AsyncBaseTransport | None,
+    on_unique_recorded: Callable[[int], None] | None,
 ) -> Starlette:
-    """创建轻量异步反向代理 ASGI 应用（透传业务原始请求，脱敏仅在录制落库环节执行）。"""
+    """构造反向代理 ASGI 应用（保持 Phase 27 行为 100% 向后兼容）。"""
     parsed_target = urlsplit(target_url)
     base_prefix = parsed_target.path.rstrip("/")
     target_origin = urlunsplit((parsed_target.scheme, parsed_target.netloc, "", "", ""))
@@ -258,12 +418,207 @@ def create_recorder_proxy_app(
     )
 
 
+def _create_forward_proxy_app(
+    store: TrafficRecorderStore,
+    *,
+    allow_hosts: Sequence[str],
+    listen_host: str,
+    listen_port: int,
+    max_record_body_bytes: int,
+    max_passthrough_body_bytes: int,
+    request_timeout: float,
+    upstream_transport: httpx.AsyncBaseTransport | None,
+    on_unique_recorded: Callable[[int], None] | None,
+) -> Starlette:
+    """构造显式明文 HTTP 正向代理 ASGI 应用（仅回环 + 白名单主机）。"""
+    normalized_allow_hosts = tuple(str(h).strip() for h in allow_hosts if str(h).strip())
+    client_holder: dict[str, httpx.AsyncClient] = {}
+
+    @asynccontextmanager
+    async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
+        async with httpx.AsyncClient(
+            follow_redirects=False,
+            trust_env=False,
+            timeout=request_timeout,
+            transport=upstream_transport,
+        ) as client:
+            client_holder["client"] = client
+            try:
+                yield
+            finally:
+                client_holder.pop("client", None)
+
+    async def _forward_handler(request: Request) -> Response:
+        client = client_holder.get("client")
+        if client is None:
+            return JSONResponse(
+                {"detail": "Recorder proxy client is not initialized"},
+                status_code=503,
+            )
+
+        candidate_url = _extract_forward_request_url(request)
+        if candidate_url is None:
+            return JSONResponse(
+                {"detail": "正向代理请求缺少 Host 头或绝对请求 URI"},
+                status_code=400,
+            )
+        request_scheme = str(request.scope.get("scheme") or "http").lower()
+        if candidate_url.lower().startswith("https://") or request_scheme == "https":
+            return JSONResponse(
+                {"detail": _CONNECT_REJECTION_DETAIL, "code": "https_connect_not_supported"},
+                status_code=501,
+            )
+        try:
+            upstream_url = validate_forward_target_url(
+                candidate_url,
+                listen_host=listen_host,
+                listen_port=listen_port,
+                allow_hosts=normalized_allow_hosts,
+            )
+        except RecorderProxyError as exc:
+            message = str(exc)
+            blocked = any(
+                token in message for token in ("白名单", "封禁", "自环", "安全策略")
+            )
+            return JSONResponse({"detail": message}, status_code=403 if blocked else 400)
+
+        req_body = await request.body()
+        if len(req_body) > max_passthrough_body_bytes:
+            return JSONResponse(
+                {"detail": "Request body exceeds recorder proxy passthrough limit"},
+                status_code=413,
+            )
+
+        parsed_target = urlsplit(upstream_url)
+        recorded_path = parsed_target.path or "/"
+        query_str = parsed_target.query
+        incoming_headers = list(request.headers.items())
+        forward_headers = [
+            (k, v)
+            for k, v in incoming_headers
+            if k.lower() not in _HOP_BY_HOP_REQUEST_HEADERS
+        ]
+
+        started_iso = datetime.now(UTC).isoformat()
+        t0 = time.monotonic()
+        try:
+            async with client.stream(
+                request.method,
+                upstream_url,
+                headers=forward_headers,
+                content=req_body if req_body else None,
+            ) as upstream_resp:
+                resp_chunks: list[bytes] = []
+                total_resp = 0
+                truncated_for_record = False
+                async for chunk in upstream_resp.aiter_bytes():
+                    total_resp += len(chunk)
+                    if total_resp <= max_passthrough_body_bytes:
+                        resp_chunks.append(chunk)
+                    if total_resp > max_record_body_bytes:
+                        truncated_for_record = True
+                resp_body = b"".join(resp_chunks)
+                resp_headers_raw = list(upstream_resp.headers.multi_items())
+                status_code = upstream_resp.status_code
+        except httpx.TimeoutException:
+            return JSONResponse(
+                {"detail": f"Upstream target timed out after {request_timeout:.0f}s"},
+                status_code=504,
+            )
+        except httpx.HTTPError as exc:
+            return JSONResponse(
+                {"detail": f"Upstream target unreachable: {type(exc).__name__}"},
+                status_code=502,
+            )
+
+        duration_ms = (time.monotonic() - t0) * 1000.0
+        record_req_body = req_body if len(req_body) <= max_record_body_bytes else b""
+        record_resp_body = b"" if truncated_for_record else resp_body
+        changed = store.record(
+            method=request.method,
+            path=recorded_path,
+            query_string=query_str,
+            request_headers=incoming_headers,
+            request_body=record_req_body,
+            status_code=status_code,
+            response_headers=resp_headers_raw,
+            response_body=record_resp_body,
+            duration_ms=duration_ms,
+            started_datetime_iso=started_iso,
+        )
+        if changed and on_unique_recorded is not None:
+            on_unique_recorded(store.stats().unique_count)
+
+        out_headers: list[tuple[str, str]] = [
+            (k, v)
+            for k, v in resp_headers_raw
+            if k.lower() not in _HOP_BY_HOP_RESPONSE_HEADERS
+        ]
+        response = Response(content=resp_body, status_code=status_code)
+        for k, v in out_headers:
+            response.headers.append(k, v)
+        return response
+
+    return _ForwardProxyApp(
+        routes=[
+            Route("/", _forward_handler, methods=_FORWARD_ALLOWED_METHODS),
+            Route("/{path:path}", _forward_handler, methods=_FORWARD_ALLOWED_METHODS),
+        ],
+        lifespan=_lifespan,
+    )
+
+
+def create_recorder_proxy_app(
+    target_url: str | None,
+    store: TrafficRecorderStore,
+    *,
+    mode: str = "reverse",
+    allow_hosts: Sequence[str] = (),
+    listen_host: str = "127.0.0.1",
+    listen_port: int = 0,
+    max_record_body_bytes: int = 2 * 1024 * 1024,
+    max_passthrough_body_bytes: int = 20 * 1024 * 1024,
+    request_timeout: float = 30.0,
+    upstream_transport: httpx.AsyncBaseTransport | None = None,
+    on_unique_recorded: Callable[[int], None] | None = None,
+) -> Starlette:
+    """创建轻量异步录制代理 ASGI 应用：mode='reverse' 反代 / mode='forward' 显式正向代理。"""
+    normalized_mode = (mode or "reverse").strip().lower()
+    if normalized_mode == "forward":
+        return _create_forward_proxy_app(
+            store,
+            allow_hosts=allow_hosts,
+            listen_host=listen_host,
+            listen_port=listen_port,
+            max_record_body_bytes=max_record_body_bytes,
+            max_passthrough_body_bytes=max_passthrough_body_bytes,
+            request_timeout=request_timeout,
+            upstream_transport=upstream_transport,
+            on_unique_recorded=on_unique_recorded,
+        )
+    if normalized_mode != "reverse":
+        raise RecorderProxyError(f"未知的录制代理模式: {mode!r}（仅支持 reverse / forward）")
+    if not target_url or not str(target_url).strip():
+        raise RecorderProxyError("反向代理模式必须提供 --target 目标基址")
+    return _create_reverse_proxy_app(
+        str(target_url),
+        store,
+        max_record_body_bytes=max_record_body_bytes,
+        max_passthrough_body_bytes=max_passthrough_body_bytes,
+        request_timeout=request_timeout,
+        upstream_transport=upstream_transport,
+        on_unique_recorded=on_unique_recorded,
+    )
+
+
 async def run_recorder_proxy(
     *,
     listen_host: str,
     listen_port: int,
-    target_url: str,
+    target_url: str | None = None,
     store: TrafficRecorderStore,
+    mode: str = "reverse",
+    allow_hosts: Sequence[str] = (),
     duration_seconds: float | None = None,
     max_unique: int | None = None,
     max_record_body_bytes: int = 2 * 1024 * 1024,
@@ -279,6 +634,10 @@ async def run_recorder_proxy(
     app = create_recorder_proxy_app(
         target_url,
         store,
+        mode=mode,
+        allow_hosts=allow_hosts,
+        listen_host=listen_host,
+        listen_port=listen_port,
         max_record_body_bytes=max_record_body_bytes,
         request_timeout=request_timeout,
         on_unique_recorded=_check_max_unique,

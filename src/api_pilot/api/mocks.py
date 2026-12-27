@@ -1,18 +1,21 @@
-"""项目级 Mock Stub CRUD 路由（/api/v1/projects/{pid}/mocks）。"""
+"""项目级 Mock Stub CRUD 路由（/api/v1/projects/{pid}/mocks）与 HAR 转 Mock 导入路由。"""
 
 from __future__ import annotations
 
-from typing import Annotated
+import json
+from typing import Annotated, cast
 
-from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import get_current_principal, require_project_access
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
+from api_pilot.core.security import read_upload_bytes_limited
 from api_pilot.models import MockStub
 from api_pilot.schemas import (
     DeleteResponse,
+    HarToMocksResponse,
     MockStubCreate,
     MockStubRead,
     MockStubUpdate,
@@ -24,13 +27,145 @@ from api_pilot.services.mock_service import (
     create_mock_stub,
     delete_mock_stub,
     get_project_mock_token_status,
+    import_har_to_mock_stubs,
     list_project_mock_stubs,
     revoke_project_mock_token,
     rotate_project_mock_token,
     update_mock_stub,
 )
+from api_pilot.specs import HarParseError
 
 router = APIRouter(prefix="/projects/{pid}/mocks", tags=["mocks"])
+import_router = APIRouter(prefix="/projects/{pid}/import", tags=["mocks"])
+
+
+async def _read_request_bytes_limited(request: Request, *, max_bytes: int) -> bytes:
+    """流式读取请求体并强制统一上传体积上限，防止大包 DoS。"""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Uploaded HAR exceeds maximum allowed size of {max_bytes} bytes",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _check_content_length(request: Request, max_bytes: int) -> None:
+    raw_length = request.headers.get("content-length")
+    if not raw_length:
+        return
+    try:
+        declared = int(raw_length)
+    except ValueError:
+        return
+    if declared > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Uploaded HAR exceeds maximum allowed size of {max_bytes} bytes",
+        )
+
+
+async def _read_har_import_bytes(request: Request, *, max_bytes: int) -> bytes:
+    """兼容 multipart UploadFile 上传与 JSON Body har_text 两种 HAR 导入载体。"""
+    _check_content_length(request, max_bytes)
+    content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+
+    if content_type == "application/json":
+        raw_body = await _read_request_bytes_limited(request, max_bytes=max_bytes)
+        try:
+            payload = json.loads(raw_body.decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="请求体必须为合法 JSON（包含 har_text 字段）",
+            ) from exc
+        har_text = payload.get("har_text") if isinstance(payload, dict) else None
+        if not isinstance(har_text, str) or not har_text.strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="JSON 请求体必须包含非空字符串字段 har_text",
+            )
+        har_bytes = har_text.encode("utf-8")
+        if len(har_bytes) > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Uploaded HAR exceeds maximum allowed size of {max_bytes} bytes",
+            )
+        return har_bytes
+
+    if content_type in {"multipart/form-data", "application/x-www-form-urlencoded"}:
+        form = await request.form()
+        try:
+            file_obj = form.get("file")
+            if file_obj is not None and not isinstance(file_obj, str):
+                return read_upload_bytes_limited(
+                    cast(UploadFile, file_obj),
+                    max_bytes=max_bytes,
+                )
+            har_text = form.get("har_text")
+            if isinstance(har_text, str) and har_text.strip():
+                har_bytes = har_text.encode("utf-8")
+                if len(har_bytes) > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=f"Uploaded HAR exceeds maximum allowed size of {max_bytes} bytes",
+                    )
+                return har_bytes
+        finally:
+            await form.close()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="必须提供 file 上传字段或 har_text 字段",
+        )
+
+    raise HTTPException(
+        status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+        detail="仅支持 multipart/form-data 上传 file 或 application/json 传入 har_text",
+    )
+
+
+@import_router.post(
+    "/har-to-mocks",
+    response_model=HarToMocksResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def import_har_to_mocks_route(
+    pid: int,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> HarToMocksResponse:
+    """将 HAR 1.2 录制流量转换为项目契约 Mock 桩（maintainer+，幂等 upsert）。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    raw_bytes = await _read_har_import_bytes(request, max_bytes=settings.max_upload_bytes)
+    try:
+        result = import_har_to_mock_stubs(db, pid, raw_bytes)
+    except HarParseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    record_audit_log(
+        db,
+        action="mock_stub.import_har",
+        resource_type="project",
+        resource_id=pid,
+        project_id=pid,
+        principal=principal,
+        detail={
+            "created": result["created"],
+            "updated": result["updated"],
+            "skipped": result["skipped"],
+        },
+        request=request,
+    )
+    return HarToMocksResponse.model_validate(result)
 
 
 @router.get("", response_model=list[MockStubRead])

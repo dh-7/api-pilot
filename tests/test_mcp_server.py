@@ -424,13 +424,14 @@ async def test_mcp_server_end_to_end_protocol_rbac_tools_and_repair_guardrails(
                 async with ClientSession(client_read, client_write) as session:
                     await session.initialize()
 
-                    # 1) 验证全部 8 个工具注册与注解
+                    # 1) 验证全部 9 个工具注册与注解
                     tools_resp = await session.list_tools()
                     tool_names = {t.name for t in tools_resp.tools}
                     assert tool_names == {
                         "list_project_resources",
                         "list_project_endpoints",
                         "import_or_diff_openapi",
+                        "import_recorded_har",
                         "debug_case",
                         "run_suite",
                         "get_run_summary",

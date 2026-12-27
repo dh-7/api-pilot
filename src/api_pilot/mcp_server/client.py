@@ -392,6 +392,52 @@ class ApiPilotHttpClient:
         )
         return dict(data) if isinstance(data, dict) else {}
 
+    async def import_har_cases(
+        self,
+        project_id: int,
+        har_json: str,
+        *,
+        preserve_existing_metadata: bool = True,
+    ) -> dict[str, Any]:
+        """将内联 HAR 文本导入为测试用例（强制 preserve_existing_metadata=True）。"""
+        del preserve_existing_metadata  # 安全不变量：始终强制保护权威 OpenAPI 元数据
+        data, _ = await self._request_json(
+            "POST",
+            f"/api/v1/projects/{project_id}/import/har",
+            params={
+                "create_endpoints": True,
+                "create_suite": True,
+                "preserve_existing_metadata": True,
+            },
+            files={
+                "file": (
+                    "recorded.har",
+                    har_json.encode("utf-8"),
+                    "application/json",
+                )
+            },
+        )
+        return dict(data) if isinstance(data, dict) else {}
+
+    async def import_har_mocks(
+        self,
+        project_id: int,
+        har_json: str,
+        *,
+        preserve_existing_metadata: bool = True,
+    ) -> dict[str, Any]:
+        """将内联 HAR 文本导入为项目契约 Mock 桩。"""
+        del preserve_existing_metadata
+        data, _ = await self._request_json(
+            "POST",
+            f"/api/v1/projects/{project_id}/import/har-to-mocks",
+            json_body={
+                "har_text": har_json,
+                "preserve_existing_metadata": True,
+            },
+        )
+        return dict(data) if isinstance(data, dict) else {}
+
     async def debug_case(
         self,
         project_id: int,

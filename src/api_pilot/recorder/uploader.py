@@ -120,3 +120,100 @@ def push_har_to_apipilot(
         mask_sensitive_keys=True,
     )
     return dict(sanitized) if isinstance(sanitized, dict) else {"result": sanitized}
+
+
+def _coerce_har_payload_bytes(har_payload: bytes | str | dict[str, Any]) -> bytes:
+    """将 HAR 字节流、JSON 文本或字典统一规范化为 UTF-8 字节流。"""
+    if isinstance(har_payload, bytes):
+        return har_payload
+    if isinstance(har_payload, str):
+        return har_payload.encode("utf-8")
+    if isinstance(har_payload, dict):
+        return json.dumps(har_payload, ensure_ascii=False).encode("utf-8")
+    raise HarUploadError("har_payload 必须为 bytes、str 或 dict")
+
+
+def upload_har_as_mocks(
+    server_url: str,
+    project_id: int,
+    har_payload: bytes | str | dict[str, Any],
+    *,
+    api_token: str | None = None,
+    allow_anonymous: bool = False,
+    filename: str = "recorded.har",
+    timeout_seconds: float = 60.0,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    """将录制 HAR 推送并转换为项目契约 Mock 桩（通过 har-to-mocks 导入接口）。"""
+    if project_id < 1 or project_id > 2_147_483_647:
+        raise HarUploadError(f"非法 project_id: {project_id}")
+    har_bytes = _coerce_har_payload_bytes(har_payload)
+
+    try:
+        clean_server = validate_apipilot_server_url(server_url, allow_private_networks=True)
+        token_obj = SecretToken(api_token) if (api_token and api_token.strip()) else None
+        if token_obj is None and not allow_anonymous:
+            raise McpConfigError(
+                "推送至 ApiPilot 必须提供 API Token（APIPILOT_API_TOKEN 或 --api-token）；"
+                "本地无鉴权调试请显式传入 --allow-anonymous"
+            )
+    except McpConfigError as exc:
+        raise HarUploadError(str(exc)) from exc
+
+    secrets = collect_process_secret_values(token_obj)
+    headers: dict[str, str] = {
+        "Accept": "application/json",
+        "User-Agent": "ApiPilot-Recorder/1.0",
+    }
+    if token_obj is not None:
+        headers["Authorization"] = f"Bearer {token_obj.get_secret_value()}"
+
+    try:
+        with httpx.Client(
+            base_url=clean_server,
+            headers=headers,
+            follow_redirects=False,
+            trust_env=False,
+            timeout=timeout_seconds,
+            transport=transport,
+        ) as client:
+            resp = client.post(
+                f"/api/v1/projects/{project_id}/import/har-to-mocks",
+                files={"file": (filename, har_bytes, "application/json")},
+            )
+    except httpx.HTTPError as exc:
+        safe_msg = str(
+            redact_sensitive_payload(
+                f"{type(exc).__name__}: {exc}",
+                sensitive_values=secrets,
+                mask_sensitive_keys=True,
+            )
+        )[:400]
+        raise HarUploadError(f"推送 HAR 契约 Mock 桩到 ApiPilot 失败: {safe_msg}") from exc
+
+    if resp.status_code in {301, 302, 303, 307, 308}:
+        raise HarUploadError(
+            f"ApiPilot 返回重定向 HTTP {resp.status_code}，为防止 Token 泄露已阻断跳转"
+        )
+    if resp.status_code >= 400:
+        safe_body = str(
+            redact_sensitive_payload(
+                resp.text[:600],
+                sensitive_values=secrets,
+                mask_sensitive_keys=True,
+            )
+        )
+        raise HarUploadError(
+            f"ApiPilot 拒绝导入 HAR Mock 桩（HTTP {resp.status_code}）: {safe_body}"
+        )
+
+    try:
+        parsed = json.loads(resp.text)
+    except json.JSONDecodeError as exc:
+        raise HarUploadError("ApiPilot 返回非 JSON 响应") from exc
+    sanitized = redact_sensitive_payload(
+        parsed,
+        sensitive_values=secrets,
+        mask_sensitive_keys=True,
+    )
+    return dict(sanitized) if isinstance(sanitized, dict) else {"result": sanitized}

@@ -1,4 +1,4 @@
-"""8 个核心 MCP Tools 业务逻辑与严格安全护栏实现（绝不自动 apply 修复）。"""
+"""9 个核心 MCP Tools 业务逻辑与严格安全护栏实现（绝不自动 apply 修复）。"""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from api_pilot.mcp_server.schemas import (
     DiagnoseCaseResultInput,
     GetRunSummaryInput,
     ImportOrDiffOpenApiInput,
+    ImportRecordedHarInput,
     ListProjectEndpointsInput,
     ListProjectResourcesInput,
     ProposeAndVerifyRepairInput,
@@ -307,6 +308,66 @@ async def tool_import_or_diff_openapi(
                 "deprecated": raw.get("deprecated", 0),
                 "removed": 0,
                 "endpoints_preview": endpoints_preview,
+            },
+        )
+    except ApiPilotApiError as exc:
+        return _error_result(
+            client,
+            error_code=exc.error_code,
+            message=exc.message,
+            hint=exc.hint,
+            http_status=exc.http_status,
+            detail=exc.detail,
+        )
+
+
+async def tool_import_recorded_har(
+    client: ApiPilotHttpClient,
+    params: ImportRecordedHarInput,
+) -> CallToolResult:
+    """将内联 HAR 1.2 录制文本导入为测试用例或项目契约 Mock 桩。"""
+    try:
+        pid = _resolve_project_id(client, params.project_id)
+        if params.target == "mocks":
+            raw = await client.import_har_mocks(
+                pid,
+                params.har_json,
+                preserve_existing_metadata=True,
+            )
+            stubs = raw.get("stubs")
+            stub_items = stubs if isinstance(stubs, list) else []
+            return _ok_result(
+                client,
+                {
+                    "project_id": pid,
+                    "target": "mocks",
+                    "created": int(raw.get("created", 0) or 0),
+                    "updated": int(raw.get("updated", 0) or 0),
+                    "skipped": int(raw.get("skipped", 0) or 0),
+                    "stub_count": len(stub_items),
+                    "stubs_preview": stub_items[:30],
+                },
+            )
+
+        raw = await client.import_har_cases(
+            pid,
+            params.har_json,
+            preserve_existing_metadata=True,
+        )
+        cases = raw.get("cases")
+        case_items = cases if isinstance(cases, list) else []
+        return _ok_result(
+            client,
+            {
+                "project_id": pid,
+                "target": "cases",
+                "preserve_existing_metadata": True,
+                "archive_title": raw.get("archive_title"),
+                "endpoints_created": int(raw.get("endpoints_created", 0) or 0),
+                "endpoints_updated": int(raw.get("endpoints_updated", 0) or 0),
+                "cases_created": int(raw.get("cases_created", 0) or 0),
+                "suite": raw.get("suite"),
+                "cases_preview": case_items[:30],
             },
         )
     except ApiPilotApiError as exc:

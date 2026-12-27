@@ -625,3 +625,10 @@
   - **Scope**: `pyproject.toml`、`src/api_pilot/services/{debug_service,ai_repairer,pytest_export/*,hygiene/*}.py`、`src/api_pilot/specs/{grpc_reflection,__init__}.py`、`src/api_pilot/engine/grpc_transport.py`
 - [x] **T32-3: 前端 WebSocket 编辑/时间线查看器/脱敏存储与前后端专项测试全量验收**
   - **Scope**: `frontend/src/{api/types/*,utils/*,components/cases/*,views/*,__tests__/*}`、`tests/test_phase32_websocket_and_grpc.py`、`docs/{TASKS,PROGRESS}.md`
+
+## Phase 33 无侵入流量录制增强与 MCP 协同闭环（零迁移 / 零新依赖）
+
+- [x] **T33-1: 正向多目标 HTTP 代理（禁 CONNECT 501）、跨请求自动串联 `flow_synthesizer` 与 ASGI 录制中间件**
+  - **Scope**: `src/api_pilot/recorder/{proxy,flow_synthesizer,asgi_middleware,__init__}.py`、`src/api_pilot/cli/record_cmd.py`
+- [x] **T33-2: HAR 一键转契约 Mock 桩 API、MCP 第 9 工具 `import_recorded_har` 与全栈验收**
+  - **Scope**: `src/api_pilot/{schemas/mock_stub,services/mock_service,api/mocks,api/router,recorder/uploader,mcp_server/*}.py`、`tests/{test_phase33_recorder_pro,test_mcp_server}.py`、`docs/{TASKS,PROGRESS}.md`

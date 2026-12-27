@@ -86,6 +86,7 @@ from api_pilot.schemas.llm_config import (
 )
 from api_pilot.schemas.mock_stub import (
     ALLOWED_HTTP_METHODS as ALLOWED_HTTP_METHODS,
+    HarToMocksResponse as HarToMocksResponse,
     MockStubCreate as MockStubCreate,
     MockStubRead as MockStubRead,
     MockStubUpdate as MockStubUpdate,

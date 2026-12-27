@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 PositiveInt32 = Annotated[int, Field(ge=1, le=2_147_483_647)]
 HttpMethodFilter = Literal["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 _MAX_SPEC_CONTENT_BYTES = 5 * 1024 * 1024
+_MAX_HAR_JSON_BYTES = 524_288
 _MAX_SNIPPET_CHARS = 16_000
 
 
@@ -109,6 +110,50 @@ class ImportOrDiffOpenApiInput(_BaseToolInput):
             if len(self.spec_content.encode("utf-8")) > _MAX_SPEC_CONTENT_BYTES:
                 raise ValueError(f"spec_content 体积超过上限（{_MAX_SPEC_CONTENT_BYTES} bytes）")
         return self
+
+
+class ImportRecordedHarInput(_BaseToolInput):
+    """将内联 HAR 1.2 录制文本导入项目为测试用例或契约 Mock 桩。"""
+
+    project_id: PositiveInt32 | None = Field(
+        default=None,
+        description="目标项目 ID；配置了默认 APIPILOT_PROJECT_ID 时可省略。",
+    )
+    har_json: str = Field(
+        min_length=2,
+        description=(
+            "内联 HAR 1.2 JSON 文本（上限 512 KiB）；严禁传入宿主机文件路径。"
+        ),
+    )
+    target: Literal["cases", "mocks"] = Field(
+        default="cases",
+        description="导入目标：cases（生成接口/用例，默认）或 mocks（生成契约 Mock 桩）。",
+    )
+    preserve_existing_metadata: bool = Field(
+        default=True,
+        description="case 导入时强制 true，绝不覆盖已有权威 OpenAPI 元数据。",
+    )
+
+    @field_validator("har_json")
+    @classmethod
+    def _validate_inline_har_json(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > _MAX_HAR_JSON_BYTES:
+            raise ValueError(
+                f"har_json 体积超过上限（{_MAX_HAR_JSON_BYTES} bytes）"
+            )
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("har_json 不能为空")
+        # 仅接受内联 JSON 文本，天然杜绝宿主机文件路径读取（LFI）
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "har_json 必须为内联 HAR 1.2 JSON 文本，严禁传入宿主机文件路径"
+            ) from exc
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("log"), dict):
+            raise ValueError("har_json 必须为包含 log 对象的 HAR 1.2 JSON")
+        return stripped
 
 
 class DebugDraftRequestInput(_BaseToolInput):

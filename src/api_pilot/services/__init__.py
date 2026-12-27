@@ -84,6 +84,7 @@ from api_pilot.services.mock_service import (
     create_mock_stub as create_mock_stub,
     delete_mock_stub as delete_mock_stub,
     get_project_mock_token_status as get_project_mock_token_status,
+    import_har_to_mock_stubs as import_har_to_mock_stubs,
     list_project_mock_stubs as list_project_mock_stubs,
     resolve_and_record_mock_hit as resolve_and_record_mock_hit,
     revoke_project_mock_token as revoke_project_mock_token,
