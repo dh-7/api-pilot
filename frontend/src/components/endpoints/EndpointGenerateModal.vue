@@ -342,11 +342,14 @@ async function handleBatchGenerateCases(): Promise<void> {
                 <NInputNumber v-model:value="genForm.loadTotalRequests" :min="1" :max="5000" size="tiny" style="width: 100px" />
               </template>
             </NSpace>
+            <div style="font-size: 12px; color: var(--ap-text-3)">
+              提示：项目级与端点级已持久化的领域业务规则、状态机和错误码会自动合并注入，此处填写仅作为本次临时补充（优先级最高）。
+            </div>
             <div class="gen-grid-2">
-              <NFormItem label="业务状态机规则 (business_rules，可选)">
+              <NFormItem label="临时业务状态机规则 (business_rules，可选)">
                 <NDynamicTags v-model:value="genForm.business_rules" />
               </NFormItem>
-              <NFormItem label="多角色权限矩阵 (role_matrix，可选)">
+              <NFormItem label="临时多角色权限矩阵 (role_matrix，可选)">
                 <NDynamicTags v-model:value="genForm.role_matrix" />
               </NFormItem>
             </div>

@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from api_pilot.core.llm_client import LLMClient, LLMCompletionResult
 from api_pilot.models import ApiEndpoint, TestCase
+from api_pilot.schemas.llm_config import LLMTaskType
 from api_pilot.schemas.test_case import (
     CaseType,
     TestCaseSpec,
@@ -385,6 +386,7 @@ async def _run_generation_with_repair(
     llm_client: LLMClient,
     messages: list[dict[str, str]],
     llm_config_id: int | None,
+    task_type: LLMTaskType | None = None,
     mock_context: dict[str, Any],
     max_retries: int,
     require_eight_elements: bool | None = None,
@@ -423,6 +425,7 @@ async def _run_generation_with_repair(
             db,
             messages,
             llm_config_id=llm_config_id,
+            task_type=task_type,
             mock_context=mock_context,
             operation_type=operation_type,
             project_id=project_id,
@@ -628,6 +631,11 @@ def sanitize_ungrounded_error_assertions(
             if paths_2xx or open_2xx:
                 required_groundings.append((paths_2xx, open_2xx))
 
+        is_graphql_case = spec.request.graphql is not None or (
+            endpoint is not None
+            and isinstance(endpoint.request_schema, dict)
+            and endpoint.request_schema.get("protocol") == "graphql"
+        )
         filtered_assertions = []
         for rule in spec.assertions:
             if rule.type in _BODY_JSONPATH_ASSERTION_TYPES:
@@ -636,6 +644,12 @@ def sanitize_ungrounded_error_assertions(
                     filtered_assertions.append(rule)
                     continue
                 target = (rule.target or "").strip()
+                # GraphQL 协议标准顶级 errors 结构无论 HTTP 200 或 4xx 均为合法协议字段
+                if is_graphql_case and target.startswith(
+                    ("$.errors", "$['errors']", '$["errors"]')
+                ):
+                    filtered_assertions.append(rule)
+                    continue
                 # 含模板变量或复杂过滤/递归语法的 JSONPath 放行，避免误杀
                 if "{{" not in target and ".." not in target and "[?(" not in target:
                     norm = normalize_jsonpath_for_comparison(target)
@@ -775,6 +789,10 @@ def sanitize_ungrounded_success_assertions(
         kept_assertions = []
         for rule in spec.assertions:
             if rule.type in _JSONPATH_ASSERTION_TYPES:
+                # 合法断言例外：明确校验成功响应体不含错误键（如 GraphQL $.errors == false）
+                if rule.type == "jsonpath_exists" and rule.expected is False:
+                    kept_assertions.append(rule)
+                    continue
                 target = (rule.target or "").strip()
                 # 含模板变量或复杂过滤/递归语法的 JSONPath 放行，避免误杀
                 if "{{" not in target and ".." not in target and "[?(" not in target:

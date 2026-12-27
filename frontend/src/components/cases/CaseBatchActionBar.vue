@@ -1,16 +1,18 @@
 <script setup lang="ts">
 import { NButton, NPopconfirm, NSpace, NTag } from 'naive-ui';
-import { Download, Edit3, FolderPlus, Trash2 } from 'lucide-vue-next';
+import { Download, Edit3, FolderPlus, ShieldCheck, Trash2 } from 'lucide-vue-next';
 
 interface Props {
   selectedCount: number;
   reviewing?: boolean;
+  triaging?: boolean;
   deleting?: boolean;
   exporting?: boolean;
 }
 
 withDefaults(defineProps<Props>(), {
   reviewing: false,
+  triaging: false,
   deleting: false,
   exporting: false,
 });
@@ -20,6 +22,7 @@ const emit = defineEmits<{
   'batch-edit': [];
   'batch-delete': [];
   'export-pytest': [];
+  'triage-selected': [];
   'approve-selected': [];
   'reject-selected': [];
 }>();
@@ -30,6 +33,10 @@ const emit = defineEmits<{
     <NTag size="small" type="primary" :bordered="false" class="mono-text">
       已选 {{ selectedCount }} 条
     </NTag>
+    <NButton size="tiny" type="info" secondary :loading="triaging" @click="emit('triage-selected')">
+      <template #icon><ShieldCheck :size="12" /></template>
+      安全试跑分流
+    </NButton>
     <NButton size="tiny" type="primary" secondary @click="emit('add-to-suite')">
       <template #icon><FolderPlus :size="12" /></template>
       加入测试集

@@ -53,6 +53,7 @@ from api_pilot.engine.http_transport import (  # noqa: E402, F401
     _disable_cookie_persistence,
     _parse_response_cookies,
     _prepare_request_kwargs,
+    _send_sse_with_safe_retry,
     _send_with_safe_retry,
 )
 from api_pilot.engine.load_runner import (  # noqa: E402, F401
@@ -107,10 +108,12 @@ async def _run_concurrent_load(
 
 def _execute_single_request_core(*args: Any, **kwargs: Any) -> dict[str, Any]:
     """动态注入当前模块压测/数据校验/传输符号，委托 case_runner 执行单次核心请求。"""
+    kwargs.setdefault("sync_client_factory", create_ssrf_safe_httpx_client)
     kwargs.setdefault("load_runner_fn", _run_concurrent_load)
     kwargs.setdefault("run_data_checks_fn", run_data_checks)
     kwargs.setdefault("prepare_request_kwargs_fn", _prepare_request_kwargs)
     kwargs.setdefault("send_with_safe_retry_fn", _send_with_safe_retry)
+    kwargs.setdefault("send_sse_with_safe_retry_fn", _send_sse_with_safe_retry)
     return _case_runner_execute_single_request_core(*args, **kwargs)
 
 

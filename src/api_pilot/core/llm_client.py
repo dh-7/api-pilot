@@ -43,9 +43,10 @@ from api_pilot.core.security import (
     parse_csv_list,
     validate_outbound_url_async,
 )
-from api_pilot.models import LLMConfig, LLMUsageLog
+from api_pilot.models import LLMConfig, LLMTaskRoute, LLMUsageLog
+from api_pilot.schemas.llm_config import LLM_TASK_LABELS, LLM_TASK_TYPES, LLMTaskType
 
-ConfigSource = Literal["explicit", "db_default", "env_fallback"]
+ConfigSource = Literal["explicit", "task_route", "db_default", "env_fallback"]
 
 ChatTransport = Callable[
     [list[dict[str, str]], "ResolvedLLMConfig"],
@@ -750,13 +751,52 @@ def record_llm_usage(
     return log_row
 
 
+def _resolve_base_default_llm_config(
+    db: Session,
+    *,
+    settings: Settings,
+) -> ResolvedLLMConfig:
+    """解析全局默认 LLMConfig（DB is_default=True > .env 兜底）。"""
+    default_cfg = db.scalars(
+        select(LLMConfig).where(LLMConfig.is_default.is_(True)).order_by(LLMConfig.id.desc())
+    ).first()
+    if default_cfg is not None:
+        return ResolvedLLMConfig(
+            config_id=default_cfg.id,
+            name=default_cfg.name,
+            provider=default_cfg.provider,
+            base_url=default_cfg.base_url,
+            api_key=default_cfg.decrypted_api_key,
+            model=default_cfg.model,
+            timeout_seconds=int(
+                default_cfg.timeout_seconds or settings.llm_timeout_seconds
+            ),
+            source="db_default",
+            reasoning_effort=default_cfg.reasoning_effort,
+            max_tokens=default_cfg.max_tokens,
+            temperature=default_cfg.temperature,
+        )
+
+    return ResolvedLLMConfig(
+        config_id=None,
+        name="env-default",
+        provider=settings.llm_provider,
+        base_url=settings.llm_base_url,
+        api_key=settings.llm_api_key,
+        model=settings.llm_model,
+        timeout_seconds=settings.llm_timeout_seconds,
+        source="env_fallback",
+    )
+
+
 def resolve_llm_config(
     db: Session,
     *,
     llm_config_id: int | None = None,
+    task_type: LLMTaskType | None = None,
     settings: Settings | None = None,
 ) -> ResolvedLLMConfig:
-    """Resolve LLM config using priority: explicit ID > DB default > Settings (.env)."""
+    """按优先级解析 LLM 配置：显式 ID > 任务级分层路由 > DB 全局默认 > .env 兜底。"""
     active_settings = settings or get_settings()
 
     if llm_config_id is not None:
@@ -777,36 +817,131 @@ def resolve_llm_config(
             temperature=cfg.temperature,
         )
 
-    default_cfg = db.scalars(
-        select(LLMConfig).where(LLMConfig.is_default.is_(True)).order_by(LLMConfig.id.desc())
-    ).first()
-    if default_cfg is not None:
-        return ResolvedLLMConfig(
-            config_id=default_cfg.id,
-            name=default_cfg.name,
-            provider=default_cfg.provider,
-            base_url=default_cfg.base_url,
-            api_key=default_cfg.decrypted_api_key,
-            model=default_cfg.model,
-            timeout_seconds=int(
-                default_cfg.timeout_seconds or active_settings.llm_timeout_seconds
-            ),
-            source="db_default",
-            reasoning_effort=default_cfg.reasoning_effort,
-            max_tokens=default_cfg.max_tokens,
-            temperature=default_cfg.temperature,
-        )
+    if task_type is not None:
+        route = db.scalars(
+            select(LLMTaskRoute).where(LLMTaskRoute.task_type == task_type)
+        ).first()
+        if route is not None:
+            routed_cfg: LLMConfig | None = (
+                db.get(LLMConfig, route.llm_config_id)
+                if route.llm_config_id is not None
+                else None
+            )
+            has_route_override = any(
+                val is not None
+                for val in (
+                    route.timeout_seconds,
+                    route.reasoning_effort,
+                    route.max_tokens,
+                    route.temperature,
+                )
+            )
+            if routed_cfg is not None:
+                return ResolvedLLMConfig(
+                    config_id=routed_cfg.id,
+                    name=routed_cfg.name,
+                    provider=routed_cfg.provider,
+                    base_url=routed_cfg.base_url,
+                    api_key=routed_cfg.decrypted_api_key,
+                    model=routed_cfg.model,
+                    timeout_seconds=int(
+                        route.timeout_seconds
+                        or routed_cfg.timeout_seconds
+                        or active_settings.llm_timeout_seconds
+                    ),
+                    source="task_route",
+                    reasoning_effort=(
+                        route.reasoning_effort
+                        if route.reasoning_effort is not None
+                        else routed_cfg.reasoning_effort
+                    ),
+                    max_tokens=(
+                        route.max_tokens
+                        if route.max_tokens is not None
+                        else routed_cfg.max_tokens
+                    ),
+                    temperature=(
+                        route.temperature
+                        if route.temperature is not None
+                        else routed_cfg.temperature
+                    ),
+                )
+            base_default = _resolve_base_default_llm_config(db, settings=active_settings)
+            if has_route_override:
+                return ResolvedLLMConfig(
+                    config_id=base_default.config_id,
+                    name=base_default.name,
+                    provider=base_default.provider,
+                    base_url=base_default.base_url,
+                    api_key=base_default.api_key,
+                    model=base_default.model,
+                    timeout_seconds=int(
+                        route.timeout_seconds or base_default.timeout_seconds
+                    ),
+                    source="task_route",
+                    reasoning_effort=(
+                        route.reasoning_effort
+                        if route.reasoning_effort is not None
+                        else base_default.reasoning_effort
+                    ),
+                    max_tokens=(
+                        route.max_tokens
+                        if route.max_tokens is not None
+                        else base_default.max_tokens
+                    ),
+                    temperature=(
+                        route.temperature
+                        if route.temperature is not None
+                        else base_default.temperature
+                    ),
+                )
+            return base_default
 
-    return ResolvedLLMConfig(
-        config_id=None,
-        name="env-default",
-        provider=active_settings.llm_provider,
-        base_url=active_settings.llm_base_url,
-        api_key=active_settings.llm_api_key,
-        model=active_settings.llm_model,
-        timeout_seconds=active_settings.llm_timeout_seconds,
-        source="env_fallback",
-    )
+    return _resolve_base_default_llm_config(db, settings=active_settings)
+
+
+def list_resolved_task_routes(
+    db: Session,
+    *,
+    settings: Settings | None = None,
+) -> list[dict[str, Any]]:
+    """返回全部 5 个标准任务类型的路由配置与当前有效回退模型视图。"""
+    active_settings = settings or get_settings()
+    rows = {
+        str(r.task_type): r
+        for r in db.scalars(select(LLMTaskRoute)).all()
+    }
+    out: list[dict[str, Any]] = []
+    for task_type in LLM_TASK_TYPES:
+        route = rows.get(task_type)
+        effective = resolve_llm_config(db, task_type=task_type, settings=active_settings)
+        eff_source: Literal["task_route", "db_default", "env_fallback"] = (
+            "task_route"
+            if effective.source == "task_route"
+            else ("db_default" if effective.source == "db_default" else "env_fallback")
+        )
+        out.append(
+            {
+                "task_type": task_type,
+                "label": LLM_TASK_LABELS[task_type],
+                "llm_config_id": route.llm_config_id if route is not None else None,
+                "timeout_seconds": route.timeout_seconds if route is not None else None,
+                "reasoning_effort": route.reasoning_effort if route is not None else None,
+                "max_tokens": route.max_tokens if route is not None else None,
+                "temperature": route.temperature if route is not None else None,
+                "effective_config_id": effective.config_id,
+                "effective_config_name": effective.name,
+                "effective_provider": effective.provider,
+                "effective_model": effective.model,
+                "effective_source": eff_source,
+                "effective_timeout_seconds": effective.timeout_seconds,
+                "effective_reasoning_effort": effective.reasoning_effort,
+                "effective_max_tokens": effective.max_tokens,
+                "effective_temperature": effective.temperature,
+                "updated_at": route.updated_at if route is not None else None,
+            }
+        )
+    return out
 
 
 class LLMClient:
@@ -836,8 +971,10 @@ class LLMClient:
         messages: list[dict[str, str]],
         *,
         llm_config_id: int | None = None,
+        task_type: LLMTaskType | None = None,
         temperature: float = 0.2,
         max_tokens: int | None = None,
+        default_max_tokens: int | None = None,
         mock_context: dict[str, Any] | None = None,
         operation_type: str = "completion",
         project_id: int | None = None,
@@ -849,6 +986,7 @@ class LLMClient:
         resolved = resolve_llm_config(
             db,
             llm_config_id=llm_config_id,
+            task_type=task_type,
             settings=active_settings,
         )
         est_prompt = _estimate_messages_tokens(messages)
@@ -877,6 +1015,7 @@ class LLMClient:
                 messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                default_max_tokens=default_max_tokens,
                 mock_context=mock_context,
                 max_retries_override=max_retries_override,
             )
@@ -962,6 +1101,7 @@ class LLMClient:
         *,
         temperature: float = 0.2,
         max_tokens: int | None = None,
+        default_max_tokens: int | None = None,
         mock_context: dict[str, Any] | None = None,
         max_retries_override: int | None = None,
     ) -> LLMCompletionResult:
@@ -1018,6 +1158,7 @@ class LLMClient:
             messages,
             temperature=temperature,
             max_tokens=max_tokens,
+            default_max_tokens=default_max_tokens,
             max_retries_override=max_retries_override,
         )
         return LLMCompletionResult(
@@ -1037,6 +1178,7 @@ class LLMClient:
         *,
         temperature: float,
         max_tokens: int | None,
+        default_max_tokens: int | None = None,
         max_retries_override: int | None = None,
     ) -> tuple[str, int, int, int]:
         active_settings = self._settings or get_settings()
@@ -1050,7 +1192,11 @@ class LLMClient:
         backoff_base_s = max(0.01, float(active_settings.llm_retry_backoff_ms) / 1000.0)
 
         effective_temp = resolved.temperature if resolved.temperature is not None else temperature
-        effective_max_tokens = max_tokens if max_tokens is not None else resolved.max_tokens
+        effective_max_tokens = (
+            max_tokens
+            if max_tokens is not None
+            else (resolved.max_tokens if resolved.max_tokens is not None else default_max_tokens)
+        )
         kwargs: dict[str, Any] = {
             "model": resolved.model,
             "messages": messages,
@@ -1203,6 +1349,7 @@ __all__ = [
     "check_daily_token_quota",
     "create_async_openai_client",
     "generate_mock_completion",
+    "list_resolved_task_routes",
     "record_llm_usage",
     "reset_llm_circuit_breakers",
     "resolve_llm_config",

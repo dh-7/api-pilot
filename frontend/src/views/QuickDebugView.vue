@@ -10,6 +10,7 @@ import {
   NForm,
   NFormItem,
   NInput,
+  NInputNumber,
   NList,
   NListItem,
   NRadioButton,
@@ -34,7 +35,9 @@ import CodeEditor from '@/components/common/CodeEditor.vue';
 import HttpMethodBadge from '@/components/common/HttpMethodBadge.vue';
 import KeyValueEditor from '@/components/common/KeyValueEditor.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
+import PreVarsEditor from '@/components/common/PreVarsEditor.vue';
 import { useProjectStore } from '@/stores/project';
+import { collectAvailableVariables } from '@/utils/templateCatalog';
 import {
   MAX_QUICK_DEBUG_TABS,
   appendQuickDebugHistory,
@@ -82,7 +85,15 @@ function makeDefaultTab(seq: number): QuickDebugTabDraft {
     bodyMode: 'none',
     jsonBodyRaw: '',
     rawBodyRaw: '',
+    graphqlQuery: '',
+    graphqlVariablesRaw: '{}',
+    graphqlOperationName: '',
+    sseEnabled: false,
+    sseMaxEvents: 50,
+    sseStreamTimeoutMs: 15000,
+    sseStopOnData: '[DONE]',
     authProfile: null,
+    preVars: [],
     dataChecks: [],
     runDataChecks: false,
   };
@@ -115,6 +126,29 @@ const dataSourceOptions = computed<SelectOption[]>(() => {
     .sort()
     .map((name) => ({ label: `${name} (${sources[name].type})`, value: name }));
 });
+
+const preVarPresetOptions = computed<SelectOption[]>(() => {
+  const presets = projectStore.activeEnvironment?.pre_var_presets ?? {};
+  return Object.keys(presets)
+    .sort()
+    .map((name) => ({ label: name, value: name }));
+});
+
+const helperHookOptions = computed<SelectOption[]>(() => {
+  const hooks = projectStore.activeEnvironment?.helper_hooks ?? {};
+  return Object.keys(hooks)
+    .sort()
+    .map((name) => ({ label: `${name} (${hooks[name]?.method || 'POST'})`, value: name }));
+});
+
+const availableVariables = computed(() =>
+  collectAvailableVariables(
+    projectStore.activeEnvironment,
+    [],
+    [],
+    activeTab.value?.preVars ?? [],
+  ),
+);
 
 function loadState(): void {
   if (!Number.isInteger(pid.value) || pid.value <= 0) return;
@@ -182,19 +216,51 @@ function handleLoadHistory(item: QuickDebugHistoryEntry): void {
 function buildRequestFromTab(tab: QuickDebugTabDraft) {
   let jsonBody: unknown = null;
   let rawBody: string | null = null;
-  if (tab.bodyMode === 'json' && tab.jsonBodyRaw.trim()) {
+  let graphql:
+    | { query: string; variables: Record<string, unknown>; operation_name?: string }
+    | null = null;
+  if (tab.bodyMode === 'graphql') {
+    const cleanQ = (tab.graphqlQuery ?? '').trim();
+    if (!cleanQ) {
+      throw new Error('请输入 GraphQL Query / Mutation');
+    }
+    let varsObj: Record<string, unknown> = {};
+    const rawVars = (tab.graphqlVariablesRaw ?? '').trim();
+    if (rawVars) {
+      const parsedVars = JSON.parse(rawVars) as unknown;
+      if (typeof parsedVars !== 'object' || parsedVars === null || Array.isArray(parsedVars)) {
+        throw new Error('GraphQL Variables 必须是 JSON 对象');
+      }
+      varsObj = parsedVars as Record<string, unknown>;
+    }
+    const opName = (tab.graphqlOperationName ?? '').trim();
+    graphql = {
+      query: cleanQ,
+      variables: varsObj,
+      ...(opName ? { operation_name: opName } : {}),
+    };
+  } else if (tab.bodyMode === 'json' && tab.jsonBodyRaw.trim()) {
     jsonBody = JSON.parse(tab.jsonBodyRaw);
   } else if (tab.bodyMode === 'raw') {
     rawBody = tab.rawBodyRaw;
   }
   return {
-    method: tab.method,
+    method: tab.bodyMode === 'graphql' ? 'POST' : tab.method,
     path: tab.path.trim() || '/',
     headers: { ...tab.headers },
     query: { ...tab.query },
     cookies: { ...tab.cookies },
     json_body: jsonBody,
     ...(rawBody !== null ? { raw_body: rawBody } : {}),
+    ...(graphql !== null ? { graphql } : {}),
+    ...(tab.sseEnabled
+      ? {
+          stream_mode: 'sse' as const,
+          ...(tab.sseMaxEvents ? { max_events: tab.sseMaxEvents } : {}),
+          ...(tab.sseStreamTimeoutMs ? { stream_timeout_ms: tab.sseStreamTimeoutMs } : {}),
+          ...(tab.sseStopOnData?.trim() ? { stop_on_data: tab.sseStopOnData.trim() } : {}),
+        }
+      : {}),
   };
 }
 
@@ -209,8 +275,8 @@ async function handleSend(): Promise<void> {
   let req;
   try {
     req = buildRequestFromTab(tab);
-  } catch {
-    message.error('JSON Body 语法有误，请修正后重试');
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '请求体语法有误，请修正后重试');
     return;
   }
   const requestPid = pid.value;
@@ -224,6 +290,7 @@ async function handleSend(): Promise<void> {
   running.value = true;
   try {
     const checks = tab.dataChecks ?? [];
+    const preVars = tab.preVars ?? [];
     const res = await debugCase(requestPid, {
       env_id: envId,
       draft_case: {
@@ -232,6 +299,7 @@ async function handleSend(): Promise<void> {
         auth_profile: requestAuthProfile,
         assertions: [],
         extract: [],
+        pre_vars: preVars,
         data_checks: checks,
       },
       run_data_checks: Boolean(tab.runDataChecks && checks.length > 0),
@@ -274,8 +342,8 @@ function handleSaveAsCase(): void {
   let req;
   try {
     req = buildRequestFromTab(tab);
-  } catch {
-    message.error('JSON Body 语法有误，无法保存为用例');
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '请求体语法有误，无法保存为用例');
     return;
   }
   saveDraft.value = {
@@ -286,6 +354,7 @@ function handleSaveAsCase(): void {
     request: req,
     assertions: [{ type: 'status_code', target: '', expected: 200 }],
     extract: [],
+    pre_vars: JSON.parse(JSON.stringify(tab.preVars ?? [])),
     data_checks: JSON.parse(JSON.stringify(tab.dataChecks ?? [])),
   };
   saveDrawerOpen.value = true;
@@ -385,12 +454,27 @@ onMounted(() => {
             </div>
 
             <NForm label-placement="top" size="small" style="margin-top: 12px">
+              <NCollapse style="margin-bottom: 10px">
+                <NCollapseItem
+                  :title="`前置变量预处理 (pre_vars · ${(tab.preVars ?? []).length} 步)`"
+                  name="qd-pre-vars"
+                >
+                  <PreVarsEditor
+                    :model-value="tab.preVars ?? []"
+                    :available-variables="availableVariables"
+                    :preset-options="preVarPresetOptions"
+                    :helper-options="helperHookOptions"
+                    @update:model-value="(v) => (tab.preVars = v)"
+                  />
+                </NCollapseItem>
+              </NCollapse>
               <div class="kv-grid">
                 <NFormItem label="Headers（敏感值不写入 sessionStorage）">
                   <KeyValueEditor
                     :model-value="tab.headers"
                     raw-string
                     highlight-sensitive
+                    :available-variables="availableVariables"
                     @update:model-value="
                       (v) => {
                         tab.headers = Object.fromEntries(
@@ -401,18 +485,91 @@ onMounted(() => {
                   />
                 </NFormItem>
                 <NFormItem label="Query Params">
-                  <KeyValueEditor v-model="tab.query" highlight-sensitive />
+                  <KeyValueEditor
+                    v-model="tab.query"
+                    highlight-sensitive
+                    :available-variables="availableVariables"
+                  />
                 </NFormItem>
               </div>
-              <NFormItem label="请求体模式">
-                <NRadioGroup v-model:value="tab.bodyMode" size="small">
-                  <NRadioButton value="none">无 Body</NRadioButton>
-                  <NRadioButton value="json">JSON</NRadioButton>
-                  <NRadioButton value="raw">Raw</NRadioButton>
-                </NRadioGroup>
-              </NFormItem>
+              <NSpace align="center" :size="16" wrap style="margin-bottom: 10px">
+                <NFormItem label="请求体模式" style="margin-bottom: 0">
+                  <NRadioGroup
+                    :value="tab.bodyMode"
+                    size="small"
+                    @update:value="
+                      (val) => {
+                        tab.bodyMode = val;
+                        if (val === 'graphql') tab.method = 'POST';
+                      }
+                    "
+                  >
+                    <NRadioButton value="none">无 Body</NRadioButton>
+                    <NRadioButton value="json">JSON</NRadioButton>
+                    <NRadioButton value="graphql">GraphQL</NRadioButton>
+                    <NRadioButton value="raw">Raw</NRadioButton>
+                  </NRadioGroup>
+                </NFormItem>
+                <NSpace align="center" :size="6" style="padding-top: 18px">
+                  <NSwitch v-model:value="tab.sseEnabled" size="small" />
+                  <span style="font-size: 12px">SSE 流式模式</span>
+                </NSpace>
+              </NSpace>
+              <div v-if="tab.sseEnabled" class="kv-grid" style="margin-bottom: 10px">
+                <NFormItem label="最大事件数 (max_events, 调试封顶 50)">
+                  <NInputNumber
+                    v-model:value="tab.sseMaxEvents"
+                    :min="1"
+                    :max="50"
+                    style="width: 100%"
+                  />
+                </NFormItem>
+                <NFormItem label="终止哨兵 (stop_on_data) / 流超时 ms">
+                  <NSpace :size="6" :wrap="false" style="width: 100%">
+                    <NInput
+                      v-model:value="tab.sseStopOnData"
+                      class="mono-text"
+                      placeholder="[DONE]"
+                    />
+                    <NInputNumber
+                      v-model:value="tab.sseStreamTimeoutMs"
+                      :min="200"
+                      :max="15000"
+                      :step="1000"
+                      style="width: 130px"
+                    />
+                  </NSpace>
+                </NFormItem>
+              </div>
+              <NSpace v-if="tab.bodyMode === 'graphql'" vertical :size="8" style="width: 100%">
+                <NFormItem label="Operation Name（可选）">
+                  <NInput
+                    v-model:value="tab.graphqlOperationName"
+                    class="mono-text"
+                    placeholder="如 products"
+                  />
+                </NFormItem>
+                <NFormItem label="GraphQL Query / Mutation">
+                  <NInput
+                    v-model:value="tab.graphqlQuery"
+                    type="textarea"
+                    :rows="4"
+                    class="mono-text"
+                    placeholder="query { products { id name price } }"
+                  />
+                </NFormItem>
+                <NFormItem label="GraphQL Variables (JSON)">
+                  <CodeEditor
+                    :model-value="tab.graphqlVariablesRaw ?? '{}'"
+                    language="json"
+                    min-height="90px"
+                    max-height="200px"
+                    @update:model-value="(v) => (tab.graphqlVariablesRaw = v)"
+                  />
+                </NFormItem>
+              </NSpace>
               <CodeEditor
-                v-if="tab.bodyMode === 'json'"
+                v-else-if="tab.bodyMode === 'json'"
                 v-model="tab.jsonBodyRaw"
                 language="json"
                 min-height="100px"

@@ -1,6 +1,6 @@
-import type { TestCaseRead, TestCaseSpec } from '@/api/types';
+import type { PreVarStep, TestCaseRead, TestCaseSpec } from '@/api/types';
 
-const PLACEHOLDER_RE = /\{\{\s*([^}]+?)\s*\}\}/g;
+const PLACEHOLDER_RE = /\{\{\s*([^{}]+?)\s*\}\}/g;
 
 export function collectPlaceholdersFromValue(value: unknown, result: Set<string>): void {
   if (typeof value === 'string') {
@@ -26,23 +26,69 @@ export function collectPlaceholdersFromValue(value: unknown, result: Set<string>
   }
 }
 
+export function collectPreVarsExternalRefs(
+  preVars: PreVarStep[] | undefined,
+): { externalRefs: Set<string>; produced: Set<string> } {
+  const externalRefs = new Set<string>();
+  const produced = new Set<string>();
+  for (const step of preVars ?? []) {
+    if (!step || typeof step !== 'object') continue;
+    const kind = step.kind ?? ('preset' in step ? 'preset' : 'helper' in step ? 'helper' : 'expr');
+    if (kind === 'expr' && 'expr' in step) {
+      const stepRefs = new Set<string>();
+      collectPlaceholdersFromValue(step.expr, stepRefs);
+      for (const ref of stepRefs) {
+        if (!produced.has(ref) && ref !== '_req_method' && ref !== '_req_path') {
+          externalRefs.add(ref);
+        }
+      }
+      const vname = (step.name ?? '').trim();
+      if (vname) produced.add(vname);
+    } else if (kind === 'helper' && 'helper' in step) {
+      const stepRefs = new Set<string>();
+      collectPlaceholdersFromValue(step.query, stepRefs);
+      collectPlaceholdersFromValue(step.json_body, stepRefs);
+      for (const ref of stepRefs) {
+        if (!produced.has(ref) && ref !== '_req_method' && ref !== '_req_path') {
+          externalRefs.add(ref);
+        }
+      }
+      for (const ext of step.extract ?? []) {
+        const vname = (ext.var_name ?? '').trim();
+        if (vname) produced.add(vname);
+      }
+    }
+  }
+  return { externalRefs, produced };
+}
+
 export function extractReferencedVars(
-  tc: Pick<TestCaseRead | TestCaseSpec, 'request' | 'assertions' | 'skip_if' | 'for_each'>,
+  tc: Pick<
+    TestCaseRead | TestCaseSpec,
+    'request' | 'assertions' | 'skip_if' | 'for_each' | 'pre_vars'
+  >,
 ): string[] {
-  const vars = new Set<string>();
-  collectPlaceholdersFromValue(tc.request, vars);
-  collectPlaceholdersFromValue(tc.assertions, vars);
+  const { externalRefs, produced } = collectPreVarsExternalRefs(tc.pre_vars);
+  const vars = new Set<string>(externalRefs);
+  const bodyRefs = new Set<string>();
+  collectPlaceholdersFromValue(tc.request, bodyRefs);
+  collectPlaceholdersFromValue(tc.assertions, bodyRefs);
   const skipLeft = tc.skip_if?.left?.trim();
   if (skipLeft) {
     if (skipLeft.includes('{{')) {
-      collectPlaceholdersFromValue(skipLeft, vars);
+      collectPlaceholdersFromValue(skipLeft, bodyRefs);
     } else if (!skipLeft.startsWith('$')) {
-      vars.add(skipLeft);
+      bodyRefs.add(skipLeft);
     }
   }
   const forEachVar = tc.for_each?.items_var?.trim();
   if (forEachVar) {
-    vars.add(forEachVar);
+    bodyRefs.add(forEachVar);
+  }
+  for (const v of bodyRefs) {
+    if (!produced.has(v) && v !== '_req_method' && v !== '_req_path') {
+      vars.add(v);
+    }
   }
   return Array.from(vars);
 }
@@ -57,7 +103,7 @@ export function analyzeSuiteDependencies(
   orderedCases: Array<
     Pick<
       TestCaseRead | TestCaseSpec,
-      'request' | 'extract' | 'assertions' | 'parameters' | 'skip_if' | 'for_each'
+      'request' | 'extract' | 'assertions' | 'parameters' | 'skip_if' | 'for_each' | 'pre_vars'
     >
   >,
   globalVarKeys: string[] = [],

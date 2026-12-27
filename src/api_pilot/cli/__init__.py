@@ -21,6 +21,7 @@ from api_pilot.cli.common import (
     _write_optional_outputs,
     _write_text_file,
 )
+from api_pilot.cli.mcp_cmd import _cmd_mcp, register_mcp_subparser
 from api_pilot.cli.ops_cmd import (
     _cmd_eval_llm,
     _cmd_export_pytest,
@@ -31,6 +32,7 @@ from api_pilot.cli.ops_cmd import (
     _cmd_worker,
     _cmd_worker_health,
 )
+from api_pilot.cli.record_cmd import _cmd_record, register_record_subparser
 from api_pilot.cli.run_cmd import (
     _cmd_run_db as _raw_cmd_run_db,
     _cmd_trigger_remote,
@@ -208,6 +210,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Golden evaluation scenario suite to run (default: ecommerce)",
     )
     eval_p.add_argument(
+        "--domain-context-mode",
+        choices=["none", "persisted", "compare"],
+        default="none",
+        help="Evaluate persisted domain context injection (none | persisted | compare)",
+    )
+    eval_p.add_argument(
         "--timeout",
         type=int,
         default=None,
@@ -243,6 +251,9 @@ def build_parser() -> argparse.ArgumentParser:
     exp_p.add_argument("--out", required=True, type=str, help="Output .zip file path")
     exp_p.add_argument("--database-url", type=str, default=None)
 
+    register_mcp_subparser(sub)
+    register_record_subparser(sub)
+
     return parser
 
 
@@ -274,6 +285,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_migrate(args)
     if args.command == "export-pytest":
         return _cmd_export_pytest(args)
+    if args.command == "mcp":
+        return _cmd_mcp(args)
+    if args.command == "record":
+        return _cmd_record(args)
     return EXIT_CONFIG_ERROR
 
 
@@ -289,7 +304,9 @@ __all__ = [
     "_cmd_eval_llm",
     "_cmd_export_pytest",
     "_cmd_import_legacy_cases",
+    "_cmd_mcp",
     "_cmd_migrate",
+    "_cmd_record",
     "_cmd_restore_backup",
     "_cmd_rotate_key",
     "_cmd_run_bundle",

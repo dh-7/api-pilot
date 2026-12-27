@@ -27,6 +27,12 @@ from api_pilot.core.security import (
 )
 from api_pilot.models import ApiEndpoint, Environment, TestCase
 from api_pilot.schemas.environment import EnvironmentAuthTestRequest, EnvironmentAuthTestResponse
+from api_pilot.schemas.pre_vars import (
+    EnvironmentHelperTestRequest,
+    EnvironmentHelperTestResponse,
+    dump_helper_extract_rule,
+    dump_pre_var_step,
+)
 from api_pilot.schemas.test_case import (
     CaseDebugRequest,
     CaseDebugResponse,
@@ -54,6 +60,8 @@ _MAX_DEBUG_DELAY_MS = 5_000
 _MAX_DEBUG_TIMEOUT_MS = 30_000
 _MAX_DEBUG_POLL_TIMEOUT_MS = 30_000
 _MAX_DEBUG_FOR_EACH_ITERATIONS = 10
+_MAX_DEBUG_SSE_EVENTS = 50
+_MAX_DEBUG_SSE_TIMEOUT_MS = 15_000
 
 _debug_loop_semaphores: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop,
@@ -127,7 +135,10 @@ def build_sanitized_curl_command(
     merged_query = urlencode(query_pairs, doseq=True) if query_pairs else ""
     final_url = urlunsplit((parts.scheme, parts.netloc, parts.path, merged_query, parts.fragment))
 
-    tokens: list[str] = ["curl", "-X", shlex.quote(method), shlex.quote(final_url)]
+    tokens: list[str] = ["curl", "-X", shlex.quote(method)]
+    if str(safe_req.get("stream_mode") or "").strip().lower() == "sse":
+        tokens.append("-N")
+    tokens.append(shlex.quote(final_url))
 
     has_cookie_header = False
     has_content_type = False
@@ -245,6 +256,17 @@ def _sanitize_debug_case_payload(
             max(200, int(poll_copy.get("timeout_ms") or 15_000)),
         )
         req["poll_until"] = poll_copy
+    if str(req.get("stream_mode") or "").strip().lower() == "sse":
+        raw_max_ev = req.get("max_events")
+        req["max_events"] = min(
+            _MAX_DEBUG_SSE_EVENTS,
+            max(1, int(raw_max_ev if raw_max_ev is not None else _MAX_DEBUG_SSE_EVENTS)),
+        )
+        raw_sse_to = req.get("stream_timeout_ms")
+        req["stream_timeout_ms"] = min(
+            _MAX_DEBUG_SSE_TIMEOUT_MS,
+            max(200, int(raw_sse_to if raw_sse_to is not None else _MAX_DEBUG_SSE_TIMEOUT_MS)),
+        )
     case_dict["request"] = req
 
     for_each_cfg = case_dict.get("for_each")
@@ -414,6 +436,8 @@ async def debug_single_case(
                 raw_target["auth_profile"] = draft.auth_profile.strip()
             if draft.data_checks and payload.run_data_checks:
                 raw_target["data_checks"] = [r.model_dump() for r in draft.data_checks]
+            if draft.pre_vars:
+                raw_target["pre_vars"] = [dump_pre_var_step(s) for s in draft.pre_vars]
             if draft.load_profile is not None:
                 raw_target["load_profile"] = draft.load_profile.model_dump()
             if endpoint_response_schema is not None:
@@ -440,10 +464,16 @@ async def debug_single_case(
 
     # 在 db.rollback() 前把全部 ORM 字段提取为纯 Python 值，彻底释放连接池占用
     decrypted_secrets = dict(env.decrypted_secret_vars)
-    sensitive_snapshot = tuple(v for v in decrypted_secrets.values() if v)
+    decrypted_helper_hooks = copy.deepcopy(env.decrypted_helper_hooks)
+    sensitive_vals_list = [v for v in decrypted_secrets.values() if v]
+    for hsv in env.helper_secret_values:
+        if hsv not in sensitive_vals_list:
+            sensitive_vals_list.append(hsv)
+    sensitive_snapshot = tuple(sensitive_vals_list)
     auth_cfg = getattr(env, "auth_config", None)
     auth_profiles_cfg = getattr(env, "auth_profiles", None)
     data_sources_cfg = getattr(env, "data_sources", None)
+    pre_var_presets_cfg = getattr(env, "pre_var_presets", None)
     exec_payload, _secret_keys = build_raw_env_execution_payload(
         env_id=env.id,
         base_url=env.base_url,
@@ -463,6 +493,12 @@ async def debug_single_case(
             if payload.run_data_checks and isinstance(data_sources_cfg, dict)
             else {}
         ),
+        pre_var_presets=(
+            copy.deepcopy(dict(pre_var_presets_cfg))
+            if isinstance(pre_var_presets_cfg, dict)
+            else {}
+        ),
+        helper_hooks=decrypted_helper_hooks,
         cases=execution_cases,
         settings=active_settings,
         run_id=0,
@@ -784,10 +820,174 @@ async def test_environment_auth(
     )
 
 
+async def test_environment_helper(
+    db: Session,
+    project_id: int,
+    payload: EnvironmentHelperTestRequest,
+    *,
+    settings: Settings | None = None,
+) -> EnvironmentHelperTestResponse:
+    """在隔离子进程中自检外部 HTTP Helper Hook（保留加密头、严守 SSRF 与 256KiB 上限）。"""
+    active_settings = settings or get_settings()
+
+    existing_id: int | None = None
+    existing_base_url = "http://127.0.0.1"
+    existing_verify_tls = True
+    existing_global_vars: dict[str, Any] = {}
+    existing_decrypted: dict[str, str] = {}
+    existing_masked: dict[str, str] = {}
+    existing_hook_decrypted: dict[str, Any] | None = None
+    existing_hook_masked_headers: dict[str, str] = {}
+
+    if payload.env_id is not None:
+        env = db.get(Environment, payload.env_id)
+        if env is None or env.project_id != project_id:
+            raise DebugResourceNotFoundError(
+                f"Environment {payload.env_id} not found in project {project_id}"
+            )
+        existing_id = env.id
+        existing_base_url = env.base_url
+        existing_verify_tls = bool(getattr(env, "verify_tls", True))
+        existing_global_vars = copy.deepcopy(dict(env.global_vars or {}))
+        existing_decrypted = dict(env.decrypted_secret_vars)
+        existing_masked = dict(env.secret_vars_masked)
+        all_hooks = env.decrypted_helper_hooks
+        if payload.helper_name in all_hooks:
+            existing_hook_decrypted = copy.deepcopy(all_hooks[payload.helper_name])
+        masked_hooks = env.helper_hooks_masked
+        if payload.helper_name in masked_hooks:
+            existing_hook_masked_headers = dict(
+                masked_hooks[payload.helper_name].get("secret_headers_masked") or {}
+            )
+
+    if payload.secret_vars is None:
+        merged_secrets = existing_decrypted
+    else:
+        merged_secrets = {}
+        for k, v in payload.secret_vars.items():
+            key_str = str(k).strip()
+            if not key_str:
+                continue
+            val_str = str(v)
+            if val_str in {"", "***", "****"} or (
+                key_str in existing_masked and val_str == existing_masked[key_str]
+            ):
+                if key_str in existing_decrypted:
+                    merged_secrets[key_str] = existing_decrypted[key_str]
+            else:
+                merged_secrets[key_str] = val_str
+
+    if payload.helper_config is not None:
+        merged_hook = payload.helper_config.model_dump()
+        existing_sec_hdrs = (
+            dict(existing_hook_decrypted.get("secret_headers") or {})
+            if isinstance(existing_hook_decrypted, dict)
+            else {}
+        )
+        next_sec_hdrs: dict[str, str] = {}
+        for hk, hv in (merged_hook.get("secret_headers") or {}).items():
+            hk_s = str(hk).strip()
+            if not hk_s:
+                continue
+            hv_s = str(hv)
+            if hv_s in {"", "***", "****"} or (
+                hk_s in existing_hook_masked_headers
+                and hv_s == existing_hook_masked_headers[hk_s]
+            ):
+                if hk_s in existing_sec_hdrs:
+                    next_sec_hdrs[hk_s] = existing_sec_hdrs[hk_s]
+            else:
+                next_sec_hdrs[hk_s] = hv_s
+        merged_hook["secret_headers"] = next_sec_hdrs
+    elif existing_hook_decrypted is not None:
+        merged_hook = existing_hook_decrypted
+    else:
+        raise DebugValidationError(
+            f"Helper hook '{payload.helper_name}' is not configured",
+            status_code=400,
+        )
+
+    allow_private = active_settings.allow_private_network_urls
+    allowed_hosts = tuple(parse_csv_list(active_settings.allowed_target_hosts))
+    try:
+        clean_hook_url = validate_static_outbound_url(
+            str(merged_hook.get("url") or ""),
+            allow_private_networks=allow_private,
+            allowed_hosts=allowed_hosts,
+        )
+    except SSRFBlockedError as exc:
+        raise DebugValidationError(str(exc), status_code=400) from exc
+    merged_hook["url"] = clean_hook_url
+
+    merged_verify_tls = (
+        existing_verify_tls if payload.verify_tls is None else bool(payload.verify_tls)
+    )
+    merged_global_vars = (
+        dict(payload.global_vars)
+        if payload.global_vars is not None
+        else existing_global_vars
+    )
+
+    helper_probe_payload = {
+        "helper_name": payload.helper_name,
+        "helper_config": merged_hook,
+        "path": payload.path,
+        "query": dict(payload.query or {}),
+        "json_body": payload.json_body,
+        "extract": [dump_helper_extract_rule(r) for r in payload.extract],
+    }
+    exec_payload, _secret_keys = build_raw_env_execution_payload(
+        env_id=existing_id,
+        base_url=existing_base_url,
+        global_vars=merged_global_vars,
+        decrypted_secrets=merged_secrets,
+        verify_tls=merged_verify_tls,
+        helper_probe=helper_probe_payload,
+        cases=[],
+        settings=active_settings,
+        run_id=0,
+        mode="test_helper",
+    )
+    if db.in_transaction():
+        db.rollback()
+
+    sem = _get_debug_semaphore(active_settings.max_concurrent_runs)
+    try:
+        async with sem:
+            exec_result = await run_isolated_executor(exec_payload, timeout_seconds=20.0)
+    except subprocess.TimeoutExpired as exc:
+        raise DebugValidationError(
+            "受控外部 Helper 连通性自检超时（超过 20 秒限制）",
+            status_code=504,
+        ) from exc
+    except (RuntimeError, ValueError, OSError) as exc:
+        sec_vals = [
+            *(v for v in merged_secrets.values() if v),
+            *(v for v in (merged_hook.get("secret_headers") or {}).values() if v),
+        ]
+        redacted = redact_sensitive_payload(str(exc), sec_vals, mask_sensitive_keys=True)
+        logger.warning("外部 Helper 自检子进程异常退出（project_id=%s）: %s", project_id, redacted)
+        raise DebugValidationError(
+            "受控外部 Helper 自检子进程异常退出，请稍后重试或检查服务端日志",
+            status_code=502,
+        ) from exc
+
+    return EnvironmentHelperTestResponse(
+        ok=bool(exec_result.get("ok", False)),
+        helper_name=str(exec_result.get("helper_name") or payload.helper_name),
+        status_code=exec_result.get("status_code"),
+        duration_ms=int(exec_result.get("duration_ms") or 0),
+        response_bytes=int(exec_result.get("response_bytes") or 0),
+        extracted_vars=dict(exec_result.get("extracted_vars") or {}),
+        error_msg=exec_result.get("error_msg"),
+    )
+
+
 __all__ = [
     "DebugResourceNotFoundError",
     "DebugValidationError",
     "build_sanitized_curl_command",
     "debug_single_case",
     "test_environment_auth",
+    "test_environment_helper",
 ]

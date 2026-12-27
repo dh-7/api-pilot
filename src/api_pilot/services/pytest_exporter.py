@@ -13,12 +13,13 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from api_pilot.core.sec.redact import _SENSITIVE_HEADER_NAMES
+from api_pilot.core.sec.redact import _SENSITIVE_HEADER_NAMES, mask_webhook_url
 from api_pilot.models import Environment, ProjectDataFile, TestCase, TestSuite
 from api_pilot.services.case_storage import read_project_data_file
 from api_pilot.services.portable_yaml import (
     _AUTH_META_KEYS,
     _SECRET_KEY_RE,
+    _mask_pre_vars_for_export,
     _mask_sensitive_mapping,
 )
 
@@ -35,7 +36,60 @@ _RAW_SECRET_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 
-_HELPERS_PY = '''"""自包含 HTTP 测试执行辅助库（零 ApiPilot 平台依赖）。"""
+_HOOKS_PY = '''"""用户自定义本地扩展钩子（代码逃生舱）。
+
+ApiPilot 平台本身严格保持零 eval/exec 与纯数据驱动安全边界；
+导出独立 pytest + httpx 工程后，您可在此文件自由编写私有加密/国密硬件签名/本地造数逻辑，
+无需修改 test_suite.py 或 helpers.py。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import httpx
+
+
+def register_custom_functions() -> dict[str, Callable[..., str]]:
+    """注册自定义模板动态函数，供 {{$my_func(arg1, arg2)}} 语法在本地包中调用。
+
+    示例:
+        return {
+            "my_sign": lambda secret, payload: ...,
+        }
+    """
+    return {}
+
+
+def before_case(
+    case_def: dict[str, Any],
+    ctx: dict[str, Any],
+    config: dict[str, Any],
+) -> None:
+    """每条用例执行 pre_vars 与发包前调用，可向 ctx 注入自定义动态变量。"""
+    _ = (case_def, ctx, config)
+
+
+def before_request(
+    request_kwargs: dict[str, Any],
+    case_def: dict[str, Any],
+    ctx: dict[str, Any],
+) -> None:
+    """最终发送 HTTP 请求前调用，可直接修改 request_kwargs（如加密 body 或追加签名头）。"""
+    _ = (request_kwargs, case_def, ctx)
+
+
+def after_response(
+    response: httpx.Response,
+    case_def: dict[str, Any],
+    ctx: dict[str, Any],
+) -> None:
+    """收到响应后、执行断言前调用，可用于解密响应或记录审计信息。"""
+    _ = (response, case_def, ctx)
+'''
+
+_HELPERS_PY = '''"""自包含 HTTP 测试执行辅助库（零平台依赖，自动挂载 hooks.py 扩展钩子）。"""
 
 from __future__ import annotations
 
@@ -50,12 +104,99 @@ import string
 import time
 import uuid
 from typing import Any
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import httpx
 from jsonpath_ng.ext import parse as jsonpath_parse
 
-_PLACEHOLDER_RE = re.compile(r"\\{\\{\\s*(.+?)\\s*\\}\\}")
+try:
+    import hooks as _user_hooks
+except ImportError:
+    _user_hooks = None  # type: ignore[assignment]
+
 _FUNC_RE = re.compile(r"^\\$([a-zA-Z_][a-zA-Z0-9_]*)(?:\\((.*)\\))?$", re.DOTALL)
+_MAX_HELPER_TIMEOUT_SECONDS = 10.0
+_MAX_HELPER_RESPONSE_BYTES = 262_144
+
+
+def _split_func_args(raw: str) -> list[str]:
+    text = raw.strip()
+    if not text:
+        return []
+    out: list[str] = []
+    buf: list[str] = []
+    quote_char: str | None = None
+    escaped = False
+    brace_depth = 0
+    bracket_depth = 0
+    for ch in text:
+        nested = brace_depth > 0 or bracket_depth > 0
+        if escaped:
+            if nested:
+                buf.append("\\\\")
+                buf.append(ch)
+            elif ch == "n":
+                buf.append("\\n")
+            elif ch == "r":
+                buf.append("\\r")
+            elif ch == "t":
+                buf.append("\\t")
+            else:
+                buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\\\" and quote_char is not None:
+            escaped = True
+            continue
+        if quote_char is not None:
+            if ch == quote_char:
+                quote_char = None
+                if nested:
+                    buf.append(ch)
+            else:
+                buf.append(ch)
+            continue
+        if ch in {"'", '"'}:
+            quote_char = ch
+            if nested:
+                buf.append(ch)
+            continue
+        if ch == "{":
+            brace_depth += 1
+            buf.append(ch)
+            continue
+        if ch == "}":
+            if brace_depth > 0:
+                brace_depth -= 1
+            buf.append(ch)
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            buf.append(ch)
+            continue
+        if ch == "]":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+            buf.append(ch)
+            continue
+        if ch == "," and not nested:
+            out.append("".join(buf).strip())
+            buf = []
+            continue
+        buf.append(ch)
+    out.append("".join(buf).strip())
+    return out
+
+
+def _canonicalize_obj(val: Any) -> Any:
+    if isinstance(val, dict):
+        return {
+            str(k): _canonicalize_obj(v)
+            for k, v in sorted(val.items(), key=lambda i: str(i[0]))
+        }
+    if isinstance(val, list):
+        return [_canonicalize_obj(item) for item in val]
+    return val
 
 
 def _eval_func(token: str) -> str:
@@ -64,7 +205,30 @@ def _eval_func(token: str) -> str:
         raise ValueError(f"Unsupported function syntax: {token}")
     name = m.group(1)
     raw = (m.group(2) or "").strip()
-    args = [a.strip().strip("'\\"") for a in raw.split(",")] if raw else []
+    if name == "canonical_json":
+        obj = _canonicalize_obj(json.loads(raw))
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    if name == "canonical_query":
+        pairs: list[tuple[str, str]] = []
+        if raw.startswith("{"):
+            for k, v in json.loads(raw).items():
+                if v is not None:
+                    pairs.append((str(k), str(v)))
+        else:
+            for tok in _split_func_args(raw):
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    if k.strip():
+                        pairs.append((k.strip(), v.strip().strip("'\\"")))
+        pairs.sort(key=lambda item: item[0])
+        return "&".join(f"{k}={v}" for k, v in pairs)
+
+    args = _split_func_args(raw) if raw else []
+    if _user_hooks is not None and hasattr(_user_hooks, "register_custom_functions"):
+        custom_map = _user_hooks.register_custom_functions() or {}
+        if name in custom_map and callable(custom_map[name]):
+            return str(custom_map[name](*args))
+
     if name == "timestamp":
         return str(int(time.time()))
     if name == "timestamp_ms":
@@ -86,15 +250,121 @@ def _eval_func(token: str) -> str:
         return hashlib.md5(args[0].encode("utf-8")).hexdigest()
     if name == "sha256" and len(args) == 1:
         return hashlib.sha256(args[0].encode("utf-8")).hexdigest()
+    if name == "hmac_sha1" and len(args) == 2:
+        return hmac.new(args[0].encode("utf-8"), args[1].encode("utf-8"), hashlib.sha1).hexdigest()
     if name == "hmac_sha256" and len(args) == 2:
         return hmac.new(
             args[0].encode("utf-8"), args[1].encode("utf-8"), hashlib.sha256
         ).hexdigest()
+    if name == "hmac_sha512" and len(args) == 2:
+        return hmac.new(
+            args[0].encode("utf-8"), args[1].encode("utf-8"), hashlib.sha512
+        ).hexdigest()
+    if name == "url_encode" and len(args) == 1:
+        return quote(args[0], safe="")
+    if name == "url_decode" and len(args) == 1:
+        return unquote(args[0])
     if name == "base64_encode" and len(args) == 1:
         return base64.b64encode(args[0].encode("utf-8")).decode("ascii")
     if name == "base64_decode" and len(args) == 1:
         return base64.b64decode(args[0].encode("ascii")).decode("utf-8")
-    raise ValueError(f"Function ${name} requires ApiPilot extended runtime or custom helper")
+    if name == "lower" and len(args) == 1:
+        return args[0].lower()
+    if name == "upper" and len(args) == 1:
+        return args[0].upper()
+    if name == "hex_to_base64" and len(args) == 1:
+        return base64.b64encode(bytes.fromhex("".join(args[0].split()))).decode("ascii")
+    if name == "join" and len(args) >= 2:
+        return args[0].join(args[1:])
+    if name == "substr" and len(args) in {2, 3}:
+        start = int(args[1])
+        end = int(args[2]) if len(args) == 3 and args[2] != "" else None
+        return args[0][start:end]
+    if name == "json_get" and len(args) in {2, 3}:
+        loaded = json.loads(args[0])
+        expr = args[1] if args[1].startswith("$") else f"$.{args[1]}"
+        vals = _jsonpath_values(loaded, expr)
+        if not vals:
+            if len(args) == 3:
+                return args[2]
+            raise ValueError(f"$json_get path not found: {args[1]}")
+        v = vals[0]
+        if v is None:
+            return ""
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        if isinstance(v, (int, float, str)):
+            return str(v)
+        return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+    raise ValueError(
+        f"Function ${name} requires ApiPilot extended runtime or hooks.register_custom_functions()"
+    )
+
+
+def _find_innermost_placeholder(text: str) -> tuple[int, int, str] | None:
+    length = len(text)
+    search_pos = 0
+    while search_pos < length:
+        open_idx = text.find("{{", search_pos)
+        if open_idx == -1:
+            return None
+        i = open_idx + 2
+        brace_depth = 0
+        quote_char: str | None = None
+        escaped = False
+        restarted = False
+        while i < length:
+            ch = text[i]
+            if escaped:
+                escaped = False
+                i += 1
+                continue
+            if quote_char is not None:
+                if ch == "\\\\":
+                    escaped = True
+                elif ch == quote_char:
+                    quote_char = None
+                i += 1
+                continue
+            if ch in {"'", '"'}:
+                quote_char = ch
+                i += 1
+                continue
+            if ch == "{" and i + 1 < length and text[i + 1] == "{" and brace_depth == 0:
+                search_pos = i
+                restarted = True
+                break
+            if ch == "{":
+                brace_depth += 1
+                i += 1
+                continue
+            if ch == "}":
+                if brace_depth > 0:
+                    brace_depth -= 1
+                    i += 1
+                    continue
+                if i + 1 < length and text[i + 1] == "}":
+                    return open_idx, i + 2, text[open_idx + 2 : i].strip()
+            i += 1
+        if not restarted:
+            return None
+    return None
+
+
+def _resolve_var(token: str, ctx: dict[str, Any]) -> tuple[bool, Any]:
+    if token.startswith("$"):
+        return True, _eval_func(token)
+    if token in ctx:
+        return True, ctx[token]
+    if "." in token:
+        curr: Any = ctx
+        for part in token.split("."):
+            if isinstance(curr, dict) and part in curr:
+                curr = curr[part]
+            else:
+                return False, None
+        return True, curr
+    return False, None
 
 
 def render(value: Any, ctx: dict[str, Any]) -> Any:
@@ -106,22 +376,34 @@ def render(value: Any, ctx: dict[str, Any]) -> Any:
         return value
     stripped = value.strip()
     if stripped.startswith("{{") and stripped.endswith("}}") and stripped.count("{{") == 1:
-        inner = stripped[2:-2].strip()
-        if inner.startswith("$"):
-            return _eval_func(inner)
-        if inner in ctx:
-            return ctx[inner]
-        return value
+        ok, resolved = _resolve_var(stripped[2:-2].strip(), ctx)
+        return resolved if ok else value
 
-    def _repl(match: re.Match[str]) -> str:
-        inner = match.group(1).strip()
-        if inner.startswith("$"):
-            return _eval_func(inner)
-        if inner in ctx:
-            return str(ctx[inner])
-        return match.group(0)
-
-    return _PLACEHOLDER_RE.sub(_repl, value)
+    rendered = value
+    for _ in range(8):
+        changed = False
+        search_from = 0
+        out_parts: list[str] = []
+        while True:
+            span = _find_innermost_placeholder(rendered[search_from:])
+            if span is None:
+                out_parts.append(rendered[search_from:])
+                break
+            rel_s, rel_e, tok = span
+            abs_s = search_from + rel_s
+            abs_e = search_from + rel_e
+            out_parts.append(rendered[search_from:abs_s])
+            ok, resolved = _resolve_var(tok, ctx)
+            if ok:
+                out_parts.append(str(resolved))
+                changed = True
+            else:
+                out_parts.append(rendered[abs_s:abs_e])
+            search_from = abs_e
+        rendered = "".join(out_parts)
+        if not changed:
+            break
+    return rendered
 
 
 def resolve_url(base_url: str, service_urls: dict[str, str], raw_path: str) -> str:
@@ -160,6 +442,8 @@ def extract_vars(
     resp: httpx.Response,
     resp_json: Any,
     ctx: dict[str, Any],
+    *,
+    sse_concat_text: str | None = None,
 ) -> None:
     for rule in rules or []:
         var_name = rule.get("var_name")
@@ -184,7 +468,11 @@ def extract_vars(
             if m:
                 found = [m.group(1) if m.groups() else m.group(0)]
         elif source == "text":
-            found = [resp.text]
+            if expr.lower() == "sse_concat":
+                if sse_concat_text is not None:
+                    found = [sse_concat_text]
+            else:
+                found = [resp.text.strip() if expr.lower() == "strip" else resp.text]
         if not found:
             if "default" in rule and rule["default"] is not None:
                 ctx[var_name] = rule["default"]
@@ -210,6 +498,7 @@ def check_assertions(
     duration_ms: float,
     ctx: dict[str, Any],
     repeat_statuses: list[int] | None = None,
+    sse_metrics: dict[str, Any] | None = None,
 ) -> None:
     for rule in assertions or []:
         a_type = rule.get("type")
@@ -284,6 +573,41 @@ def check_assertions(
             assert vals and float(vals[0]) <= float(expected), f"{target} > {expected}"
         elif a_type == "repeat_statuses_eq" and repeat_statuses is not None:
             assert repeat_statuses == expected, f"repeat statuses {repeat_statuses} != {expected}"
+        elif a_type == "ttfb_lt":
+            assert sse_metrics is not None and sse_metrics.get("ttfb_ms") is not None, (
+                "ttfb_lt requires stream_mode='sse'"
+            )
+            assert float(sse_metrics["ttfb_ms"]) < float(expected), (
+                f"ttfb {sse_metrics['ttfb_ms']}ms >= {expected}ms"
+            )
+        elif a_type == "sse_event_count_gte":
+            assert sse_metrics is not None, "sse_event_count_gte requires stream_mode='sse'"
+            assert int(sse_metrics.get("event_count") or 0) >= int(expected), (
+                f"sse event_count {sse_metrics.get('event_count')} < {expected}"
+            )
+        elif a_type == "sse_any_data_contains":
+            assert sse_metrics is not None, "sse_any_data_contains requires stream_mode='sse'"
+            needle = str(expected)
+            ev_filter = target.strip()
+            events = sse_metrics.get("events") or []
+            matched = any(
+                (not ev_filter or str(e.get("event") or "message") == ev_filter)
+                and needle in str(e.get("data") or "")
+                for e in events
+                if isinstance(e, dict) and not e.get("is_sentinel")
+            )
+            assert matched, f"no SSE event contained {needle!r} (filter={ev_filter!r})"
+        elif a_type == "sse_concat_contains":
+            assert sse_metrics is not None, "sse_concat_contains requires stream_mode='sse'"
+            concat = str(sse_metrics.get("concat_text") or "")
+            assert str(expected) in concat, f"SSE concat text lacks {expected!r}"
+        elif a_type == "sse_last_jsonpath_eq":
+            assert sse_metrics is not None, "sse_last_jsonpath_eq requires stream_mode='sse'"
+            last_js = sse_metrics.get("last_event_json")
+            vals = _jsonpath_values(last_js, target)
+            assert vals and vals[0] == expected and not (
+                isinstance(vals[0], bool) ^ isinstance(expected, bool)
+            ), f"SSE last {target}: {vals} != {expected!r}"
 
 
 def _should_skip(skip_if: dict[str, Any] | None, ctx: dict[str, Any]) -> str | None:
@@ -360,6 +684,97 @@ def acquire_auth_token(
     return inject_header, header_val
 
 
+def eval_pre_vars(
+    client: httpx.Client,
+    case_def: dict[str, Any],
+    bundle_config: dict[str, Any],
+    ctx: dict[str, Any],
+) -> None:
+    presets = bundle_config.get("pre_var_presets") or {}
+    hooks_cfg = bundle_config.get("helper_hooks") or {}
+    steps: list[dict[str, Any]] = []
+    for pname in sorted(presets.keys()):
+        pobj = presets[pname]
+        if isinstance(pobj, dict) and pobj.get("auto_apply"):
+            for st in pobj.get("steps") or []:
+                if isinstance(st, dict):
+                    steps.append(st)
+    for raw_st in case_def.get("pre_vars") or []:
+        if not isinstance(raw_st, dict):
+            continue
+        inferred = (
+            "preset" if "preset" in raw_st else "helper" if "helper" in raw_st else "expr"
+        )
+        kind = str(raw_st.get("kind") or inferred)
+        if kind == "preset":
+            pname = str(raw_st.get("preset") or "")
+            pobj = presets.get(pname)
+            if not isinstance(pobj, dict):
+                raise RuntimeError(f"Unknown pre_var preset: {pname}")
+            for st in pobj.get("steps") or []:
+                if isinstance(st, dict):
+                    steps.append(st)
+        else:
+            steps.append(raw_st)
+    if not steps:
+        return
+    req = case_def.get("request") or {}
+    step_ctx = {
+        **ctx,
+        "_req_method": str(req.get("method") or "GET").upper(),
+        "_req_path": str(req.get("path") or "/"),
+    }
+    for st in steps:
+        kind = str(st.get("kind") or ("helper" if "helper" in st else "expr"))
+        if kind == "expr":
+            name = str(st.get("name") or "").strip()
+            val = render(st.get("expr", ""), step_ctx)
+            ctx[name] = val
+            step_ctx[name] = val
+        elif kind == "helper":
+            hname = str(st.get("helper") or "").strip()
+            hcfg = hooks_cfg.get(hname)
+            if not isinstance(hcfg, dict):
+                raise RuntimeError(f"Unknown helper_hook: {hname}")
+            base_hurl = str(hcfg.get("url") or "")
+            rel = str(st.get("path") or "").strip()
+            if rel:
+                if rel.startswith("/"):
+                    parts = urlsplit(base_hurl)
+                    hurl = f"{parts.scheme}://{parts.netloc}{rel}"
+                else:
+                    hurl = urljoin(base_hurl if base_hurl.endswith("/") else f"{base_hurl}/", rel)
+            else:
+                hurl = base_hurl
+            method = str(hcfg.get("method") or "POST").upper()
+            timeout_s = min(_MAX_HELPER_TIMEOUT_SECONDS, float(hcfg.get("timeout_seconds") or 5.0))
+            hdrs = render(hcfg.get("headers") or {}, step_ctx)
+            sec_hdrs = render(hcfg.get("secret_headers") or {}, step_ctx)
+            hdr_items = hdrs.items() if isinstance(hdrs, dict) else []
+            sec_items = sec_hdrs.items() if isinstance(sec_hdrs, dict) else []
+            merged_hdrs = {
+                **{str(k): str(v) for k, v in hdr_items},
+                **{str(k): str(v) for k, v in sec_items},
+            }
+            req_kw: dict[str, Any] = {
+                "headers": merged_hdrs or None,
+                "params": render(st.get("query") or {}, step_ctx) or None,
+                "timeout": timeout_s,
+            }
+            if method == "POST" and st.get("json_body") is not None:
+                req_kw["json"] = render(st["json_body"], step_ctx)
+            h_resp = client.request(method, hurl, **req_kw)
+            if len(h_resp.content) > _MAX_HELPER_RESPONSE_BYTES:
+                raise RuntimeError(f"Helper hook '{hname}' response exceeded 256 KiB limit")
+            h_resp.raise_for_status()
+            try:
+                h_json = h_resp.json()
+            except ValueError:
+                h_json = None
+            extract_vars(st.get("extract") or [], h_resp, h_json, ctx)
+            step_ctx.update(ctx)
+
+
 def run_case(
     client: httpx.Client,
     case_def: dict[str, Any],
@@ -369,6 +784,7 @@ def run_case(
     default_headers: dict[str, str],
     ctx: dict[str, Any],
     auth_header: tuple[str, str] | None = None,
+    bundle_config: dict[str, Any] | None = None,
 ) -> None:
     skip_reason = _should_skip(case_def.get("skip_if"), ctx)
     if skip_reason:
@@ -379,7 +795,7 @@ def run_case(
     for_each = case_def.get("for_each")
     if isinstance(for_each, dict) and for_each.get("items_var"):
         items = ctx.get(str(for_each["items_var"])) or []
-        item_var = str(for_each.get("item_var") or "item")
+        item_var = str(for_each.get("item_var") or for_each.get("item_alias") or "item")
         for entry in items:
             local_ctx = {**ctx, item_var: entry}
             sub = {k: v for k, v in case_def.items() if k != "for_each"}
@@ -391,9 +807,15 @@ def run_case(
                 default_headers=default_headers,
                 ctx=local_ctx,
                 auth_header=auth_header,
+                bundle_config=bundle_config,
             )
             ctx.update({k: v for k, v in local_ctx.items() if k != item_var})
         return
+
+    active_cfg = bundle_config or {}
+    if _user_hooks is not None and hasattr(_user_hooks, "before_case"):
+        _user_hooks.before_case(case_def, ctx, active_cfg)
+    eval_pre_vars(client, case_def, active_cfg, ctx)
 
     req = case_def.get("request") or {}
     method = str(req.get("method") or "GET").upper()
@@ -411,9 +833,136 @@ def run_case(
     max_retries = max(0, int(retry_cfg.get("max_retries") or 0))
     poll_cfg = req.get("poll_until")
 
+    is_sse = str(req.get("stream_mode") or "").strip().lower() == "sse"
+    if is_sse and not any(k.lower() == "accept" for k in headers):
+        headers["Accept"] = "text/event-stream"
+
+    def _send_sse_once() -> tuple[httpx.Response, dict[str, Any], float]:
+        max_events = max(1, min(500, int(req.get("max_events") or 100)))
+        stream_to_s = (
+            float(req["stream_timeout_ms"]) / 1000.0
+            if req.get("stream_timeout_ms")
+            else timeout_s
+        )
+        stop_raw = render(req.get("stop_on_data"), ctx) if req.get("stop_on_data") else None
+        sentinel = str(stop_raw).strip() if stop_raw else None
+        kwargs: dict[str, Any] = {
+            "headers": dict(headers),
+            "params": query or None,
+            "cookies": cookies or None,
+            "timeout": httpx.Timeout(
+                connect=min(10.0, stream_to_s),
+                read=stream_to_s,
+                write=min(10.0, stream_to_s),
+                pool=min(10.0, stream_to_s),
+            ),
+        }
+        if req.get("raw_body") is not None:
+            kwargs["content"] = str(render(req["raw_body"], ctx)).encode("utf-8")
+        elif req.get("form_body") is not None:
+            kwargs["data"] = render(req["form_body"], ctx)
+        elif isinstance(req.get("graphql"), dict):
+            gql = render(req["graphql"], ctx)
+            gql_payload: dict[str, Any] = {
+                "query": str(gql.get("query") or ""),
+                "variables": dict(gql.get("variables") or {}),
+            }
+            if gql.get("operation_name"):
+                gql_payload["operationName"] = str(gql["operation_name"])
+            kwargs["json"] = gql_payload
+        elif req.get("json_body") is not None:
+            kwargs["json"] = render(req["json_body"], ctx)
+        if _user_hooks is not None and hasattr(_user_hooks, "before_request"):
+            _user_hooks.before_request(kwargs, case_def, ctx)
+        t0 = time.perf_counter()
+        deadline = time.monotonic() + stream_to_s
+        events: list[dict[str, Any]] = []
+        concat_parts: list[str] = []
+        raw_lines: list[str] = []
+        last_json: Any = None
+        ttfb_ms: float | None = None
+        ev_type = "message"
+        data_lines: list[str] = []
+        ev_id: str | None = None
+
+        def _flush_frame() -> bool:
+            nonlocal ev_type, data_lines, last_json
+            if not data_lines:
+                ev_type = "message"
+                return False
+            data_str = "\\n".join(data_lines)
+            data_lines = []
+            cur_ev = ev_type or "message"
+            ev_type = "message"
+            if sentinel is not None and data_str.strip() == sentinel:
+                events.append({"event": cur_ev, "id": ev_id, "data": data_str, "is_sentinel": True})
+                return True
+            parsed = None
+            if data_str.strip().startswith(("{", "[")):
+                try:
+                    parsed = json.loads(data_str)
+                    last_json = parsed
+                except ValueError:
+                    parsed = None
+            concat_parts.append(data_str)
+            events.append(
+                {
+                    "event": cur_ev,
+                    "id": ev_id,
+                    "data": data_str,
+                    "json": parsed,
+                    "is_sentinel": False,
+                }
+            )
+            return len([e for e in events if not e.get("is_sentinel")]) >= max_events
+
+        with client.stream(method, url, **kwargs) as r:
+            hdr_ms = (time.perf_counter() - t0) * 1000.0
+            try:
+                for line in r.iter_lines():
+                    if ttfb_ms is None:
+                        ttfb_ms = (time.perf_counter() - t0) * 1000.0
+                    raw_lines.append(line)
+                    if line == "":
+                        if _flush_frame():
+                            break
+                    elif not line.startswith(":"):
+                        fld, sep, val = line.partition(":")
+                        if sep == ":" and val.startswith(" "):
+                            val = val[1:]
+                        if fld == "event":
+                            ev_type = val or "message"
+                        elif fld == "data":
+                            data_lines.append(val)
+                        elif fld == "id":
+                            ev_id = val
+                    if time.monotonic() >= deadline:
+                        break
+                else:
+                    _flush_frame()
+            except httpx.ReadTimeout:
+                pass
+            resp_out = httpx.Response(
+                status_code=r.status_code,
+                headers=list(r.headers.multi_items()),
+                content="\\n".join(raw_lines).encode("utf-8"),
+                request=r.request,
+            )
+        if _user_hooks is not None and hasattr(_user_hooks, "after_response"):
+            _user_hooks.after_response(resp_out, case_def, ctx)
+        non_sentinel = [e for e in events if not e.get("is_sentinel")]
+        metrics = {
+            "ttfb_ms": hdr_ms if ttfb_ms is None else ttfb_ms,
+            "event_count": len(non_sentinel),
+            "concat_text": "".join(concat_parts),
+            "last_event_json": last_json,
+            "events": events,
+        }
+        return resp_out, metrics, (time.perf_counter() - t0) * 1000.0
+
     def _send_once() -> tuple[httpx.Response, float]:
         kwargs: dict[str, Any] = {
-            "headers": headers,
+            "headers": dict(headers),
             "params": query or None,
             "cookies": cookies or None,
             "timeout": timeout_s,
@@ -422,13 +971,26 @@ def run_case(
             kwargs["content"] = str(render(req["raw_body"], ctx)).encode("utf-8")
         elif req.get("form_body") is not None:
             kwargs["data"] = render(req["form_body"], ctx)
+        elif isinstance(req.get("graphql"), dict):
+            gql = render(req["graphql"], ctx)
+            gql_payload: dict[str, Any] = {
+                "query": str(gql.get("query") or ""),
+                "variables": dict(gql.get("variables") or {}),
+            }
+            if gql.get("operation_name"):
+                gql_payload["operationName"] = str(gql["operation_name"])
+            kwargs["json"] = gql_payload
         elif req.get("json_body") is not None:
             kwargs["json"] = render(req["json_body"], ctx)
+        if _user_hooks is not None and hasattr(_user_hooks, "before_request"):
+            _user_hooks.before_request(kwargs, case_def, ctx)
         t0 = time.perf_counter()
         last_exc: Exception | None = None
         for attempt in range(max_retries + 1):
             try:
                 r = client.request(method, url, **kwargs)
+                if _user_hooks is not None and hasattr(_user_hooks, "after_response"):
+                    _user_hooks.after_response(r, case_def, ctx)
                 return r, (time.perf_counter() - t0) * 1000.0
             except httpx.HTTPError as exc:
                 last_exc = exc
@@ -438,7 +1000,12 @@ def run_case(
         assert last_exc is not None
         raise last_exc
 
-    if isinstance(poll_cfg, dict) and poll_cfg.get("until_assertions"):
+    sse_metrics: dict[str, Any] | None = None
+    if is_sse:
+        resp, sse_metrics, duration_ms = _send_sse_once()
+        resp_json = sse_metrics.get("last_event_json")
+        repeat_statuses = [resp.status_code]
+    elif isinstance(poll_cfg, dict) and poll_cfg.get("until_assertions"):
         deadline = time.monotonic() + float(poll_cfg.get("timeout_ms") or 10000) / 1000.0
         interval_s = float(poll_cfg.get("interval_ms") or 500) / 1000.0
         while True:
@@ -467,7 +1034,15 @@ def run_case(
         except ValueError:
             resp_json = None
 
-    extract_vars(case_def.get("extract") or [], resp, resp_json, ctx)
+    extract_vars(
+        case_def.get("extract") or [],
+        resp,
+        resp_json,
+        ctx,
+        sse_concat_text=(
+            str(sse_metrics.get("concat_text") or "") if sse_metrics is not None else None
+        ),
+    )
     check_assertions(
         case_def.get("assertions") or [],
         resp,
@@ -475,6 +1050,7 @@ def run_case(
         duration_ms,
         ctx,
         repeat_statuses=repeat_statuses if repeat_n > 1 else None,
+        sse_metrics=sse_metrics,
     )
     if case_def.get("data_checks"):
         import pytest
@@ -696,6 +1272,13 @@ def _case_to_export_dict(
             req[mapping_key] = _mask_sensitive_mapping(req[mapping_key], mask_secrets=True)
     if "raw_body" in req and req["raw_body"] is not None:
         req["raw_body"] = _sanitize_raw_body_for_export(req["raw_body"])
+    if isinstance(req.get("graphql"), dict):
+        gql_copy = dict(req["graphql"])
+        if isinstance(gql_copy.get("variables"), dict):
+            gql_copy["variables"] = _mask_sensitive_mapping(
+                gql_copy["variables"], mask_secrets=True
+            )
+        req["graphql"] = gql_copy
 
     raw_data_checks = list(getattr(case, "data_checks", None) or [])
     sanitized_checks: list[Any] = []
@@ -707,6 +1290,11 @@ def _case_to_export_dict(
         else:
             sanitized_checks.append(chk)
 
+    sanitized_pre_vars = _mask_pre_vars_for_export(
+        list(getattr(case, "pre_vars", None) or []),
+        mask_secrets=True,
+    )
+
     return {
         "case_id": case.id,
         "case_code": case.case_code,
@@ -716,6 +1304,7 @@ def _case_to_export_dict(
         "auth_profile": getattr(case, "auth_profile", None),
         "skip_if": case.skip_if,
         "for_each": case.for_each,
+        "pre_vars": sanitized_pre_vars,
         "request": req,
         "extract": list(case.extract_rules or []),
         "assertions": list(case.assertions or []),
@@ -896,6 +1485,7 @@ def _build_test_suite_py(func_entries: list[tuple[str, int, bool]]) -> str:
                 '                default_headers=bundle_config.get("default_headers") or {},',
                 "                ctx=local_ctx,",
                 "                auth_header=auth_hdr,",
+                "                bundle_config=bundle_config,",
                 "            )",
                 "            if isinstance(row, dict):",
                 "                for k, v in local_ctx.items():",
@@ -933,7 +1523,8 @@ def export_cases_as_pytest_zip(
     exported_cases = [_case_to_export_dict(tc, db, cases_dir=cases_dir) for tc in cases]
     secret_keys = _collect_secret_keys_from_cases(exported_cases, env)
 
-    # 校验 helpers.py 与 conftest.py 自身语法
+    # 校验 hooks.py、helpers.py 与 conftest.py 自身语法
+    ast.parse(_HOOKS_PY, filename="hooks.py")
     ast.parse(_HELPERS_PY, filename="helpers.py")
     ast.parse(_CONFTEST_PY, filename="conftest.py")
 
@@ -949,6 +1540,40 @@ def export_cases_as_pytest_zip(
 
     test_suite_py = _build_test_suite_py(func_entries)
 
+    exported_presets: dict[str, Any] = {}
+    if env is not None and isinstance(getattr(env, "pre_var_presets", None), dict):
+        for p_name, p_cfg in env.pre_var_presets.items():
+            if isinstance(p_cfg, dict):
+                p_copy = dict(p_cfg)
+                p_copy["steps"] = _mask_pre_vars_for_export(
+                    p_cfg.get("steps"), mask_secrets=True
+                )
+                exported_presets[str(p_name)] = p_copy
+
+    exported_helper_hooks: dict[str, Any] = {}
+    helper_secret_env_keys: set[str] = set()
+    if env is not None and isinstance(getattr(env, "helper_hooks", None), dict):
+        for h_name, h_cfg in env.helper_hooks.items():
+            if not isinstance(h_cfg, dict):
+                continue
+            h_copy = {k: v for k, v in h_cfg.items() if k != "secret_headers"}
+            if isinstance(h_copy.get("url"), str):
+                h_copy["url"] = mask_webhook_url(h_copy["url"])
+            h_copy["headers"] = _sanitize_headers(h_copy.get("headers") or {})
+            raw_sec_hdrs = h_cfg.get("secret_headers")
+            if isinstance(raw_sec_hdrs, dict) and raw_sec_hdrs:
+                placeholder_sec_hdrs: dict[str, str] = {}
+                for hk in raw_sec_hdrs:
+                    env_key = _IDENT_SANITIZE_RE.sub(
+                        "_", f"HELPER_{h_name}_{hk}"
+                    ).upper()
+                    helper_secret_env_keys.add(env_key)
+                    placeholder_sec_hdrs[str(hk)] = f"{{{{{env_key}}}}}"
+                h_copy["secret_headers"] = placeholder_sec_hdrs
+            exported_helper_hooks[str(h_name)] = h_copy
+
+    all_secret_keys = sorted(set(secret_keys) | helper_secret_env_keys)
+
     config_payload: dict[str, Any] = {
         "base_url": env.base_url if env is not None else "",
         "verify_tls": bool(env.verify_tls) if env is not None else True,
@@ -957,7 +1582,7 @@ def export_cases_as_pytest_zip(
             if env is not None
             else {}
         ),
-        "secret_keys": secret_keys,
+        "secret_keys": all_secret_keys,
         "service_urls": dict(getattr(env, "service_urls", None) or {}) if env is not None else {},
         "default_headers": (
             _sanitize_headers(getattr(env, "default_headers", None) or {})
@@ -985,6 +1610,8 @@ def export_cases_as_pytest_zip(
             if env is not None
             else {}
         ),
+        "pre_var_presets": exported_presets,
+        "helper_hooks": exported_helper_hooks,
         "setup_failure_policy": (
             setup_failure_policy
             if setup_failure_policy in {"fail_fast", "dependents_only"}
@@ -996,7 +1623,7 @@ def export_cases_as_pytest_zip(
         "# 将此文件复制为 .env 并填入真实凭证（本文件不包含任何明文密钥）",
         f"API_BASE_URL={env.base_url if env is not None else 'http://127.0.0.1:8001'}",
     ]
-    for key in secret_keys:
+    for key in all_secret_keys:
         env_example_lines.append(f"{key}=")
 
     requirements_txt = "pytest>=8.3.0\nhttpx>=0.27.2\njsonpath-ng>=1.6.1\n"
@@ -1009,16 +1636,23 @@ def export_cases_as_pytest_zip(
         "cp .env.example .env  # 按需填写密钥与目标地址\n"
         "pytest -v\n"
         "```\n\n"
+        "## 本地扩展钩子（`hooks.py` 代码逃生舱）\n"
+        "- `register_custom_functions()`：注册自定义 `{{$func(...)}}` 签名/算法函数；\n"
+        "- `before_case(case_def, ctx, config)`：单条用例前置变量计算与本地造数；\n"
+        "- `before_request(request_kwargs, case_def, ctx)`：最终发包前加密/签名注入；\n"
+        "- `after_response(response, case_def, ctx)`：响应后解密/验签钩子。\n\n"
         "## 能力边界说明\n"
-        "- 自包含支持：`auth_config` / `auth_profiles`、`service_urls`、`skip_if`、`for_each`、"
-        "`poll_until`、`retry`、`repeat`、多来源变量提取、核心断言及基础动态函数。\n"
+        "- 自包含支持：`pre_vars` / `pre_var_presets` / `helper_hooks`、`auth_config` / "
+        "`auth_profiles`、`service_urls`、`skip_if`、`for_each`、`poll_until`、`retry`、"
+        "`repeat`、多来源变量提取、核心断言及常用纯函数。\n"
         "- 含 `data_checks`（SQL/Redis）的用例在缺少外部数据源配置时将显式 `pytest.skip`。\n"
-        "- 依赖平台扩展加密函数（SM3/SM4/RSA/JWT 等）的用例需在 `helpers.py` 补充对应实现。\n"
+        "- 依赖平台扩展加密函数（SM3/SM4/RSA/JWT 等）的用例可在 `hooks.py` 中注册实现。\n"
     )
 
     safe_bundle = _IDENT_SANITIZE_RE.sub("_", bundle_name).strip("_") or "apipilot_pytest_bundle"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("hooks.py", _HOOKS_PY)
         zf.writestr("helpers.py", _HELPERS_PY)
         zf.writestr("conftest.py", _CONFTEST_PY)
         zf.writestr("test_suite.py", test_suite_py)

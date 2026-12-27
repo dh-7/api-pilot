@@ -23,8 +23,10 @@ from api_pilot.core.security import read_upload_bytes_limited
 from api_pilot.models import Project
 from api_pilot.schemas import (
     DeleteResponse,
+    DomainContextSpec,
     ProjectBundleImportResult,
     ProjectCreate,
+    ProjectDomainContextRead,
     ProjectLLMUsageSummary,
     ProjectRead,
     ProjectUpdate,
@@ -44,6 +46,11 @@ from api_pilot.services.auth_service import (
     grant_project_creator_admin,
     list_accessible_project_ids,
     record_audit_log,
+)
+from api_pilot.services.domain_context import (
+    compute_domain_context_stats,
+    dump_domain_context_for_storage,
+    parse_domain_context,
 )
 from api_pilot.services.llm_usage_service import get_llm_usage_summary
 
@@ -89,6 +96,7 @@ def create_project(
         name=payload.name,
         description=payload.description,
         auto_approve_on_trial_pass=payload.auto_approve_on_trial_pass,
+        domain_context=dump_domain_context_for_storage(payload.domain_context),
     )
     db.add(project)
     db.commit()
@@ -169,6 +177,8 @@ def update_project(
         project.description = payload.description
     if "auto_approve_on_trial_pass" in updates and payload.auto_approve_on_trial_pass is not None:
         project.auto_approve_on_trial_pass = payload.auto_approve_on_trial_pass
+    if "domain_context" in updates:
+        project.domain_context = dump_domain_context_for_storage(payload.domain_context)
     db.commit()
     db.refresh(project)
     record_audit_log(
@@ -182,6 +192,59 @@ def update_project(
         request=request,
     )
     return project
+
+
+@router.get("/{pid}/domain-context", response_model=ProjectDomainContextRead)
+def get_project_domain_context(
+    pid: int,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> ProjectDomainContextRead:
+    """获取项目级持久化结构化领域业务上下文（viewer+）。"""
+    project = require_project_access(db, principal, pid, min_role="viewer")
+    spec = parse_domain_context(getattr(project, "domain_context", None))
+    return ProjectDomainContextRead(
+        project_id=project.id,
+        domain_context=spec,
+        stats=compute_domain_context_stats(spec),
+    )
+
+
+@router.put("/{pid}/domain-context", response_model=ProjectDomainContextRead)
+def update_project_domain_context(
+    pid: int,
+    payload: DomainContextSpec,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> ProjectDomainContextRead:
+    """更新项目级持久化结构化领域业务上下文（maintainer+，写入审计日志）。"""
+    project = require_project_access(db, principal, pid, min_role="maintainer")
+    project.domain_context = dump_domain_context_for_storage(payload)
+    db.commit()
+    db.refresh(project)
+    stats = compute_domain_context_stats(payload)
+    record_audit_log(
+        db,
+        action="project.update_domain_context",
+        resource_type="project",
+        resource_id=project.id,
+        project_id=project.id,
+        principal=principal,
+        detail={
+            "business_rules_count": stats.business_rules_count,
+            "state_machines_count": stats.state_machines_count,
+            "error_codes_count": stats.error_codes_count,
+            "role_matrix_count": stats.role_matrix_count,
+            "total_chars": stats.total_chars,
+        },
+        request=request,
+    )
+    return ProjectDomainContextRead(
+        project_id=project.id,
+        domain_context=payload,
+        stats=stats,
+    )
 
 
 @router.get("/{pid}/export-bundle")

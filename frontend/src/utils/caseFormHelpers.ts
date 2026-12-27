@@ -24,6 +24,8 @@ const NUMERIC_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
   'error_rate_lt',
   'rps_gt',
   'success_count_lte',
+  'ttfb_lt',
+  'sse_event_count_gte',
 ]);
 
 // 以下断言期望值必须严格保留原始字符串（防纯数字 SHA-256 / 正则表达式 / 关键字被误转为 Number）
@@ -34,6 +36,8 @@ const STRING_LITERAL_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
   'jsonpath_regex',
   'jsonpath_type',
   'binary_sha256_eq',
+  'sse_any_data_contains',
+  'sse_concat_contains',
 ]);
 
 // 混合类型断言：需要保留 string vs number/bool/null/object 差异的断言类型
@@ -44,6 +48,7 @@ const TYPED_VALUE_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
   'jsonpath_all_eq',
   'jsonpath_any_eq',
   'jsonpath_in',
+  'sse_last_jsonpath_eq',
 ]);
 
 function looksLikeNonStringLiteral(raw: string): boolean {
@@ -224,10 +229,22 @@ export interface CaseConflictCheckInput {
   hasForEach: boolean;
   hasParameters: boolean;
   hasDataFile: boolean;
+  hasSseStream?: boolean;
+  isGraphql?: boolean;
+  method?: string;
 }
 
 export function validateCaseFormConflicts(input: CaseConflictCheckInput): string[] {
   const conflicts: string[] = [];
+  if (input.hasSseStream) {
+    if (input.hasLoadProfile) conflicts.push('SSE 流式模式 (stream_mode="sse") 不能与并发压测 (load_profile) 同时启用');
+    if (input.hasForEach) conflicts.push('SSE 流式模式 (stream_mode="sse") 不能与集合循环 (for_each) 同时启用');
+    if (input.hasPollUntil) conflicts.push('SSE 流式模式 (stream_mode="sse") 不能与异步轮询 (poll_until) 同时启用');
+    if (input.repeat > 1) conflicts.push('SSE 流式模式 (stream_mode="sse") 不能与重放次数 > 1 (repeat) 同时启用');
+  }
+  if (input.isGraphql && input.method && input.method.toUpperCase() !== 'POST') {
+    conflicts.push('GraphQL 请求体模式必须使用 HTTP POST 方法');
+  }
   if (input.hasLoadProfile) {
     if (input.hasRetry) conflicts.push('并发压测 (load_profile) 不能与自动重试 (retry) 同时启用');
     if (input.hasPollUntil) conflicts.push('并发压测 (load_profile) 不能与异步轮询 (poll_until) 同时启用');
@@ -276,6 +293,11 @@ export interface CaseAdvancedModel {
     concurrency: number;
     total_requests: number;
     timeout_seconds?: number;
+  } | null;
+  sseStream?: {
+    max_events: number | null;
+    stream_timeout_ms: number | null;
+    stop_on_data: string;
   } | null;
   dependsOn: string[];
   coveragePoints: string[];

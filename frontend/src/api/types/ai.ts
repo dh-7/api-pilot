@@ -136,7 +136,12 @@ export interface GenerateFlowRequest {
   suite_name?: string | null;
 }
 
-export type AiJobType = 'endpoint' | 'flow' | 'batch_endpoints' | 'diagnose_run';
+export type AiJobType =
+  | 'endpoint'
+  | 'flow'
+  | 'batch_endpoints'
+  | 'diagnose_run'
+  | 'repair_proposal';
 export type AiJobStatus =
   | 'pending'
   | 'running'
@@ -152,6 +157,7 @@ export type AiJobStage =
   | 'validating'
   | 'hygiene_and_saving'
   | 'diagnosing'
+  | 'repairing'
   | 'done';
 
 export interface AiGenerationJobItemSummary {
@@ -171,6 +177,12 @@ export interface AiGenerationJobResultSummary {
   diagnosed_count?: number;
   failed_count?: number;
   total_targets?: number;
+  proposal_id?: number;
+  case_result_id?: number;
+  case_id?: number;
+  diagnosis_category?: string | null;
+  target_scope?: string | null;
+  summary?: string | null;
   total_cases?: number;
   saved_case_ids?: number[];
   suite_id?: number | null;

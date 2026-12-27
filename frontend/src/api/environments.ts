@@ -4,6 +4,8 @@ import type {
   EnvironmentAuthTestRequest,
   EnvironmentAuthTestResponse,
   EnvironmentCreate,
+  EnvironmentHelperTestRequest,
+  EnvironmentHelperTestResponse,
   EnvironmentRead,
   EnvironmentUpdate,
   EnvironmentYamlImportResult,
@@ -33,4 +35,9 @@ export const importEnvironmentsYaml = (pid: number, file: File) =>
 export const testEnvironmentAuth = (pid: number, payload: EnvironmentAuthTestRequest) =>
   postJson<EnvironmentAuthTestResponse>(`/api/v1/projects/${pid}/environments/test-auth`, payload, {
     timeout: 65000,
+  });
+
+export const testEnvironmentHelper = (pid: number, payload: EnvironmentHelperTestRequest) =>
+  postJson<EnvironmentHelperTestResponse>(`/api/v1/projects/${pid}/environments/test-helper`, payload, {
+    timeout: 30000,
   });

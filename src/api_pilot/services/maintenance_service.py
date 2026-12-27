@@ -1131,6 +1131,7 @@ def rotate_encrypted_secrets(
 
         env_rows = list(db.scalars(select(Environment)).all())
         for env in env_rows:
+            env_touched = False
             if isinstance(env.secret_vars, dict) and env.secret_vars:
                 next_secrets: dict[str, str] = {}
                 for k, v in env.secret_vars.items():
@@ -1142,6 +1143,35 @@ def rotate_encrypted_secrets(
                     )
                     rotated_secret_entries += 1
                 env.secret_vars = next_secrets
+                env_touched = True
+            if isinstance(env.helper_hooks, dict) and env.helper_hooks:
+                next_hooks: dict[str, Any] = {}
+                hooks_changed = False
+                for h_name, h_cfg in env.helper_hooks.items():
+                    if not isinstance(h_cfg, dict):
+                        next_hooks[h_name] = h_cfg
+                        continue
+                    h_copy = dict(h_cfg)
+                    sec_hdrs = h_copy.get("secret_headers")
+                    if isinstance(sec_hdrs, dict) and sec_hdrs:
+                        next_sec_hdrs: dict[str, str] = {}
+                        for hk, hv in sec_hdrs.items():
+                            if hv is None:
+                                continue
+                            plain = decrypt_secret_value(
+                                str(hv), secret_key=old_key, strict=True
+                            )
+                            next_sec_hdrs[str(hk)] = encrypt_secret_value(
+                                plain, secret_key=new_key, force=True
+                            )
+                            rotated_secret_entries += 1
+                        h_copy["secret_headers"] = next_sec_hdrs
+                        hooks_changed = True
+                    next_hooks[h_name] = h_copy
+                if hooks_changed:
+                    env.helper_hooks = next_hooks
+                    env_touched = True
+            if env_touched:
                 rotated_environments += 1
 
         db.commit()

@@ -23,7 +23,8 @@ from api_pilot.core.llm_client import (
 )
 from api_pilot.core.security import redact_sensitive_payload
 from api_pilot.engine.extractor import find_unresolved_placeholders
-from api_pilot.models import ApiEndpoint, CaseResult, Environment, TestCase, TestRun
+from api_pilot.models import ApiEndpoint, CaseResult, Environment, Project, TestCase, TestRun
+from api_pilot.services.domain_context import merge_and_render_domain_context
 from api_pilot.services.runner_service import TestRunNotFoundError
 from api_pilot.specs.schema_utils import prune_schema_for_prompt, serialize_bounded_json
 
@@ -57,10 +58,11 @@ real_bug 与 outdated_case / invalid_test_data 的严格分界铁律：
 - 满足以下三要素时**必须归类为 "real_bug"**（且 is_repairable_by_case_update=false，严禁判为
   "invalid_test_data" 或 "outdated_case"）：
   1. actual_request 无未解析的 {{var_name}} 占位符，且无网络/环境故障；
-  2. 接口文档/契约明确禁止该行为（如仅限管理员、仅限资源属主、要求正数/范围约束、
-     终态不可回退或未授权禁止访问）；
-  3. 服务端返回 2xx 业务成功并实质执行了被禁止的读取、修改或删除操作
-     （请结合 "Auth Profile" 与 "Environment Auth Roles" 确认实际发包身份为低权限或匿名）。
+  2. 接口文档/契约或持久化领域业务上下文（Domain Knowledge Context）明确禁止该行为
+     （如仅限管理员、仅限资源属主、要求正数/范围约束、状态机终态或 forbidden_transitions
+     禁止流转、或未授权禁止访问）；
+  3. 服务端返回 2xx 业务成功并实质执行了被禁止的读取、修改、状态流转或删除操作
+     （结合 "Auth Profile"、"Environment Auth Roles" 与 "领域业务上下文" 确认身份与约束）。
   4. 按主键路径 ID 访问或操作资源（如 GET/DELETE /resource/{id}）且传入 0 或负整数时，
      若服务端返回 2xx 且响应 JSON 呈现零值/默认结构体逃逸（如 id=0、空标识字段或
      0001-01-01 零值时间），必须归类为 "real_bug"（is_repairable_by_case_update=false）。
@@ -154,6 +156,8 @@ class DiagnosisContext:
     contract_verified_unchanged: bool = False
     auth_profile: str | None = None
     env_auth_summary: str | None = None
+    domain_context_text: str | None = None
+    domain_context_structured: dict[str, Any] = field(default_factory=dict)
 
 
 _PUBLIC_IDENTITY_KEYS = ("username", "user", "account", "email", "role", "login_id")
@@ -289,6 +293,19 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
     )
     env_auth_summary: str | None = None
     run_row = db.get(TestRun, case_result.run_id)
+    project_id_for_ctx: int | None = None
+    if endpoint is not None:
+        project_id_for_ctx = endpoint.project_id
+    elif test_case is not None:
+        project_id_for_ctx = test_case.project_id
+    elif run_row is not None and run_row.suite is not None:
+        project_id_for_ctx = run_row.suite.project_id
+    project_row = db.get(Project, project_id_for_ctx) if project_id_for_ctx is not None else None
+    merged_domain = merge_and_render_domain_context(
+        project_context=getattr(project_row, "domain_context", None) if project_row else None,
+        endpoint_contexts=[getattr(endpoint, "domain_context", None)] if endpoint else (),
+        purpose="diagnose",
+    )
     env_row = (
         db.get(Environment, run_row.env_id)
         if (run_row is not None and run_row.env_id is not None)
@@ -375,6 +392,8 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
         contract_verified_unchanged=contract_verified_unchanged,
         auth_profile=auth_profile,
         env_auth_summary=env_auth_summary,
+        domain_context_text=merged_domain.prompt_text,
+        domain_context_structured=merged_domain.structured_payload,
     )
 
 
@@ -437,6 +456,12 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         if context.endpoint_description
         else ""
     )
+    domain_section = (
+        "## 1.5 领域业务上下文 (Domain Knowledge Context — 持久化业务/状态机/权限规则)\n"
+        f"{context.domain_context_text}\n\n"
+        if context.domain_context_text
+        else ""
+    )
     safe_actual_req = redact_sensitive_payload(
         context.actual_request,
         mask_sensitive_keys=True,
@@ -463,6 +488,7 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         f"{desc_line}"
         f"- Request Schema:\n{req_schema_json}\n"
         f"- Response Schema:\n{resp_schema_json}\n\n"
+        f"{domain_section}"
         f"## 2. 用例基本信息（{case_source_note}）\n"
         f"- Case Code: {context.case_code or '(none)'} | "
         f"Module: {context.module} | Priority: {context.priority}\n"
@@ -522,6 +548,7 @@ def _build_mock_context(context: DiagnosisContext) -> dict[str, Any]:
         "actual_response": context.actual_response,
         "assertion_results": context.assertion_results,
         "error_msg": context.error_msg,
+        "domain_context": context.domain_context_structured,
     }
 
 
@@ -802,11 +829,99 @@ def _detect_non_positive_id_2xx_anomaly(
     return None
 
 
+_TRANSITION_PAIR_RE = re.compile(
+    r"([a-zA-Z0-9_\-]+)\s*(?:->|→|=>)\s*([a-zA-Z0-9_\-]+)",
+)
+_STATUS_BODY_KEYS = (
+    "target_status",
+    "next_status",
+    "to_status",
+    "target_state",
+    "status",
+    "state",
+)
+
+
+def _detect_domain_state_machine_2xx_violation(context: DiagnosisContext) -> str | None:
+    """确定性状态机护栏：请求命中持久化 forbidden_transitions 且服务端返 2xx 时返回命中规则文本。"""
+    domain_struct = context.domain_context_structured or {}
+    state_machines = domain_struct.get("state_machines")
+    if not isinstance(state_machines, list) or not state_machines:
+        return None
+    unresolved = context.actual_request.get("unresolved_vars")
+    if isinstance(unresolved, list) and unresolved:
+        return None
+    if find_unresolved_placeholders(context.actual_request):
+        return None
+    status_code = context.actual_response.get("status_code")
+    if not isinstance(status_code, int) or isinstance(status_code, bool):
+        return None
+    if not (200 <= status_code < 300):
+        return None
+
+    expected_codes: list[int] = []
+    for rule in context.expected_assertions:
+        if not isinstance(rule, dict) or rule.get("type") != "status_code":
+            continue
+        exp = rule.get("expected")
+        if isinstance(exp, int) and not isinstance(exp, bool):
+            expected_codes.append(exp)
+        elif isinstance(exp, list):
+            expected_codes.extend(
+                int(c) for c in exp if isinstance(c, int) and not isinstance(c, bool)
+            )
+    if not expected_codes or not all(400 <= c < 500 for c in expected_codes):
+        return None
+
+    req_body = context.actual_request.get("json_body")
+    req_query = context.actual_request.get("query")
+    req_status_val: str | None = None
+    for src in (req_body, req_query):
+        if not isinstance(src, dict):
+            continue
+        for k in _STATUS_BODY_KEYS:
+            val = src.get(k)
+            if isinstance(val, str) and val.strip():
+                req_status_val = val.strip().lower()
+                break
+        if req_status_val:
+            break
+    if not req_status_val:
+        return None
+
+    case_signal = " ".join(
+        [
+            context.case_name or "",
+            context.expected_result or "",
+            " ".join(context.preconditions or ()),
+            context.endpoint_path or "",
+        ]
+    ).lower()
+
+    for sm in state_machines:
+        if not isinstance(sm, dict):
+            continue
+        entity = str(sm.get("entity") or "").strip()
+        for raw_ft in sm.get("forbidden_transitions") or []:
+            ft_text = str(raw_ft or "").strip()
+            for match in _TRANSITION_PAIR_RE.finditer(ft_text):
+                src_state = match.group(1).strip().lower()
+                dst_state = match.group(2).strip().lower()
+                if dst_state == req_status_val and (
+                    src_state in case_signal
+                    or (entity and entity.lower() in case_signal)
+                    or "transition" in (context.endpoint_path or "").lower()
+                ):
+                    return f"{entity or 'entity'}: {src_state} -> {dst_state}"
+    return None
+
+
 def _normalize_diagnosis_output(
     raw_content: str,
     *,
     contract_verified_unchanged: bool = False,
     non_positive_id_anomaly: Literal["real_bug", "indeterminate"] | None = None,
+    forbidden_transition_hit: str | None = None,
 ) -> tuple[str, str]:
     """规范化诊断输出并强制执行 real_bug/非自修类别、契约未变更与非正主键边界护栏。"""
     parsed, cleaned, parse_err = _try_parse_diagnosis_dict(raw_content)
@@ -861,6 +976,20 @@ def _normalize_diagnosis_output(
             "已由 outdated_case 改判为 indeterminate 并禁止自动放宽断言为 200，请人工核实。"
         )
 
+    # 确定性领域状态机护栏：forbidden_transitions 禁止流转被服务端 2xx 放行，必判 real_bug
+    if forbidden_transition_hit and category in {
+        "invalid_test_data",
+        "outdated_case",
+        "indeterminate",
+    }:
+        prev_cat = category
+        category = "real_bug"
+        parsed["category"] = "real_bug"
+        _append_guardrail_note(
+            f"[领域规则护栏改判] 持久化领域状态机明确禁止流转（{forbidden_transition_hit}），"
+            f"用例期望 4xx 而服务端返 2xx，已由 {prev_cat} 改判为 real_bug 并禁止自动自修。"
+        )
+
     # 强制护栏：real_bug / env_issue / network_error / indeterminate 严禁自动修改用例
     if category in NON_REPAIRABLE_CATEGORIES:
         parsed["is_repairable_by_case_update"] = False
@@ -890,12 +1019,14 @@ async def _complete_and_normalize_diagnosis(
     user_id: int | None,
     contract_verified_unchanged: bool,
     non_positive_id_anomaly: Literal["real_bug", "indeterminate"] | None = None,
+    forbidden_transition_hit: str | None = None,
 ) -> tuple[str, str]:
     """调用 LLM 诊断并执行单次精简 JSON 语法修复重试（仅在语法损坏且非 mock 时触发）。"""
     completion = await active_client.chat_completion(
         db,
         messages,
         llm_config_id=llm_config_id,
+        task_type="diagnose",
         mock_context=mock_context,
         operation_type=operation_type,
         project_id=project_id,
@@ -907,6 +1038,7 @@ async def _complete_and_normalize_diagnosis(
             completion.content,
             contract_verified_unchanged=contract_verified_unchanged,
             non_positive_id_anomaly=non_positive_id_anomaly,
+            forbidden_transition_hit=forbidden_transition_hit,
         )
 
     if completion.mode != "mock":
@@ -933,6 +1065,7 @@ async def _complete_and_normalize_diagnosis(
                 db,
                 repair_messages,
                 llm_config_id=llm_config_id,
+                task_type="diagnose",
                 operation_type=f"{operation_type}_repair",
                 project_id=project_id,
                 user_id=user_id,
@@ -946,6 +1079,7 @@ async def _complete_and_normalize_diagnosis(
                     repaired_completion.content,
                     contract_verified_unchanged=contract_verified_unchanged,
                     non_positive_id_anomaly=non_positive_id_anomaly,
+                    forbidden_transition_hit=forbidden_transition_hit,
                 )
         except asyncio.CancelledError:
             raise
@@ -957,6 +1091,7 @@ async def _complete_and_normalize_diagnosis(
         completion.content,
         contract_verified_unchanged=contract_verified_unchanged,
         non_positive_id_anomaly=non_positive_id_anomaly,
+        forbidden_transition_hit=forbidden_transition_hit,
     )
 
 
@@ -1005,6 +1140,7 @@ async def diagnose_case_result(
         user_id=user_id,
         contract_verified_unchanged=context.contract_verified_unchanged,
         non_positive_id_anomaly=_detect_non_positive_id_2xx_anomaly(context),
+        forbidden_transition_hit=_detect_domain_state_machine_2xx_violation(context),
     )
     case_result.ai_diagnosis = diagnosis_text
     case_result.diagnosis_category = category
@@ -1108,6 +1244,9 @@ async def diagnose_run_failed_cases(
                         user_id=user_id,
                         contract_verified_unchanged=context.contract_verified_unchanged,
                         non_positive_id_anomaly=_detect_non_positive_id_2xx_anomaly(context),
+                        forbidden_transition_hit=_detect_domain_state_machine_2xx_violation(
+                            context
+                        ),
                     )
                 return case_result, norm_text, cat, None
             except Exception as exc:

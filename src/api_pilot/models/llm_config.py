@@ -3,7 +3,17 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, event
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    event,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from api_pilot.core.db import Base
@@ -65,3 +75,31 @@ def _encrypt_llm_config_api_key(_mapper: Any, _connection: Any, target: LLMConfi
     """Automatically encrypt LLMConfig.api_key at rest before database write."""
     if target.api_key:
         target.api_key = encrypt_secret_value(target.api_key)
+
+
+class LLMTaskRoute(Base):
+    """任务级 LLM 分层路由与单任务控量覆写配置（未绑定时平滑回退全局默认 LLMConfig）。"""
+
+    __tablename__ = "llm_task_routes"
+    __table_args__ = (
+        UniqueConstraint("task_type", name="uq_llm_task_routes_task_type"),
+        Index("ix_llm_task_routes_llm_config_id", "llm_config_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    llm_config_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("llm_configs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reasoning_effort: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    max_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    temperature: Mapped[float | None] = mapped_column(Float, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )

@@ -634,6 +634,41 @@ def build_baseline_request(
 ) -> dict[str, Any]:
     """Construct a valid baseline HTTP request structure from an endpoint's schemas."""
     req_schema = dict(endpoint.request_schema or {})
+    if req_schema.get("protocol") == "graphql" and isinstance(req_schema.get("graphql"), dict):
+        gql_meta = req_schema["graphql"]
+        ep_path = str(gql_meta.get("endpoint_path") or endpoint.path.split("#", 1)[0] or "/graphql")
+        sampled_vars: dict[str, Any] = {}
+        raw_args = gql_meta.get("arguments")
+        if isinstance(raw_args, dict):
+            for arg_name, arg_info in raw_args.items():
+                if not isinstance(arg_info, dict):
+                    continue
+                if available_vars and arg_name in available_vars:
+                    sampled_vars[str(arg_name)] = f"{{{{{arg_name}}}}}"
+                else:
+                    arg_schema = (
+                        arg_info.get("schema") if isinstance(arg_info.get("schema"), dict) else {}
+                    )
+                    sampled_vars[str(arg_name)] = sample_valid_value(
+                        arg_schema, field_name=str(arg_name)
+                    )
+        gql_payload: dict[str, Any] = {
+            "query": str(gql_meta.get("default_query") or ""),
+            "variables": sampled_vars,
+        }
+        op_name = str(gql_meta.get("operation_name") or "").strip()
+        if op_name:
+            gql_payload["operation_name"] = op_name
+        return {
+            "method": "POST",
+            "path": ep_path,
+            "headers": {},
+            "cookies": {},
+            "query": {},
+            "body_kind": "graphql",
+            "body_payload": gql_payload,
+        }
+
     resolved_walk = walk if walk is not None else walk_request_schema(req_schema)
     method = endpoint.method.upper()
     path = endpoint.path

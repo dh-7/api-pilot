@@ -166,6 +166,7 @@ def _apply_h8_load_assertion_guard(
     has_repeat_assert = any(r.type in _REPEAT_ASSERTION_TYPES for r in spec.assertions)
     can_attach_lp = (
         spec.case_type in {"performance", "idempotency"}
+        and spec.request.stream_mode is None
         and spec.request.repeat == 1
         and spec.request.retry is None
         and spec.request.poll_until is None

@@ -547,3 +547,61 @@
   - **Scope**: `src/api_pilot/cli/*`、`frontend/src/components/layout/{AppShell,AppEnvSwitcher,AppUserMenu,AppSidebar}.vue`、`tests/test_hygiene_pipeline_and_strangler.py`
 - [x] **T26-5: 开源发布最小完备包、中英双语 README、架构文档同步与全量终验**
   - **Scope**: `LICENSE`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`README.md`、`README_EN.md`、`docs/{ARCHITECTURE,DECISIONS,SPEC,TASKS,PROGRESS}.md`
+
+## Phase 27 原生薄层 MCP Server 与轻量无侵入 HTTP 录制代理（ADR-041）
+
+- [x] **T27-1: 引入官方 `mcp>=2.0.0,<3.0.0` SDK 依赖并完成安全架构评审**
+  - **Scope**: `pyproject.toml`、`uv.lock`
+- [x] **T27-2: 实现 Thin HTTP Wrapper 原生 MCP Server（8 个高价值 Tools + `api-pilot mcp`）**
+  - **Scope**: `src/api_pilot/mcp_server/{__init__,config,client,schemas,tools,server}.py`、`src/api_pilot/cli/{mcp_cmd,__init__}.py`
+- [x] **T27-3: 实现零新依赖本地回环 HTTP 录制代理、访问日志解析与推送（`api-pilot record`）**
+  - **Scope**: `src/api_pilot/recorder/{__init__,normalizer,har_builder,proxy,access_log,uploader}.py`、`src/api_pilot/cli/{record_cmd,__init__}.py`
+- [x] **T27-4: 编写 MCP 与录制代理离线专项单测套件（11 项全链路安全与功能验证）**
+  - **Scope**: `tests/test_mcp_server.py`、`tests/test_http_recorder.py`
+- [x] **T27-5: 编写 `docs/MCP_INTEGRATION.md`、同步工程文档与 `README` 并通过 `scripts/verify.ps1`**
+  - **Scope**: `docs/{MCP_INTEGRATION,DECISIONS,SPEC,TASKS,PROGRESS}.md`、`README.md`、`README_EN.md`
+
+## Phase 28 持久化领域业务上下文、任务级模型分层路由与安全草稿试跑分流（`V015`，ADR-042）
+
+- [x] **T28-1: 纯 Alembic 单轨 `V015` 迁移、双库基线对齐与 ORM/Schema 扩展**
+  - **Scope**: `alembic/versions/{0009_v015_domain_context_and_llm_task_routes,0001_v007_baseline}.py`、`src/api_pilot/core/migrations.py`、`src/api_pilot/models/{project,endpoint,llm_config,__init__}.py`、`src/api_pilot/schemas/{domain_context,triage,llm_config,ai_job,project,endpoint,__init__}.py`
+- [x] **T28-2: 持久化领域业务上下文服务、CRUD API、Portable YAML 保真与三环节自动注入（含 F3 护栏）**
+  - **Scope**: `src/api_pilot/services/domain_context.py`、`src/api_pilot/api/{projects,endpoints}.py`、`src/api_pilot/services/portable_yaml.py`、`src/api_pilot/services/ai_gen/{prompts,single_endpoint,flow}.py`、`src/api_pilot/services/{ai_diagnoser,ai_repairer}.py`
+- [x] **T28-3: 5 槽位任务级 LLM 分层路由（4 级平滑回退）与异步受控自愈提案端点**
+  - **Scope**: `src/api_pilot/core/llm_client.py`、`src/api_pilot/api/{llm_configs,repairs}.py`、`src/api_pilot/services/ai_job_service.py`、`src/api_pilot/services/ai_gen/{sanitizer,single_endpoint,flow}.py`、`src/api_pilot/services/{ai_diagnoser,ai_repairer}.py`
+- [x] **T28-4: 安全草稿批量试跑分流（Triage）引擎与 R1~R3 零发包拦截端点**
+  - **Scope**: `src/api_pilot/services/draft_triage_service.py`、`src/api_pilot/api/cases.py`
+- [x] **T28-5: `eval-llm` 工单状态机领域上下文对比评测与后端专项测试**
+  - **Scope**: `src/api_pilot/services/eval_scenarios/ticketing.py`、`src/api_pilot/core/mock_llm.py`、`src/api_pilot/services/llm_eval_service.py`、`src/api_pilot/cli/{__init__,ops_cmd}.py`、`tests/test_phase28_domain_context_routing_triage.py`
+- [x] **T28-6: 前端领域规则编辑器、模型路由、异步自愈进度、草稿分流面板、Vitest 单测与全量门禁验收**
+  - **Scope**: `frontend/src/{api,components,stores,utils,views,__tests__}/*`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`
+
+## Phase 29 声明式变量预处理管道（`pre_vars`）、受控外部 HTTP Helper Hook 与代码逃生舱（`V016`，ADR-043）
+
+- [x] **T29-1: 纯 Alembic 单轨 `V016` 迁移、双库基线对齐、ORM/Schema 扩展与密钥轮转**
+  - **Scope**: `alembic/versions/{0010_v016_pre_vars_and_helper_hooks,0001_v007_baseline}.py`、`src/api_pilot/core/migrations.py`、`src/api_pilot/models/{project,test_case}.py`、`src/api_pilot/schemas/{pre_vars,environment,test_case,__init__}.py`、`src/api_pilot/services/maintenance_service.py`
+- [x] **T29-2: 白名单纯函数补齐（6 项）、防 DoS 模板深度/循环护栏与 `pre_vars` / Helper 执行引擎**
+  - **Scope**: `src/api_pilot/engine/{functions,pre_vars,case_runner,suite_runner,test_executor}.py`、`src/api_pilot/engine/extraction/templates.py`
+- [x] **T29-3: 受控 Helper SSRF/加密/脱敏 REST API、隔离子进程 `test-helper` 与 AI 自愈三阶段强制锁定**
+  - **Scope**: `src/api_pilot/api/{environments,cases}.py`、`src/api_pilot/services/{debug_service,isolated_executor,case_storage,ai_repairer,__init__}.py`、`src/api_pilot/services/runner/context_builder.py`
+- [x] **T29-4: 全入口透传（`portable_yaml` / CLI 三入口）与 `pytest_exporter` 纯数据驱动 `hooks.py` 代码逃生舱**
+  - **Scope**: `src/api_pilot/services/{portable_yaml,pytest_exporter}.py`、`src/api_pilot/cli/yaml_cmd.py`
+- [x] **T29-5: 前端可视化 `pre_vars` / 预设 / Helper Hook 编排、只读预览、嵌套变量依赖修复与 `sessionStorage` 脱敏**
+  - **Scope**: `frontend/src/{api,components/common/PreVarsEditor.vue,components/environments/{PreVarPresetsEditor,HelperHooksEditor}.vue,components/cases/*,utils/*,views/{EnvironmentsView,QuickDebugView}.vue}`
+- [x] **T29-6: 前后端安全专项回归测试、全栈唯一门禁 `scripts/verify.ps1` 与工程文档同步**
+  - **Scope**: `tests/test_phase29_pre_vars_and_helper_hooks.py`、`frontend/src/__tests__/{phase29PreVarsAndHelpers,phase15UxHelpers}.test.ts`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`
+
+## Phase 30 协议边界克制扩展——原生 SSE 流式 HTTP 与轻量 GraphQL 支持（零迁移，ADR-044）
+
+- [x] **T30-1: 阶段 A SSE 协议模型、38 类断言、流式传输状态机与脱敏执行引擎**
+  - **Scope**: `src/api_pilot/schemas/test_case.py`、`src/api_pilot/engine/extraction/{templates,assertions,extractors}.py`、`src/api_pilot/engine/{http_transport,case_runner,test_executor}.py`
+- [x] **T30-2: 阶段 A SSE 调试封顶与 `-N` cURL、`pytest_exporter`、AI 护栏/H3/H8 与 `target_app` 演示流端点**
+  - **Scope**: `src/api_pilot/services/{debug_service,pytest_exporter,ai_repairer}.py`、`src/api_pilot/services/hygiene/{assertion_rules,structure_rules}.py`、`src/target_app/main.py`
+- [x] **T30-3: 阶段 B 零依赖 GraphQL Introspection/SDL 解析器、5 个导入/Diff API 与字段级影响分析**
+  - **Scope**: `src/api_pilot/specs/{graphql_parser,__init__}.py`、`src/api_pilot/schemas/{endpoint,test_case,__init__}.py`、`src/api_pilot/services/{openapi_service,contract_impact,__init__}.py`、`src/api_pilot/api/endpoints.py`
+- [x] **T30-4: 阶段 B GraphQL 声明式执行、Bundle/导出脱敏、AI Mock/Sanitizer、`H20` 第 20 条卫生规则与 `target_app` `/graphql`**
+  - **Scope**: `src/api_pilot/engine/{http_transport,extraction/templates}.py`、`src/api_pilot/services/{portable_yaml,coverage/point_planner,case_hygiene}.py`、`src/api_pilot/services/ai_gen/{prompts,sanitizer}.py`、`src/api_pilot/services/hygiene/{assertion_rules,pipeline}.py`、`src/api_pilot/core/mock_llm.py`、`src/target_app/main.py`、`tests/test_hygiene_pipeline_and_strangler.py`
+- [x] **T30-5: 前端 SSE 时间线/断言/表单/报告抽屉与 GraphQL 导入/Diff/编辑/脱敏同步**
+  - **Scope**: `frontend/src/{api/*,utils/*,components/cases/*,components/endpoints/EndpointImportModal.vue,views/{QuickDebugView,RunDetailView}.vue}`
+- [x] **T30-6: 前后端 SSE/GraphQL 全链路专项测试、文档同步与全栈唯一门禁 `scripts/verify.ps1`**
+  - **Scope**: `tests/test_phase30_sse_and_graphql.py`、`frontend/src/__tests__/{phase30SseGraphql,caseFormCodec}.test.ts`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`

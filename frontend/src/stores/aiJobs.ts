@@ -8,6 +8,7 @@ import {
   submitEndpointGenerationAsync,
   submitFlowGenerationAsync,
 } from '@/api/aiJobs';
+import { createRepairProposalAsync } from '@/api/repairs';
 import type {
   AiGenerationJobRead,
   AiJobStatus,
@@ -32,6 +33,8 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
   const unreadDoneCount = ref(0);
   const lastCompletedStamp = ref(0);
   const lastDiagnoseCompletedStamp = ref(0);
+  const lastRepairCompletedStamp = ref(0);
+  const lastCompletedRepairJob = ref<AiGenerationJobRead | null>(null);
   const pollError = ref<string | null>(null);
 
   let generationSeq = 0;
@@ -107,6 +110,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     let newlyFinished = 0;
     let newlySaved = 0;
     let newlyDiagnosed = 0;
+    let latestRepairDone: AiGenerationJobRead | null = null;
     for (const item of incoming) {
       if (prevActiveIds.has(item.id) && !isAiJobActive(item.status)) {
         newlyFinished += 1;
@@ -115,6 +119,9 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
         }
         if (item.job_type === 'diagnose_run') {
           newlyDiagnosed += 1;
+        }
+        if (item.job_type === 'repair_proposal') {
+          latestRepairDone = item;
         }
       }
     }
@@ -127,6 +134,10 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     }
     if (newlyDiagnosed > 0) {
       lastDiagnoseCompletedStamp.value = Date.now();
+    }
+    if (latestRepairDone !== null) {
+      lastCompletedRepairJob.value = latestRepairDone;
+      lastRepairCompletedStamp.value = Date.now();
     }
     if (activeCount.value > 0) {
       ensurePolling();
@@ -283,6 +294,23 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     return job;
   }
 
+  async function submitRepairProposalJob(
+    caseResultId: number,
+    payload: { llm_config_id?: number | null } = {},
+    options: { openDrawer?: boolean } = {},
+  ): Promise<AiGenerationJobRead> {
+    resetPollCircuit();
+    const job = await createRepairProposalAsync(caseResultId, payload);
+    if (activeProjectId.value === null) {
+      activeProjectId.value = job.project_id;
+    }
+    upsertJob(job);
+    if (options.openDrawer) {
+      openDrawer();
+    }
+    return job;
+  }
+
   async function cancelJob(jobId: number): Promise<AiGenerationJobRead> {
     const updated = await cancelAiJob(jobId);
     upsertJob(updated);
@@ -297,6 +325,8 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     unreadDoneCount,
     lastCompletedStamp,
     lastDiagnoseCompletedStamp,
+    lastRepairCompletedStamp,
+    lastCompletedRepairJob,
     pollError,
     activeJobs,
     activeCount,
@@ -310,6 +340,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     submitEndpointJob,
     submitFlowJob,
     submitBatchJob,
+    submitRepairProposalJob,
     cancelJob,
   };
 });

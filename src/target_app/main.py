@@ -1,15 +1,19 @@
 """Built-in FastAPI e-commerce target service with deliberate defects for ApiPilot MVP."""
 
+import asyncio
 import hashlib
 import hmac
+import json
 import secrets
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from threading import RLock
-from typing import Annotated
+from typing import Annotated, Any
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -605,6 +609,507 @@ def get_order(
             detail="Order not found",
         )
     return ApiResponse(data=_to_order_out(order))
+
+
+class _SseStreamRequest(BaseModel):
+    """内置演示 SSE 流式请求参数（不暴露到既有 REST OpenAPI 契约）。"""
+
+    prompt: str = Field(default="hello", max_length=200)
+    chunks: int = Field(default=3, ge=1, le=20)
+    delay_ms: int = Field(default=5, ge=0, le=500)
+    emit_done: bool = True
+    include_secret_sample: bool = False
+
+
+async def _iter_demo_sse_frames(
+    payload: _SseStreamRequest,
+    *,
+    username: str | None = None,
+) -> AsyncIterator[str]:
+    delay_s = payload.delay_ms / 1000.0
+    words = [f"{payload.prompt}-{idx + 1}" for idx in range(payload.chunks)]
+    yield ": stream-open\n\n"
+    for idx, word in enumerate(words):
+        if delay_s > 0:
+            await asyncio.sleep(delay_s)
+        frame: dict[str, Any] = {
+            "index": idx,
+            "delta": word,
+            "done": False,
+        }
+        if username:
+            frame["user"] = username
+        if payload.include_secret_sample and idx == 0:
+            frame["api_key"] = "sk-live-secret-should-mask-9999"
+        yield f"id: evt-{idx + 1}\nevent: delta\ndata: {json.dumps(frame, ensure_ascii=False)}\n\n"
+
+    summary_frame: dict[str, Any] = {
+        "done": True,
+        "total_chunks": payload.chunks,
+        "prompt": payload.prompt,
+        "finish_reason": "stop",
+    }
+    if username:
+        summary_frame["user"] = username
+    yield (
+        f"id: evt-summary\nevent: summary\n"
+        f"data: {json.dumps(summary_frame, ensure_ascii=False)}\n\n"
+    )
+    if payload.emit_done:
+        yield "event: done\ndata: [DONE]\n\n"
+
+
+@app.post("/events/stream", include_in_schema=False)
+async def demo_sse_stream(
+    payload: _SseStreamRequest | None = None,
+) -> StreamingResponse:
+    """内置离线 SSE 演示端点（用于阶段 A 流式解析、TTFB、哨兵、超时与脱敏回归测试）。"""
+    req = payload or _SseStreamRequest()
+    return StreamingResponse(
+        _iter_demo_sse_frames(req),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/events/secure-stream", include_in_schema=False)
+async def demo_secure_sse_stream(
+    current_user: Annotated[_UserRecord, Depends(get_current_user)],
+    payload: _SseStreamRequest | None = None,
+) -> StreamingResponse:
+    """带 JWT 鉴权的内置 SSE 演示端点（验证 401 自动刷新与鉴权流式消费）。"""
+    req = payload or _SseStreamRequest()
+    return StreamingResponse(
+        _iter_demo_sse_frames(req, username=current_user.username),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+class _GraphQLDemoRequest(BaseModel):
+    """内置轻量演示 GraphQL 请求体（不暴露到既有 REST OpenAPI 契约）。"""
+
+    query: str = Field(min_length=1, max_length=20_000)
+    variables: dict[str, Any] | None = None
+    operationName: str | None = None
+
+
+_DEMO_GRAPHQL_INTROSPECTION: dict[str, Any] = {
+    "__schema": {
+        "queryType": {"name": "Query"},
+        "mutationType": {"name": "Mutation"},
+        "types": [
+            {
+                "kind": "OBJECT",
+                "name": "Query",
+                "fields": [
+                    {
+                        "name": "products",
+                        "description": "List seeded e-commerce products",
+                        "isDeprecated": False,
+                        "args": [
+                            {
+                                "name": "category",
+                                "description": "Optional category filter",
+                                "defaultValue": None,
+                                "type": {"kind": "SCALAR", "name": "String", "ofType": None},
+                            }
+                        ],
+                        "type": {
+                            "kind": "NON_NULL",
+                            "name": None,
+                            "ofType": {
+                                "kind": "LIST",
+                                "name": None,
+                                "ofType": {
+                                    "kind": "NON_NULL",
+                                    "name": None,
+                                    "ofType": {"kind": "OBJECT", "name": "Product", "ofType": None},
+                                },
+                            },
+                        },
+                    },
+                    {
+                        "name": "product",
+                        "description": "Fetch a single product by integer ID",
+                        "isDeprecated": False,
+                        "args": [
+                            {
+                                "name": "id",
+                                "description": "Product ID",
+                                "defaultValue": None,
+                                "type": {
+                                    "kind": "NON_NULL",
+                                    "name": None,
+                                    "ofType": {"kind": "SCALAR", "name": "Int", "ofType": None},
+                                },
+                            }
+                        ],
+                        "type": {"kind": "OBJECT", "name": "Product", "ofType": None},
+                    },
+                    {
+                        "name": "myOrders",
+                        "description": "List orders owned by authenticated user",
+                        "isDeprecated": False,
+                        "args": [],
+                        "type": {
+                            "kind": "NON_NULL",
+                            "name": None,
+                            "ofType": {
+                                "kind": "LIST",
+                                "name": None,
+                                "ofType": {
+                                    "kind": "NON_NULL",
+                                    "name": None,
+                                    "ofType": {"kind": "OBJECT", "name": "Order", "ofType": None},
+                                },
+                            },
+                        },
+                    },
+                ],
+                "inputFields": None,
+                "enumValues": None,
+            },
+            {
+                "kind": "OBJECT",
+                "name": "Mutation",
+                "fields": [
+                    {
+                        "name": "createOrder",
+                        "description": "Create an order for the authenticated user",
+                        "isDeprecated": False,
+                        "args": [
+                            {
+                                "name": "productId",
+                                "description": "Target product ID",
+                                "defaultValue": None,
+                                "type": {
+                                    "kind": "NON_NULL",
+                                    "name": None,
+                                    "ofType": {"kind": "SCALAR", "name": "Int", "ofType": None},
+                                },
+                            },
+                            {
+                                "name": "quantity",
+                                "description": "Positive purchase quantity",
+                                "defaultValue": None,
+                                "type": {
+                                    "kind": "NON_NULL",
+                                    "name": None,
+                                    "ofType": {"kind": "SCALAR", "name": "Int", "ofType": None},
+                                },
+                            },
+                        ],
+                        "type": {
+                            "kind": "NON_NULL",
+                            "name": None,
+                            "ofType": {"kind": "OBJECT", "name": "Order", "ofType": None},
+                        },
+                    }
+                ],
+                "inputFields": None,
+                "enumValues": None,
+            },
+            {
+                "kind": "OBJECT",
+                "name": "Product",
+                "fields": [
+                    {
+                        "name": "id",
+                        "args": [],
+                        "type": {
+                            "kind": "NON_NULL",
+                            "name": None,
+                            "ofType": {"kind": "SCALAR", "name": "Int", "ofType": None},
+                        },
+                    },
+                    {
+                        "name": "name",
+                        "args": [],
+                        "type": {
+                            "kind": "NON_NULL",
+                            "name": None,
+                            "ofType": {"kind": "SCALAR", "name": "String", "ofType": None},
+                        },
+                    },
+                    {
+                        "name": "category",
+                        "args": [],
+                        "type": {"kind": "SCALAR", "name": "String", "ofType": None},
+                    },
+                    {
+                        "name": "price",
+                        "args": [],
+                        "type": {"kind": "SCALAR", "name": "Float", "ofType": None},
+                    },
+                    {
+                        "name": "stock",
+                        "args": [],
+                        "type": {"kind": "SCALAR", "name": "Int", "ofType": None},
+                    },
+                ],
+                "inputFields": None,
+                "enumValues": None,
+            },
+            {
+                "kind": "OBJECT",
+                "name": "Order",
+                "fields": [
+                    {
+                        "name": "id",
+                        "args": [],
+                        "type": {
+                            "kind": "NON_NULL",
+                            "name": None,
+                            "ofType": {"kind": "SCALAR", "name": "Int", "ofType": None},
+                        },
+                    },
+                    {
+                        "name": "productId",
+                        "args": [],
+                        "type": {"kind": "SCALAR", "name": "Int", "ofType": None},
+                    },
+                    {
+                        "name": "quantity",
+                        "args": [],
+                        "type": {"kind": "SCALAR", "name": "Int", "ofType": None},
+                    },
+                    {
+                        "name": "totalPrice",
+                        "args": [],
+                        "type": {"kind": "SCALAR", "name": "Float", "ofType": None},
+                    },
+                    {
+                        "name": "status",
+                        "args": [],
+                        "type": {"kind": "SCALAR", "name": "String", "ofType": None},
+                    },
+                ],
+                "inputFields": None,
+                "enumValues": None,
+            },
+        ],
+    }
+}
+
+
+def _try_optional_user(
+    credentials: HTTPAuthorizationCredentials | None,
+) -> _UserRecord | None:
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        return None
+    try:
+        payload = jwt.decode(
+            credentials.credentials,
+            JWT_SECRET_KEY,
+            algorithms=[JWT_ALGORITHM],
+        )
+        user_id = int(payload.get("sub", -1))
+    except (jwt.InvalidTokenError, ValueError, TypeError):
+        return None
+    with _store.lock:
+        return _store.users.get(user_id)
+
+
+@app.post("/graphql", include_in_schema=False)
+def demo_graphql_endpoint(
+    payload: _GraphQLDemoRequest,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(security_scheme)],
+) -> dict[str, Any]:
+    """内置离线 GraphQL 演示端点（支持 Introspection、Query/Mutation 与标准 errors 结构）。"""
+    q = payload.query.strip()
+    vars_map = dict(payload.variables or {})
+    if "__schema" in q:
+        return {"data": _DEMO_GRAPHQL_INTROSPECTION}
+
+    if "createOrder" in q:
+        user = _try_optional_user(credentials)
+        if user is None:
+            return {
+                "data": None,
+                "errors": [
+                    {
+                        "message": "Authentication required",
+                        "path": ["createOrder"],
+                        "extensions": {"code": "UNAUTHENTICATED"},
+                    }
+                ],
+            }
+        raw_pid = vars_map.get("productId")
+        raw_qty = vars_map.get("quantity")
+        if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or not isinstance(
+            raw_qty, int
+        ) or isinstance(raw_qty, bool):
+            return {
+                "data": None,
+                "errors": [
+                    {
+                        "message": "Variables productId and quantity must be integers",
+                        "path": ["createOrder"],
+                        "extensions": {"code": "BAD_USER_INPUT"},
+                    }
+                ],
+            }
+        if raw_qty <= 0:
+            return {
+                "data": None,
+                "errors": [
+                    {
+                        "message": "Quantity must be greater than 0",
+                        "path": ["createOrder"],
+                        "extensions": {"code": "BAD_USER_INPUT"},
+                    }
+                ],
+            }
+        with _store.lock:
+            product = _store.products.get(raw_pid)
+            if product is None:
+                return {
+                    "data": None,
+                    "errors": [
+                        {
+                            "message": "Product not found",
+                            "path": ["createOrder"],
+                            "extensions": {"code": "NOT_FOUND"},
+                        }
+                    ],
+                }
+            if raw_qty > product.stock:
+                return {
+                    "data": None,
+                    "errors": [
+                        {
+                            "message": "Insufficient product stock",
+                            "path": ["createOrder"],
+                            "extensions": {"code": "CONFLICT"},
+                        }
+                    ],
+                }
+            product.stock -= raw_qty
+            oid = _store.next_order_id
+            _store.next_order_id += 1
+            order = _OrderRecord(
+                id=oid,
+                user_id=user.id,
+                product_id=product.id,
+                product_name=product.name,
+                quantity=raw_qty,
+                unit_price=product.price,
+                total_price=round(product.price * raw_qty, 2),
+                status="created",
+                remaining_stock=product.stock,
+                created_at=datetime.now(UTC),
+            )
+            _store.orders[oid] = order
+        return {
+            "data": {
+                "createOrder": {
+                    "id": order.id,
+                    "productId": order.product_id,
+                    "quantity": order.quantity,
+                    "totalPrice": order.total_price,
+                    "status": order.status,
+                }
+            }
+        }
+
+    if "myOrders" in q:
+        user = _try_optional_user(credentials)
+        if user is None:
+            return {
+                "data": None,
+                "errors": [
+                    {
+                        "message": "Authentication required",
+                        "path": ["myOrders"],
+                        "extensions": {"code": "UNAUTHENTICATED"},
+                    }
+                ],
+            }
+        with _store.lock:
+            rows = [
+                {
+                    "id": o.id,
+                    "productId": o.product_id,
+                    "quantity": o.quantity,
+                    "totalPrice": o.total_price,
+                    "status": o.status,
+                }
+                for o in _store.orders.values()
+                if o.user_id == user.id
+            ]
+        return {"data": {"myOrders": rows}}
+
+    if "products" in q:
+        category = vars_map.get("category")
+        with _store.lock:
+            items = list(_store.products.values())
+        if isinstance(category, str) and category:
+            items = [p for p in items if p.category == category]
+        return {
+            "data": {
+                "products": [
+                    {
+                        "id": p.id,
+                        "name": p.name,
+                        "category": p.category,
+                        "price": p.price,
+                        "stock": p.stock,
+                    }
+                    for p in items
+                ]
+            }
+        }
+
+    if "product" in q:
+        raw_id = vars_map.get("id")
+        try:
+            pid_int = int(raw_id) if raw_id is not None and not isinstance(raw_id, bool) else -1
+        except (TypeError, ValueError):
+            return {
+                "data": None,
+                "errors": [
+                    {
+                        "message": "Invalid product id variable",
+                        "path": ["product"],
+                        "extensions": {"code": "BAD_USER_INPUT"},
+                    }
+                ],
+            }
+        with _store.lock:
+            prod = _store.products.get(pid_int)
+        if prod is None:
+            return {
+                "data": {"product": None},
+                "errors": [
+                    {
+                        "message": f"Product {pid_int} not found",
+                        "path": ["product"],
+                        "extensions": {"code": "NOT_FOUND"},
+                    }
+                ],
+            }
+        return {
+            "data": {
+                "product": {
+                    "id": prod.id,
+                    "name": prod.name,
+                    "category": prod.category,
+                    "price": prod.price,
+                    "stock": prod.stock,
+                }
+            }
+        }
+
+    return {
+        "data": None,
+        "errors": [
+            {
+                "message": "Unknown GraphQL operation",
+                "extensions": {"code": "GRAPHQL_VALIDATION_FAILED"},
+            }
+        ],
+    }
 
 
 if __name__ == "__main__":

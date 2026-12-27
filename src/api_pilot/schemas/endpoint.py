@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api_pilot.schemas.test_case import TestCaseRead
 from api_pilot.schemas.test_suite import TestSuiteRead
@@ -27,7 +27,13 @@ class EndpointRead(BaseModel):
     is_spec_deprecated: bool = False
     contract_hash: str | None = None
     contract_version: str | None = None
+    domain_context: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
+
+    @field_validator("domain_context", mode="before")
+    @classmethod
+    def _default_domain_context(cls, value: Any) -> dict[str, Any]:
+        return dict(value) if isinstance(value, dict) else {}
 
 
 class OpenAPIImportResult(BaseModel):
@@ -58,6 +64,33 @@ class OpenAPIUrlDiffRequest(BaseModel):
     url: str = Field(min_length=1, max_length=2000)
     headers: dict[str, str] = Field(default_factory=dict)
     timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+
+
+class GraphQLTextImportRequest(BaseModel):
+    """通过粘贴 Introspection JSON 或 SDL 文本导入 GraphQL 契约。"""
+
+    schema_text: str = Field(min_length=1, max_length=10_000_000)
+    endpoint_path: str = Field(default="/graphql", min_length=1, max_length=300)
+    sync_deprecated: bool = False
+    remove_deprecated: bool = False
+
+
+class GraphQLTextDiffRequest(BaseModel):
+    """通过粘贴 Introspection JSON 或 SDL 文本预览 GraphQL 契约变更。"""
+
+    schema_text: str = Field(min_length=1, max_length=10_000_000)
+    endpoint_path: str = Field(default="/graphql", min_length=1, max_length=300)
+
+
+class GraphQLUrlImportRequest(BaseModel):
+    """向远端 GraphQL 端点发送标准 Introspection 查询拉取并导入契约。"""
+
+    url: str = Field(min_length=1, max_length=2000)
+    endpoint_path: str | None = Field(default=None, max_length=300)
+    headers: dict[str, str] = Field(default_factory=dict)
+    timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+    sync_deprecated: bool = False
+    remove_deprecated: bool = False
 
 
 class EndpointDiffItem(BaseModel):

@@ -1,4 +1,4 @@
-import type { DataCheckRule, HttpMethod } from '@/api/types';
+import type { DataCheckRule, HttpMethod, PreVarStep } from '@/api/types';
 
 export const MAX_QUICK_DEBUG_TABS = 10;
 export const MAX_QUICK_DEBUG_HISTORY = 30;
@@ -29,10 +29,18 @@ export interface QuickDebugTabDraft {
   headers: Record<string, string>;
   query: Record<string, unknown>;
   cookies: Record<string, unknown>;
-  bodyMode: 'none' | 'json' | 'raw';
+  bodyMode: 'none' | 'json' | 'raw' | 'graphql';
   jsonBodyRaw: string;
   rawBodyRaw: string;
+  graphqlQuery?: string;
+  graphqlVariablesRaw?: string;
+  graphqlOperationName?: string;
+  sseEnabled?: boolean;
+  sseMaxEvents?: number | null;
+  sseStreamTimeoutMs?: number | null;
+  sseStopOnData?: string;
   authProfile: string | null;
+  preVars?: PreVarStep[];
   dataChecks?: DataCheckRule[];
   runDataChecks?: boolean;
 }
@@ -120,6 +128,45 @@ function sanitizeRedisArgsForSession(args: unknown[]): string[] {
   return out;
 }
 
+function sanitizePreVarsForSession(steps: PreVarStep[] | undefined): PreVarStep[] {
+  if (!Array.isArray(steps)) return [];
+  return steps.map((step) => {
+    const kind = step.kind ?? ('preset' in step ? 'preset' : 'helper' in step ? 'helper' : 'expr');
+    if (kind === 'preset' && 'preset' in step) {
+      return { kind: 'preset', preset: step.preset };
+    }
+    if (kind === 'helper' && 'helper' in step) {
+      return {
+        ...step,
+        kind: 'helper',
+        query:
+          step.query && typeof step.query === 'object'
+            ? ((sanitizeValueForSession(step.query) as Record<string, unknown>) ?? {})
+            : {},
+        json_body:
+          step.json_body !== undefined && step.json_body !== null
+            ? sanitizeValueForSession(step.json_body)
+            : step.json_body,
+      };
+    }
+    const exprStep = step as Extract<PreVarStep, { expr: string }>;
+    const rawExpr = exprStep.expr ?? '';
+    const isSensitiveStep = Boolean(exprStep.sensitive) || SENSITIVE_KEY_RE.test(exprStep.name || '');
+    // 敏感步骤仅保留含 {{...}} 模板引用的表达式，剥离纯明文硬编码并清洗内联密文
+    const safeExpr = isSensitiveStep
+      ? /\{\{/.test(rawExpr)
+        ? sanitizeRawTextForSession(rawExpr)
+        : ''
+      : sanitizeRawTextForSession(rawExpr);
+    return {
+      kind: 'expr',
+      name: exprStep.name,
+      expr: safeExpr,
+      ...(exprStep.sensitive ? { sensitive: true } : {}),
+    };
+  });
+}
+
 export function sanitizeDraftForSession(draft: QuickDebugTabDraft): QuickDebugTabDraft {
   const safeHeaders: Record<string, string> = {};
   for (const [k, v] of Object.entries(draft.headers || {})) {
@@ -144,6 +191,16 @@ export function sanitizeDraftForSession(draft: QuickDebugTabDraft): QuickDebugTa
   }
 
   const safeRawBody = draft.rawBodyRaw ? sanitizeRawTextForSession(draft.rawBodyRaw) : '';
+  let safeGqlVarsRaw = draft.graphqlVariablesRaw || '';
+  if (safeGqlVarsRaw.trim()) {
+    try {
+      const parsedGqlVars = JSON.parse(safeGqlVarsRaw) as unknown;
+      safeGqlVarsRaw = JSON.stringify(sanitizeValueForSession(parsedGqlVars), null, 2);
+    } catch {
+      safeGqlVarsRaw = sanitizeRawTextForSession(safeGqlVarsRaw);
+    }
+  }
+  const safeGqlQuery = draft.graphqlQuery ? sanitizeRawTextForSession(draft.graphqlQuery) : '';
 
   const safeDataChecks: DataCheckRule[] = Array.isArray(draft.dataChecks)
     ? draft.dataChecks.map((rule) => ({
@@ -169,7 +226,19 @@ export function sanitizeDraftForSession(draft: QuickDebugTabDraft): QuickDebugTa
     bodyMode: draft.bodyMode,
     jsonBodyRaw: safeJsonRaw,
     rawBodyRaw: safeRawBody,
+    ...(draft.graphqlQuery !== undefined ? { graphqlQuery: safeGqlQuery } : {}),
+    ...(draft.graphqlVariablesRaw !== undefined ? { graphqlVariablesRaw: safeGqlVarsRaw } : {}),
+    ...(draft.graphqlOperationName !== undefined
+      ? { graphqlOperationName: draft.graphqlOperationName }
+      : {}),
+    ...(draft.sseEnabled !== undefined ? { sseEnabled: Boolean(draft.sseEnabled) } : {}),
+    ...(draft.sseMaxEvents !== undefined ? { sseMaxEvents: draft.sseMaxEvents } : {}),
+    ...(draft.sseStreamTimeoutMs !== undefined
+      ? { sseStreamTimeoutMs: draft.sseStreamTimeoutMs }
+      : {}),
+    ...(draft.sseStopOnData !== undefined ? { sseStopOnData: draft.sseStopOnData } : {}),
     authProfile: draft.authProfile,
+    preVars: sanitizePreVarsForSession(draft.preVars),
     dataChecks: safeDataChecks,
     runDataChecks: Boolean(draft.runDataChecks),
   };

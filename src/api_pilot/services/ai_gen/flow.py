@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings
 from api_pilot.core.llm_client import LLMClient
-from api_pilot.models import ApiEndpoint, Environment, TestCase, TestSuite
+from api_pilot.models import ApiEndpoint, Environment, Project, TestCase, TestSuite
 from api_pilot.schemas.test_case import (
     FlowMode,
     TestCaseSpec,
@@ -54,6 +54,7 @@ from api_pilot.services.case_storage import (
 from api_pilot.services.coverage_planner import (
     recommend_flow_order,
 )
+from api_pilot.services.domain_context import merge_and_render_domain_context
 from api_pilot.services.portable_yaml import build_project_suites_yaml_write
 from api_pilot.services.response_probe import (
     ProbeObservation,
@@ -103,8 +104,16 @@ async def generate_flow_for_endpoints(
             raise ValueError(f"Environment {env_id} not found in project {project_id}")
 
     ordered_eps = recommend_flow_order(endpoints) if auto_order else list(endpoints)
-    clean_rules = [str(r).strip() for r in (business_rules or []) if str(r).strip()]
-    clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
+    project_row = db.get(Project, project_id)
+    merged_domain = merge_and_render_domain_context(
+        project_context=getattr(project_row, "domain_context", None) if project_row else None,
+        endpoint_contexts=[getattr(ep, "domain_context", None) for ep in ordered_eps],
+        request_business_rules=business_rules,
+        request_role_matrix=role_matrix,
+        purpose="generate_flow",
+    )
+    clean_rules = merged_domain.effective_business_rules
+    clean_roles = merged_domain.effective_role_matrix
     env_context_text, env_var_names = format_environment_context(target_env)
     flow_managed_auth_headers = resolve_env_managed_auth_headers(target_env)
     flow_profile_managed_map: dict[str, frozenset[str]] = {}
@@ -163,6 +172,7 @@ async def generate_flow_for_endpoints(
         max_cases=max_cases,
         business_rules=clean_rules,
         role_matrix=clean_roles,
+        domain_context_text=merged_domain.prompt_text,
         available_vars=env_var_names or None,
         env_context_text=env_context_text,
         probe_contexts_by_ep=probe_contexts_by_ep or None,
@@ -176,6 +186,7 @@ async def generate_flow_for_endpoints(
         "max_cases": max_cases,
         "business_rules": clean_rules,
         "role_matrix": clean_roles,
+        "domain_context": merged_domain.structured_payload,
         "endpoints": [
             {
                 "id": ep.id,
@@ -197,6 +208,7 @@ async def generate_flow_for_endpoints(
         llm_client=active_client,
         messages=messages,
         llm_config_id=llm_config_id,
+        task_type="generate_flow",
         mock_context=mock_context,
         max_retries=max_retries,
         require_eight_elements=require_eight_elements,
@@ -221,6 +233,19 @@ async def generate_flow_for_endpoints(
     ep_by_id = {ep.id: ep for ep in ordered_eps}
     sanitized_flow_specs: list[TestCaseSpec] = []
     quality_warnings: list[dict[str, Any]] = []
+    if merged_domain.truncated:
+        quality_warnings.append(
+            {
+                "rule": "D1_domain_context_truncated",
+                "case_code": "",
+                "case_name": "flow",
+                "message": (
+                    "持久化领域业务上下文超出串联流 Prompt 预算"
+                    f"（{merged_domain.budget_chars} 字符），已按优先级裁剪"
+                ),
+                "auto_fixed": True,
+            }
+        )
     upstream_extracted_vars: set[str] = set()
     flow_valid_auth_profiles: tuple[str, ...] | None = None
     flow_has_default_auth = False

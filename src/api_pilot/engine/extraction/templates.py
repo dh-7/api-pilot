@@ -18,6 +18,51 @@ OMIT_SENTINEL = "__APIPILOT_OMIT__"
 _MAX_RENDERED_STRING_CHARS = 1_048_576
 _MAX_REGEX_EXPRESSION_LEN = 500
 _MAX_REGEX_INPUT_CHARS = 65_536
+_MAX_PLACEHOLDER_NESTING_DEPTH = 6
+_MAX_TEMPLATE_PASSES = 8
+_MAX_VALUE_RECURSION_DEPTH = 16
+
+
+def _measure_placeholder_nesting_depth(text: str) -> int:
+    """线性扫描统计模板字符串中 {{...}} 占位符的最大嵌套层数，拦截恶意深层嵌套 DoS。"""
+    depth = 0
+    max_depth = 0
+    quote_char: str | None = None
+    escaped = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if quote_char is not None:
+            if ch == "\\":
+                escaped = True
+            elif ch == quote_char:
+                quote_char = None
+            i += 1
+            continue
+        if ch in {"'", '"'}:
+            # 仅在已进入占位符内部且未直接以 {{ 开头时追踪引号，避免英文撇号干扰外层
+            if depth > 0:
+                quote_char = ch
+            i += 1
+            continue
+        if ch == "{" and i + 1 < n and text[i + 1] == "{":
+            depth += 1
+            if depth > max_depth:
+                max_depth = depth
+            i += 2
+            continue
+        if ch == "}" and i + 1 < n and text[i + 1] == "}":
+            if depth > 0:
+                depth -= 1
+            i += 2
+            continue
+        i += 1
+    return max_depth
 
 def _quantifier_bounds(pattern: str, idx: int) -> tuple[int, bool, int, int | None] | None:
     """若 idx 处是正则量词，返回 (消费字符数, 无界标志, 最小重复, 最大重复 None 表示无界)。"""
@@ -437,12 +482,31 @@ def _render_string(
             )
         return text[:_MAX_RENDERED_STRING_CHARS]
 
+    if "{{" in text and _measure_placeholder_nesting_depth(text) > _MAX_PLACEHOLDER_NESTING_DEPTH:
+        if render_errors is not None:
+            render_errors.append(
+                f"Template nesting depth exceeds maximum limit ({_MAX_PLACEHOLDER_NESTING_DEPTH})"
+            )
+        return "{{<nesting_limit_exceeded>}}"
+
     # Exact single non-nested placeholder preserves native Python type (int/list/dict/bool)
     if text.startswith("{{") and text.endswith("}}") and text.count("{{") == 1:
         token = text[2:-2].strip()
         ok, resolved = _resolve_token(token, merged_vars, render_errors=render_errors)
         if ok:
-            if depth < 2 and isinstance(resolved, (str, list, dict)):
+            if isinstance(resolved, (str, list, dict)):
+                if depth >= _MAX_TEMPLATE_PASSES:
+                    if (
+                        isinstance(resolved, str)
+                        and _find_innermost_placeholder(resolved) is not None
+                    ):
+                        if render_errors is not None:
+                            render_errors.append(
+                                "Template expansion exceeded max nesting passes "
+                                f"({_MAX_TEMPLATE_PASSES})"
+                            )
+                        return "{{<nesting_limit_exceeded>}}"
+                    return resolved
                 out_val = _render_value(
                     resolved,
                     merged_vars,
@@ -463,7 +527,8 @@ def _render_string(
 
     # Iterative inside-out evaluation supporting nested calls like {{$hmac_sha256({{k}}, {{m}})}}
     rendered = text
-    for _pass in range(8):
+    completed_within_limit = False
+    for _pass in range(_MAX_TEMPLATE_PASSES):
         changed = False
         search_from = 0
         out_parts: list[str] = []
@@ -513,9 +578,17 @@ def _render_string(
                 render_errors.append(
                     f"Template expansion exceeded max length ({_MAX_RENDERED_STRING_CHARS} chars)"
                 )
+            completed_within_limit = True
             break
         if not changed:
+            completed_within_limit = True
             break
+    if not completed_within_limit and _find_innermost_placeholder(rendered) is not None:
+        if render_errors is not None:
+            render_errors.append(
+                f"Template expansion exceeded max nesting passes ({_MAX_TEMPLATE_PASSES})"
+            )
+        rendered = "{{<nesting_limit_exceeded>}}"
 
     if replace_path_params:
 
@@ -561,8 +634,15 @@ def _render_value(
     *,
     replace_path_params: bool = False,
     depth: int = 0,
+    container_depth: int = 0,
     render_errors: list[str] | None = None,
 ) -> Any:
+    if container_depth > _MAX_VALUE_RECURSION_DEPTH:
+        if render_errors is not None:
+            render_errors.append(
+                f"Template container depth exceeds maximum limit ({_MAX_VALUE_RECURSION_DEPTH})"
+            )
+        return value
     if isinstance(value, str):
         return _render_string(
             value,
@@ -578,6 +658,7 @@ def _render_value(
                 merged_vars,
                 replace_path_params=replace_path_params,
                 depth=depth,
+                container_depth=container_depth + 1,
                 render_errors=render_errors,
             )
             for item in value
@@ -590,6 +671,7 @@ def _render_value(
                 merged_vars,
                 replace_path_params=replace_path_params,
                 depth=depth,
+                container_depth=container_depth + 1,
                 render_errors=render_errors,
             )
             if rendered_item != OMIT_SENTINEL:
@@ -702,6 +784,45 @@ def render_request_spec(
         )
         rendered_raw_body = str(rendered_raw_val)
 
+    raw_graphql = request.get("graphql")
+    rendered_graphql: dict[str, Any] | None = None
+    if isinstance(raw_graphql, dict):
+        gql_query = str(
+            render_template(
+                str(raw_graphql.get("query") or ""),
+                context_vars=context_vars,
+                global_vars=global_vars,
+                render_errors=render_errors,
+            )
+        )
+        raw_gql_vars = raw_graphql.get("variables")
+        rendered_gql_vars = (
+            render_template(
+                raw_gql_vars,
+                context_vars=context_vars,
+                global_vars=global_vars,
+                render_errors=render_errors,
+            )
+            if isinstance(raw_gql_vars, dict)
+            else {}
+        )
+        rendered_graphql = {
+            "query": gql_query,
+            "variables": dict(rendered_gql_vars) if isinstance(rendered_gql_vars, dict) else {},
+        }
+        raw_op = raw_graphql.get("operation_name")
+        if raw_op is not None:
+            rendered_op = str(
+                render_template(
+                    str(raw_op),
+                    context_vars=context_vars,
+                    global_vars=global_vars,
+                    render_errors=render_errors,
+                )
+            ).strip()
+            if rendered_op:
+                rendered_graphql["operation_name"] = rendered_op
+
     raw_timeout_ms = request.get("timeout_ms")
     timeout_ms = int(raw_timeout_ms) if isinstance(raw_timeout_ms, (int, float)) else None
     raw_repeat = request.get("repeat")
@@ -732,8 +853,30 @@ def render_request_spec(
         result["multipart_body"] = rendered_multipart_body
     if rendered_raw_body is not None:
         result["raw_body"] = rendered_raw_body
+    if rendered_graphql is not None:
+        result["graphql"] = rendered_graphql
     if timeout_ms is not None:
         result["timeout_ms"] = timeout_ms
+    raw_stream_mode = request.get("stream_mode")
+    if isinstance(raw_stream_mode, str) and raw_stream_mode.strip().lower() == "sse":
+        result["stream_mode"] = "sse"
+    raw_max_events = request.get("max_events")
+    if isinstance(raw_max_events, int) and not isinstance(raw_max_events, bool):
+        result["max_events"] = max(1, min(500, raw_max_events))
+    raw_stream_timeout = request.get("stream_timeout_ms")
+    if isinstance(raw_stream_timeout, (int, float)) and not isinstance(raw_stream_timeout, bool):
+        result["stream_timeout_ms"] = max(200, min(300_000, int(raw_stream_timeout)))
+    raw_stop_on_data = request.get("stop_on_data")
+    if raw_stop_on_data is not None:
+        rendered_stop = render_template(
+            str(raw_stop_on_data),
+            context_vars=context_vars,
+            global_vars=global_vars,
+            render_errors=render_errors,
+        )
+        cleaned_stop = str(rendered_stop).strip()
+        if cleaned_stop:
+            result["stop_on_data"] = cleaned_stop
     if repeat != 1:
         result["repeat"] = repeat
     if request.get("repeat_rerender"):

@@ -46,7 +46,7 @@ def _apply_h3_schema_assertion(
         return spec, warnings
     if any(rule.type == "json_schema" for rule in spec.assertions):
         return spec, warnings
-    if spec.request.method.upper() == "HEAD":
+    if spec.request.method.upper() == "HEAD" or spec.request.stream_mode == "sse":
         return spec, warnings
     expected_codes = _extract_expected_status_codes(spec)
     if expected_codes and (
@@ -754,3 +754,91 @@ def _apply_h18_body_text_assertion_hygiene(
     if not ok:
         return spec, []
     return checked, warnings
+
+
+def _is_graphql_case(spec: TestCaseSpec, endpoint: ApiEndpoint | None) -> bool:
+    if spec.request.graphql is not None:
+        return True
+    if endpoint is not None and isinstance(endpoint.request_schema, dict):
+        if endpoint.request_schema.get("protocol") == "graphql":
+            return True
+    return False
+
+
+def _has_graphql_errors_absent_assertion(spec: TestCaseSpec) -> bool:
+    for rule in spec.assertions:
+        tgt = (rule.target or "").strip()
+        if tgt not in {"$.errors", "$['errors']", '$["errors"]'}:
+            continue
+        if rule.type == "jsonpath_exists" and _parse_exists_expected(rule.expected) is False:
+            return True
+        if rule.type == "jsonpath_len_eq" and rule.expected == 0:
+            return True
+    return False
+
+
+def _has_graphql_errors_check_assertion(spec: TestCaseSpec) -> bool:
+    for rule in spec.assertions:
+        tgt = (rule.target or "").strip()
+        if tgt.startswith(("$.errors", "$['errors']", '$["errors"]')):
+            if rule.type == "jsonpath_exists" and _parse_exists_expected(rule.expected) is False:
+                continue
+            return True
+    return False
+
+
+def _apply_h20_graphql_errors_guard(
+    spec: TestCaseSpec,
+    endpoint: ApiEndpoint | None,
+) -> tuple[TestCaseSpec, list[HygieneWarning]]:
+    """H20：GraphQL 正向用例自动补齐 $.errors 不存在校验，负向/安全 200 用例校验错误结构。"""
+    if spec.parameters or spec.data_file:
+        return spec, []
+    if not _is_graphql_case(spec, endpoint):
+        return spec, []
+
+    warnings: list[HygieneWarning] = []
+    if spec.case_type == "positive":
+        if _has_graphql_errors_absent_assertion(spec):
+            return spec, []
+        new_assertions = [
+            *spec.assertions,
+            AssertionRule(type="jsonpath_exists", target="$.errors", expected=False),
+        ]
+        candidate = spec.model_copy(update={"assertions": new_assertions})
+        checked, ok = _validate_or_rollback(
+            spec, candidate, rule="H20_graphql_errors_guard", warnings=warnings
+        )
+        if ok:
+            warnings.append(
+                HygieneWarning(
+                    rule="H20_graphql_errors_guard",
+                    case_code=spec.case_code,
+                    case_name=spec.name,
+                    message=(
+                        "GraphQL 正向用例缺失 $.errors 校验，"
+                        "已自动补充 jsonpath_exists($.errors, false)"
+                    ),
+                    auto_fixed=True,
+                )
+            )
+            return checked, warnings
+        return spec, warnings
+
+    if spec.case_type in {"negative", "boundary", "security"}:
+        expected_codes = _extract_expected_status_codes(spec)
+        allows_200 = not expected_codes or 200 in expected_codes
+        if allows_200 and not _has_graphql_errors_check_assertion(spec):
+            warnings.append(
+                HygieneWarning(
+                    rule="H20_graphql_errors_guard",
+                    case_code=spec.case_code,
+                    case_name=spec.name,
+                    message=(
+                        "GraphQL 异常/安全用例允许 HTTP 200 但未校验 $.errors 响应结构，"
+                        "建议补充 jsonpath_exists($.errors, true) 或 $.errors[0].message 断言"
+                    ),
+                    auto_fixed=False,
+                )
+            )
+    return spec, warnings

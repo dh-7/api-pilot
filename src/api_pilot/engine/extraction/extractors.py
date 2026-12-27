@@ -40,6 +40,7 @@ def extract_variables(
     response_bytes: bytes | None = None,
     response_sha256: str | None = None,
     response_byte_length: int | None = None,
+    sse_concat_text: str | None = None,
     extraction_errors: list[str] | None = None,
     sensitive_values: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -146,8 +147,16 @@ def extract_variables(
                 except re.error as exc:
                     err_detail = f"Extract '{var_name}': invalid regex '{expression}': {exc}"
         elif source == "text":
-            found = True
-            value = body_text.strip() if expression.lower() == "strip" else body_text
+            expr_low = expression.lower()
+            if expr_low == "sse_concat":
+                if sse_concat_text is not None:
+                    found = True
+                    value = sse_concat_text
+                else:
+                    err_detail = f"Extract '{var_name}': sse_concat requires stream_mode='sse'"
+            else:
+                found = True
+                value = body_text.strip() if expr_low == "strip" else body_text
         elif source == "binary":
             key_expr = (expression or "sha256").lower()
             if key_expr == "sha256":

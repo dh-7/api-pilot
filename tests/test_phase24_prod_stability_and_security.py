@@ -1287,10 +1287,10 @@ def test_wp6_validate_production_baseline_four_new_gates() -> None:
 
 
 def test_wp7_all_alembic_downgrades_raise_and_dual_ledger_status(tmp_path: Path) -> None:
-    """验证 0001~0008 downgrade 显式抛 NotImplementedError，且双账本分裂判 up_to_date=False。"""
+    """验证全部迁移 downgrade 均抛 NotImplementedError，且双账本分裂判 up_to_date=False。"""
     versions_dir = Path(__file__).resolve().parent.parent / "alembic" / "versions"
     files = sorted(versions_dir.glob("000*.py"))
-    assert len(files) == 8
+    assert len(files) >= 9
     for vf in files:
         spec = importlib.util.spec_from_file_location(vf.stem, vf)
         assert spec is not None and spec.loader is not None

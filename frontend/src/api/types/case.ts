@@ -6,6 +6,7 @@ import type {
   CaseType,
   HttpMethod,
 } from './common';
+import type { PreVarStep } from './project';
 import type { AssertionResultItem } from './run';
 
 export interface LoadProfile {
@@ -29,6 +30,36 @@ export interface PollConfig {
   until_assertions: AssertionRule[];
 }
 
+export interface GraphQLRequestSpec {
+  query: string;
+  variables?: Record<string, unknown>;
+  operation_name?: string | null;
+}
+
+export interface SseEventFrameSnapshot {
+  index: number;
+  event: string;
+  id?: string | null;
+  data: string;
+  json?: unknown;
+  offset_ms: number;
+  is_sentinel?: boolean;
+}
+
+export interface SseResponseSnapshot {
+  ttfb_ms: number;
+  first_event_ms?: number | null;
+  event_count: number;
+  bytes_read: number;
+  stopped_by_sentinel?: boolean;
+  truncated_reason?: string | null;
+  last_event_id?: string | null;
+  concat_text: string;
+  last_event_json?: unknown;
+  events_stored: number;
+  events: SseEventFrameSnapshot[];
+}
+
 export interface RequestSpec {
   method: HttpMethod | string;
   path: string;
@@ -39,7 +70,12 @@ export interface RequestSpec {
   form_body?: Record<string, unknown> | null;
   multipart_body?: Record<string, unknown> | null;
   raw_body?: string | null;
+  graphql?: GraphQLRequestSpec | null;
   timeout_ms?: number | null;
+  stream_mode?: 'sse' | null;
+  max_events?: number | null;
+  stream_timeout_ms?: number | null;
+  stop_on_data?: string | null;
   repeat?: number;
   repeat_rerender?: boolean;
   delay_before_ms?: number | null;
@@ -122,6 +158,7 @@ export interface TestCaseSpec {
   depends_on?: string[];
   auth_profile?: string | null;
   data_checks?: DataCheckRule[];
+  pre_vars?: PreVarStep[];
   request: RequestSpec;
   extract: ExtractRule[];
   assertions: AssertionRule[];
@@ -166,6 +203,7 @@ export interface TestCaseUpdate {
   depends_on?: string[] | null;
   auth_profile?: string | null;
   data_checks?: DataCheckRule[] | null;
+  pre_vars?: PreVarStep[] | null;
   request?: RequestSpec | null;
   extract?: ExtractRule[] | null;
   assertions?: AssertionRule[] | null;
@@ -197,6 +235,7 @@ export interface TestCaseRead {
   depends_on?: string[];
   auth_profile?: string | null;
   data_checks?: DataCheckRule[];
+  pre_vars?: PreVarStep[];
   yaml_path: string | null;
   request: RequestSpec;
   extract: ExtractRule[];
@@ -257,6 +296,7 @@ export interface CaseDebugDraft {
   load_profile?: LoadProfile | null;
   auth_profile?: string | null;
   data_checks?: DataCheckRule[];
+  pre_vars?: PreVarStep[];
 }
 
 export interface CaseDebugRequest {
@@ -337,4 +377,65 @@ export interface TestCaseBatchUpdateResponse {
 export interface ExportPytestCasesRequest {
   case_ids: number[];
   env_id?: number | null;
+}
+
+export type TriageBucket = 'ready_to_approve' | 'needs_review' | 'high_risk_manual';
+export type TriageTrialStatus = 'passed' | 'failed' | 'error' | 'skipped' | 'not_run';
+export type TriageWarningSeverity = 'severe' | 'info';
+
+export interface DraftTriageRequest {
+  env_id: number;
+  case_ids?: number[] | null;
+  endpoint_id?: number | null;
+  module?: string | null;
+  include_non_draft?: boolean;
+  persist_cookies?: boolean;
+  max_ddt_rows?: number;
+  timeout_seconds?: number;
+}
+
+export interface TriageQualityWarning {
+  rule: string;
+  severity: TriageWarningSeverity;
+  message: string;
+}
+
+export interface DraftTriageItem {
+  case_id: number;
+  case_code: string;
+  name: string;
+  module: string;
+  case_type: string;
+  review_status: string;
+  bucket: TriageBucket;
+  risk_level: 'none' | 'high';
+  risk_reasons: string[];
+  trial_status: TriageTrialStatus;
+  duration_ms: number;
+  http_status?: number | null;
+  error_msg?: string | null;
+  failed_assertions: Array<Record<string, unknown>>;
+  quality_warnings: TriageQualityWarning[];
+  triage_reasons: string[];
+}
+
+export interface DraftTriageSummary {
+  ready_to_approve: number;
+  needs_review: number;
+  high_risk_manual: number;
+}
+
+export interface DraftTriageResponse {
+  project_id: number;
+  env_id: number;
+  env_name: string;
+  total_evaluated: number;
+  executed_count: number;
+  skipped_high_risk_count: number;
+  duration_ms: number;
+  summary: DraftTriageSummary;
+  ready_to_approve_ids: number[];
+  needs_review_ids: number[];
+  high_risk_manual_ids: number[];
+  items: DraftTriageItem[];
 }

@@ -989,7 +989,7 @@ def test_v014_migration_yaml_and_pytest_export(tmp_path: Path, db_session: Sessi
         run_migrations(eng)
         cols_after = {c["name"] for c in inspect(eng).get_columns("test_suites")}
         assert "setup_failure_policy" in cols_after
-        assert HEAD_MIGRATION_VERSION == "V014"
+        assert HEAD_MIGRATION_VERSION >= "V014"
     finally:
         eng.dispose()
 

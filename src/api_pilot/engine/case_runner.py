@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -22,6 +23,7 @@ from api_pilot.core.security import (
     SSRFBlockedError,
     _is_sensitive_key_name,
     create_ssrf_safe_async_httpx_client,
+    create_ssrf_safe_httpx_client,
     redact_sensitive_payload,
     sanitize_request_snapshot,
     sanitize_response_headers_snapshot,
@@ -36,14 +38,17 @@ from api_pilot.engine.extractor import (
     render_template,
 )
 from api_pilot.engine.http_transport import (
+    _DEFAULT_SSE_MAX_EVENTS,
     _async_send_bounded_request,
     _bound_persisted_json,
     _disable_cookie_persistence,
     _parse_response_cookies,
     _prepare_request_kwargs,
+    _send_sse_with_safe_retry,
     _send_with_safe_retry,
 )
 from api_pilot.engine.load_runner import run_concurrent_load
+from api_pilot.engine.pre_vars import evaluate_pre_vars_pipeline
 
 _MAX_TEXT_PREVIEW = 4000
 _DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
@@ -54,6 +59,96 @@ _DATA_CHECK_RUNTIME_VAR: ContextVar[dict[str, Any] | None] = ContextVar(
 _MAX_DDT_ROWS = 1000
 _MAX_DDT_LOAD_ROWS = 5
 _MAX_REPEAT_RESPONSES_STORED = 20
+# 兜底脱敏 SSE 文本/截断 JSON 片段中未解析为 dict 的内联敏感键值对
+_SSE_JSON_SECRET_PAIR_RE = re.compile(
+    r'("(?P<key>[^"]*(?:token|password|secret|api_?key|authorization|'
+    r'cookie|private_?key|credential)[^"]*)"\s*:\s*")(?P<val>(?:\\.|[^"\\])*)(")',
+    re.IGNORECASE,
+)
+
+
+def _collect_sensitive_values_from_obj(node: Any, out: list[str]) -> None:
+    """从可解析的 JSON 对象中递归收集敏感键对应的非空字符串明文值。"""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if _is_sensitive_key_name(str(k)) and isinstance(v, str) and len(v) >= 4:
+                out.append(v)
+            else:
+                _collect_sensitive_values_from_obj(v, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_sensitive_values_from_obj(item, out)
+
+
+def _redact_sse_text_field(text: str, sensitive_values: tuple[str, ...]) -> str:
+    masked = str(
+        redact_sensitive_payload(text, sensitive_values, mask_sensitive_keys=False)
+        if sensitive_values
+        else text
+    )
+    return _SSE_JSON_SECRET_PAIR_RE.sub(r'\1***\4', masked)
+
+
+def _redact_sse_response_fields(
+    actual_resp: dict[str, Any],
+    base_sensitive: tuple[str, ...],
+) -> tuple[str, ...]:
+    """对 SSE 响应快照（含内嵌 JSON 字符串帧、concat_text 与 text 预览）执行全链路脱敏。"""
+    sse_snap = actual_resp.get("sse")
+    if not isinstance(sse_snap, dict):
+        return base_sensitive
+    local_sens: list[str] = list(base_sensitive)
+    raw_events = sse_snap.get("events")
+    if isinstance(raw_events, list):
+        for ev in raw_events:
+            if not isinstance(ev, dict):
+                continue
+            raw_data = ev.get("data")
+            if isinstance(raw_data, str) and raw_data.strip().startswith(("{", "[")):
+                try:
+                    parsed = json.loads(raw_data)
+                except ValueError:
+                    continue
+                _collect_sensitive_values_from_obj(parsed, local_sens)
+    if "last_event_json" in sse_snap:
+        _collect_sensitive_values_from_obj(sse_snap["last_event_json"], local_sens)
+    if "json" in actual_resp:
+        _collect_sensitive_values_from_obj(actual_resp["json"], local_sens)
+
+    sens_tuple = tuple(dict.fromkeys(v for v in local_sens if isinstance(v, str) and v))
+    redacted_sse = redact_sensitive_payload(sse_snap, sens_tuple, mask_sensitive_keys=True)
+    if isinstance(redacted_sse, dict):
+        events_out = redacted_sse.get("events")
+        if isinstance(events_out, list):
+            for ev in events_out:
+                if not isinstance(ev, dict):
+                    continue
+                ev_data = ev.get("data")
+                if isinstance(ev_data, str):
+                    stripped = ev_data.strip()
+                    if stripped.startswith(("{", "[")):
+                        try:
+                            parsed = json.loads(stripped)
+                            masked_obj = redact_sensitive_payload(
+                                parsed, sens_tuple, mask_sensitive_keys=True
+                            )
+                            ev["data"] = json.dumps(masked_obj, ensure_ascii=False)
+                            continue
+                        except ValueError:
+                            pass
+                    ev["data"] = _redact_sse_text_field(ev_data, sens_tuple)
+        if isinstance(redacted_sse.get("concat_text"), str):
+            redacted_sse["concat_text"] = _redact_sse_text_field(
+                redacted_sse["concat_text"], sens_tuple
+            )
+        actual_resp["sse"] = redacted_sse
+    if isinstance(actual_resp.get("text"), str):
+        actual_resp["text"] = _redact_sse_text_field(actual_resp["text"], sens_tuple)
+    if actual_resp.get("json") is not None:
+        actual_resp["json"] = redact_sensitive_payload(
+            actual_resp["json"], sens_tuple, mask_sensitive_keys=True
+        )
+    return sens_tuple
 _DEBUG_MAX_EXTRACTED_VARS = 100
 _DEBUG_MAX_EXTRACTED_PREVIEW_CHARS = 4096
 
@@ -338,16 +433,22 @@ def _execute_single_request_core(
     auth_export_var: str = "",
     auth_export_vars: frozenset[str] = frozenset(),
     data_sources: dict[str, Any] | None = None,
+    pre_var_presets: dict[str, Any] | None = None,
+    helper_hooks: dict[str, Any] | None = None,
+    sync_client_factory: Callable[..., httpx.Client] | None = None,
     load_runner_fn: Callable[..., Any] | None = None,
     run_data_checks_fn: Callable[..., Any] | None = None,
     prepare_request_kwargs_fn: Callable[..., Any] | None = None,
     send_with_safe_retry_fn: Callable[..., Any] | None = None,
+    send_sse_with_safe_retry_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one standardized test case (single or load_profile), handling 401 auto-refresh."""
     active_load_runner = load_runner_fn or _default_load_runner
     active_run_data_checks = run_data_checks_fn or run_data_checks
     active_prepare_kwargs = prepare_request_kwargs_fn or _prepare_request_kwargs
     active_send_with_retry = send_with_safe_retry_fn or _send_with_safe_retry
+    active_send_sse_with_retry = send_sse_with_safe_retry_fn or _send_sse_with_safe_retry
+    active_sync_client_factory = sync_client_factory or create_ssrf_safe_httpx_client
 
     case_id = case_payload.get("case_id")
     case_name = case_name_override or str(case_payload.get("name", ""))
@@ -363,6 +464,7 @@ def _execute_single_request_core(
     active_sensitive = sensitive_values if sensitive_values is not None else []
     resolved_auth_manager = auth_manager
     is_named_profile = False
+    pre_var_computed_meta: dict[str, dict[str, Any]] = {}
 
     def _snapshot_sensitive() -> tuple[str, ...]:
         if not active_sensitive:
@@ -437,6 +539,7 @@ def _execute_single_request_core(
         extra_resp_fields: dict[str, Any] | None = None,
         repeat_statuses_val: list[int] | None = None,
         repeat_json_val: list[Any] | None = None,
+        sse_runtime: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         resp_json: Any = None
         resp_headers: dict[str, str] = {}
@@ -458,10 +561,17 @@ def _execute_single_request_core(
             resp_byte_len = len(resp_bytes_raw)
             resp_sha256 = hashlib.sha256(resp_bytes_raw).hexdigest()
             resp_text_full = resp_obj.text
-            try:
-                resp_json = resp_obj.json()
-            except ValueError:
-                resp_json = None
+            if (
+                sse_runtime is not None
+                and 200 <= resp_status < 300
+                and sse_runtime.get("last_event_json") is not None
+            ):
+                resp_json = sse_runtime["last_event_json"]
+            else:
+                try:
+                    resp_json = resp_obj.json()
+                except ValueError:
+                    resp_json = None
 
         extraction_errors: list[str] = []
         local_sens: list[str] = []
@@ -475,6 +585,11 @@ def _execute_single_request_core(
             response_bytes=resp_bytes_raw,
             response_sha256=resp_sha256,
             response_byte_length=resp_byte_len,
+            sse_concat_text=(
+                str(sse_runtime.get("full_concat_text") or "")
+                if sse_runtime is not None
+                else None
+            ),
             extraction_errors=extraction_errors,
             sensitive_values=local_sens,
         )
@@ -491,6 +606,8 @@ def _execute_single_request_core(
         }
         if load_metrics is not None:
             actual_resp["load_metrics"] = load_metrics
+        if sse_runtime is not None and isinstance(sse_runtime.get("snapshot"), dict):
+            actual_resp["sse"] = sse_runtime["snapshot"]
         if resp_byte_len is not None:
             actual_resp["byte_length"] = resp_byte_len
         if resp_sha256 is not None:
@@ -515,6 +632,7 @@ def _execute_single_request_core(
             load_metrics=load_metrics,
             repeat_statuses=repeat_statuses_val,
             repeat_responses_json=repeat_json_val,
+            sse_metrics=sse_runtime,
         )
         extra_errs = [*(base_errors or ()), *extraction_errors]
         data_check_rules = list(case_payload.get("data_checks") or [])
@@ -549,6 +667,9 @@ def _execute_single_request_core(
             assert_results, unresolved, extra_errors=extra_errs
         )
         snap_sens = _snapshot_sensitive()
+        if "sse" in actual_resp:
+            # SSE 事件样本快照、内嵌 JSON 帧、聚合文本与 text 预览强制全链路脱敏
+            snap_sens = _redact_sse_response_fields(actual_resp, snap_sens)
         result: dict[str, Any] = {
             "case_id": case_id,
             "case_name": case_name,
@@ -573,7 +694,19 @@ def _execute_single_request_core(
             ),
         }
         if include_extracted_vars:
-            preview_extract_rules: list[dict[str, Any]] = list(extract_rules)
+            preview_values: dict[str, Any] = {}
+            preview_extract_rules: list[dict[str, Any]] = []
+            for pv_name, pv_info in pre_var_computed_meta.items():
+                preview_values[pv_name] = pv_info.get("value")
+                preview_extract_rules.append(
+                    {
+                        "var_name": pv_name,
+                        "source": str(pv_info.get("source") or "pre_var"),
+                        "sensitive": bool(pv_info.get("sensitive", False)),
+                    }
+                )
+            preview_values.update(extracted)
+            preview_extract_rules.extend(extract_rules)
             for dc_rule in data_check_rules:
                 if not isinstance(dc_rule, dict):
                     continue
@@ -581,7 +714,7 @@ def _execute_single_request_core(
                     if isinstance(dc_ext, dict):
                         preview_extract_rules.append({**dc_ext, "source": "data_check"})
             result["extracted_vars"] = _build_debug_extracted_preview(
-                extracted,
+                preview_values,
                 preview_extract_rules,
                 snap_sensitive=snap_sens,
                 secret_keys=secret_keys,
@@ -607,6 +740,42 @@ def _execute_single_request_core(
     else:
         seen_auth_epoch, seen_auth_token, active_auth_header = 0, None, None
 
+    effective_coverage_points: list[str] = []
+    if isinstance(row_vars, dict) and isinstance(row_vars.get("probe_point"), str):
+        effective_coverage_points = [row_vars["probe_point"]]
+    elif isinstance(case_payload.get("coverage_points"), list):
+        effective_coverage_points = [
+            str(pt) for pt in case_payload["coverage_points"] if isinstance(pt, str) and pt
+        ]
+
+    def _run_case_pre_vars() -> str | None:
+        nonlocal pre_var_computed_meta
+        computed, pre_err = evaluate_pre_vars_pipeline(
+            case_payload.get("pre_vars"),
+            env_pre_var_presets=pre_var_presets,
+            env_helper_hooks=helper_hooks,
+            context_vars=effective_context,
+            global_vars=effective_global_vars,
+            request_meta=raw_request,
+            sensitive_snapshot_fn=_snapshot_sensitive,
+            record_sensitive_fn=_record_sensitive,
+            allow_private_networks=allow_private_networks,
+            allowed_target_hosts=allowed_target_hosts,
+            default_verify_tls=verify_tls,
+            sync_client_factory=active_sync_client_factory,
+            secret_keys=secret_keys,
+        )
+        pre_var_computed_meta = computed
+        return pre_err
+
+    pre_var_err = _run_case_pre_vars()
+    if pre_var_err is not None:
+        return _build_error_result(
+            pre_var_err,
+            cov_points=effective_coverage_points,
+            mask_keys=True,
+        )
+
     rendered_default_headers: dict[str, str] = {}
     if default_headers:
         raw_def_rendered = render_template(
@@ -618,14 +787,6 @@ def _execute_single_request_core(
             rendered_default_headers = {
                 str(k): str(v) for k, v in raw_def_rendered.items() if v is not None
             }
-
-    effective_coverage_points: list[str] = []
-    if isinstance(row_vars, dict) and isinstance(row_vars.get("probe_point"), str):
-        effective_coverage_points = [row_vars["probe_point"]]
-    elif isinstance(case_payload.get("coverage_points"), list):
-        effective_coverage_points = [
-            str(pt) for pt in case_payload["coverage_points"] if isinstance(pt, str) and pt
-        ]
 
     if isinstance(load_profile, dict) and load_profile:
         lp_auth_header = (
@@ -707,6 +868,31 @@ def _execute_single_request_core(
     poll_cfg = rendered_request.get("poll_until")
     repeat_count = max(1, int(rendered_request.get("repeat") or 1))
     repeat_rerender = bool(rendered_request.get("repeat_rerender", False))
+    is_sse_stream = str(rendered_request.get("stream_mode") or "").strip().lower() == "sse"
+    sse_max_events = int(rendered_request.get("max_events") or _DEFAULT_SSE_MAX_EVENTS)
+    sse_stream_timeout_ms = (
+        int(rendered_request["stream_timeout_ms"])
+        if rendered_request.get("stream_timeout_ms") is not None
+        else None
+    )
+    sse_stop_on_data = (
+        str(rendered_request["stop_on_data"])
+        if rendered_request.get("stop_on_data") is not None
+        else None
+    )
+    if is_sse_stream:
+        if isinstance(poll_cfg, dict) and poll_cfg.get("until_assertions"):
+            return _build_error_result(
+                "stream_mode='sse' cannot be combined with poll_until",
+                actual_req=actual_request,
+                cov_points=effective_coverage_points,
+            )
+        if repeat_count > 1:
+            return _build_error_result(
+                "stream_mode='sse' cannot be combined with repeat > 1",
+                actual_req=actual_request,
+                cov_points=effective_coverage_points,
+            )
     rendered_assertions_for_auth: list[dict[str, Any]] = []
     for rule in assertions:
         if isinstance(rule, dict) and rule.get("type") == "status_code":
@@ -729,21 +915,29 @@ def _execute_single_request_core(
         )
     )
 
-    def _send_once_with_401_refresh(
+    def _dispatch_transport(
         cur_kwargs: dict[str, Any],
-        cur_actual_req: dict[str, Any],
-        used_epoch: int,
     ) -> tuple[
         httpx.Response | None,
+        dict[str, Any] | None,
         Exception | None,
         int,
         list[dict[str, Any]],
         str | None,
-        dict[str, Any],
-        dict[str, Any],
-        int,
     ]:
-        nonlocal unresolved_vars
+        if is_sse_stream:
+            return active_send_sse_with_retry(
+                client,
+                cur_kwargs,
+                retry_cfg,
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+                max_response_bytes=max_response_bytes,
+                max_events=sse_max_events,
+                stream_timeout_ms=sse_stream_timeout_ms,
+                stop_on_data=sse_stop_on_data,
+                persist_cookies=persist_cookies,
+            )
         resp, send_exc, tries, hist, blocked = active_send_with_retry(
             client,
             cur_kwargs,
@@ -753,6 +947,25 @@ def _execute_single_request_core(
             max_response_bytes=max_response_bytes,
             persist_cookies=persist_cookies,
         )
+        return resp, None, send_exc, tries, hist, blocked
+
+    def _send_once_with_401_refresh(
+        cur_kwargs: dict[str, Any],
+        cur_actual_req: dict[str, Any],
+        used_epoch: int,
+    ) -> tuple[
+        httpx.Response | None,
+        dict[str, Any] | None,
+        Exception | None,
+        int,
+        list[dict[str, Any]],
+        str | None,
+        dict[str, Any],
+        dict[str, Any],
+        int,
+    ]:
+        nonlocal unresolved_vars
+        resp, sse_rt, send_exc, tries, hist, blocked = _dispatch_transport(cur_kwargs)
         if (
             resp is not None
             and resp.status_code == 401
@@ -764,6 +977,19 @@ def _execute_single_request_core(
             new_epoch, new_tok, refreshed_header = auth_manager.get_auth_snapshot()
             if new_tok is not None:
                 effective_context[auth_manager.export_var] = new_tok
+            pre_refresh_err = _run_case_pre_vars()
+            if pre_refresh_err is not None:
+                return (
+                    None,
+                    None,
+                    ValueError(pre_refresh_err),
+                    tries,
+                    hist,
+                    blocked,
+                    cur_kwargs,
+                    cur_actual_req,
+                    new_epoch,
+                )
             rerendered_def_headers: dict[str, str] = {}
             if default_headers:
                 raw_def = render_template(
@@ -799,18 +1025,21 @@ def _execute_single_request_core(
                     auth_header=refreshed_header,
                 )
             except ValueError as prep_exc:
-                return None, prep_exc, tries, hist, blocked, cur_kwargs, cur_actual_req, new_epoch
-            resp2, exc2, tries2, hist2, blocked2 = active_send_with_retry(
-                client,
-                cur_kwargs,
-                retry_cfg,
-                allow_private_networks=allow_private_networks,
-                allowed_target_hosts=allowed_target_hosts,
-                max_response_bytes=max_response_bytes,
-                persist_cookies=persist_cookies,
-            )
+                return (
+                    None,
+                    None,
+                    prep_exc,
+                    tries,
+                    hist,
+                    blocked,
+                    cur_kwargs,
+                    cur_actual_req,
+                    new_epoch,
+                )
+            resp2, sse_rt2, exc2, tries2, hist2, blocked2 = _dispatch_transport(cur_kwargs)
             return (
                 resp2,
+                sse_rt2,
                 exc2,
                 tries + tries2,
                 [*hist, *hist2],
@@ -819,7 +1048,7 @@ def _execute_single_request_core(
                 cur_actual_req,
                 new_epoch,
             )
-        return resp, send_exc, tries, hist, blocked, cur_kwargs, cur_actual_req, used_epoch
+        return resp, sse_rt, send_exc, tries, hist, blocked, cur_kwargs, cur_actual_req, used_epoch
 
     repeat_statuses: list[int] = []
     repeat_responses_json: list[Any] = []
@@ -828,6 +1057,7 @@ def _execute_single_request_core(
     poll_timed_out = False
     total_attempts = 0
     response: httpx.Response | None = None
+    sse_runtime: dict[str, Any] | None = None
     req_exc: Exception | None = None
 
     started = time.perf_counter()
@@ -839,6 +1069,7 @@ def _execute_single_request_core(
         while True:
             (
                 resp,
+                _sse_rt,
                 send_exc,
                 tries,
                 hist,
@@ -905,6 +1136,20 @@ def _execute_single_request_core(
                             }
                 else:
                     seen_auth_epoch, seen_auth_token, rep_auth_header = 0, None, None
+                pre_rep_err = _run_case_pre_vars()
+                if pre_rep_err is not None:
+                    req_exc = ValueError(pre_rep_err)
+                    break
+                if default_headers:
+                    raw_def_rep2 = render_template(
+                        default_headers,
+                        context_vars=effective_context,
+                        global_vars=effective_global_vars,
+                    )
+                    if isinstance(raw_def_rep2, dict):
+                        rendered_default_headers = {
+                            str(k): str(v) for k, v in raw_def_rep2.items() if v is not None
+                        }
                 rendered_request = render_request_spec(
                     raw_request,
                     context_vars=effective_context,
@@ -932,6 +1177,7 @@ def _execute_single_request_core(
                     break
             (
                 resp,
+                sse_rt,
                 send_exc,
                 tries,
                 hist,
@@ -945,6 +1191,7 @@ def _execute_single_request_core(
             if blocked:
                 retry_blocked_reason = blocked
             response = resp
+            sse_runtime = sse_rt
             req_exc = send_exc
             if send_exc is not None or resp is None:
                 break
@@ -1001,6 +1248,7 @@ def _execute_single_request_core(
         extra_resp_fields=extra_resp_fields,
         repeat_statuses_val=repeat_statuses,
         repeat_json_val=repeat_responses_json,
+        sse_runtime=sse_runtime,
     )
 
 
@@ -1031,6 +1279,9 @@ def execute_single_case(
     auth_export_var: str = "",
     auth_export_vars: frozenset[str] = frozenset(),
     data_sources: dict[str, Any] | None = None,
+    pre_var_presets: dict[str, Any] | None = None,
+    helper_hooks: dict[str, Any] | None = None,
+    sync_client_factory: Callable[..., httpx.Client] | None = None,
     execute_request_core_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute one standardized test case, evaluating skip_if and aggregating for_each."""
@@ -1074,6 +1325,9 @@ def execute_single_case(
             auth_export_var=auth_export_var,
             auth_export_vars=auth_export_vars,
             data_sources=data_sources,
+            pre_var_presets=pre_var_presets,
+            helper_hooks=helper_hooks,
+            sync_client_factory=sync_client_factory,
         )
 
     lp_cfg = case_payload.get("load_profile")
@@ -1090,6 +1344,21 @@ def execute_single_case(
             "attempts": 1,
             "dataset_row_index": dataset_row_index,
             "error_msg": "for_each cannot be combined with load_profile",
+        }
+    req_cfg_fe = case_payload.get("request") or {}
+    if isinstance(req_cfg_fe, dict) and str(req_cfg_fe.get("stream_mode") or "").lower() == "sse":
+        return {
+            "case_id": case_payload.get("case_id"),
+            "case_name": case_name,
+            "status": "error",
+            "duration_ms": 0,
+            "actual_request": {},
+            "actual_response": {},
+            "assertion_results": [],
+            "coverage_points": list(case_payload.get("coverage_points") or []),
+            "attempts": 1,
+            "dataset_row_index": dataset_row_index,
+            "error_msg": "for_each cannot be combined with stream_mode='sse'",
         }
 
     items_var = str(for_each_cfg["items_var"]).strip()
@@ -1170,6 +1439,9 @@ def execute_single_case(
             auth_export_var=auth_export_var,
             auth_export_vars=auth_export_vars,
             data_sources=data_sources,
+            pre_var_presets=pre_var_presets,
+            helper_hooks=helper_hooks,
+            sync_client_factory=sync_client_factory,
         )
         if include_extracted_vars and isinstance(res.get("extracted_vars"), dict):
             merged_extracted_vars.update(res["extracted_vars"])
@@ -1255,6 +1527,9 @@ def _execute_case_entry(
     auth_export_var: str = "",
     auth_export_vars: frozenset[str] = frozenset(),
     data_sources: dict[str, Any] | None = None,
+    pre_var_presets: dict[str, Any] | None = None,
+    helper_hooks: dict[str, Any] | None = None,
+    sync_client_factory: Callable[..., httpx.Client] | None = None,
     execute_single_case_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> str:
     """Execute or skip a single case (or expand its DDT rows) and return aggregate status."""
@@ -1417,6 +1692,9 @@ def _execute_case_entry(
             auth_export_var=auth_export_var,
             auth_export_vars=auth_export_vars,
             data_sources=data_sources,
+            pre_var_presets=pre_var_presets,
+            helper_hooks=helper_hooks,
+            sync_client_factory=sync_client_factory,
         )
         case_results.append(result)
         if on_result is not None:
@@ -1490,6 +1768,9 @@ def _execute_case_entry(
             auth_export_var=auth_export_var,
             auth_export_vars=auth_export_vars,
             data_sources=data_sources,
+            pre_var_presets=pre_var_presets,
+            helper_hooks=helper_hooks,
+            sync_client_factory=sync_client_factory,
         )
         case_results.append(result)
         if on_result is not None:

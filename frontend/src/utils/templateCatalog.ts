@@ -1,7 +1,7 @@
 import { nextTick } from 'vue';
-import type { EnvironmentRead, ExtractRule, TestCaseRead } from '@/api/types';
+import type { EnvironmentRead, ExtractRule, PreVarStep, TestCaseRead } from '@/api/types';
 
-export type DynamicFunctionCategory = 'random' | 'time' | 'crypto' | 'calc';
+export type DynamicFunctionCategory = 'random' | 'time' | 'crypto' | 'calc' | 'string';
 
 export interface DynamicFunctionMeta {
   name: string;
@@ -159,9 +159,79 @@ export const DYNAMIC_FUNCTION_CATALOG: readonly DynamicFunctionMeta[] = [
     snippet: '{{$base64_decode(aGVsbG8=)}}',
     description: '严格 Base64 解码为 UTF-8 字符串',
   },
+  {
+    name: 'sm3',
+    category: 'crypto',
+    signature: '$sm3(text)',
+    snippet: '{{$sm3(payload)}}',
+    description: '计算 UTF-8 文本国密 SM3 十六进制摘要',
+  },
+  {
+    name: 'canonical_json',
+    category: 'calc',
+    signature: '$canonical_json(json_str)',
+    snippet: '{{$canonical_json({"b":2,"a":1})}}',
+    description: '按键升序输出紧凑规范化 JSON（用于签名原文）',
+  },
+  {
+    name: 'rsa_pss_sign',
+    category: 'crypto',
+    signature: '$rsa_pss_sign(private_key_pem, message)',
+    snippet: '{{$rsa_pss_sign({{rsa_private_key}}, {{sign_base}})}}',
+    description: 'RSA-PSS + SHA-256 私钥签名并输出 Base64',
+  },
+  {
+    name: 'jwt_sign',
+    category: 'crypto',
+    signature: '$jwt_sign(payload_json, secret_or_key, alg?)',
+    snippet: '{{$jwt_sign({"sub":"u1"}, {{jwt_secret}}, HS256)}}',
+    description: '签发标准 JWT（支持 HS/RS/ES 算法，禁止 none）',
+  },
+  {
+    name: 'json_get',
+    category: 'string',
+    signature: '$json_get(json_str, path, default?)',
+    snippet: '{{$json_get({{payload_json}}, $.data.id)}}',
+    description: '从 JSON 串按点路径/JSONPath 读取字段值',
+  },
+  {
+    name: 'join',
+    category: 'string',
+    signature: '$join(sep, item1, item2, ...)',
+    snippet: '{{$join("&", {{a}}, {{b}})}}',
+    description: '使用指定分隔符拼接多个片段构造待签名原文',
+  },
+  {
+    name: 'lower',
+    category: 'string',
+    signature: '$lower(text)',
+    snippet: '{{$lower({{raw_text}})}}',
+    description: '将字符串转为小写',
+  },
+  {
+    name: 'upper',
+    category: 'string',
+    signature: '$upper(text)',
+    snippet: '{{$upper({{sign_hex}})}}',
+    description: '将字符串转为大写（适配大写签名网关）',
+  },
+  {
+    name: 'substr',
+    category: 'string',
+    signature: '$substr(text, start, end?)',
+    snippet: '{{$substr({{nonce}}, 0, 16)}}',
+    description: '按索引区间安全截取子串',
+  },
+  {
+    name: 'hex_to_base64',
+    category: 'crypto',
+    signature: '$hex_to_base64(hex_str)',
+    snippet: '{{$hex_to_base64({{hmac_hex}})}}',
+    description: '将十六进制摘要转换为 Base64 编码',
+  },
 ];
 
-export type VariableOrigin = 'global' | 'secret' | 'auth' | 'service_url' | 'extracted';
+export type VariableOrigin = 'global' | 'secret' | 'auth' | 'service_url' | 'extracted' | 'pre_var';
 
 export interface AvailableVariableItem {
   name: string;
@@ -170,10 +240,43 @@ export interface AvailableVariableItem {
   sourceLabel: string;
 }
 
+export function collectPreVarProducedVars(
+  steps: PreVarStep[] | undefined,
+  env?: EnvironmentRead | null,
+): Array<{ name: string; label: string }> {
+  const out: Array<{ name: string; label: string }> = [];
+  const presets = env?.pre_var_presets ?? {};
+  const visitSteps = (list: PreVarStep[] | undefined, prefix: string): void => {
+    for (const step of list ?? []) {
+      if (!step || typeof step !== 'object') continue;
+      const kind = step.kind ?? ('preset' in step ? 'preset' : 'helper' in step ? 'helper' : 'expr');
+      if (kind === 'expr' && 'name' in step) {
+        const vn = (step.name ?? '').trim();
+        if (vn) out.push({ name: vn, label: prefix });
+      } else if (kind === 'preset' && 'preset' in step) {
+        const pname = (step.preset ?? '').trim();
+        const pcfg = presets[pname];
+        if (pcfg && Array.isArray(pcfg.steps)) {
+          visitSteps(pcfg.steps, `环境预设: ${pname}`);
+        }
+      } else if (kind === 'helper' && 'helper' in step) {
+        const hname = (step.helper ?? '').trim();
+        for (const ext of step.extract ?? []) {
+          const vn = (ext.var_name ?? '').trim();
+          if (vn) out.push({ name: vn, label: `Helper: ${hname}` });
+        }
+      }
+    }
+  };
+  visitSteps(steps, '前置变量 (pre_vars)');
+  return out;
+}
+
 export function collectAvailableVariables(
   env: EnvironmentRead | null | undefined,
   prereqCases: TestCaseRead[] = [],
   currentExtract: ExtractRule[] = [],
+  currentPreVars: PreVarStep[] = [],
 ): AvailableVariableItem[] {
   const seen = new Set<string>();
   const items: AvailableVariableItem[] = [];
@@ -206,6 +309,17 @@ export function collectAvailableVariables(
     for (const [alias, svcUrl] of Object.entries(env.service_urls || {})) {
       pushVar(`@${alias}`, `@${alias}/`, 'service_url', `微服务路由 (${svcUrl})`);
     }
+    for (const [pname, pcfg] of Object.entries(env.pre_var_presets || {})) {
+      if (pcfg?.auto_apply && Array.isArray(pcfg.steps)) {
+        for (const item of collectPreVarProducedVars(pcfg.steps, env)) {
+          pushVar(item.name, `{{${item.name}}}`, 'pre_var', `自动预设 (${pname})`);
+        }
+      }
+    }
+  }
+
+  for (const item of collectPreVarProducedVars(currentPreVars, env)) {
+    pushVar(item.name, `{{${item.name}}}`, 'pre_var', item.label);
   }
 
   for (const pc of prereqCases) {

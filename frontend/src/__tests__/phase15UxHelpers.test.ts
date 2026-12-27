@@ -144,8 +144,18 @@ describe('Phase 15 UX helpers (responsePicker, templateCatalog, typed assertions
       'aes_gcm_encrypt',
       'base64_encode',
       'base64_decode',
+      'sm3',
+      'canonical_json',
+      'rsa_pss_sign',
+      'jwt_sign',
+      'json_get',
+      'join',
+      'lower',
+      'upper',
+      'substr',
+      'hex_to_base64',
     ];
-    expect(DYNAMIC_FUNCTION_CATALOG).toHaveLength(21);
+    expect(DYNAMIC_FUNCTION_CATALOG).toHaveLength(31);
     expect(DYNAMIC_FUNCTION_CATALOG.map((f) => f.name)).toEqual(expectedNames);
 
     const mockEnv: EnvironmentRead = {

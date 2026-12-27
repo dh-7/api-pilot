@@ -345,6 +345,24 @@ MIGRATIONS: tuple[MigrationSpec, ...] = (
         description="Add test_suites.setup_failure_policy column (fail_fast | dependents_only)",
         upgrade_fn=None,
     ),
+    MigrationSpec(
+        version="V015",
+        name="domain_context_and_llm_task_routes",
+        description=(
+            "Add projects.domain_context, api_endpoints.domain_context JSON/JSONB columns "
+            "and llm_task_routes table for task-level LLM routing"
+        ),
+        upgrade_fn=None,
+    ),
+    MigrationSpec(
+        version="V016",
+        name="pre_vars_and_helper_hooks",
+        description=(
+            "Add environments.pre_var_presets, environments.helper_hooks, and "
+            "test_cases.pre_vars JSON/JSONB columns for declarative preprocessing and helper hooks"
+        ),
+        upgrade_fn=None,
+    ),
 )
 
 HEAD_MIGRATION_VERSION = MIGRATIONS[-1].version

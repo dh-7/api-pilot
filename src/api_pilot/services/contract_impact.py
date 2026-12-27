@@ -356,6 +356,15 @@ def _match_case_impacts(
         or req_data.get("multipart_body")
     )
     body_paths = _flatten_dict_paths(body_obj)
+    gql_obj = req_data.get("graphql")
+    if isinstance(gql_obj, dict):
+        body_paths.add("query")
+        if gql_obj.get("operation_name"):
+            body_paths.add("operationName")
+        gql_vars = gql_obj.get("variables")
+        if isinstance(gql_vars, dict):
+            body_paths.add("variables")
+            body_paths.update(_flatten_dict_paths(gql_vars, "variables"))
 
     extract_paths: set[str] = set()
     for rule in case.extract_rules or []:

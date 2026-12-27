@@ -1,5 +1,10 @@
 import { getJson, postJson } from './client';
-import type { CaseRevisionRead, RepairProposalRead, RollbackCaseResponse } from './types';
+import type {
+  AiGenerationJobRead,
+  CaseRevisionRead,
+  RepairProposalRead,
+  RollbackCaseResponse,
+} from './types';
 
 export const createRepairProposal = (
   crid: number,
@@ -8,6 +13,11 @@ export const createRepairProposal = (
   postJson<RepairProposalRead>(`/api/v1/case-results/${crid}/repair-proposals`, payload, {
     timeout: 120000,
   });
+
+export const createRepairProposalAsync = (
+  crid: number,
+  payload: { llm_config_id?: number | null } = {},
+) => postJson<AiGenerationJobRead>(`/api/v1/case-results/${crid}/repair-proposals/async`, payload);
 
 export const listCaseRepairProposals = (cid: number) =>
   getJson<RepairProposalRead[]>(`/api/v1/cases/${cid}/repair-proposals`);

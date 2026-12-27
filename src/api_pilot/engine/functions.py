@@ -75,6 +75,8 @@ _ALLOWED_KWARGS: dict[str, frozenset[str]] = {
     "rsa_pss_sign": frozenset({"private_key_pem", "message"}),
     "rsa_pkcs1_sign": frozenset({"private_key_pem", "message"}),
     "jwt_sign": frozenset({"payload_json", "secret_or_key", "alg"}),
+    "json_get": frozenset({"json_str", "path", "default"}),
+    "substr": frozenset({"text", "start", "end"}),
 }
 
 
@@ -632,6 +634,155 @@ _fn_base64_decode = _make_unary_fn(
     lambda s: base64.b64decode(s.encode("ascii"), validate=True).decode("utf-8"),
     error_msg="$base64_decode failed",
 )
+_fn_lower = _make_unary_fn("lower", lambda s: s.lower())
+_fn_upper = _make_unary_fn("upper", lambda s: s.upper())
+
+
+def _hex_to_base64(raw_hex: str) -> str:
+    cleaned = "".join(raw_hex.split())
+    if not cleaned:
+        raise ValueError("empty hex")
+    return base64.b64encode(bytes.fromhex(cleaned)).decode("ascii")
+
+
+_fn_hex_to_base64 = _make_unary_fn(
+    "hex_to_base64",
+    _hex_to_base64,
+    error_msg="$hex_to_base64 invalid hexadecimal input",
+)
+
+
+def _fn_join(pos: list[str], kw: dict[str, str]) -> str:
+    if kw or len(pos) < 2:
+        raise TemplateFunctionError("$join requires (sep, item1[, item2, ...])")
+    if len(pos) > 65:
+        raise TemplateFunctionError("$join accepts at most 64 items")
+    sep = _check_len(pos[0], name="sep")
+    parts = [_check_len(item, name="item") for item in pos[1:]]
+    result = sep.join(parts)
+    if len(result) > _MAX_ARG_LEN:
+        raise TemplateFunctionError(f"$join output exceeds maximum length {_MAX_ARG_LEN}")
+    return result
+
+
+def _fn_substr(pos: list[str], kw: dict[str, str]) -> str:
+    if len(pos) in {2, 3} and not kw:
+        text = pos[0]
+        start_raw = pos[1]
+        end_raw: str | None = pos[2] if len(pos) == 3 else None
+    elif not pos and "text" in kw and "start" in kw:
+        text = kw["text"]
+        start_raw = kw["start"]
+        end_raw = kw.get("end")
+    else:
+        raise TemplateFunctionError("$substr requires (text, start[, end])")
+    _check_len(text, name="text")
+    start = _parse_int(start_raw, name="start", lo=-_MAX_ARG_LEN, hi=_MAX_ARG_LEN)
+    if end_raw is not None and end_raw != "":
+        end = _parse_int(end_raw, name="end", lo=-_MAX_ARG_LEN, hi=_MAX_ARG_LEN)
+        return text[start:end]
+    return text[start:]
+
+
+def _resolve_simple_json_path(data: Any, path: str) -> tuple[bool, Any]:
+    """按点路径/下标（如 a.b[0].c 或 $.a.b.0）从 JSON 对象安全取值。"""
+    cleaned = path.strip()
+    if cleaned.startswith("$"):
+        cleaned = cleaned[1:]
+    if cleaned.startswith("."):
+        cleaned = cleaned[1:]
+    if not cleaned:
+        return True, data
+    tokens: list[str | int] = []
+    for raw_seg in cleaned.split("."):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        # 解析 key[0][1] 或裸 [0]
+        idx_pos = seg.find("[")
+        if idx_pos == -1:
+            tokens.append(int(seg) if seg.isdigit() else seg)
+            continue
+        head = seg[:idx_pos]
+        if head:
+            tokens.append(head)
+        rest = seg[idx_pos:]
+        while rest:
+            if not rest.startswith("["):
+                return False, None
+            close = rest.find("]")
+            if close == -1:
+                return False, None
+            raw_idx = rest[1:close].strip().strip("'\"")
+            if not raw_idx:
+                return False, None
+            if raw_idx.lstrip("-").isdigit():
+                tokens.append(int(raw_idx))
+            else:
+                tokens.append(raw_idx)
+            rest = rest[close + 1 :]
+    curr = data
+    for tok in tokens:
+        if isinstance(tok, int):
+            if isinstance(curr, list) and -len(curr) <= tok < len(curr):
+                curr = curr[tok]
+            elif isinstance(curr, dict) and str(tok) in curr:
+                curr = curr[str(tok)]
+            else:
+                return False, None
+        else:
+            if isinstance(curr, dict) and tok in curr:
+                curr = curr[tok]
+            else:
+                return False, None
+    return True, curr
+
+
+def _fn_json_get(pos: list[str], kw: dict[str, str]) -> str:
+    if len(pos) in {2, 3} and not kw:
+        raw_json = pos[0]
+        raw_path = pos[1]
+        has_default = len(pos) == 3
+        default_val = pos[2] if has_default else ""
+    elif not pos and "json_str" in kw and "path" in kw:
+        raw_json = kw["json_str"]
+        raw_path = kw["path"]
+        has_default = "default" in kw
+        default_val = kw.get("default", "")
+    else:
+        raise TemplateFunctionError("$json_get requires (json_str, path[, default])")
+    _check_len(raw_json, name="json_str")
+    if not raw_path.strip() or len(raw_path) > 256:
+        raise TemplateFunctionError("$json_get path must be 1..256 characters")
+    try:
+        loaded = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise TemplateFunctionError("$json_get invalid JSON input") from exc
+
+    found, value = _resolve_simple_json_path(loaded, raw_path)
+    if not found and raw_path.strip().startswith("$"):
+        try:
+            from jsonpath_ng.ext import parse as jsonpath_parse  # noqa: PLC0415
+
+            matches = jsonpath_parse(raw_path.strip()).find(loaded)
+            if matches:
+                found, value = True, matches[0].value
+        except Exception as exc:
+            raise TemplateFunctionError("$json_get invalid JSONPath expression") from exc
+    if not found:
+        if has_default:
+            return default_val
+        raise TemplateFunctionError("$json_get path not found")
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float, str)):
+        return str(value)
+    encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded) > _MAX_ARG_LEN:
+        raise TemplateFunctionError(f"$json_get output exceeds maximum length {_MAX_ARG_LEN}")
+    return encoded
 
 
 def _fn_aes_gcm_encrypt(pos: list[str], kw: dict[str, str]) -> str:
@@ -794,6 +945,12 @@ _FUNCTION_REGISTRY: dict[str, Callable[[list[str], dict[str, str]], str]] = {
     "rsa_pss_sign": _fn_rsa_pss_sign,
     "rsa_pkcs1_sign": _fn_rsa_pkcs1_sign,
     "jwt_sign": _fn_jwt_sign,
+    "json_get": _fn_json_get,
+    "join": _fn_join,
+    "lower": _fn_lower,
+    "upper": _fn_upper,
+    "substr": _fn_substr,
+    "hex_to_base64": _fn_hex_to_base64,
 }
 
 

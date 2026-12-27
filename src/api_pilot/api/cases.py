@@ -40,6 +40,8 @@ from api_pilot.schemas import (
     DataFileSummary,
     DataFileUpsert,
     DeleteResponse,
+    DraftTriageRequest,
+    DraftTriageResponse,
     ExportPytestCasesRequest,
     TestCaseBatchDeleteRequest,
     TestCaseBatchDeleteResponse,
@@ -52,6 +54,7 @@ from api_pilot.schemas import (
     TestCaseUpdate,
     TestCaseYamlImportResult,
 )
+from api_pilot.schemas.pre_vars import dump_pre_var_step
 from api_pilot.schemas.test_case import (
     RequestSpec,
     build_default_test_data,
@@ -80,6 +83,11 @@ from api_pilot.services import (
 )
 from api_pilot.services.ai_repairer import _create_revision_snapshot
 from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
+from api_pilot.services.draft_triage_service import (
+    TriageResourceNotFoundError,
+    TriageValidationError,
+    run_safe_draft_triage,
+)
 from api_pilot.services.portable_yaml import sync_project_suites_yaml
 from api_pilot.services.pytest_exporter import export_cases_as_pytest_zip
 from api_pilot.services.tabular_ddt import (
@@ -729,6 +737,40 @@ def create_case(
     return _serialize_single_case_with_db_risk(db, test_case)
 
 
+@router.post("/projects/{pid}/cases/triage-trial", response_model=DraftTriageResponse)
+async def triage_draft_cases_endpoint(
+    pid: int,
+    payload: DraftTriageRequest,
+    request: Request,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> DraftTriageResponse:
+    """安全草稿批量试跑分流审核（maintainer+，复用隔离子进程并严格跳过 R1~R3 高危用例）。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    await enforce_debug_rate_limit_async(request, principal, settings)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await run_safe_draft_triage(
+            db,
+            pid,
+            payload,
+            settings=settings,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except TriageResourceNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except TriageValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=str(exc),
+        ) from exc
+
+
 @router.post("/projects/{pid}/cases/debug", response_model=CaseDebugResponse)
 async def debug_case_endpoint(
     pid: int,
@@ -822,6 +864,7 @@ def clone_case(
         for_each=copy.deepcopy(src.for_each) if src.for_each is not None else None,
         auth_profile=getattr(src, "auth_profile", None),
         data_checks=copy.deepcopy(list(getattr(src, "data_checks", None) or [])),
+        pre_vars=copy.deepcopy(list(getattr(src, "pre_vars", None) or [])),
         version=1,
         contract_fingerprint=None,
         yaml_path=None,
@@ -1030,6 +1073,12 @@ def update_case(
         test_case.data_checks = (
             [rule.model_dump() for rule in payload.data_checks]
             if payload.data_checks is not None
+            else []
+        )
+    if "pre_vars" in updates:
+        test_case.pre_vars = (
+            [dump_pre_var_step(step) for step in payload.pre_vars]
+            if payload.pre_vars is not None
             else []
         )
     if getattr(test_case, "for_each", None) is not None:

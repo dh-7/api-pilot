@@ -5,6 +5,8 @@ import {
   NButton,
   NCard,
   NDataTable,
+  NDrawer,
+  NDrawerContent,
   NForm,
   NFormItem,
   NInput,
@@ -18,6 +20,7 @@ import {
 import {
   Activity,
   ArrowUpRight,
+  BookOpen,
   Boxes,
   Download,
   FileCode2,
@@ -30,14 +33,28 @@ import {
 } from 'lucide-vue-next';
 import { listCasesPaged } from '@/api/cases';
 import { listEndpointsPaged } from '@/api/endpoints';
-import { exportProjectBundle, getProject, updateProject } from '@/api/projects';
+import {
+  exportProjectBundle,
+  getProject,
+  getProjectDomainContext,
+  updateProject,
+  updateProjectDomainContext,
+} from '@/api/projects';
 import { listProjectRunsPaged } from '@/api/runs';
 import { listSuitesPaged } from '@/api/suites';
-import type { ProjectRead, TestRunRead } from '@/api/types';
+import type { DomainContextSpec, ProjectRead, TestRunRead } from '@/api/types';
 import EmptyState from '@/components/common/EmptyState.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
+import DomainContextEditor from '@/components/domain/DomainContextEditor.vue';
 import { useAsyncAction } from '@/composables/useAsyncAction';
 import { useProjectStore } from '@/stores/project';
+import {
+  cloneDomainContext,
+  createEmptyDomainContext,
+  normalizeDomainContext,
+  summarizeDomainContextCounts,
+  validateDomainContextSpec,
+} from '@/utils/domainContext';
 import {
   downloadTextFile,
   formatDateTime,
@@ -63,6 +80,45 @@ const editModalVisible = ref(false);
 const saving = ref(false);
 const editForm = reactive({ name: '', description: '' });
 const guideDismissed = ref(false);
+
+const domainDrawerVisible = ref(false);
+const domainLoading = ref(false);
+const domainSaving = ref(false);
+const domainDraft = ref<DomainContextSpec>(createEmptyDomainContext());
+
+const domainCounts = computed(() => summarizeDomainContextCounts(project.value?.domain_context));
+
+async function openDomainContextDrawer(): Promise<void> {
+  domainDrawerVisible.value = true;
+  domainDraft.value = cloneDomainContext(project.value?.domain_context);
+  await runAction(
+    async () => {
+      const res = await getProjectDomainContext(pid.value);
+      domainDraft.value = cloneDomainContext(res.domain_context);
+    },
+    { loadingRef: domainLoading },
+  );
+}
+
+async function handleSaveDomainContext(): Promise<void> {
+  const err = validateDomainContextSpec(domainDraft.value);
+  if (err) {
+    message.warning(err);
+    return;
+  }
+  const payload = normalizeDomainContext(domainDraft.value);
+  await runAction(
+    async () => {
+      const res = await updateProjectDomainContext(pid.value, payload);
+      domainDraft.value = cloneDomainContext(res.domain_context);
+      if (project.value) {
+        project.value = { ...project.value, domain_context: res.domain_context };
+      }
+      domainDrawerVisible.value = false;
+    },
+    { loadingRef: domainSaving, successMessage: '项目级领域业务上下文已保存，将自动注入 AI 生成、诊断与自愈' },
+  );
+}
 
 const showQuickStartGuide = computed(
   () =>
@@ -229,11 +285,23 @@ onMounted(() => {
       >
         <template #title-extra>
           <NTag size="small" :bordered="false" class="mono-text">#{{ pid }}</NTag>
+          <NTag
+            v-if="domainCounts.totalItems > 0"
+            size="small"
+            type="success"
+            :bordered="false"
+          >
+            领域规则 {{ domainCounts.totalItems }} 项
+          </NTag>
         </template>
         <template #actions>
           <NButton size="small" @click="loadOverview">
             <template #icon><RefreshCw :size="14" /></template>
             刷新
+          </NButton>
+          <NButton size="small" type="info" secondary @click="openDomainContextDrawer">
+            <template #icon><BookOpen :size="14" /></template>
+            领域业务规则
           </NButton>
           <NButton size="small" secondary @click="openEditModal">
             <template #icon><Pencil :size="14" /></template>
@@ -466,6 +534,25 @@ onMounted(() => {
           </NSpace>
         </template>
       </NModal>
+
+      <NDrawer v-model:show="domainDrawerVisible" width="760" style="max-width: 96vw">
+        <NDrawerContent title="项目级持久化领域业务上下文">
+          <NSpin :show="domainLoading">
+            <DomainContextEditor
+              v-model="domainDraft"
+              scope-label="项目级领域上下文"
+            />
+          </NSpin>
+          <template #footer>
+            <NSpace justify="end">
+              <NButton @click="domainDrawerVisible = false">取消</NButton>
+              <NButton type="primary" :loading="domainSaving" @click="handleSaveDomainContext">
+                保存项目领域规则
+              </NButton>
+            </NSpace>
+          </template>
+        </NDrawerContent>
+      </NDrawer>
     </div>
   </NSpin>
 </template>

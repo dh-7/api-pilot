@@ -12,7 +12,8 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from api_pilot.core.sec.crypto import encrypt_secret_dict
+from api_pilot.core.sec.crypto import encrypt_secret_dict, encrypt_secret_value
+from api_pilot.core.sec.redact import mask_webhook_url
 from api_pilot.core.security import (
     SSRFBlockedError,
     safe_load_yaml_bounded,
@@ -21,6 +22,7 @@ from api_pilot.core.security import (
 from api_pilot.models import ApiEndpoint, Environment, Project, TestCase, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.schemas.environment import EnvironmentCreate
+from api_pilot.schemas.pre_vars import dump_pre_var_preset_config
 from api_pilot.schemas.project import ProjectCreate
 from api_pilot.schemas.test_case import TestCaseCreate
 from api_pilot.services.case_risk import assess_cases_risk_with_db
@@ -37,6 +39,10 @@ from api_pilot.services.case_storage import (
     save_cases_yaml_batch,
     save_project_data_file,
     validate_suite_setup_chain,
+)
+from api_pilot.services.domain_context import (
+    dump_domain_context_for_storage,
+    parse_domain_context,
 )
 from api_pilot.specs.schema_utils import compute_contract_hash
 
@@ -167,12 +173,48 @@ def _validate_single_auth_urls_static(auth_config: dict[str, Any] | None) -> Non
             validate_static_outbound_url(raw_login, allow_private_networks=True)
 
 
+def _mask_pre_vars_for_export(
+    steps: Any,
+    *,
+    mask_secrets: bool,
+) -> list[dict[str, Any]]:
+    """导出 pre_vars 时脱敏 sensitive=True 步骤的非占位符表达式与敏感入参。"""
+    if not isinstance(steps, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in steps:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        if mask_secrets:
+            kind = str(item.get("kind") or "expr").strip().lower()
+            if kind == "expr":
+                raw_expr = item.get("expr")
+                if (
+                    bool(item.get("sensitive"))
+                    and isinstance(raw_expr, str)
+                    and raw_expr.strip()
+                    and not _has_template_ref(raw_expr)
+                ):
+                    item["expr"] = "***"
+            elif kind == "helper":
+                if isinstance(item.get("query"), dict):
+                    item["query"] = _mask_sensitive_mapping(item["query"], mask_secrets=True)
+                if item.get("json_body") is not None:
+                    item["json_body"] = _mask_sensitive_mapping(
+                        item["json_body"], mask_secrets=True
+                    )
+        out.append(item)
+    return out
+
+
 def _validate_env_urls_static(
     *,
     base_url: str,
     service_urls: dict[str, str],
     auth_config: dict[str, Any] | None,
     auth_profiles: dict[str, dict[str, Any]] | None = None,
+    helper_hooks: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, str]]:
     """对 YAML 导入的环境变量 URL 执行静态 SSRF 预检，拦云元数据与保留网段。"""
     try:
@@ -185,6 +227,13 @@ def _validate_env_urls_static(
         if isinstance(auth_profiles, dict):
             for prof_cfg in auth_profiles.values():
                 _validate_single_auth_urls_static(prof_cfg)
+        if isinstance(helper_hooks, dict):
+            for h_cfg in helper_hooks.values():
+                if isinstance(h_cfg, dict) and h_cfg.get("url"):
+                    h_cfg["url"] = validate_static_outbound_url(
+                        str(h_cfg["url"]),
+                        allow_private_networks=True,
+                    )
     except SSRFBlockedError as exc:
         raise PortableYamlError(str(exc)) from exc
     return clean_base, clean_services
@@ -247,6 +296,38 @@ def build_environments_yaml_payload(
                     ds_copy["dsn"] = _mask_dsn_userinfo(ds_copy["dsn"])
                 exported_ds[str(ds_name)] = ds_copy
             entry["data_sources"] = exported_ds
+        raw_presets = getattr(env, "pre_var_presets", None)
+        if isinstance(raw_presets, dict) and raw_presets:
+            exported_presets: dict[str, Any] = {}
+            for p_name, p_cfg in raw_presets.items():
+                if isinstance(p_cfg, dict):
+                    p_copy = dict(p_cfg)
+                    p_copy["steps"] = _mask_pre_vars_for_export(
+                        p_cfg.get("steps"), mask_secrets=mask_secrets
+                    )
+                    exported_presets[str(p_name)] = p_copy
+            if exported_presets:
+                entry["pre_var_presets"] = exported_presets
+        raw_hooks = getattr(env, "helper_hooks", None)
+        if isinstance(raw_hooks, dict) and raw_hooks:
+            exported_hooks: dict[str, Any] = {}
+            for h_name, h_cfg in raw_hooks.items():
+                if not isinstance(h_cfg, dict):
+                    continue
+                h_copy = {k: v for k, v in h_cfg.items() if k != "secret_headers"}
+                if mask_secrets and isinstance(h_copy.get("url"), str):
+                    h_copy["url"] = mask_webhook_url(h_copy["url"])
+                if isinstance(h_copy.get("headers"), dict):
+                    h_copy["headers"] = _mask_sensitive_mapping(
+                        h_copy["headers"], mask_secrets=mask_secrets
+                    )
+                sec_hdrs = h_cfg.get("secret_headers")
+                if isinstance(sec_hdrs, dict) and sec_hdrs:
+                    # 永不向磁盘 YAML 或导出文件写出 secret_headers 明文
+                    h_copy["secret_headers"] = {str(k): "***" for k in sec_hdrs}
+                exported_hooks[str(h_name)] = h_copy
+            if exported_hooks:
+                entry["helper_hooks"] = exported_hooks
         secret_keys = env.secret_keys
         if secret_keys:
             # Never persist or export plaintext secret_vars to YAML files on disk
@@ -327,13 +408,48 @@ def _upsert_environments_from_items(
         data_sources_dict = {
             k: v.model_dump() for k, v in (spec.data_sources or {}).items()
         }
+        pre_var_presets_dict = {
+            k: dump_pre_var_preset_config(v)
+            for k, v in (spec.pre_var_presets or {}).items()
+        }
+        raw_helper_hooks_dict = {
+            k: v.model_dump() for k, v in (spec.helper_hooks or {}).items()
+        }
         clean_base, clean_services = _validate_env_urls_static(
             base_url=spec.base_url,
             service_urls=dict(spec.service_urls),
             auth_config=auth_dict,
             auth_profiles=auth_profiles_dict,
+            helper_hooks=raw_helper_hooks_dict,
         )
         existing = existing_by_name.get(spec.name)
+        existing_hooks_map = (
+            dict(existing.helper_hooks or {})
+            if existing is not None and isinstance(existing.helper_hooks, dict)
+            else {}
+        )
+        encrypted_helper_hooks: dict[str, dict[str, Any]] = {}
+        for h_name, h_cfg in raw_helper_hooks_dict.items():
+            h_copy = dict(h_cfg)
+            prev_h = existing_hooks_map.get(h_name)
+            prev_sec = (
+                dict(prev_h.get("secret_headers") or {})
+                if isinstance(prev_h, dict) and isinstance(prev_h.get("secret_headers"), dict)
+                else {}
+            )
+            next_sec: dict[str, str] = {}
+            for hk, hv in (h_copy.get("secret_headers") or {}).items():
+                hk_s = str(hk).strip()
+                hv_s = "" if hv is None else str(hv)
+                if not hk_s:
+                    continue
+                if hv_s.strip() in {"", "***", "****"}:
+                    if hk_s in prev_sec:
+                        next_sec[hk_s] = prev_sec[hk_s]
+                else:
+                    next_sec[hk_s] = encrypt_secret_value(hv_s, force=True)
+            h_copy["secret_headers"] = next_sec
+            encrypted_helper_hooks[str(h_name)] = h_copy
         if existing is not None:
             existing.base_url = clean_base
             existing.global_vars = dict(spec.global_vars)
@@ -343,6 +459,8 @@ def _upsert_environments_from_items(
             existing.auth_config = auth_dict
             existing.auth_profiles = auth_profiles_dict
             existing.data_sources = data_sources_dict
+            existing.pre_var_presets = pre_var_presets_dict
+            existing.helper_hooks = encrypted_helper_hooks
             if cleaned_secrets:
                 merged_secrets = dict(existing.secret_vars or {})
                 merged_secrets.update(cleaned_secrets)
@@ -362,6 +480,8 @@ def _upsert_environments_from_items(
                 auth_config=auth_dict,
                 auth_profiles=auth_profiles_dict,
                 data_sources=data_sources_dict,
+                pre_var_presets=pre_var_presets_dict,
+                helper_hooks=encrypted_helper_hooks,
             )
             db.add(env)
             existing_by_name[spec.name] = env
@@ -658,22 +778,26 @@ def build_contracts_yaml_payload(
             req_schema,
             resp_schema,
         )
-        contracts.append(
-            {
-                "key": key,
-                "method": method,
-                "path": ep.path,
-                "summary": ep.summary,
-                "description": ep.description,
-                "tags": list(ep.tags or []),
-                "is_deprecated": bool(ep.is_deprecated),
-                "is_spec_deprecated": bool(ep.is_spec_deprecated),
-                "contract_version": ep.contract_version,
-                "contract_hash": contract_hash,
-                "request_schema": req_schema,
-                "response_schema": resp_schema,
-            }
+        entry: dict[str, Any] = {
+            "key": key,
+            "method": method,
+            "path": ep.path,
+            "summary": ep.summary,
+            "description": ep.description,
+            "tags": list(ep.tags or []),
+            "is_deprecated": bool(ep.is_deprecated),
+            "is_spec_deprecated": bool(ep.is_spec_deprecated),
+            "contract_version": ep.contract_version,
+            "contract_hash": contract_hash,
+            "request_schema": req_schema,
+            "response_schema": resp_schema,
+        }
+        ep_domain = dump_domain_context_for_storage(
+            parse_domain_context(getattr(ep, "domain_context", None))
         )
+        if ep_domain:
+            entry["domain_context"] = ep_domain
+        contracts.append(entry)
     return {"version": "2.0", "contracts": contracts}
 
 
@@ -758,15 +882,36 @@ def export_project_bundle_yaml(
         payload.pop("endpoint_id", None)
         if ep_id is not None and ep_id in contract_key_by_ep_id:
             payload["contract_key"] = contract_key_by_ep_id[ep_id]
+        if payload.get("pre_vars"):
+            payload["pre_vars"] = _mask_pre_vars_for_export(
+                payload["pre_vars"], mask_secrets=mask_secrets
+            )
+        if mask_secrets and isinstance(payload.get("request"), dict):
+            req_copy = dict(payload["request"])
+            if isinstance(req_copy.get("graphql"), dict):
+                gql_copy = dict(req_copy["graphql"])
+                if isinstance(gql_copy.get("variables"), dict):
+                    gql_copy["variables"] = _mask_sensitive_mapping(
+                        gql_copy["variables"], mask_secrets=True
+                    )
+                req_copy["graphql"] = gql_copy
+                payload["request"] = req_copy
         portable_cases.append(payload)
+
+    proj_block: dict[str, Any] = {
+        "name": project.name,
+        "description": project.description,
+    }
+    proj_domain = dump_domain_context_for_storage(
+        parse_domain_context(getattr(project, "domain_context", None))
+    )
+    if proj_domain:
+        proj_block["domain_context"] = proj_domain
 
     bundle: dict[str, Any] = {
         "version": "2.0",
         "exported_at": utc_now().isoformat(),
-        "project": {
-            "name": project.name,
-            "description": project.description,
-        },
+        "project": proj_block,
         "contracts": build_contracts_yaml_payload(endpoints)["contracts"],
         "environments": build_environments_yaml_payload(
             envs,
@@ -814,6 +959,12 @@ def _upsert_contracts_from_items(
         key = str(item.get("key") or f"{method} {path}").strip()
         if key in by_key:
             continue
+        raw_ep_domain = item.get("domain_context")
+        ep_domain_storage = (
+            dump_domain_context_for_storage(parse_domain_context(raw_ep_domain))
+            if isinstance(raw_ep_domain, dict)
+            else {}
+        )
         ep = ApiEndpoint(
             project_id=project_id,
             method=method,
@@ -833,6 +984,7 @@ def _upsert_contracts_from_items(
                 else None
             ),
             contract_hash=str(contract_hash),
+            domain_context=ep_domain_storage,
         )
         db.add(ep)
         by_key[key] = ep
@@ -864,7 +1016,11 @@ def import_project_bundle_yaml(
     except ValidationError as exc:
         raise PortableYamlError(f"Invalid 'project' in bundle YAML: {exc}") from exc
 
-    project = Project(name=proj_spec.name, description=proj_spec.description)
+    project = Project(
+        name=proj_spec.name,
+        description=proj_spec.description,
+        domain_context=dump_domain_context_for_storage(proj_spec.domain_context),
+    )
     db.add(project)
     db.commit()
     db.refresh(project)

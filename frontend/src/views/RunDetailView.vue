@@ -30,7 +30,7 @@ import {
   Sparkles,
   Square,
 } from 'lucide-vue-next';
-import { extractApiErrorMessage } from '@/api/client';
+import { ApiClientError, extractApiErrorMessage } from '@/api/client';
 import { useAsyncAction } from '@/composables/useAsyncAction';
 import { useRunPolling } from '@/composables/useRunPolling';
 import { useTablePage } from '@/composables/useTablePage';
@@ -39,7 +39,6 @@ import { listEnvironments } from '@/api/environments';
 import { listLlmConfigs } from '@/api/llmConfigs';
 import {
   applyRepairProposal,
-  createRepairProposal,
   listCaseRepairProposals,
   listCaseRevisions,
   rejectRepairProposal,
@@ -65,11 +64,13 @@ import type {
   LLMConfigRead,
   RepairProposalRead,
   RunComparisonRead,
+  SseResponseSnapshot,
 } from '@/api/types';
+import SseTimelineViewer from '@/components/cases/SseTimelineViewer.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
 import DiagnosisCard from '@/components/runs/DiagnosisCard.vue';
-import { useAiJobsStore } from '@/stores/aiJobs';
+import { isAiJobActive, useAiJobsStore } from '@/stores/aiJobs';
 import { appendSsrfGuidance } from '@/utils/ssrfHint';
 import {
   downloadTextFile,
@@ -119,8 +120,22 @@ const environments = ref<EnvironmentRead[]>([]);
 const repairProposals = ref<RepairProposalRead[]>([]);
 const caseRevisions = ref<CaseRevisionRead[]>([]);
 const repairLoading = ref(false);
+const repairSubmitting = ref(false);
 const verifyEnvId = ref<number | null>(null);
 const replayPrerequisites = ref(true);
+
+const activeRepairJob = computed(() => {
+  const crId = selectedResult.value?.id;
+  if (!crId) return null;
+  return (
+    aiJobsStore.jobs.find(
+      (job) =>
+        job.job_type === 'repair_proposal' &&
+        isAiJobActive(job.status) &&
+        Number(job.request_payload?.case_result_id) === crId,
+    ) ?? null
+  );
+});
 
 const envOptions = computed<SelectOption[]>(() =>
   environments.value.map((e) => ({ label: `${e.name} (${e.base_url})`, value: e.id })),
@@ -156,13 +171,33 @@ async function loadRepairAndRevisions(caseId: number | null): Promise<void> {
 async function handleCreateRepairProposal(): Promise<void> {
   const cr = selectedResult.value;
   if (!cr) return;
-  await runAction(
-    async () => {
-      await createRepairProposal(cr.id, { llm_config_id: selectedLlmConfigId.value });
-      await loadRepairAndRevisions(cr.case_id);
-    },
-    { loadingRef: repairLoading, successMessage: '已生成受控 AI 修复提案，请审核 Diff 并执行隔离验证' },
-  );
+  repairSubmitting.value = true;
+  try {
+    const job = await aiJobsStore.submitRepairProposalJob(
+      cr.id,
+      { llm_config_id: selectedLlmConfigId.value },
+      { openDrawer: false },
+    );
+    message.success(`已提交异步自愈提案任务 #${job.id}，后台生成中（可继续浏览其他结果）`);
+  } catch (err) {
+    if (err instanceof ApiClientError && err.status === 409) {
+      message.warning('该失败结果已有正在执行中的自愈提案任务，已为您打开任务中心追踪进度');
+      void aiJobsStore.refreshJobs();
+      aiJobsStore.openDrawer();
+      return;
+    }
+    message.error(extractApiErrorMessage(err));
+  } finally {
+    repairSubmitting.value = false;
+  }
+}
+
+async function handleCancelActiveRepairJob(): Promise<void> {
+  if (!activeRepairJob.value) return;
+  await runAction(async () => {
+    await aiJobsStore.cancelJob(activeRepairJob.value!.id);
+    message.info(`已发送取消指令：自愈任务 #${activeRepairJob.value!.id}`);
+  });
 }
 
 async function handleVerifyProposal(prop: RepairProposalRead): Promise<void> {
@@ -269,6 +304,13 @@ const loadMetrics = computed<Record<string, unknown> | null>(() => {
   const raw = selectedResult.value?.actual_response?.load_metrics;
   return raw && typeof raw === 'object' && !Array.isArray(raw)
     ? (raw as Record<string, unknown>)
+    : null;
+});
+
+const sseSnapshot = computed<SseResponseSnapshot | null>(() => {
+  const raw = selectedResult.value?.actual_response?.sse;
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as SseResponseSnapshot)
     : null;
 });
 
@@ -541,6 +583,24 @@ watch(
   },
 );
 
+watch(
+  () => aiJobsStore.lastRepairCompletedStamp,
+  () => {
+    const finished = aiJobsStore.lastCompletedRepairJob;
+    if (!finished) return;
+    if (selectedResult.value?.case_id) {
+      void loadRepairAndRevisions(selectedResult.value.case_id);
+    }
+    if (finished.status === 'completed') {
+      message.success(
+        `异步受控自愈任务 #${finished.id} 已完成（提案 #${finished.result_summary?.proposal_id ?? '-'}），请审核 Diff 并执行隔离验证`,
+      );
+    } else if (finished.status === 'failed') {
+      message.error(`自愈任务 #${finished.id} 失败：${finished.error_msg || '请前往任务中心查看详情'}`);
+    }
+  },
+);
+
 watch(statusFilter, () => {
   resetResultPage();
   void loadCaseResultsPage();
@@ -784,7 +844,7 @@ onMounted(async () => {
           />
 
           <NCard
-            v-if="selectedResult.case_id && (canGenerateRepair || repairProposals.length > 0 || caseRevisions.length > 0)"
+            v-if="selectedResult.case_id && (canGenerateRepair || activeRepairJob || repairProposals.length > 0 || caseRevisions.length > 0)"
             size="small"
             title="受控 AI 自愈与版本回滚"
           >
@@ -803,15 +863,32 @@ onMounted(async () => {
                   v-if="canGenerateRepair"
                   size="tiny"
                   type="primary"
-                  :loading="repairLoading"
+                  :loading="repairSubmitting"
+                  :disabled="Boolean(activeRepairJob)"
                   @click="handleCreateRepairProposal"
                 >
-                  生成修复提案
+                  {{ activeRepairJob ? '后台生成提案中...' : '异步生成修复提案' }}
                 </NButton>
               </NSpace>
             </template>
 
             <NSpace vertical :size="10">
+              <NAlert v-if="activeRepairJob" type="info" :bordered="false">
+                <NSpace align="center" justify="space-between" wrap>
+                  <span>
+                    <strong class="mono-text">#{{ activeRepairJob.id }}</strong>
+                    {{ activeRepairJob.stage_message || '正在后台生成受控修复提案...' }}
+                  </span>
+                  <NSpace :size="6">
+                    <NButton size="tiny" secondary @click="aiJobsStore.openDrawer()">
+                      打开任务中心
+                    </NButton>
+                    <NButton size="tiny" type="error" secondary @click="handleCancelActiveRepairJob">
+                      取消任务
+                    </NButton>
+                  </NSpace>
+                </NSpace>
+              </NAlert>
               <NCard
                 v-for="prop in repairProposals"
                 :key="prop.id"
@@ -897,6 +974,10 @@ onMounted(async () => {
               <NTag type="info" size="small">P95: {{ loadMetrics.p95_ms }} ms</NTag>
               <NTag type="info" size="small">P99: {{ loadMetrics.p99_ms }} ms</NTag>
             </NSpace>
+          </NCard>
+
+          <NCard v-if="sseSnapshot" size="small" title="SSE 流式事件时间线">
+            <SseTimelineViewer :sse="sseSnapshot" :interactive="false" />
           </NCard>
 
           <NCard size="small" title="断言明细">

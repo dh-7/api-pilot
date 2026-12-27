@@ -59,12 +59,14 @@ const STAGE_INDEX: Record<AiJobStage, number> = {
   validating: 4,
   hygiene_and_saving: 5,
   diagnosing: 3,
+  repairing: 2,
   done: 6,
 };
 
 function getJobTypeLabel(jobType: AiJobType): string {
   if (jobType === 'batch_endpoints') return '批量并发';
   if (jobType === 'diagnose_run') return '批量根因诊断';
+  if (jobType === 'repair_proposal') return '受控自愈';
   if (jobType === 'flow') return '串联流';
   return '单接口';
 }
@@ -255,7 +257,30 @@ onBeforeUnmount(() => {
             <div style="font-size: 12px; opacity: 0.85">{{ job.stage_message }}</div>
 
             <NSteps
-              v-if="job.job_type !== 'batch_endpoints' && job.job_type !== 'diagnose_run'"
+              v-if="job.job_type === 'repair_proposal'"
+              :current="
+                job.current_stage === 'done'
+                  ? 3
+                  : job.current_stage === 'repairing'
+                    ? 2
+                    : 1
+              "
+              size="small"
+              :status="
+                job.status === 'failed' || job.status === 'interrupted'
+                  ? 'error'
+                  : job.status === 'completed'
+                    ? 'finish'
+                    : 'process'
+              "
+            >
+              <NStep title="排队" />
+              <NStep title="生成补丁与校验" />
+              <NStep title="提案落库" />
+            </NSteps>
+
+            <NSteps
+              v-else-if="job.job_type !== 'batch_endpoints' && job.job_type !== 'diagnose_run'"
               :current="STAGE_INDEX[job.current_stage] ?? 1"
               size="small"
               :status="
@@ -318,6 +343,31 @@ onBeforeUnmount(() => {
                     失败 {{ job.result_summary?.failed_count }} 条
                   </NTag>
                 </template>
+                <template v-else-if="job.job_type === 'repair_proposal'">
+                  <NTag
+                    v-if="job.result_summary?.proposal_id"
+                    size="tiny"
+                    type="success"
+                    :bordered="false"
+                    class="mono-text"
+                  >
+                    提案 #{{ job.result_summary.proposal_id }}
+                  </NTag>
+                  <NTag
+                    v-if="job.result_summary?.target_scope"
+                    size="tiny"
+                    type="info"
+                    :bordered="false"
+                  >
+                    {{ job.result_summary.target_scope }}
+                  </NTag>
+                  <span
+                    v-if="job.result_summary?.summary"
+                    style="font-size: 12px; opacity: 0.85"
+                  >
+                    {{ job.result_summary.summary }}
+                  </span>
+                </template>
                 <template v-else>
                   <NTag size="tiny" type="success" :bordered="false">
                     共生成 {{ job.result_summary?.total_cases ?? 0 }} 条
@@ -356,14 +406,24 @@ onBeforeUnmount(() => {
                   保存预览用例为草稿
                 </NButton>
                 <NButton
-                  v-if="job.job_type === 'diagnose_run' && job.result_summary?.run_id"
+                  v-if="
+                    (job.job_type === 'diagnose_run' || job.job_type === 'repair_proposal') &&
+                    (job.result_summary?.run_id || typeof job.request_payload?.run_id === 'number')
+                  "
                   size="tiny"
                   type="primary"
                   secondary
                   @click="
                     () => {
+                      const targetRunId =
+                        job.result_summary?.run_id ??
+                        (typeof job.request_payload?.run_id === 'number'
+                          ? job.request_payload.run_id
+                          : null);
                       aiJobsStore.closeDrawer();
-                      void router.push(`/projects/${job.project_id}/runs/${job.result_summary.run_id}`);
+                      if (targetRunId) {
+                        void router.push(`/projects/${job.project_id}/runs/${targetRunId}`);
+                      }
                     }
                   "
                 >
@@ -373,6 +433,7 @@ onBeforeUnmount(() => {
                 <NButton
                   v-if="
                     job.job_type !== 'diagnose_run' &&
+                    job.job_type !== 'repair_proposal' &&
                     ((job.result_summary?.saved_case_ids?.length ?? 0) > 0 || savedPreviewJobIds[job.id])
                   "
                   size="tiny"

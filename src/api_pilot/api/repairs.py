@@ -22,7 +22,15 @@ from api_pilot.core.llm_client import (
     LLMConfigNotFoundError,
     LLMQuotaExceededError,
 )
-from api_pilot.models import CaseRepairProposal, CaseResult, CaseRevision, TestCase, TestRun
+from api_pilot.models import (
+    AiGenerationJob,
+    CaseRepairProposal,
+    CaseResult,
+    CaseRevision,
+    TestCase,
+    TestRun,
+)
+from api_pilot.schemas.ai_job import AiGenerationJobRead
 from api_pilot.schemas.auth import ProjectRole
 from api_pilot.schemas.repair import (
     ApplyRepairProposalRequest,
@@ -32,6 +40,11 @@ from api_pilot.schemas.repair import (
     RepairProposalRead,
     RollbackCaseResponse,
     VerifyRepairProposalRequest,
+)
+from api_pilot.services.ai_job_service import (
+    AiJobActiveLimitError,
+    AiJobConflictError,
+    submit_repair_proposal_job,
 )
 from api_pilot.services.ai_repairer import (
     RepairNotAllowedError,
@@ -51,6 +64,8 @@ router = APIRouter(tags=["repairs"])
 
 _REPAIR_ERRORS: dict[type[BaseException], int] = {
     LLMQuotaExceededError: status.HTTP_429_TOO_MANY_REQUESTS,
+    AiJobActiveLimitError: status.HTTP_429_TOO_MANY_REQUESTS,
+    AiJobConflictError: status.HTTP_409_CONFLICT,
     RepairNotFoundError: status.HTTP_404_NOT_FOUND,
     LLMConfigNotFoundError: status.HTTP_404_NOT_FOUND,
     RepairNotAllowedError: status.HTTP_400_BAD_REQUEST,
@@ -108,6 +123,64 @@ async def create_repair_proposal(
             db, crid, llm_config_id=req.llm_config_id, llm_client=llm_client,
             cases_dir=resolve_cases_dir(settings), user_id=principal.user_id,
         )
+
+
+@router.post(
+    "/case-results/{crid}/repair-proposals/async",
+    response_model=AiGenerationJobRead,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def create_repair_proposal_async(
+    crid: int,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    llm_client: Annotated[LLMClient, Depends(get_llm_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    payload: Annotated[CreateRepairProposalRequest | None, Body()] = None,
+) -> AiGenerationJob:
+    """异步提交受控 AI 自愈提案任务（maintainer+，返回 202；同 crid 活跃任务去重返 409）。"""
+    cr = get_or_404(db, CaseResult, crid, "Case result")
+    project_id: int | None = None
+    if cr.case_id is not None:
+        project_id = _assert_case_access(db, principal, cr.case_id, min_role="maintainer")
+    else:
+        run_row = db.get(TestRun, cr.run_id)
+        if run_row is not None and run_row.suite is not None:
+            require_project_access(
+                db, principal, run_row.suite.project_id, min_role="maintainer"
+            )
+            project_id = run_row.suite.project_id
+    if project_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Case result {crid} is not linked to a persisted TestCase",
+        )
+    if db.in_transaction():
+        db.rollback()
+    await enforce_llm_rate_limit_async(request, principal, settings)
+    req = payload or CreateRepairProposalRequest()
+    with map_domain_errors(_REPAIR_ERRORS, dynamic_status_types=(LLMClientError,)):
+        job = submit_repair_proposal_job(
+            db,
+            case_result_id=crid,
+            project_id=project_id,
+            llm_config_id=req.llm_config_id,
+            created_by=principal.user_id,
+            settings=settings,
+            llm_client=llm_client,
+        )
+    record_audit_log(
+        db,
+        action="ai_job.submit",
+        resource_type="ai_generation_job",
+        resource_id=job.id,
+        project_id=job.project_id,
+        principal=principal,
+        detail={"job_type": job.job_type, "case_result_id": crid},
+        request=request,
+    )
+    return job
 
 
 @router.get("/cases/{cid}/repair-proposals", response_model=list[RepairProposalRead])

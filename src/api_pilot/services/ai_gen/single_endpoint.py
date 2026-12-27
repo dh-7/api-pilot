@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.llm_client import LLMClient
-from api_pilot.models import ApiEndpoint, Environment, TestCase
+from api_pilot.models import ApiEndpoint, Environment, Project, TestCase
 from api_pilot.schemas.test_case import (
     ALL_CASE_STRATEGIES,
     DEFAULT_CASE_STRATEGIES,
@@ -71,6 +71,7 @@ from api_pilot.services.coverage_planner import (
     synthesize_ddt_matrices,
     synthesize_protocol_and_non_functional_cases,
 )
+from api_pilot.services.domain_context import merge_and_render_domain_context
 from api_pilot.services.response_probe import (
     ProbeObservation,
     format_probe_observation_for_prompt,
@@ -123,8 +124,20 @@ async def generate_test_cases_for_endpoint(
                 f"Environment {env_id} not found in project {endpoint.project_id}"
             )
 
-    clean_rules = [str(r).strip() for r in (business_rules or []) if str(r).strip()]
-    clean_roles = [str(r).strip() for r in (role_matrix or []) if str(r).strip()]
+    active_settings = settings or get_settings()
+    raw_schema_weight = measure_schema_weight(endpoint)
+    is_giant = raw_schema_weight > active_settings.ai_giant_schema_chars
+
+    project_row = db.get(Project, endpoint.project_id)
+    merged_domain = merge_and_render_domain_context(
+        project_context=getattr(project_row, "domain_context", None) if project_row else None,
+        endpoint_contexts=[getattr(endpoint, "domain_context", None)],
+        request_business_rules=business_rules,
+        request_role_matrix=role_matrix,
+        purpose="generate_single_giant" if is_giant else "generate_single",
+    )
+    clean_rules = merged_domain.effective_business_rules
+    clean_roles = merged_domain.effective_role_matrix
     validated_explicit_profile = validate_explicit_auth_profile(target_env, default_auth_profile)
 
     env_context_text, env_var_names = format_environment_context(target_env)
@@ -169,9 +182,6 @@ async def generate_test_cases_for_endpoint(
                     target_env, pname
                 )
 
-    active_settings = settings or get_settings()
-    raw_schema_weight = measure_schema_weight(endpoint)
-    is_giant = raw_schema_weight > active_settings.ai_giant_schema_chars
     if is_giant and max_cases is None and coverage_level != "fast":
         implicit_budget: int | None = (
             active_settings.ai_giant_schema_max_cases
@@ -260,6 +270,7 @@ async def generate_test_cases_for_endpoint(
         load_profile=load_profile,
         business_rules=clean_rules,
         role_matrix=clean_roles,
+        domain_context_text=merged_domain.prompt_text,
         baseline_request=baseline,
         env_context_text=env_context_text,
         probe_context_text=probe_prompt_text,
@@ -287,6 +298,7 @@ async def generate_test_cases_for_endpoint(
         "load_profile": load_profile.model_dump() if load_profile else None,
         "business_rules": clean_rules,
         "role_matrix": clean_roles,
+        "domain_context": merged_domain.structured_payload,
         "sibling_methods": sibling_methods,
     }
 
@@ -295,6 +307,7 @@ async def generate_test_cases_for_endpoint(
         llm_client=active_client,
         messages=messages,
         llm_config_id=llm_config_id,
+        task_type="generate_fast" if coverage_level == "fast" else "generate_standard",
         mock_context=mock_context,
         max_retries=max_retries,
         require_eight_elements=require_eight_elements,
@@ -445,6 +458,21 @@ async def generate_test_cases_for_endpoint(
                     f"检测到巨型 Schema（原始约 {raw_schema_weight} 字符），"
                     f"已启用激进压缩与重复子树折叠（提示词 {compacted_prompt_len} 字符）"
                     f"{budget_desc}"
+                ),
+                "auto_fixed": True,
+            }
+        )
+
+    if merged_domain.truncated:
+        giant_warnings.append(
+            {
+                "rule": "D1_domain_context_truncated",
+                "case_code": "",
+                "case_name": f"{endpoint.method.upper()} {endpoint.path}",
+                "message": (
+                    "持久化领域业务上下文超出本环节 Prompt 预算"
+                    f"（{merged_domain.budget_chars} 字符），"
+                    "已按「状态机/业务规则 > 角色/错误码 > 代码摘要」优先级裁剪"
                 ),
                 "auto_fixed": True,
             }

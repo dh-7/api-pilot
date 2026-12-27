@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from sqlalchemy import func, or_, select
@@ -12,13 +13,23 @@ from api_pilot.core.config import get_settings
 from api_pilot.core.security import (
     SSRFBlockedError,
     UploadSizeExceededError,
+    create_ssrf_safe_async_httpx_client,
     fetch_bytes_with_safe_redirects,
+    is_same_origin,
     parse_csv_list,
+    strip_cross_origin_headers,
+    validate_outbound_url_async,
 )
 from api_pilot.models import ApiEndpoint, TestCase
 from api_pilot.schemas.endpoint import EndpointDiffItem, OpenAPIDiffResult
 from api_pilot.services.contract_impact import analyze_project_diff_impact
 from api_pilot.services.portable_yaml import sync_project_contracts_yaml
+from api_pilot.specs.graphql_parser import (
+    GRAPHQL_INTROSPECTION_QUERY,
+    normalize_graphql_endpoint_path,
+    parse_graphql_bytes,
+    parse_graphql_text,
+)
 from api_pilot.specs.openapi_parser import (
     ParsedEndpoint,
     parse_openapi_zip_bytes,
@@ -295,6 +306,207 @@ async def diff_openapi_url_for_project(
         max_response_bytes=max_response_bytes,
     )
     parsed_endpoints = await asyncio.to_thread(parse_swagger_or_openapi_bytes, raw_bytes)
+    return diff_parsed_endpoints(db, project_id, parsed_endpoints)
+
+
+async def fetch_graphql_introspection_from_url(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout_seconds: float = 15.0,
+    allow_private_networks: bool = True,
+    max_response_bytes: int = 20 * 1024 * 1024,
+    allowed_hosts: tuple[str, ...] | None = None,
+) -> bytes:
+    """通过 SSRF IP Pinning 向远端 GraphQL 端点发送标准 Introspection POST 查询。"""
+    cleaned = url.strip()
+    effective_hosts = (
+        allowed_hosts
+        if allowed_hosts is not None
+        else parse_csv_list(get_settings().allowed_target_hosts)
+    )
+    try:
+        current_url = await validate_outbound_url_async(
+            cleaned,
+            allow_private_networks=allow_private_networks,
+            allowed_hosts=effective_hosts,
+        )
+        req_headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            **(dict(headers) if headers else {}),
+        }
+        payload = {
+            "operationName": "ApiPilotIntrospectionQuery",
+            "query": GRAPHQL_INTROSPECTION_QUERY,
+            "variables": {},
+        }
+        async with create_ssrf_safe_async_httpx_client(
+            allow_private_networks=allow_private_networks,
+            allowed_hosts=effective_hosts,
+            follow_redirects=False,
+            timeout=timeout_seconds,
+        ) as client:
+            for _hop in range(4):
+                async with client.stream(
+                    "POST",
+                    current_url,
+                    headers=req_headers,
+                    json=payload,
+                ) as resp:
+                    if resp.status_code in {307, 308}:
+                        location = resp.headers.get("location")
+                        if not location:
+                            break
+                        next_url = await validate_outbound_url_async(
+                            urljoin(current_url, location.strip()),
+                            allow_private_networks=allow_private_networks,
+                            allowed_hosts=effective_hosts,
+                        )
+                        if not is_same_origin(current_url, next_url):
+                            req_headers = {
+                                str(k): str(v)
+                                for k, v in strip_cross_origin_headers(req_headers).items()
+                            }
+                        current_url = next_url
+                        continue
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in resp.aiter_bytes():
+                        total += len(chunk)
+                        if total > max_response_bytes:
+                            raise UploadSizeExceededError(
+                                "GraphQL Introspection response exceeded "
+                                f"{max_response_bytes} bytes"
+                            )
+                        chunks.append(chunk)
+                    status_code = resp.status_code
+                    content = b"".join(chunks)
+                    break
+            else:
+                raise SSRFBlockedError(f"Too many redirects while introspecting {cleaned!r}")
+    except (SSRFBlockedError, UploadSizeExceededError) as exc:
+        raise OpenAPIUrlFetchError(str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise OpenAPIUrlFetchError(
+            f"Failed to fetch GraphQL Introspection from '{cleaned}': {exc}"
+        ) from exc
+
+    if status_code >= 400:
+        raise OpenAPIUrlFetchError(
+            f"GraphQL endpoint '{cleaned}' returned HTTP {status_code}"
+        )
+    if not content or not content.strip():
+        raise OpenAPIUrlFetchError(f"GraphQL endpoint '{cleaned}' returned an empty body")
+    return content
+
+
+def import_graphql_for_project(
+    db: Session,
+    project_id: int,
+    raw_bytes: bytes,
+    *,
+    endpoint_path: str = "/graphql",
+    sync_deprecated: bool = False,
+    remove_deprecated: bool = False,
+    cases_dir: Path | None = None,
+) -> EndpointUpsertSummary:
+    """解析上传的 GraphQL Introspection JSON 或 SDL 文件并幂等写入项目端点。"""
+    parsed_endpoints = parse_graphql_bytes(raw_bytes, endpoint_path=endpoint_path)
+    return upsert_parsed_endpoints(
+        db,
+        project_id,
+        parsed_endpoints,
+        sync_deprecated=sync_deprecated,
+        remove_deprecated=remove_deprecated,
+        cases_dir=cases_dir,
+    )
+
+
+def import_graphql_text_for_project(
+    db: Session,
+    project_id: int,
+    schema_text: str,
+    *,
+    endpoint_path: str = "/graphql",
+    sync_deprecated: bool = False,
+    remove_deprecated: bool = False,
+    cases_dir: Path | None = None,
+) -> EndpointUpsertSummary:
+    """解析粘贴的 GraphQL Introspection JSON 或 SDL 文本并幂等写入项目端点。"""
+    parsed_endpoints = parse_graphql_text(schema_text, endpoint_path=endpoint_path)
+    return upsert_parsed_endpoints(
+        db,
+        project_id,
+        parsed_endpoints,
+        sync_deprecated=sync_deprecated,
+        remove_deprecated=remove_deprecated,
+        cases_dir=cases_dir,
+    )
+
+
+async def import_graphql_url_for_project(
+    db: Session,
+    project_id: int,
+    url: str,
+    *,
+    endpoint_path: str | None = None,
+    headers: dict[str, str] | None = None,
+    timeout_seconds: float = 15.0,
+    sync_deprecated: bool = False,
+    remove_deprecated: bool = False,
+    allow_private_networks: bool = True,
+    allowed_hosts: tuple[str, ...] | None = None,
+    max_response_bytes: int = 20 * 1024 * 1024,
+    cases_dir: Path | None = None,
+) -> EndpointUpsertSummary:
+    """向远端 GraphQL 端点发送标准 Introspection 查询并同步项目端点资产。"""
+    if db.in_transaction():
+        db.rollback()
+    raw_bytes = await fetch_graphql_introspection_from_url(
+        url,
+        headers=headers,
+        timeout_seconds=timeout_seconds,
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
+        max_response_bytes=max_response_bytes,
+    )
+    inferred_path = endpoint_path or urlsplit(url.strip()).path or "/graphql"
+    clean_path = normalize_graphql_endpoint_path(inferred_path)
+    parsed_endpoints = await asyncio.to_thread(
+        parse_graphql_bytes, raw_bytes, endpoint_path=clean_path
+    )
+    return upsert_parsed_endpoints(
+        db,
+        project_id,
+        parsed_endpoints,
+        sync_deprecated=sync_deprecated,
+        remove_deprecated=remove_deprecated,
+        cases_dir=cases_dir,
+    )
+
+
+def diff_graphql_for_project(
+    db: Session,
+    project_id: int,
+    raw_bytes: bytes,
+    *,
+    endpoint_path: str = "/graphql",
+) -> OpenAPIDiffResult:
+    """基于上传的 GraphQL Introspection JSON 或 SDL 文件预览字段级 Diff 与影响分析。"""
+    parsed_endpoints = parse_graphql_bytes(raw_bytes, endpoint_path=endpoint_path)
+    return diff_parsed_endpoints(db, project_id, parsed_endpoints)
+
+
+def diff_graphql_text_for_project(
+    db: Session,
+    project_id: int,
+    schema_text: str,
+    *,
+    endpoint_path: str = "/graphql",
+) -> OpenAPIDiffResult:
+    """基于粘贴的 GraphQL Introspection JSON 或 SDL 文本预览字段级 Diff 与影响分析。"""
+    parsed_endpoints = parse_graphql_text(schema_text, endpoint_path=endpoint_path)
     return diff_parsed_endpoints(db, project_id, parsed_endpoints)
 
 

@@ -64,9 +64,9 @@ assertions:
 * `depends_on`: 可选上游依赖 `case_code` 列表；当任一上游依赖失败或跳过时，当前用例自动标记为 `skipped`。
 * `coverage_points`: 可选显式覆盖点标识列表（`list[str]`），贯穿用例、YAML 与执行结果，用于精准计算 7 态覆盖率与双指标（`design_coverage_rate` / `coverage_rate` 与 `verified_pass_rate`）。
 * `load_profile`: 可选并发压测配置 `{ concurrency: 1~200, total_requests: 1~5000, timeout_seconds: 1.0~300.0 }`；配置后执行引擎在隔离 Pytest 子进程内以异步协程并发施压并输出 `load_metrics`。
-* `request`: 除 `method`、`path`、`headers`、`cookies`（显式请求 Cookie，保持跨用例零 Cookie 污染）、`query`、`json_body` 外，支持互斥可选体 `form_body`（表单键值）、`multipart_body`（声明式表单与内联文件 `{filename, content|content_base64, content_type}`）与 `raw_body`（原始文本/畸形 JSON 协议探测报文）、单用例 `timeout_ms`（100~300000ms）、重放次数 `repeat`（1~50，默认 1）与 `repeat_rerender`、前置等待 `delay_before_ms`（0~60000ms）、非幂等保护指数退避重试 `retry`（`RetryPolicy`，默认拦截 `POST`/`PATCH` 自动重试并记录 `attempts`）以及异步状态轮询 `poll_until`（`PollConfig`，与 `repeat > 1` 互斥）。
-* `extract`: 支持 5 源变量提取 `source`（`"json" | "header" | "cookie" | "regex" | "text"`，默认 `"json"`，兼容 `jsonpath`/`expression` 别名）与 `required`、`default`、`sensitive` 选项。
-* `assertions[].type`: `"status_code" | "jsonpath_eq" | "jsonpath_contains" | "jsonpath_exists" | "response_time_lt" | "json_schema" | "header_eq" | "header_exists" | "header_contains" | "body_not_contains" | "jsonpath_gt" | "jsonpath_gte" | "jsonpath_lt" | "jsonpath_lte" | "p95_latency_lt" | "p99_latency_lt" | "error_rate_lt" | "rps_gt" | "success_count_lte" | "repeat_statuses_eq" | "repeat_consistent_jsonpath"`（其中 `json_schema` 缺省 `expected` 时自动复用关联 `api_endpoints.response_schema`，且支持按 `error_responses` 匹配非 2xx 错误体；`body_not_contains` 防敏感/堆栈泄露；`repeat_*` 断言支持跨重放次数状态序列与字段一致性校验）。
+* `request`: 除 `method`、`path`、`headers`、`cookies`（显式请求 Cookie，保持跨用例零 Cookie 污染）、`query`、`json_body` 外，支持互斥可选体 `form_body`（表单键值）、`multipart_body`（声明式表单与内联文件 `{filename, content|content_base64, content_type}`）、`raw_body`（原始文本/畸形 JSON 协议探测报文）与 `graphql`（声明式 GraphQL `{query, variables, operation_name}`，强制 `POST`）、流式配置 `stream_mode: "sse"`（配 `max_events`、`stream_timeout_ms`、`stop_on_data`，与 `load_profile`/`for_each`/`poll_until`/`repeat > 1` 互斥）、单用例 `timeout_ms`（100~300000ms）、重放次数 `repeat`（1~50，默认 1）与 `repeat_rerender`、前置等待 `delay_before_ms`（0~60000ms）、非幂等保护指数退避重试 `retry`（`RetryPolicy`，默认拦截 `POST`/`PATCH` 自动重试并记录 `attempts`）以及异步状态轮询 `poll_until`（`PollConfig`，与 `repeat > 1` 互斥）。
+* `extract`: 支持 5 源变量提取 `source`（`"json" | "header" | "cookie" | "regex" | "text" | "binary"`，默认 `"json"`，兼容 `jsonpath`/`expression` 别名；SSE 场景支持 `source="text", expression="sse_concat"` 提取聚合文本及 `source="json"` 提取末帧 JSON）与 `required`、`default`、`sensitive` 选项。
+* `assertions[].type`: 支持 38 类标准断言，涵盖状态码与响应结构、数值/数组/类型/正则、Header/Body/Binary、压测与重放一致性，以及 Phase 30 新增的 5 类 SSE 流式断言（`"ttfb_lt" | "sse_event_count_gte" | "sse_any_data_contains" | "sse_concat_contains" | "sse_last_jsonpath_eq"`）；其中 `json_schema` 缺省 `expected` 时自动复用关联 `api_endpoints.response_schema` 且支持按 `error_responses` 匹配非 2xx 错误体，`body_not_contains` 防敏感/堆栈泄露。
 * 动态占位符与安全白名单函数（零 `eval`/`exec`，平衡大括号扫描器支持嵌套变量）：`{{var_name}}`（上下文/环境变量/DDT 行参数）、`{{$random_phone}}`、`{{$random_email}}`、`{{$random_str(length?)}}`、`{{$random_int(min?, max?)}}`、`{{$timestamp}}`、`{{$timestamp_ms}}`、`{{$uuid}}`、`{{$random_date(fmt?)}}`、`{{$date_offset(days?, hours?, fmt?)}}`、`{{$md5(...)}}`、`{{$sha256(...)}}`、`{{$hmac_sha256(key, msg)}}`、`{{$base64_encode(...)}}`、`{{$base64_decode(...)}}`。
 * **参数化 / 数据驱动（DDT）**：用例支持可选 `parameters`（内联参数行列表 `list[dict]`）与 `data_file`（相对 `{CASES_DIR}/project_{project_id}/` 的 YAML 数据集路径，如 `data/orders.yaml`）；运行期按行展开执行（变量优先级：`行参数 row_vars` > `提取上下文 context_vars` > `环境 global_vars`），支持 `assertions[].expected` / `target` 使用 `{{var}}` 动态渲染；`exhaustive` 模式可基于深层 Schema 遍历与 IPOG Pairwise 算法自动合成涵盖 Header/Cookie/Query/Body/Form/Multipart 与嵌套字段变异的 DDT 矩阵。
 * **YAML 持久化路径与原子写入**：单条用例以独立 `.yaml` 文件存储于 `{CASES_DIR}/project_{project_id}/{case_code}_{id}.yaml`（默认 `CASES_DIR=./cases`，同项目 `case_code` 冲突自动递增后缀消歧）；项目数据文件位于 `{CASES_DIR}/project_{project_id}/data/*.yaml`；环境、测试集与展开契约快照同步至 `environments.yaml`、`suites.yaml` 与 `contracts.yaml`。所有 YAML/DDT 文件采用同目录临时文件 + `os.replace` 原子写入。
@@ -350,7 +350,77 @@ assertions:
 - **执行引擎与 CLI/前端布局瘦身**：`engine/test_executor.py` 拆离 `engine/case_runner.py`（DDT / `for_each` / `repeat` / `poll_until` / `load_profile` / `skip_if` / 脱敏提取预览）与 `engine/suite_runner.py`（阶段编排、依赖传递闭包、槽位隔离与无状态并发循环），主入口瘦身至 `< 300` 行且零相对导入，保持 `monkeypatch` 穿透与只读 `-B` 双入口兼容；`cli.py` 拆为 `src/api_pilot/cli/` 子命令包（含 `__main__.py` 支持 `python -m api_pilot.cli`）；`AppShell.vue` 拆出 `AppEnvSwitcher.vue`、`AppUserMenu.vue` 与 `AppSidebar.vue`。
 - **开源治理与双语文档完备包**：根目录新增 Apache-2.0 `LICENSE`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`README_EN.md` 及 `docs/ARCHITECTURE.md`（含 Mermaid 总体部署、AI 自愈与纵深安全防御图），重写 `README.md` 突出 4 大差异化能力、同类项目对比与 3 分钟 `target_app` 快速体验。
 
+### 4.21 Phase 27 原生薄层 MCP Server 与轻量无侵入 HTTP 录制代理（零迁移，ADR-041）
+- **CLI 入口与薄层原生 MCP Server（`api-pilot mcp`，`src/api_pilot/mcp_server/`）**：
+  - 基于官方 `mcp>=2.0.0,<3.0.0`（`MCPServer`）提供默认 `stdio` 传输（日志强制走 `stderr`）与可选 `streamable-http`（默认绑定 `127.0.0.1:8090`、`stateless_http=True`、`json_response=True` + `TransportSecuritySettings` DNS Rebinding `Host`/`Origin` 校验，非回环绑定须显式 `--allow-remote-bind`）。
+  - 强制作为 **Thin HTTP Wrapper**（禁止导入 `sqlalchemy` 与 DB/ORM 层），通过 `--server`/`APIPILOT_SERVER_URL` 与项目级 `ap_live_` API Token（`--api-token`/`APIPILOT_API_TOKEN`，默认 Fail-Fast，仅显式 `--allow-anonymous` 允许本地开发）调用 `/api/v1/*`，全链路复用服务端 RBAC、审计、限流、SSRF 与隔离子进程；出站校验合法基址、永久封禁云元数据、`follow_redirects=False` + `trust_env=False`、有界响应读、结构化错误映射与全量 Token/环境密钥零回显脱敏。
+  - 首批暴露 8 个工具：`list_project_resources`、`list_project_endpoints`、`import_or_diff_openapi`（默认 `diff`、仅接受 `spec_content`/`spec_url` 防 LFI、禁 `remove_deprecated`）、`debug_case`、`run_suite`、`get_run_summary`、`diagnose_case_result`、`propose_and_verify_repair`（客户端+服务端双重阻断 `real_bug`/非可自修归因，绝不自动 `apply`，显式输出 `unified_diff` 与高危警告供人工审阅）。
+- **轻量无侵入 HTTP 录制代理与访问日志导入（`api-pilot record`，`src/api_pilot/recorder/`）**：
+  - 纯用户态零新增依赖（`starlette` + `uvicorn` + `httpx`），绝不引入 eBPF 或特权容器依赖；`--listen` 强制仅允许本机回环地址（`127.0.0.1`/`localhost`/`::1`），`--target` 封禁云元数据与转发自环；透传时不破坏业务请求，录制环节复用 `har_parser.py` 与 `redact.py` 过滤静态资源、剥离危险头（`Cookie`/`Set-Cookie`/`X-CSRF-Token`/`Proxy-Authorization`）、双端脱敏请求与响应敏感凭据，并按 `(method, normalized_path)`（自动归一化整数 ID/UUID/长十六进制 ID）择优保留 `2xx JSON` 代表样本。
+  - 支持原子 `0o600` 导出标准 HAR 1.2（`--har-out`）、通过 API Token 安全推送至 `POST /api/v1/projects/{pid}/import/har`（自动受服务端 `preserve_existing_metadata=True` 保护，绝不覆盖权威 OpenAPI 契约），以及可选 `--from-access-log` 线性无回溯解析 Nginx Combined 与 JSON Lines 访问日志。
+  - 配套集成文档见 [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md)。
+
+### 4.22 Phase 28 持久化领域业务上下文、任务级模型分层路由与安全草稿试跑分流（`V015`，ADR-042）
+- **数据库增量迁移（`V015`）**：
+  - `projects` 与 `api_endpoints` 新增列 `domain_context`（PostgreSQL `JSONB` / SQLite `JSON`，`NOT NULL`，`server_default='{}'`）。
+  - 新增表 `llm_task_routes`（`task_type VARCHAR(32) UNIQUE`、`llm_config_id INTEGER FK llm_configs.id ON DELETE SET NULL`、`timeout_seconds`/`reasoning_effort`/`max_tokens`/`temperature`、`updated_at`）。
+- **持久化领域业务上下文（Domain Knowledge Context）**：
+  - 结构化 Schema `DomainContextSpec` 包含 `business_rules`（≤40）、`state_machines`（≤10，含 `entity`/`states`/`transitions`/`forbidden_transitions`/`notes`）、`error_codes`（≤40，含 `code`/`http_status`/`meaning`/`when`）、`role_matrix`（≤30）与可选只读 `code_summary`（≤4,000 字符），总序列化硬上限 16,000 字符，服务端写前与注入前自动执行凭据脱敏。
+  - REST API：`GET/PUT /api/v1/projects/{pid}/domain-context`（`viewer+` / `maintainer+`）与 `GET/PUT /api/v1/endpoints/{eid}/domain-context`（`viewer+` / `maintainer+`，附三环节合并预算预览 `budget_preview`，绝不修改 `contract_hash` 且在 OpenAPI 重导时自动保留）；`POST/PUT /api/v1/projects` 同步支持可选 `domain_context`；Portable YAML Bundle v2.0 与 `contracts.yaml` 全链路保真。
+  - 三环节自动合并注入（`请求级临时参数 > 端点级 > 项目级`，100% 向下兼容既有请求级 `business_rules`/`role_matrix`）：
+    1) **AI 用例生成（单接口/串联流）**：字符预算 4,500，裁剪时发出 `D1_domain_context_truncated` 质量提示；
+    2) **AI 根因诊断（`ai_diagnoser`）**：字符预算 3,500，内置确定性 F3 终态越权护栏（当持久化 `forbidden_transitions` 声明的禁止流转实得 `2xx` 且期望为 `4xx` 时，强制改判 `real_bug` 并置 `is_repairable_by_case_update=False`）；
+    3) **受控自愈（`ai_repairer`）**：字符预算 2,500，作为只读业务约束背景防止误改合法状态机断言。
+- **任务级 LLM 分层路由与异步受控自愈**：
+  - 支持 5 个任务槽位：`generate_fast`、`generate_standard`、`generate_flow`、`diagnose`、`repair`；解析优先级 `显式 llm_config_id > llm_task_routes[task_type] > 全局默认 llm_config > .env 默认值`，删除被绑定的 `LLMConfig` 时通过 `ON DELETE SET NULL` 自动回退。
+  - REST API：`GET /api/v1/llm-configs/task-routes`（任意登录用户只读查询含有效回退来源）与 `PUT /api/v1/llm-configs/task-routes`（`superadmin` 批量更新并记审计日志）。
+  - 复用 `ai_generation_jobs` 异步任务中心扩展 `job_type="repair_proposal"` 与 `stage="repairing"`，新增 `POST /api/v1/case-results/{crid}/repair-proposals/async`（`maintainer+`、返回 `202 Accepted`、活跃同 `crid` 去重返 `409 Conflict`、`real_bug`/未诊断 Fail-Fast 返 `400`），同步保留原 `POST /api/v1/case-results/{crid}/repair-proposals`（`201`）向后兼容。
+- **安全草稿试跑分流工作流（Safe Draft Triage）**：
+  - 新增 `POST /api/v1/projects/{pid}/cases/triage-trial`（`maintainer+`、调试限流、`Cache-Control: no-store`），复用 `isolated_executor.py` 隔离子进程试跑与只读 `services/hygiene/` 复检，默认**严格跳过 R1~R3 高危写操作（零出站发包）**，返回三类分流视图：
+    1) `ready_to_approve`：低风险 + 试跑通过 + 无严重 H 告警（支持前端一键批准）；
+    2) `needs_review`：试跑失败/异常/跳过、存在严重 H 告警或压测跳过（高亮断言差异、错误与告警供人工重点核查）；
+    3) `high_risk_manual`：R1~R3 高危写操作，始终跳过自动试跑并继续受 `409 HIGH_RISK_CASES_REQUIRE_ACK` 强制人工二次确认。
+- **评测与前端同步**：
+  - `api-pilot eval-llm` 新增 `--domain-context-mode none|persisted|compare`（含 `ticketing` 极简契约与持久化领域规则对照及 F3 状态机诊断消融指标），`LLM_MODE=mock` 离线全绿；
+  - 前端同步上线项目/端点 `DomainContextEditor` 抽屉、LLM 配置中心任务级分层路由面板、报告页异步受控自愈进度与任务中心联动，以及用例库安全草稿试跑分流筛选面板 `DraftTriagePanel`。
+
+### 4.23 Phase 29 声明式变量预处理管道（`pre_vars`）、受控外部 HTTP Helper Hook 与代码逃生舱（`V016`，ADR-043）
+- **数据库增量迁移（`V016`）**：
+  - `environments` 新增列 `pre_var_presets`（PostgreSQL `JSONB` / SQLite `JSON`，`NOT NULL`，`server_default='{}'`）与 `helper_hooks`（PG `JSONB` / SQLite `JSON`，`NOT NULL`，`server_default='{}'`，其中 `*.secret_headers` 采用 AES-256-GCM 静态加密存储并纳入 `rotate_encrypted_secrets` 密钥轮转）。
+  - `test_cases` 新增列 `pre_vars`（PG `JSONB` / SQLite `JSON`，`NOT NULL`，`server_default='[]'`）。
+- **声明式变量预处理管道（`pre_vars` / `pre_var_presets`）**：
+  - `TestCaseSpec.pre_vars` 支持有序步骤列表，每步为三态之一：
+    1) `kind="expr"`（可省略 `kind`，兼容 `[{name, expr, sensitive?}]`）：按序求值并写入当次请求作用域，后续步骤可直接引用前序变量及自动注入的 `_req_method` / `_req_path`；
+    2) `kind="preset"`：引用环境 `pre_var_presets[preset]`（支持 `auto_apply=True` 按键名排序自动前置注入，严禁预设内再嵌套 `preset`）；
+    3) `kind="helper"`：引用环境 `helper_hooks[helper]`，仅允许相对 `path`（以 `/` 开头，禁绝对 URL / `@` / `..`）、`query`、`json_body` 与 `extract` 规则（支持 `json`/`regex`/`header`/`text` 及步骤/提取项 `sensitive` 标记）。
+  - 白名单动态函数库 `engine/functions.py` 扩展至 37 项（新增 `$json_get`、`$join`、`$lower`、`$upper`、`$substr`、`$hex_to_base64`），严格零 `eval()` / `exec()` 且异常零原文/密钥回显；`engine/extraction/templates.py` 与 `engine/pre_vars.py` 强制实施防 DoS 硬护栏（模板嵌套深度 `<= 6`、展开轮数 `<= 8`、容器递归 `<= 16`、展开后总步数 `<= 40`、单用例 Helper 调用 `<= 5`）。
+  - 敏感全链路脱敏：任意 `sensitive=True` 产出值立即并入执行器敏感词表，在 `actual_request`、`actual_response`、`extracted_vars`（标注 `source="pre_var"` / `"helper_hook"` 与 `masked=True`）及失败 `error_msg` 中强制脱敏。
+- **受控外部 HTTP Helper Hook 与安全红线**：
+  - 集中配置于 `Environment.helper_hooks[name]`（`url`、`method: GET|POST`、`headers` 禁止写敏感键、`secret_headers` 强制 AES-256-GCM 加密、`timeout_seconds <= 10.0`、`max_response_bytes <= 262144`）。
+  - 写接口执行 URL 静态 SSRF 预检、`PUT` 掩码原值保留库内密文、`viewer` 角色读取环境强制脱敏 URL 查询凭据并禁止调用连通性自检；新增 `POST /api/v1/projects/{pid}/environments/test-helper`（`maintainer+`、走隔离子进程 `mode="test_helper"`）。
+  - 运行期 100% 走 `core/sec/ssrf.py` 逐跳 SSRF + IP Pinning + `ALLOWED_TARGET_HOSTS` + 跨源剥头，流式截断拦截 `> 256 KiB` 响应体，超时/非 2xx 明确报错且绝不回显 `secret_headers` 与环境密文；含 Helper 步骤用例在套件并发调度中保守串行。
+  - `ai_repairer.py` 在 Prompt 及生成/验证/应用三阶段强制锁定 `TestCase.pre_vars`，彻底防范提示词注入篡改外部 Hook 配置。
+- **全入口透传、代码逃生舱与前端可视化编排**：
+  - 完整透传至 REST API（环境/用例 CRUD、克隆、`/cases/debug`）、Runner、`debug_service`、`isolated_executor`、`portable_yaml`（默认严格脱敏、`secret_headers` 永不写明文、重导入保原密文与 SSRF 校验）、无头 CLI（`run` / `run-yaml` / `run-bundle`）与 `pytest_exporter`。
+  - 独立导出 `pytest + httpx` ZIP 包通过 `ast.parse` 门禁保证纯数据驱动无代码注入，`.env.example` 仅输出 `HELPER_<NAME>_<HEADER>` 占位符，并预留标准本地扩展钩子 `hooks.py`（`register_custom_functions`、`before_case`、`before_request`、`after_response`）供用户本地扩展非标签名与自定义逻辑。
+  - 前端提供 `PreVarsEditor.vue`（编排 + 只读预览）、`PreVarPresetsEditor.vue`、`HelperHooksEditor.vue`（含连通性自检），接入环境管理 4 分区 Tab、用例表单/详情只读抽屉与快速调试台（`sessionStorage` 脱敏保存），并修复嵌套占位符变量依赖分析。
+
+### 4.24 Phase 30 协议边界克制扩展——原生 SSE 流式 HTTP 与轻量 GraphQL 支持（零迁移，ADR-044）
+- **零数据库迁移、零新增第三方依赖**：复用既有 `TestCase.request_data`、`ApiEndpoint.request_schema` 与 `CaseResult.actual_response` JSON 列，数据库保持纯 Alembic 单轨 `V016`。
+- **阶段 A — SSE（Server-Sent Events / 流式 HTTP）原生支持**：
+  - `RequestSpec` 扩展 `stream_mode: "sse"`、`max_events`（1~1000，默认 100）、`stream_timeout_ms`（100~300000，默认 30000）、`stop_on_data`（如 `[DONE]`）；未设 `stream_mode="sse"` 禁止设置子参数；在 `RequestSpec`、`TestCaseSpec`、`CaseDebugDraft` 统一拦截与 `load_profile` / `for_each` / `poll_until` / `repeat > 1` 互斥。
+  - `engine/http_transport.py` 基于 `httpx.stream()` 实现增量 UTF-8 按行 SSE 帧解析器 `_SseFrameDecoder`（标准 `event`/`data`/`id`、忽略注释行、零无界缓存），在逐跳 SSRF IP Pinning、跨源剥头与 `max_response_bytes` 字节上限内准确采集 `ttfb_ms`、`first_event_ms`、`event_count`、`bytes_read`、`stopped_by_sentinel`、`truncated_reason`（`max_events` / `timeout`）、聚合文本与末帧 JSON；支持 401 刷新重连与 `stream_timeout_ms` 超时优雅截断。
+  - `AssertionType` 扩至 38 类（原有 33 类零改动），新增 5 类流式断言：`ttfb_lt`、`sse_event_count_gte`、`sse_any_data_contains`、`sse_concat_contains`、`sse_last_jsonpath_eq`；支持 `source="text", expression="sse_concat"` 提取聚合文本与 `source="json"` 提取末帧 JSON；`actual_response["sse"]` 限制前 50 帧 / 单帧 2048 字符 / 聚合 16384 字符，且对内嵌 JSON 字符串帧、`concat_text` 与 `text` 预览执行全链路敏感脱敏。
+  - 同步适配 `debug_service`（调试封顶 `max_events <= 50`、`stream_timeout_ms <= 15s`、脱敏 cURL 追加 `-N`）、`pytest_exporter`（内置流式消费与 5 类 SSE 断言可离线运行）、`ai_repairer`（权重登记 + 锁定 `stream_mode`）与 `H3`/`H8` 自动跳过 SSE；内置 `target_app` 新增 `include_in_schema=False` 的 `/events/stream` 与 JWT 鉴权 `/events/secure-stream`。
+- **阶段 B — GraphQL 轻量契约、声明式执行与 `H20` 护栏**：
+  - 零依赖解析器 `specs/graphql_parser.py` 支持标准 Introspection JSON 与常见 SDL（`schema`/`type`/`extend type`/`input`/`enum`/`scalar`/`interface`/`union`/`@deprecated`/循环引用与深度防 DoS，明确忽略 Subscription），将每个 Query/Mutation 映射为独立 `ApiEndpoint`（`method="POST"`、`path="<endpoint_path>#<query|mutation>.<field_name>"`），无缝复用 `contract_hash` 与字段级 Diff 影响分析（`contract_impact.py` 扫描 `request.graphql.variables`）。
+  - 新增 REST 契约入口：`POST /api/v1/projects/{pid}/graphql/import`（文件）、`import-text`、`import-url`（SSRF IP Pinning + 限流 + 体积上限）、`diff`（文件）、`diff-text`。
+  - `RequestSpec` 新增声明式 `graphql: {query, variables, operation_name}`（强制 `POST` 且与其余 4 种请求体互斥），执行期渲染 `{{var}}` 模板、自动剥离路径 `#fragment` 并复用 `POST` + JSON 底座；`portable_yaml` 与 `pytest_exporter` 对 `graphql.variables` 敏感键强制脱敏。
+  - 声明式卫生管线 `HYGIENE_RULES` 扩至 20 条（原 `H1~H19` 不变），新增 **`H20_graphql_errors_guard`**（`post`, `order=95`）：正向 GraphQL 用例自动补齐 `jsonpath_exists($.errors, false)`，负向/边界/安全允许 200 用例缺失 `$.errors` 校验时告警；`sanitizer.py` 放行 `jsonpath_exists(..., false)` 与 GraphQL 标准 `$.errors` 路径防误删，`mock_llm.py` 支持离线生成 4 策略 GraphQL 用例；内置 `target_app` 新增 `include_in_schema=False` 的 `/graphql` 演示端点。
+  - 前端同步提供资产导入「GraphQL 契约」Tab（URL / 文本 / 文件 + Diff 预览）、用例编辑器与快速调试台 GraphQL Query/Variables 编辑与 SSE 配置、`SseTimelineViewer` 事件时间线与一键加断言（接入调试台与运行报告抽屉），以及 `sessionStorage` GraphQL 敏感变量脱敏。
+
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。
 - 不包含前端 UI 自动化（Playwright / Selenium / Appium）。
+- 明确不覆盖异构非 HTTP 协议与重量级场景：**gRPC / Dubbo / Kafka / WebSocket / GraphQL Subscriptions / 分布式压测** 保持为 Non-Goal。
 - SAML / 企业 AD-LDAP 若无 OIDC 网关暂不直接原生内置，推荐通过 Keycloak / Dex / Auth0 暴露标准 OIDC Discovery 接入。

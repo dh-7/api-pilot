@@ -35,6 +35,7 @@ from api_pilot.services.ai_job_service import (
     submit_batch_endpoints_generation_job as submit_batch_endpoints_generation_job,
     submit_endpoint_generation_job as submit_endpoint_generation_job,
     submit_flow_generation_job as submit_flow_generation_job,
+    submit_repair_proposal_job as submit_repair_proposal_job,
 )
 from api_pilot.services.case_storage import (
     CaseYamlError as CaseYamlError,
@@ -68,6 +69,7 @@ from api_pilot.services.debug_service import (
     build_sanitized_curl_command as build_sanitized_curl_command,
     debug_single_case as debug_single_case,
     test_environment_auth as test_environment_auth,
+    test_environment_helper as test_environment_helper,
 )
 from api_pilot.services.import_service import (
     CurlImportResult as CurlImportResult,
@@ -92,9 +94,14 @@ from api_pilot.services.mock_service import (
 from api_pilot.services.openapi_service import (
     EndpointUpsertSummary as EndpointUpsertSummary,
     OpenAPIUrlFetchError as OpenAPIUrlFetchError,
+    diff_graphql_for_project as diff_graphql_for_project,
+    diff_graphql_text_for_project as diff_graphql_text_for_project,
     diff_openapi_for_project as diff_openapi_for_project,
     diff_openapi_url_for_project as diff_openapi_url_for_project,
     diff_parsed_endpoints as diff_parsed_endpoints,
+    import_graphql_for_project as import_graphql_for_project,
+    import_graphql_text_for_project as import_graphql_text_for_project,
+    import_graphql_url_for_project as import_graphql_url_for_project,
     import_openapi_for_project as import_openapi_for_project,
     import_openapi_url_for_project as import_openapi_url_for_project,
     list_project_endpoints as list_project_endpoints,

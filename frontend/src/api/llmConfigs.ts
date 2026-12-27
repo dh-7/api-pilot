@@ -5,6 +5,8 @@ import type {
   LLMConfigRead,
   LLMConfigTestResult,
   LLMConfigUpdate,
+  LLMTaskRouteRead,
+  LLMTaskRoutesUpdateRequest,
 } from './types';
 
 export const listLlmConfigs = () => getJson<LLMConfigRead[]>('/api/v1/llm-configs');
@@ -20,3 +22,9 @@ export const deleteLlmConfig = (cid: number) =>
 
 export const testLlmConfig = (cid: number) =>
   postJson<LLMConfigTestResult>(`/api/v1/llm-configs/${cid}/test`);
+
+export const getLlmTaskRoutes = () =>
+  getJson<LLMTaskRouteRead[]>('/api/v1/llm-configs/task-routes');
+
+export const updateLlmTaskRoutes = (payload: LLMTaskRoutesUpdateRequest) =>
+  putJson<LLMTaskRouteRead[]>('/api/v1/llm-configs/task-routes', payload);

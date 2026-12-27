@@ -1,8 +1,11 @@
 """Pydantic schemas for project resources."""
 
 from datetime import datetime
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from api_pilot.schemas.domain_context import DomainContextSpec
 
 
 class ProjectCreate(BaseModel):
@@ -11,6 +14,7 @@ class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str | None = None
     auto_approve_on_trial_pass: bool = False
+    domain_context: DomainContextSpec | None = None
 
 
 class ProjectUpdate(BaseModel):
@@ -19,6 +23,7 @@ class ProjectUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = None
     auto_approve_on_trial_pass: bool | None = None
+    domain_context: DomainContextSpec | None = None
 
 
 class ProjectRead(BaseModel):
@@ -30,7 +35,13 @@ class ProjectRead(BaseModel):
     name: str
     description: str | None
     auto_approve_on_trial_pass: bool = False
+    domain_context: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
+
+    @field_validator("domain_context", mode="before")
+    @classmethod
+    def _default_domain_context(cls, value: Any) -> dict[str, Any]:
+        return dict(value) if isinstance(value, dict) else {}
 
 
 class ProjectBundleImportResult(BaseModel):

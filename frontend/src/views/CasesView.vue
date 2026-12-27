@@ -30,6 +30,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Upload,
 } from 'lucide-vue-next';
 import {
@@ -43,12 +44,15 @@ import {
   getCaseYaml,
   importProjectCasesYaml,
   listCaseModules,
+  listCasesByIds,
   listCasesPaged,
+  triageDraftCases,
 } from '@/api/cases';
 import CaseBatchActionBar from '@/components/cases/CaseBatchActionBar.vue';
 import CaseDetailAndSuiteModals from '@/components/cases/CaseDetailAndSuiteModals.vue';
 import CaseModuleTreeSidebar from '@/components/cases/CaseModuleTreeSidebar.vue';
 import CaseBatchUpdateModal from '@/components/cases/CaseBatchUpdateModal.vue';
+import DraftTriagePanel from '@/components/cases/DraftTriagePanel.vue';
 import { useProjectStore } from '@/stores/project';
 import { extractApiErrorMessage } from '@/api/client';
 import { extractHighRiskReviewDetail } from '@/utils/caseRisk';
@@ -59,6 +63,7 @@ import type {
   CaseModuleSummary,
   CaseReviewStatus,
   DataFileSummary,
+  DraftTriageResponse,
   EndpointRead,
   TestCaseBatchUpdateRequest,
   TestCaseRead,
@@ -146,6 +151,8 @@ function resetCaseFilters(): void {
 }
 const checkedRowKeys = ref<number[]>([]);
 const reviewing = ref(false);
+const triaging = ref(false);
+const triageResult = ref<DraftTriageResponse | null>(null);
 const batchDeleting = ref(false);
 const batchUpdating = ref(false);
 const batchExporting = ref(false);
@@ -438,6 +445,15 @@ async function runBatchReviewRequest(
       acknowledge_high_risk: acknowledgeHighRisk,
     });
     message.success(`已完成 ${res.updated} 条用例审核：${formatReviewStatusLabel(res.review_status)}`);
+    if (triageResult.value) {
+      const updatedSet = new Set(res.case_ids);
+      triageResult.value = {
+        ...triageResult.value,
+        items: triageResult.value.items.map((item) =>
+          updatedSet.has(item.case_id) ? { ...item, review_status: res.review_status } : item,
+        ),
+      };
+    }
     await Promise.all([loadCasesPage(), loadModulesOnly()]);
   } catch (error) {
     const highRisk = targetStatus === 'approved' ? extractHighRiskReviewDetail(error) : null;
@@ -486,6 +502,57 @@ async function runBatchReviewRequest(
 async function handleBatchReview(targetStatus: CaseReviewStatus): Promise<void> {
   if (checkedRowKeys.value.length === 0) return;
   await runBatchReviewRequest([...checkedRowKeys.value], targetStatus, false);
+}
+
+async function handleRunDraftTriage(useSelectedIds: boolean): Promise<void> {
+  const envId = projectStore.activeEnvId;
+  if (!envId) {
+    message.warning('请先在顶部环境选择器中选定一个目标测试环境后再执行草稿试跑分流');
+    return;
+  }
+  const selectedIds = useSelectedIds ? [...checkedRowKeys.value] : [];
+  if (useSelectedIds && selectedIds.length === 0) {
+    message.warning('请先勾选需要试跑分流的用例');
+    return;
+  }
+  await runAction(
+    async () => {
+      const res = await triageDraftCases(pid.value, {
+        env_id: envId,
+        case_ids: selectedIds.length > 0 ? selectedIds : null,
+        endpoint_id: selectedIds.length === 0 ? filterEndpointId.value : null,
+        module: selectedIds.length === 0 ? filterModule.value : null,
+        include_non_draft: selectedIds.length > 0,
+      });
+      triageResult.value = res;
+      message.success(
+        `安全试跑分流完成：可一键批准 ${res.summary.ready_to_approve} 条 · 需重点核查 ${res.summary.needs_review} 条 · 高危跳过 ${res.summary.high_risk_manual} 条`,
+      );
+    },
+    { loadingRef: triaging },
+  );
+}
+
+async function handleInspectTriagedCase(caseId: number, mode: 'debug' | 'edit'): Promise<void> {
+  let target = cases.value.find((c) => c.id === caseId) ?? null;
+  if (!target) {
+    try {
+      const loaded = await listCasesByIds(pid.value, [caseId]);
+      target = loaded[0] ?? null;
+    } catch (error) {
+      message.error(extractApiErrorMessage(error));
+      return;
+    }
+  }
+  if (!target) {
+    message.warning(`未找到用例 #${caseId}，可能已被删除`);
+    return;
+  }
+  if (mode === 'debug') {
+    openQuickDebugForm(target);
+  } else {
+    openEditForm(target);
+  }
 }
 
 async function handleBatchDelete(): Promise<void> {
@@ -759,6 +826,7 @@ watch(pid, () => {
   filterKeyword.value = '';
   suppressKeywordWatch = false;
   checkedRowKeys.value = [];
+  triageResult.value = null;
   void loadAll();
 });
 
@@ -821,6 +889,16 @@ onBeforeUnmount(() => {
             <PanelLeftClose v-else :size="14" />
           </template>
           {{ moduleTreeCollapsed ? '展开模块树' : '收起模块树' }}
+        </NButton>
+        <NButton
+          size="small"
+          type="info"
+          secondary
+          :loading="triaging"
+          @click="handleRunDraftTriage(checkedRowKeys.length > 0)"
+        >
+          <template #icon><ShieldCheck :size="14" /></template>
+          {{ checkedRowKeys.length > 0 ? `安全试跑分流 (${checkedRowKeys.length})` : '草稿试跑分流' }}
         </NButton>
         <NButton size="small" secondary @click="handleExportProjectCases">
           <template #icon><Download :size="14" /></template>
@@ -920,14 +998,26 @@ onBeforeUnmount(() => {
           <CaseBatchActionBar
             :selected-count="checkedRowKeys.length"
             :reviewing="reviewing"
+            :triaging="triaging"
             :deleting="batchDeleting"
             :exporting="batchExporting"
             @add-to-suite="openAddToSuiteModal"
             @batch-edit="batchUpdateModalVisible = true"
             @batch-delete="handleBatchDelete"
             @export-pytest="handleExportSelectedPytest"
+            @triage-selected="handleRunDraftTriage(true)"
             @approve-selected="handleBatchReview('approved')"
             @reject-selected="handleBatchReview('rejected')"
+          />
+
+          <DraftTriagePanel
+            v-if="triageResult"
+            :result="triageResult"
+            :approving="reviewing"
+            @approve-safe="(ids) => runBatchReviewRequest(ids, 'approved', false)"
+            @approve-high-risk="(ids) => runBatchReviewRequest(ids, 'approved', false)"
+            @inspect-case="handleInspectTriagedCase"
+            @close="triageResult = null"
           />
 
           <EmptyState

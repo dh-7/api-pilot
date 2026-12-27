@@ -14,7 +14,7 @@ import {
   parseYamlToPayload,
 } from '@/utils/caseFormCodec';
 
-const ALL_33_ASSERTION_TYPES: AssertionType[] = [
+const ALL_38_ASSERTION_TYPES: AssertionType[] = [
   'status_code',
   'jsonpath_eq',
   'jsonpath_ne',
@@ -48,17 +48,22 @@ const ALL_33_ASSERTION_TYPES: AssertionType[] = [
   'success_count_lte',
   'repeat_statuses_eq',
   'repeat_consistent_jsonpath',
+  'ttfb_lt',
+  'sse_event_count_gte',
+  'sse_any_data_contains',
+  'sse_concat_contains',
+  'sse_last_jsonpath_eq',
 ];
 
 describe('caseFormCodec', () => {
-  it('ASSERTION_TYPE_GROUPS 精确包含全部 33 类断言且无重复', () => {
+  it('ASSERTION_TYPE_GROUPS 精确包含全部 38 类断言且无重复', () => {
     const flatValues = ASSERTION_TYPE_GROUPS.flatMap((group) =>
       (group.children ?? []).map((item) => String(item.value)),
     );
-    expect(ASSERTION_TYPE_GROUPS).toHaveLength(4);
-    expect(flatValues).toHaveLength(33);
-    expect(new Set(flatValues).size).toBe(33);
-    expect(new Set(flatValues)).toEqual(new Set(ALL_33_ASSERTION_TYPES));
+    expect(ASSERTION_TYPE_GROUPS).toHaveLength(5);
+    expect(flatValues).toHaveLength(38);
+    expect(new Set(flatValues).size).toBe(38);
+    expect(new Set(flatValues)).toEqual(new Set(ALL_38_ASSERTION_TYPES));
   });
 
   it('createEmptyCaseFormState 保持默认 /health 与 status_code=200 断言', () => {

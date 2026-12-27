@@ -15,6 +15,12 @@ from pydantic import (
     model_validator,
 )
 
+from api_pilot.schemas.pre_vars import (
+    MAX_CASE_PRE_VARS,
+    PreVarStep,
+    validate_case_pre_vars,
+)
+
 CaseType = Literal["positive", "boundary", "negative", "security", "performance", "idempotency"]
 CasePriority = Literal["P0", "P1", "P2", "P3"]
 CasePhase = Literal["setup", "main", "teardown"]
@@ -55,6 +61,11 @@ AssertionType = Literal[
     "repeat_consistent_jsonpath",
     "binary_sha256_eq",
     "binary_size_gte",
+    "ttfb_lt",
+    "sse_event_count_gte",
+    "sse_any_data_contains",
+    "sse_concat_contains",
+    "sse_last_jsonpath_eq",
 ]
 ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
 _PRIORITY_BY_CASE_TYPE: dict[CaseType, CasePriority] = {
@@ -113,8 +124,18 @@ def build_default_test_data(request: "RequestSpec") -> dict[str, Any]:
         data["multipart_body"] = dict(request.multipart_body)
     if request.raw_body is not None:
         data["raw_body"] = request.raw_body
+    if request.graphql is not None:
+        data["graphql"] = request.graphql.model_dump(exclude_none=True)
     if request.timeout_ms is not None:
         data["timeout_ms"] = request.timeout_ms
+    if request.stream_mode is not None:
+        data["stream_mode"] = request.stream_mode
+    if request.max_events is not None:
+        data["max_events"] = request.max_events
+    if request.stream_timeout_ms is not None:
+        data["stream_timeout_ms"] = request.stream_timeout_ms
+    if request.stop_on_data is not None:
+        data["stop_on_data"] = request.stop_on_data
     if not data:
         data["path"] = request.path
     return data
@@ -238,6 +259,17 @@ def build_default_expected_result(assertions: Sequence["AssertionRule"]) -> str:
             parts.append(f"重放状态码序列匹配 {rule.expected!r}")
         elif rule.type == "repeat_consistent_jsonpath":
             parts.append(f"重放响应 {rule.target} 保持幂等一致")
+        elif rule.type == "ttfb_lt":
+            parts.append(f"流式首字节耗时 TTFB 小于 {rule.expected}ms")
+        elif rule.type == "sse_event_count_gte":
+            parts.append(f"SSE 有效事件数不少于 {rule.expected}")
+        elif rule.type == "sse_any_data_contains":
+            scope = f"事件 {rule.target} " if rule.target else "任一事件 "
+            parts.append(f"SSE {scope}data 包含 {rule.expected!r}")
+        elif rule.type == "sse_concat_contains":
+            parts.append(f"SSE 聚合文本包含 {rule.expected!r}")
+        elif rule.type == "sse_last_jsonpath_eq":
+            parts.append(f"SSE 末帧 JSONPath {rule.target} 等于 {rule.expected!r}")
     return "；".join(parts)
 
 
@@ -283,6 +315,32 @@ class PollConfig(BaseModel):
     until_assertions: list[AssertionRule] = Field(min_length=1)
 
 
+class GraphQLRequestSpec(BaseModel):
+    """声明式 GraphQL over HTTP(POST/JSON) 请求体结构。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1, max_length=65_536)
+    variables: dict[str, Any] = Field(default_factory=dict)
+    operation_name: str | None = Field(default=None, max_length=200)
+
+    @field_validator("query")
+    @classmethod
+    def _clean_query(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("GraphQL query must not be empty")
+        return cleaned
+
+    @field_validator("operation_name")
+    @classmethod
+    def _clean_op_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
 class RequestSpec(BaseModel):
     """Standardized HTTP request specification within TestCaseSpec."""
 
@@ -295,12 +353,25 @@ class RequestSpec(BaseModel):
     form_body: dict[str, Any] | None = None
     multipart_body: dict[str, Any] | None = None
     raw_body: str | None = None
+    graphql: GraphQLRequestSpec | None = None
     timeout_ms: int | None = Field(default=None, ge=100, le=300_000)
+    stream_mode: Literal["sse"] | None = None
+    max_events: int | None = Field(default=None, ge=1, le=500)
+    stream_timeout_ms: int | None = Field(default=None, ge=200, le=300_000)
+    stop_on_data: str | None = Field(default=None, max_length=200)
     repeat: int = Field(default=1, ge=1, le=50)
     repeat_rerender: bool = False
     delay_before_ms: int | None = Field(default=None, ge=0, le=60_000)
     retry: RetryPolicy | None = None
     poll_until: PollConfig | None = None
+
+    @field_validator("stop_on_data")
+    @classmethod
+    def _clean_stop_on_data(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("method")
     @classmethod
@@ -319,6 +390,7 @@ class RequestSpec(BaseModel):
                 ("form_body", self.form_body),
                 ("multipart_body", self.multipart_body),
                 ("raw_body", self.raw_body),
+                ("graphql", self.graphql),
             )
             if val is not None
         ]
@@ -326,6 +398,22 @@ class RequestSpec(BaseModel):
             raise ValueError(
                 f"Only one request body mode may be set, got: {', '.join(active_modes)}"
             )
+        if self.graphql is not None and self.method != "POST":
+            raise ValueError("GraphQL request requires HTTP method POST")
+        if self.stream_mode is None:
+            if (
+                self.max_events is not None
+                or self.stream_timeout_ms is not None
+                or self.stop_on_data is not None
+            ):
+                raise ValueError(
+                    "max_events, stream_timeout_ms, and stop_on_data require stream_mode='sse'"
+                )
+        else:
+            if self.poll_until is not None:
+                raise ValueError("stream_mode='sse' cannot be combined with poll_until")
+            if self.repeat > 1:
+                raise ValueError("stream_mode='sse' cannot be combined with repeat > 1")
         if self.poll_until is not None and self.repeat > 1:
             raise ValueError("poll_until cannot be combined with repeat > 1")
         return self
@@ -348,8 +436,18 @@ def dump_request_spec(request: RequestSpec) -> dict[str, Any]:
         data["multipart_body"] = dict(request.multipart_body)
     if request.raw_body is not None:
         data["raw_body"] = request.raw_body
+    if request.graphql is not None:
+        data["graphql"] = request.graphql.model_dump(exclude_none=True)
     if request.timeout_ms is not None:
         data["timeout_ms"] = request.timeout_ms
+    if request.stream_mode is not None:
+        data["stream_mode"] = request.stream_mode
+    if request.max_events is not None:
+        data["max_events"] = request.max_events
+    if request.stream_timeout_ms is not None:
+        data["stream_timeout_ms"] = request.stream_timeout_ms
+    if request.stop_on_data is not None:
+        data["stop_on_data"] = request.stop_on_data
     if request.repeat != 1:
         data["repeat"] = request.repeat
     if request.repeat_rerender:
@@ -519,10 +617,16 @@ class TestCaseSpec(BaseModel):
     for_each: ForEachSpec | None = None
     auth_profile: str | None = Field(default=None, max_length=64)
     data_checks: list[DataCheckRule] = Field(default_factory=list, max_length=10)
+    pre_vars: list[PreVarStep] = Field(default_factory=list, max_length=MAX_CASE_PRE_VARS)
     contract_key: str | None = Field(default=None, max_length=255)
     request: RequestSpec
     extract: list[ExtractRule] = Field(default_factory=list)
     assertions: list[AssertionRule] = Field(default_factory=list)
+
+    @field_validator("pre_vars")
+    @classmethod
+    def _check_pre_vars(cls, value: list[PreVarStep]) -> list[PreVarStep]:
+        return validate_case_pre_vars(value)
 
     @field_validator("data_file")
     @classmethod
@@ -561,6 +665,8 @@ class TestCaseSpec(BaseModel):
             self.expected_result = self.expected_result.strip()
         self.case_code = self.case_code.strip()
         if self.load_profile is not None:
+            if self.request.stream_mode == "sse":
+                raise ValueError("load_profile cannot be combined with stream_mode='sse'")
             if self.request.retry is not None:
                 raise ValueError("load_profile cannot be combined with request.retry")
             if self.request.poll_until is not None:
@@ -570,6 +676,8 @@ class TestCaseSpec(BaseModel):
             if self.for_each is not None:
                 raise ValueError("load_profile cannot be combined with for_each")
         if self.for_each is not None:
+            if self.request.stream_mode == "sse":
+                raise ValueError("for_each cannot be combined with stream_mode='sse'")
             if self.parameters or self.data_file:
                 raise ValueError("for_each cannot be combined with DDT parameters or data_file")
         return self
@@ -625,7 +733,15 @@ class TestCaseUpdate(BaseModel):
     for_each: ForEachSpec | None = None
     auth_profile: str | None = Field(default=None, max_length=64)
     data_checks: list[DataCheckRule] | None = Field(default=None, max_length=10)
+    pre_vars: list[PreVarStep] | None = Field(default=None, max_length=MAX_CASE_PRE_VARS)
     request: RequestSpec | None = None
+
+    @field_validator("pre_vars")
+    @classmethod
+    def _check_update_pre_vars(cls, value: list[PreVarStep] | None) -> list[PreVarStep] | None:
+        if value is None:
+            return None
+        return validate_case_pre_vars(value)
     extract: list[ExtractRule] | None = None
     assertions: list[AssertionRule] | None = None
     is_ai_generated: bool | None = None
@@ -673,6 +789,7 @@ class TestCaseRead(BaseModel):
     for_each: ForEachSpec | None = None
     auth_profile: str | None = None
     data_checks: list[DataCheckRule] = Field(default_factory=list)
+    pre_vars: list[PreVarStep] = Field(default_factory=list)
     version: int = 1
     yaml_path: str | None = None
     request: RequestSpec = Field(validation_alias=AliasChoices("request", "request_data"))
@@ -899,7 +1016,13 @@ class CaseDebugDraft(BaseModel):
     for_each: ForEachSpec | None = None
     auth_profile: str | None = Field(default=None, max_length=64)
     data_checks: list[DataCheckRule] = Field(default_factory=list, max_length=10)
+    pre_vars: list[PreVarStep] = Field(default_factory=list, max_length=MAX_CASE_PRE_VARS)
     parameters: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("pre_vars")
+    @classmethod
+    def _check_draft_pre_vars(cls, value: list[PreVarStep]) -> list[PreVarStep]:
+        return validate_case_pre_vars(value)
     data_file: str | None = Field(default=None, max_length=500)
     load_profile: LoadProfile | None = None
 
@@ -910,8 +1033,13 @@ class CaseDebugDraft(BaseModel):
 
     @model_validator(mode="after")
     def _check_draft_exclusivity(self) -> "CaseDebugDraft":
-        if self.for_each is not None and (self.parameters or self.data_file):
-            raise ValueError("for_each cannot be combined with DDT parameters or data_file")
+        if self.load_profile is not None and self.request.stream_mode == "sse":
+            raise ValueError("load_profile cannot be combined with stream_mode='sse'")
+        if self.for_each is not None:
+            if self.request.stream_mode == "sse":
+                raise ValueError("for_each cannot be combined with stream_mode='sse'")
+            if self.parameters or self.data_file:
+                raise ValueError("for_each cannot be combined with DDT parameters or data_file")
         return self
 
 

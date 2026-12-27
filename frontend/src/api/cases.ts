@@ -6,6 +6,8 @@ import type {
   CaseReviewStatus,
   CaseType,
   DeleteResponse,
+  DraftTriageRequest,
+  DraftTriageResponse,
   ExportPytestCasesRequest,
   PaginatedResult,
   TestCaseBatchDeleteRequest,
@@ -100,3 +102,8 @@ export const batchUpdateCases = (pid: number, payload: TestCaseBatchUpdateReques
 
 export const exportCasesPytest = (pid: number, payload: ExportPytestCasesRequest) =>
   postJson<Blob>(`/api/v1/projects/${pid}/cases/export-pytest`, payload, { responseType: 'blob' });
+
+export const triageDraftCases = (pid: number, payload: DraftTriageRequest) =>
+  postJson<DraftTriageResponse>(`/api/v1/projects/${pid}/cases/triage-trial`, payload, {
+    timeout: 130000,
+  });

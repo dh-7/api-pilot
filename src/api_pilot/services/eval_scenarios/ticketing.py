@@ -37,6 +37,71 @@ TICKETING_ENV_GLOBAL_VARS: dict[str, Any] = {
     "ticket_username": "alice",
 }
 
+TICKETING_PROJECT_DOMAIN_CONTEXT: dict[str, Any] = {
+    "business_rules": [
+        "创建工单时 estimated_hours 必须严格大于 0，传入 0 或负数时服务端必须返回 HTTP 422",
+        "工单处于终态 closed 后禁止任何状态回退或重新打开操作，必须返回 HTTP 409",
+    ],
+    "state_machines": [
+        {
+            "entity": "ticket",
+            "states": ["open", "in_progress", "closed"],
+            "transitions": ["open -> in_progress", "in_progress -> closed", "open -> closed"],
+            "forbidden_transitions": [
+                "closed -> in_progress (必须返回 HTTP 409)",
+                "closed -> open (必须返回 HTTP 409)",
+            ],
+            "notes": "终态 closed 工单不可回退至进行中或重新打开",
+        }
+    ],
+    "error_codes": [
+        {
+            "code": "ERR_INVALID_HOURS",
+            "http_status": 422,
+            "meaning": "预计工时必须为正数",
+            "when": "POST /tickets 传入 estimated_hours <= 0",
+        },
+        {
+            "code": "ERR_CLOSED_TICKET_IMMUTABLE",
+            "http_status": 409,
+            "meaning": "终态工单禁止再次流转",
+            "when": "对 status=closed 的工单调用 POST /tickets/{ticket_id}/transition",
+        },
+    ],
+    "role_matrix": [
+        "alice: 仅允许操作本人创建的工单，未携带有效 Bearer Token 访问任何业务接口返回 401",
+    ],
+    "code_summary": (
+        "工单号 #1 为历史已关闭示例工单（status='closed', owner='alice'）；"
+        "create_ticket 应校验 estimated_hours > 0；transition_ticket 应禁止 closed 工单流转。"
+    ),
+}
+
+TICKETING_ENDPOINT_DOMAIN_CONTEXTS: dict[tuple[str, str], dict[str, Any]] = {
+    ("POST", "/tickets"): {
+        "business_rules": [
+            "estimated_hours 必须 > 0；0 或负数必须返回 HTTP 422 而不是 201",
+        ],
+    },
+    ("POST", "/tickets/{ticket_id}/transition"): {
+        "state_machines": [
+            {
+                "entity": "ticket",
+                "states": ["open", "in_progress", "closed"],
+                "transitions": ["open -> in_progress", "in_progress -> closed"],
+                "forbidden_transitions": [
+                    "closed -> in_progress (HTTP 409)",
+                    "closed -> open (HTTP 409)",
+                ],
+                "notes": (
+                    "种子工单 ticket_id=1 当前状态为 closed，"
+                    "流转回 in_progress 必须被 409 拦截"
+                ),
+            }
+        ],
+    },
+}
+
 _STATE_LOCK = threading.Lock()
 _DEFECTS_ENABLED = True
 _NEXT_ID = 1
@@ -102,12 +167,23 @@ def _require_bearer_user(
     return user
 
 
-def create_ticketing_app() -> FastAPI:
-    """创建独立工单协同 FastAPI 评测靶标应用。"""
+def create_ticketing_app(*, minimal_doc: bool = False) -> FastAPI:
+    """创建独立工单协同 FastAPI 评测靶标应用（minimal_doc=True 时移除隐式业务规则描述）。"""
     app = FastAPI(
         title="TicketFlow Evaluation Target",
         version="1.0.0",
         description="Ticket collaboration API for automated regression evaluation.",
+    )
+
+    create_desc = (
+        "Create a new ticket."
+        if minimal_doc
+        else "Create a new ticket with positive estimated effort hours."
+    )
+    transition_desc = (
+        "Update ticket status."
+        if minimal_doc
+        else "Transition a ticket status; closed tickets cannot reopen."
     )
 
     @app.post(
@@ -130,7 +206,7 @@ def create_ticketing_app() -> FastAPI:
         "/tickets",
         status_code=status.HTTP_201_CREATED,
         summary="创建工单",
-        description="Create a new ticket with positive estimated effort hours.",
+        description=create_desc,
     )
     def create_ticket(
         payload: TicketCreateRequest,
@@ -187,7 +263,7 @@ def create_ticketing_app() -> FastAPI:
     @app.post(
         "/tickets/{ticket_id}/transition",
         summary="流转工单状态",
-        description="Transition a ticket status; closed tickets cannot reopen.",
+        description=transition_desc,
     )
     def transition_ticket(
         ticket_id: int,
@@ -215,8 +291,10 @@ def create_ticketing_app() -> FastAPI:
 
 __all__ = [
     "TICKETING_DEFECT_CATALOG",
+    "TICKETING_ENDPOINT_DOMAIN_CONTEXTS",
     "TICKETING_ENV_AUTH_CONFIG",
     "TICKETING_ENV_GLOBAL_VARS",
+    "TICKETING_PROJECT_DOMAIN_CONTEXT",
     "create_ticketing_app",
     "reset_ticketing_state",
 ]

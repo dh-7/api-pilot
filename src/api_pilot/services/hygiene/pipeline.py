@@ -1,4 +1,4 @@
-"""声明式用例卫生规则管线（H1 ~ H19）。
+"""声明式用例卫生规则管线（H1 ~ H20）。
 
 显式声明每条规则的 `id`、`stage: pre|post`、`order`、`scope: batch|case` 与适用条件，
 保证前置与后置卫生规则按确定顺序串联执行并维持与历史实现 100% 等价的行为。
@@ -23,6 +23,7 @@ from api_pilot.services.hygiene.assertion_rules import (
     _apply_h14_exists_expected_normalize,
     _apply_h15_leak_pattern_schema_conflict,
     _apply_h18_body_text_assertion_hygiene,
+    _apply_h20_graphql_errors_guard,
 )
 from api_pilot.services.hygiene.auth_rules import (
     _apply_h5_unauth_header_guard,
@@ -198,9 +199,13 @@ def _h17_case(spec: TestCaseSpec, ctx: HygieneContext) -> tuple[TestCaseSpec, li
     )
 
 
-# 全部 19 条卫生规则的单一声明式事实源：
+def _h20_case(spec: TestCaseSpec, ctx: HygieneContext) -> tuple[TestCaseSpec, list[HygieneWarning]]:
+    return _apply_h20_graphql_errors_guard(spec, ctx.endpoint)
+
+
+# 全部 20 条卫生规则的单一声明式事实源：
 # - pre 阶段顺序：H7 -> H19 -> H9 -> H10 -> H8 -> H11 -> H13 -> H14 -> H18 -> H16
-# - post 阶段顺序：H2 -> H1 -> H3 -> H4 -> H15 -> H6 -> H12 -> H5 -> H17
+# - post 阶段顺序：H2 -> H1 -> H3 -> H4 -> H15 -> H6 -> H12 -> H5 -> H17 -> H20
 HYGIENE_RULES: tuple[HygieneRule, ...] = (
     # ---------------- pre stage（接地清洗前） ----------------
     HygieneRule(
@@ -361,6 +366,16 @@ HYGIENE_RULES: tuple[HygieneRule, ...] = (
         order=90,
         description="委托 case_risk.py 检测高危破坏性写操作并留痕告警",
         apply_case=_h17_case,
+    ),
+    HygieneRule(
+        id="H20",
+        name="H20_graphql_errors_guard",
+        stage="post",
+        order=95,
+        description=(
+            "GraphQL 正向用例补齐 $.errors 不存在校验，负向/安全 200 用例提示校验错误体"
+        ),
+        apply_case=_h20_case,
     ),
 )
 

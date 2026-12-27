@@ -33,6 +33,17 @@ from api_pilot.schemas.auth import (
     UserUpdate as UserUpdate,
 )
 from api_pilot.schemas.common import DeleteResponse as DeleteResponse
+from api_pilot.schemas.domain_context import (
+    DOMAIN_CONTEXT_CODE_SUMMARY_MAX_CHARS as DOMAIN_CONTEXT_CODE_SUMMARY_MAX_CHARS,
+    DOMAIN_CONTEXT_MAX_TOTAL_CHARS as DOMAIN_CONTEXT_MAX_TOTAL_CHARS,
+    DomainContextBudgetPreview as DomainContextBudgetPreview,
+    DomainContextSpec as DomainContextSpec,
+    DomainContextStats as DomainContextStats,
+    DomainErrorCode as DomainErrorCode,
+    DomainStateMachine as DomainStateMachine,
+    EndpointDomainContextRead as EndpointDomainContextRead,
+    ProjectDomainContextRead as ProjectDomainContextRead,
+)
 from api_pilot.schemas.endpoint import (
     CategoryCoverageRead as CategoryCoverageRead,
     CoveragePointRead as CoveragePointRead,
@@ -41,6 +52,9 @@ from api_pilot.schemas.endpoint import (
     EndpointCoverageReport as EndpointCoverageReport,
     EndpointDiffItem as EndpointDiffItem,
     EndpointRead as EndpointRead,
+    GraphQLTextDiffRequest as GraphQLTextDiffRequest,
+    GraphQLTextImportRequest as GraphQLTextImportRequest,
+    GraphQLUrlImportRequest as GraphQLUrlImportRequest,
     HarImportResponse as HarImportResponse,
     OpenAPIDiffResult as OpenAPIDiffResult,
     OpenAPIImportResult as OpenAPIImportResult,
@@ -59,10 +73,16 @@ from api_pilot.schemas.environment import (
     EnvironmentYamlImportResult as EnvironmentYamlImportResult,
 )
 from api_pilot.schemas.llm_config import (
+    LLM_TASK_LABELS as LLM_TASK_LABELS,
+    LLM_TASK_TYPES as LLM_TASK_TYPES,
     LLMConfigCreate as LLMConfigCreate,
     LLMConfigRead as LLMConfigRead,
     LLMConfigTestResult as LLMConfigTestResult,
     LLMConfigUpdate as LLMConfigUpdate,
+    LLMTaskRouteItemUpdate as LLMTaskRouteItemUpdate,
+    LLMTaskRouteRead as LLMTaskRouteRead,
+    LLMTaskRoutesUpdateRequest as LLMTaskRoutesUpdateRequest,
+    LLMTaskType as LLMTaskType,
 )
 from api_pilot.schemas.mock_stub import (
     ALLOWED_HTTP_METHODS as ALLOWED_HTTP_METHODS,
@@ -71,6 +91,19 @@ from api_pilot.schemas.mock_stub import (
     MockStubUpdate as MockStubUpdate,
     MockTokenRead as MockTokenRead,
     MockTokenRotateResponse as MockTokenRotateResponse,
+)
+from api_pilot.schemas.pre_vars import (
+    EnvironmentHelperTestRequest as EnvironmentHelperTestRequest,
+    EnvironmentHelperTestResponse as EnvironmentHelperTestResponse,
+    HelperExtractRule as HelperExtractRule,
+    HelperHookConfig as HelperHookConfig,
+    PreVarExprStep as PreVarExprStep,
+    PreVarHelperStep as PreVarHelperStep,
+    PreVarPresetConfig as PreVarPresetConfig,
+    PreVarPresetStep as PreVarPresetStep,
+    PreVarStep as PreVarStep,
+    dump_pre_var_preset_config as dump_pre_var_preset_config,
+    dump_pre_var_step as dump_pre_var_step,
 )
 from api_pilot.schemas.project import (
     ProjectBundleImportResult as ProjectBundleImportResult,
@@ -103,6 +136,7 @@ from api_pilot.schemas.test_case import (
     GenerateCasesResponse as GenerateCasesResponse,
     GenerateFlowRequest as GenerateFlowRequest,
     GenerateFlowResponse as GenerateFlowResponse,
+    GraphQLRequestSpec as GraphQLRequestSpec,
     LoadProfile as LoadProfile,
     PrerequisiteDebugSummary as PrerequisiteDebugSummary,
     RequestSpec as RequestSpec,
@@ -136,4 +170,13 @@ from api_pilot.schemas.test_suite import (
     TestSuiteYamlImportResult as TestSuiteYamlImportResult,
     WebhookTriggerRequest as WebhookTriggerRequest,
     WebhookTriggerResponse as WebhookTriggerResponse,
+)
+from api_pilot.schemas.triage import (
+    DraftTriageItem as DraftTriageItem,
+    DraftTriageRequest as DraftTriageRequest,
+    DraftTriageResponse as DraftTriageResponse,
+    DraftTriageSummary as DraftTriageSummary,
+    TriageBucket as TriageBucket,
+    TriageQualityWarning as TriageQualityWarning,
+    TriageTrialStatus as TriageTrialStatus,
 )

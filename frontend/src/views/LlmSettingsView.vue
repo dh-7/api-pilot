@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref } from 'vue';
 import {
+  NAlert,
   NButton,
+  NCard,
   NCollapse,
   NCollapseItem,
   NDataTable,
@@ -19,21 +21,29 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui';
-import { Bot, Plus, RefreshCw } from 'lucide-vue-next';
+import { Bot, Plus, RefreshCw, Save, Waypoints } from 'lucide-vue-next';
 import EmptyState from '@/components/common/EmptyState.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
 import {
   createLlmConfig,
   deleteLlmConfig,
+  getLlmTaskRoutes,
   listLlmConfigs,
   testLlmConfig,
   updateLlmConfig,
+  updateLlmTaskRoutes,
 } from '@/api/llmConfigs';
 import { useAsyncAction } from '@/composables/useAsyncAction';
 import { useWindowWidth } from '@/composables/useWindowWidth';
-import type { LLMConfigRead, ReasoningEffort } from '@/api/types';
+import type {
+  LLMConfigRead,
+  LLMTaskRouteItemUpdate,
+  LLMTaskRouteRead,
+  ReasoningEffort,
+} from '@/api/types';
 import { useAppStore } from '@/stores/app';
 import { useAuthStore } from '@/stores/auth';
+import { formatTaskRouteSourceLabel } from '@/utils/domainContext';
 import { formatDateTime } from '@/utils/format';
 
 const message = useMessage();
@@ -51,10 +61,73 @@ const canManageLlm = computed(
 );
 
 const configs = ref<LLMConfigRead[]>([]);
+const taskRoutes = ref<LLMTaskRouteRead[]>([]);
+const routeDrafts = ref<Record<string, LLMTaskRouteItemUpdate>>({});
+const routesLoading = ref(false);
+const savingRoutes = ref(false);
 const testingId = ref<number | null>(null);
 const modalVisible = ref(false);
 const saving = ref(false);
 const editingId = ref<number | null>(null);
+
+const routeConfigOptions = computed<SelectOption[]>(() =>
+  configs.value.map((cfg) => ({
+    label: `${cfg.name} (${cfg.model})${cfg.is_default ? ' [全局默认]' : ''}`,
+    value: cfg.id,
+  })),
+);
+
+function syncRouteDrafts(rows: LLMTaskRouteRead[]): void {
+  const next: Record<string, LLMTaskRouteItemUpdate> = {};
+  for (const row of rows) {
+    next[row.task_type] = {
+      task_type: row.task_type,
+      llm_config_id: row.llm_config_id,
+      timeout_seconds: row.timeout_seconds,
+      reasoning_effort: row.reasoning_effort,
+      max_tokens: row.max_tokens,
+      temperature: row.temperature,
+    };
+  }
+  routeDrafts.value = next;
+}
+
+async function loadTaskRoutes(): Promise<void> {
+  await runAction(
+    async () => {
+      const rows = await getLlmTaskRoutes();
+      taskRoutes.value = rows;
+      syncRouteDrafts(rows);
+    },
+    { loadingRef: routesLoading },
+  );
+}
+
+async function handleSaveTaskRoutes(): Promise<void> {
+  const payloadRoutes = taskRoutes.value.map((row) => {
+    const draft = routeDrafts.value[row.task_type];
+    return {
+      task_type: row.task_type,
+      llm_config_id: draft?.llm_config_id ?? null,
+      timeout_seconds: draft?.timeout_seconds ?? null,
+      reasoning_effort: draft?.reasoning_effort || null,
+      max_tokens: draft?.max_tokens ?? null,
+      temperature: draft?.temperature ?? null,
+    };
+  });
+  await runAction(
+    async () => {
+      const updated = await updateLlmTaskRoutes({ routes: payloadRoutes });
+      taskRoutes.value = updated;
+      syncRouteDrafts(updated);
+    },
+    { loadingRef: savingRoutes, successMessage: '任务级模型分层路由已保存并即时生效' },
+  );
+}
+
+async function loadAllLlmData(): Promise<void> {
+  await Promise.all([loadConfigs(), loadTaskRoutes()]);
+}
 
 const form = reactive({
   name: '',
@@ -152,7 +225,7 @@ async function handleSave(): Promise<void> {
         message.success('LLM 配置已创建');
       }
       modalVisible.value = false;
-      await loadConfigs();
+      await loadAllLlmData();
     },
     { loadingRef: saving },
   );
@@ -161,7 +234,7 @@ async function handleSave(): Promise<void> {
 async function handleSetDefault(row: LLMConfigRead): Promise<void> {
   await runAction(async () => {
     await updateLlmConfig(row.id, { is_default: true });
-    await loadConfigs();
+    await loadAllLlmData();
   }, { successMessage: `已将「${row.name}」设为默认 LLM` });
 }
 
@@ -177,7 +250,7 @@ async function handleTest(row: LLMConfigRead): Promise<void> {
 async function handleDelete(row: LLMConfigRead): Promise<void> {
   await runAction(async () => {
     await deleteLlmConfig(row.id);
-    await loadConfigs();
+    await loadAllLlmData();
   }, { successMessage: `已删除配置「${row.name}」` });
 }
 
@@ -302,7 +375,7 @@ const columns = computed<DataTableColumns<LLMConfigRead>>(() => [
 ]);
 
 onMounted(() => {
-  void loadConfigs();
+  void loadAllLlmData();
 });
 </script>
 
@@ -321,10 +394,10 @@ onMounted(() => {
         <NButton
           size="small"
           quaternary
-          :loading="loading"
+          :loading="loading || routesLoading"
           aria-label="刷新 LLM 配置"
           title="刷新"
-          @click="loadConfigs"
+          @click="loadAllLlmData"
         >
           <template #icon><RefreshCw :size="14" /></template>
         </NButton>
@@ -364,6 +437,113 @@ onMounted(() => {
         size="small"
       />
     </div>
+
+    <NCard size="small" style="margin-top: 16px">
+      <template #header>
+        <NSpace align="center" :size="8">
+          <Waypoints :size="16" />
+          <span>任务级模型分层路由（按任务类型绑定低延迟/高精度模型）</span>
+        </NSpace>
+      </template>
+      <template #header-extra>
+        <NButton
+          v-if="canManageLlm"
+          size="small"
+          type="primary"
+          :loading="savingRoutes"
+          :disabled="taskRoutes.length === 0"
+          @click="handleSaveTaskRoutes"
+        >
+          <template #icon><Save :size="14" /></template>
+          保存路由配置
+        </NButton>
+      </template>
+
+      <NAlert type="info" :bordered="false" style="margin-bottom: 12px; font-size: 12px">
+        建议为 <strong>精简生成 (generate_fast)</strong> 与 <strong>受控自愈 (repair)</strong> 绑定高吞吐低延迟模型并适度控制
+        <span class="mono-text">max_tokens</span>；未单独绑定的任务将自动平滑回退至全局默认配置（或 <span class="mono-text">.env</span> 默认值）。
+      </NAlert>
+
+      <NSpace vertical :size="10">
+        <div
+          v-for="row in taskRoutes"
+          :key="row.task_type"
+          class="route-row"
+        >
+          <div class="route-row-head">
+            <NSpace align="center" :size="8" wrap>
+              <strong style="font-size: 13px">{{ row.label }}</strong>
+              <NTag size="tiny" :bordered="false" class="mono-text">{{ row.task_type }}</NTag>
+              <NTag
+                size="tiny"
+                :type="row.effective_source === 'task_route' ? 'success' : 'default'"
+                :bordered="false"
+              >
+                {{ formatTaskRouteSourceLabel(row.effective_source) }}
+              </NTag>
+              <span class="mono-text" style="font-size: 12px; opacity: 0.78">
+                当前生效: {{ row.effective_config_name }} ({{ row.effective_model }}) ·
+                {{ row.effective_timeout_seconds }}s
+                <template v-if="row.effective_max_tokens"> · max {{ row.effective_max_tokens }}</template>
+                <template v-if="row.effective_reasoning_effort"> · effort {{ row.effective_reasoning_effort }}</template>
+              </span>
+            </NSpace>
+          </div>
+
+          <div v-if="routeDrafts[row.task_type]" class="route-controls">
+            <NSelect
+              v-model:value="routeDrafts[row.task_type].llm_config_id"
+              :options="routeConfigOptions"
+              :disabled="!canManageLlm"
+              clearable
+              size="small"
+              placeholder="平滑回退全局默认配置"
+            />
+            <NInputNumber
+              v-model:value="routeDrafts[row.task_type].max_tokens"
+              :disabled="!canManageLlm"
+              :min="256"
+              :max="65536"
+              clearable
+              size="small"
+              placeholder="max_tokens"
+            />
+            <NSelect
+              :value="routeDrafts[row.task_type].reasoning_effort ?? ''"
+              :options="reasoningEffortOptions"
+              :disabled="!canManageLlm"
+              size="small"
+              @update:value="
+                (val: string) => {
+                  if (routeDrafts[row.task_type]) {
+                    routeDrafts[row.task_type].reasoning_effort = (val || null) as ReasoningEffort | null;
+                  }
+                }
+              "
+            />
+            <NInputNumber
+              v-model:value="routeDrafts[row.task_type].temperature"
+              :disabled="!canManageLlm"
+              :min="0"
+              :max="2"
+              :step="0.1"
+              clearable
+              size="small"
+              placeholder="temperature"
+            />
+            <NInputNumber
+              v-model:value="routeDrafts[row.task_type].timeout_seconds"
+              :disabled="!canManageLlm"
+              :min="10"
+              :max="600"
+              clearable
+              size="small"
+              placeholder="超时(s)"
+            />
+          </div>
+        </div>
+      </NSpace>
+    </NCard>
 
     <NModal
       v-model:show="modalVisible"
@@ -448,3 +628,28 @@ onMounted(() => {
     </NModal>
   </div>
 </template>
+
+<style scoped>
+.route-row {
+  padding: 10px 12px;
+  border-radius: var(--ap-radius-md);
+  border: 1px solid var(--ap-border);
+  background: var(--ap-bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.route-controls {
+  display: grid;
+  grid-template-columns: minmax(210px, 2fr) 120px 175px 115px 110px;
+  gap: 8px;
+  align-items: center;
+}
+
+@media (max-width: 960px) {
+  .route-controls {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+</style>

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session, object_session
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.security import safe_load_yaml_bounded
 from api_pilot.models import ProjectDataFile, TestCase, TestSuite
+from api_pilot.schemas.pre_vars import dump_pre_var_step
 from api_pilot.schemas.test_case import (
     CasePriority,
     TestCaseCreate,
@@ -179,6 +180,8 @@ def build_yaml_payload(
         payload["auth_profile"] = str(case.auth_profile).strip()
     if getattr(case, "data_checks", None):
         payload["data_checks"] = [dict(r) for r in (case.data_checks or [])]
+    if getattr(case, "pre_vars", None):
+        payload["pre_vars"] = [dict(s) for s in (case.pre_vars or [])]
     return payload
 
 
@@ -722,6 +725,8 @@ def load_case_execution_payload(
         payload["auth_profile"] = str(case.auth_profile).strip()
     if getattr(case, "data_checks", None):
         payload["data_checks"] = [dict(r) for r in (case.data_checks or [])]
+    if getattr(case, "pre_vars", None):
+        payload["pre_vars"] = [dict(s) for s in (case.pre_vars or [])]
     if endpoint_response_schema:
         payload["endpoint_response_schema"] = dict(endpoint_response_schema)
     return payload
@@ -845,6 +850,7 @@ def apply_spec_to_case(
         spec.auth_profile.strip() if spec.auth_profile and spec.auth_profile.strip() else None
     )
     case.data_checks = [rule.model_dump() for rule in spec.data_checks]
+    case.pre_vars = [dump_pre_var_step(step) for step in spec.pre_vars]
     case.request_data = dump_request_spec(spec.request)
     case.extract_rules = [dump_extract_rule(rule) for rule in spec.extract]
     case.assertions = [rule.model_dump() for rule in spec.assertions]

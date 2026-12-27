@@ -142,6 +142,12 @@ uv run api-pilot export-pytest --suite-id 1 --env-id 1 --out reports/suite_pytes
 # 4. Inspect migrations & run multi-scenario LLM benchmark
 uv run api-pilot migrate --status
 uv run api-pilot eval-llm --scenario all --llm-mode mock --min-score 0.95
+
+# 5. Start thin-wrapper native MCP Server for Cursor / Claude Code / Antigravity
+APIPILOT_SERVER_URL=http://127.0.0.1:8000 APIPILOT_API_TOKEN=ap_live_xxx uv run api-pilot mcp
+
+# 6. Record local HTTP traffic via loopback reverse proxy into deduplicated, redacted HAR 1.2
+uv run api-pilot record --listen 127.0.0.1:8888 --target http://127.0.0.1:8001 --har-out reports/recorded.har
 ```
 
 ---
@@ -160,6 +166,7 @@ powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 - Architecture Decision Records (ADR): [docs/DECISIONS.md](docs/DECISIONS.md)
 - Production Deployment Runbook: [docs/PRODUCTION_RUNBOOK.md](docs/PRODUCTION_RUNBOOK.md)
 - CI/CD & Headless CLI Guide: [docs/CI_CD.md](docs/CI_CD.md)
+- AI Coding MCP & Traffic Recorder Guide: [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md)
 - Security Policy: [SECURITY.md](SECURITY.md)
 - Contributing Guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Changelog: [CHANGELOG.md](CHANGELOG.md)

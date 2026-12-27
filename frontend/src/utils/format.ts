@@ -183,6 +183,11 @@ const ASSERTION_TYPE_LABEL_MAP: Record<string, string> = {
   success_count_lte: '并发成功数上限 (success_count_lte)',
   repeat_statuses_eq: '重放状态码序列 (repeat_statuses_eq)',
   repeat_consistent_jsonpath: '重放结果一致性 (repeat_consistent_jsonpath)',
+  ttfb_lt: 'SSE 首字节耗时上限 (ttfb_lt)',
+  sse_event_count_gte: 'SSE 事件数下限 (sse_event_count_gte)',
+  sse_any_data_contains: 'SSE 任一事件包含 (sse_any_data_contains)',
+  sse_concat_contains: 'SSE 聚合文本包含 (sse_concat_contains)',
+  sse_last_jsonpath_eq: 'SSE 末帧 JSONPath 等于 (sse_last_jsonpath_eq)',
 };
 
 export function formatCaseTypeLabel(caseType: string): string {

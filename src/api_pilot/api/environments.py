@@ -26,6 +26,7 @@ from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.sec.crypto import encrypt_secret_dict, encrypt_secret_value
 from api_pilot.core.sec.redact import (
+    mask_webhook_url,
     redact_sensitive_payload,
     sanitize_headers_snapshot,
 )
@@ -40,9 +41,12 @@ from api_pilot.schemas import (
     EnvironmentAuthTestRequest,
     EnvironmentAuthTestResponse,
     EnvironmentCreate,
+    EnvironmentHelperTestRequest,
+    EnvironmentHelperTestResponse,
     EnvironmentRead,
     EnvironmentUpdate,
     EnvironmentYamlImportResult,
+    dump_pre_var_preset_config,
 )
 from api_pilot.schemas.auth import ProjectRole
 from api_pilot.services import (
@@ -54,6 +58,7 @@ from api_pilot.services import (
     resolve_cases_dir,
     sync_project_environments_yaml,
     test_environment_auth,
+    test_environment_helper,
 )
 from api_pilot.services.auth_service import (
     ROLE_LEVELS,
@@ -92,6 +97,29 @@ def _mask_viewer_global_vars(global_vars: dict[str, Any] | None) -> dict[str, An
     return redacted if isinstance(redacted, dict) else {}
 
 
+def _mask_viewer_helper_hooks(helper_hooks: dict[str, Any] | None) -> dict[str, Any]:
+    """对 viewer 角色额外脱敏 helper_hooks 的 URL 凭证与普通头中的敏感值。"""
+    if not isinstance(helper_hooks, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for name, cfg in helper_hooks.items():
+        if not isinstance(cfg, dict):
+            continue
+        item = dict(cfg)
+        if isinstance(item.get("url"), str):
+            item["url"] = mask_webhook_url(item["url"])
+        item["headers"] = sanitize_headers_snapshot(item.get("headers"), mask_headers=True)
+        out[str(name)] = item
+    return out
+
+
+def _mask_viewer_pre_var_presets(presets: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(presets, dict):
+        return {}
+    redacted = redact_sensitive_payload(presets, mask_sensitive_keys=True)
+    return redacted if isinstance(redacted, dict) else {}
+
+
 @router.get("", response_model=list[EnvironmentRead])
 def list_environments(
     pid: int,
@@ -119,6 +147,8 @@ def list_environments(
                 "default_headers": sanitize_headers_snapshot(
                     item.default_headers, mask_headers=True
                 ),
+                "pre_var_presets": _mask_viewer_pre_var_presets(item.pre_var_presets),
+                "helper_hooks": _mask_viewer_helper_hooks(item.helper_hooks_masked),
             }
         )
         for item in rows
@@ -144,8 +174,9 @@ def _validate_env_urls_payload(
     service_urls: dict[str, str] | None = None,
     auth_config: dict[str, Any] | None = None,
     auth_profiles: dict[str, dict[str, Any]] | None = None,
+    helper_hooks: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[str | None, dict[str, str] | None]:
-    """校验环境及多服务映射 URL（防云元数据 SSRF，允许私网配置在执行器阶段强拦截）。"""
+    """校验环境、多服务映射与外部 Helper Hook URL（防云元数据 SSRF，运行期强拦私网）。"""
     clean_base: str | None = None
     clean_services: dict[str, str] | None = None
     with map_domain_errors({SSRFBlockedError: status.HTTP_400_BAD_REQUEST}):
@@ -160,7 +191,59 @@ def _validate_env_urls_payload(
         if isinstance(auth_profiles, dict):
             for prof_cfg in auth_profiles.values():
                 _validate_single_auth_urls(prof_cfg)
+        if isinstance(helper_hooks, dict):
+            for hook_cfg in helper_hooks.values():
+                if isinstance(hook_cfg, dict) and hook_cfg.get("url"):
+                    hook_cfg["url"] = validate_static_outbound_url(
+                        str(hook_cfg["url"]),
+                        allow_private_networks=True,
+                    )
     return clean_base, clean_services
+
+
+def _encrypt_helper_hooks_for_storage(
+    incoming_hooks: dict[str, dict[str, Any]],
+    *,
+    existing_hooks: dict[str, Any] | None = None,
+    existing_hooks_masked: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """对 helper_hooks.*.secret_headers 强制 AES-GCM 加密，更新时保留掩码占位对应库内密文。"""
+    existing_map = existing_hooks if isinstance(existing_hooks, dict) else {}
+    masked_map = existing_hooks_masked if isinstance(existing_hooks_masked, dict) else {}
+    result: dict[str, dict[str, Any]] = {}
+    for hook_name, raw_cfg in incoming_hooks.items():
+        cfg_copy = dict(raw_cfg)
+        incoming_sec = cfg_copy.get("secret_headers")
+        prev_cfg = existing_map.get(hook_name)
+        prev_sec = (
+            dict(prev_cfg.get("secret_headers") or {})
+            if isinstance(prev_cfg, dict) and isinstance(prev_cfg.get("secret_headers"), dict)
+            else {}
+        )
+        prev_masked_cfg = masked_map.get(hook_name)
+        prev_masked = (
+            dict(prev_masked_cfg.get("secret_headers_masked") or {})
+            if isinstance(prev_masked_cfg, dict)
+            and isinstance(prev_masked_cfg.get("secret_headers_masked"), dict)
+            else {}
+        )
+        next_sec: dict[str, str] = {}
+        if isinstance(incoming_sec, dict):
+            for hk, hv in incoming_sec.items():
+                hk_s = str(hk).strip()
+                if not hk_s or hv is None:
+                    continue
+                hv_s = str(hv)
+                if hv_s in {"", "***", "****"} or (
+                    hk_s in prev_masked and hv_s == prev_masked[hk_s]
+                ):
+                    if hk_s in prev_sec:
+                        next_sec[hk_s] = prev_sec[hk_s]
+                else:
+                    next_sec[hk_s] = encrypt_secret_value(hv_s, force=True)
+        cfg_copy["secret_headers"] = next_sec
+        result[str(hook_name)] = cfg_copy
+    return result
 
 
 @router.post("", response_model=EnvironmentRead, status_code=status.HTTP_201_CREATED)
@@ -181,12 +264,21 @@ def create_environment(
     data_sources_dict = {
         k: v.model_dump() for k, v in (payload.data_sources or {}).items()
     }
+    pre_var_presets_dict = {
+        k: dump_pre_var_preset_config(v)
+        for k, v in (payload.pre_var_presets or {}).items()
+    }
+    raw_helper_hooks_dict = {
+        k: v.model_dump() for k, v in (payload.helper_hooks or {}).items()
+    }
     clean_base, clean_services = _validate_env_urls_payload(
         base_url=payload.base_url,
         service_urls=payload.service_urls,
         auth_config=auth_dict,
         auth_profiles=auth_profiles_dict,
+        helper_hooks=raw_helper_hooks_dict,
     )
+    encrypted_helper_hooks = _encrypt_helper_hooks_for_storage(raw_helper_hooks_dict)
     cleaned_secrets = encrypt_secret_dict(
         {
             str(k): str(v)
@@ -207,6 +299,8 @@ def create_environment(
         auth_config=auth_dict,
         auth_profiles=auth_profiles_dict,
         data_sources=data_sources_dict,
+        pre_var_presets=pre_var_presets_dict,
+        helper_hooks=encrypted_helper_hooks,
     )
     db.add(env)
     db.commit()
@@ -300,6 +394,28 @@ async def test_project_environment_auth(
         return await test_environment_auth(db, pid, payload, settings=settings)
 
 
+@router.post("/test-helper", response_model=EnvironmentHelperTestResponse)
+async def test_project_environment_helper(
+    pid: int,
+    payload: EnvironmentHelperTestRequest,
+    request: Request,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> EnvironmentHelperTestResponse:
+    """在受控隔离子进程中测试外部 HTTP Helper Hook 连通性（maintainer+）。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    await enforce_debug_rate_limit_async(request, principal, settings)
+    response.headers["Cache-Control"] = "no-store"
+    with map_domain_errors(
+        {DebugResourceNotFoundError: status.HTTP_404_NOT_FOUND},
+        dynamic_status_types=(DebugValidationError,),
+        default_status=status.HTTP_400_BAD_REQUEST,
+    ):
+        return await test_environment_helper(db, pid, payload, settings=settings)
+
+
 @router.put("/{eid}", response_model=EnvironmentRead)
 def update_environment(
     pid: int,
@@ -323,6 +439,13 @@ def update_environment(
         updates["data_sources"] = {
             k: v.model_dump() for k, v in payload.data_sources.items()
         }
+    if "pre_var_presets" in updates and payload.pre_var_presets is not None:
+        updates["pre_var_presets"] = {
+            k: dump_pre_var_preset_config(v) for k, v in payload.pre_var_presets.items()
+        }
+    raw_update_hooks: dict[str, dict[str, Any]] | None = None
+    if "helper_hooks" in updates and payload.helper_hooks is not None:
+        raw_update_hooks = {k: v.model_dump() for k, v in payload.helper_hooks.items()}
     clean_base, clean_services = _validate_env_urls_payload(
         base_url=str(updates["base_url"]) if updates.get("base_url") is not None else None,
         service_urls=(
@@ -340,7 +463,14 @@ def update_environment(
             if isinstance(updates.get("auth_profiles"), dict)
             else None
         ),
+        helper_hooks=raw_update_hooks,
     )
+    if raw_update_hooks is not None:
+        updates["helper_hooks"] = _encrypt_helper_hooks_for_storage(
+            raw_update_hooks,
+            existing_hooks=env.helper_hooks,
+            existing_hooks_masked=env.helper_hooks_masked,
+        )
     if clean_base is not None:
         updates["base_url"] = clean_base
     if clean_services is not None:

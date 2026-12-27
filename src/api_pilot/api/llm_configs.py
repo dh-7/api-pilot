@@ -12,7 +12,11 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import get_current_principal, require_superadmin
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
-from api_pilot.core.llm_client import create_async_openai_client, sanitize_llm_error_message
+from api_pilot.core.llm_client import (
+    create_async_openai_client,
+    list_resolved_task_routes,
+    sanitize_llm_error_message,
+)
 from api_pilot.core.sec.crypto import encrypt_secret_value
 from api_pilot.core.security import (
     SSRFBlockedError,
@@ -20,13 +24,16 @@ from api_pilot.core.security import (
     validate_outbound_url,
     validate_outbound_url_async,
 )
-from api_pilot.models import LLMConfig
+from api_pilot.models import LLMConfig, LLMTaskRoute
+from api_pilot.models.base import utc_now
 from api_pilot.schemas import (
     DeleteResponse,
     LLMConfigCreate,
     LLMConfigRead,
     LLMConfigTestResult,
     LLMConfigUpdate,
+    LLMTaskRouteRead,
+    LLMTaskRoutesUpdateRequest,
 )
 from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
 
@@ -102,6 +109,104 @@ def create_llm_config(
         request=request,
     )
     return cfg
+
+
+@router.get("/task-routes", response_model=list[LLMTaskRouteRead])
+def get_llm_task_routes(
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    _principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> list[LLMTaskRouteRead]:
+    """查询全部任务级 LLM 分层路由配置及当前有效回退模型。"""
+    return [
+        LLMTaskRouteRead.model_validate(item)
+        for item in list_resolved_task_routes(db, settings=settings)
+    ]
+
+
+@router.put("/task-routes", response_model=list[LLMTaskRouteRead])
+def update_llm_task_routes(
+    payload: LLMTaskRoutesUpdateRequest,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
+) -> list[LLMTaskRouteRead]:
+    """批量配置任务级 LLM 路由与单任务精细控量参数（superadmin only）。"""
+    seen_types: set[str] = set()
+    for item in payload.routes:
+        if item.task_type in seen_types:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Duplicate task_type in request: {item.task_type}",
+            )
+        seen_types.add(item.task_type)
+        if item.llm_config_id is not None and db.get(LLMConfig, item.llm_config_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"LLM config {item.llm_config_id} not found",
+            )
+
+    existing_by_type = {
+        str(row.task_type): row
+        for row in db.scalars(select(LLMTaskRoute)).all()
+    }
+    audit_changes: list[dict[str, object]] = []
+    now = utc_now()
+    for item in payload.routes:
+        row = existing_by_type.get(item.task_type)
+        is_empty_route = (
+            item.llm_config_id is None
+            and item.timeout_seconds is None
+            and item.reasoning_effort is None
+            and item.max_tokens is None
+            and item.temperature is None
+        )
+        if is_empty_route:
+            if row is not None:
+                db.delete(row)
+        else:
+            if row is None:
+                row = LLMTaskRoute(
+                    task_type=item.task_type,
+                    llm_config_id=item.llm_config_id,
+                    timeout_seconds=item.timeout_seconds,
+                    reasoning_effort=item.reasoning_effort,
+                    max_tokens=item.max_tokens,
+                    temperature=item.temperature,
+                    updated_at=now,
+                )
+                db.add(row)
+            else:
+                row.llm_config_id = item.llm_config_id
+                row.timeout_seconds = item.timeout_seconds
+                row.reasoning_effort = item.reasoning_effort
+                row.max_tokens = item.max_tokens
+                row.temperature = item.temperature
+                row.updated_at = now
+        audit_changes.append(
+            {
+                "task_type": item.task_type,
+                "llm_config_id": item.llm_config_id,
+                "max_tokens": item.max_tokens,
+                "reasoning_effort": item.reasoning_effort,
+            }
+        )
+
+    db.commit()
+    record_audit_log(
+        db,
+        action="llm_task_routes.update",
+        resource_type="llm_task_route",
+        resource_id=",".join(sorted(seen_types)),
+        principal=principal,
+        detail={"routes": audit_changes},
+        request=request,
+    )
+    return [
+        LLMTaskRouteRead.model_validate(item)
+        for item in list_resolved_task_routes(db, settings=settings)
+    ]
 
 
 @router.get("/{cid}", response_model=LLMConfigRead)

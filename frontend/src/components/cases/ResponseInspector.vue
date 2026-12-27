@@ -20,10 +20,13 @@ import {
 import { CheckCircle2, Copy, Lock, Plus, Terminal, XCircle } from 'lucide-vue-next';
 import type {
   AssertionResultItem,
+  AssertionType,
   CaseDebugResponse,
   ExtractedVarPreview,
   PrerequisiteDebugSummary,
+  SseResponseSnapshot,
 } from '@/api/types';
+import SseTimelineViewer from '@/components/cases/SseTimelineViewer.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import JsonTreePicker from '@/components/common/JsonTreePicker.vue';
 import { formatJsonPretty } from '@/utils/format';
@@ -45,6 +48,7 @@ const emit = defineEmits<{
   'pick-header-assertion': [payload: { name: string; value: string }];
   'pick-binary-sha256': [sha256: string];
   'pick-binary-size': [byteLength: number];
+  'pick-sse-assertion': [payload: { type: AssertionType; target: string; expectedRaw: string }];
 }>();
 
 const message = useMessage();
@@ -148,6 +152,13 @@ const forEachIterations = computed<Array<Record<string, unknown>>>(() => {
   return Array.isArray(raw) ? (raw as Array<Record<string, unknown>>) : [];
 });
 
+const sseSnapshot = computed<SseResponseSnapshot | null>(() => {
+  const raw = actualResp.value.sse;
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as SseResponseSnapshot)
+    : null;
+});
+
 const assertionPassedCount = computed(
   () => (props.result?.assertion_results ?? []).filter((a) => a.passed).length,
 );
@@ -235,8 +246,21 @@ const extractedColumns: DataTableColumns<{
   {
     title: '来源',
     key: 'source',
-    width: 85,
-    render: (row) => h(NTag, { size: 'tiny', bordered: false }, () => row.source),
+    width: 96,
+    render: (row) => {
+      const labelMap: Record<string, string> = {
+        pre_var: '预处理',
+        helper_hook: 'Helper',
+        data_check: '数据校验',
+      };
+      const tagType =
+        row.source === 'pre_var'
+          ? 'primary'
+          : row.source === 'helper_hook'
+            ? 'info'
+            : 'default';
+      return h(NTag, { size: 'tiny', type: tagType, bordered: false }, () => labelMap[row.source] ?? row.source);
+    },
   },
   {
     title: '操作',
@@ -374,6 +398,9 @@ function formatByteSize(bytes: number | null): string {
             HTTP {{ httpStatusCode ?? 'ERR' }}
           </NTag>
           <NTag size="small" :bordered="false" class="mono-text">{{ result.duration_ms }} ms</NTag>
+          <NTag v-if="sseSnapshot" size="small" type="info" :bordered="false" class="mono-text">
+            TTFB {{ sseSnapshot.ttfb_ms }}ms · {{ sseSnapshot.event_count }} 帧
+          </NTag>
           <NTag v-if="binaryByteLength !== null" size="small" :bordered="false" class="mono-text">
             {{ formatByteSize(binaryByteLength) }}
           </NTag>
@@ -443,6 +470,17 @@ function formatByteSize(bytes: number | null): string {
       </NAlert>
 
       <NTabs type="line" size="small" animated>
+        <NTabPane
+          v-if="sseSnapshot"
+          name="sse"
+          :tab="`SSE 时间线 (${sseSnapshot.event_count})`"
+        >
+          <SseTimelineViewer
+            :sse="sseSnapshot"
+            interactive
+            @pick-sse-assertion="emit('pick-sse-assertion', $event)"
+          />
+        </NTabPane>
         <NTabPane name="body" tab="响应体">
           <NSpace vertical :size="8">
             <div class="body-toolbar">

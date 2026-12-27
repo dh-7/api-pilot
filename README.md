@@ -111,7 +111,8 @@ uv run api-pilot eval-llm --scenario ecommerce --llm-mode mock --min-score 0.90 
 
 ## 核心能力全景
 
-- **多源资产与契约 Mock**：OpenAPI 3.x / Swagger 2.0（单文件 / 多文件 `.zip` 跨文件 `$ref` / URL）、HAR 1.2 流量录制、Postman v2.0/v2.1、cURL 导入；字段级契约 Diff 影响分析；项目级无状态契约 Mock 网关（`/mock/{pid}/...`）与可轮转持久化 Mock Token。
+- **多源资产、无侵入录制与契约 Mock**：OpenAPI 3.x / Swagger 2.0（单文件 / 多文件 `.zip` 跨文件 `$ref` / URL）、HAR 1.2、Postman v2.0/v2.1、cURL 导入，以及零内核/零特权的本地回环反向代理录制与 Nginx/JSON 日志采集（`api-pilot record`）；字段级契约 Diff 影响分析；项目级无状态契约 Mock 网关（`/mock/{pid}/...`）与可轮转持久化 Mock Token。
+- **AI Coding 生态原生 MCP Server**：提供严格 Thin HTTP Wrapper 原生 MCP Server（`api-pilot mcp`，支持 `stdio` 与可选 `streamable-http`），通过项目级 `ap_live_` API Token 向 Cursor / Claude Code / Antigravity 暴露 8 个核心验证工具（资产发现、契约 Diff、隔离试跑、套件执行、7 类诊断与仅审不自动 `apply` 的沙箱修复 Diff），详见 [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md)。
 - **专业 QA 执行能力**：33 类响应断言、6 源 4 模式提取、多角色身份槽位 `auth_profiles`（并发单飞 401 刷新 + 故障隔离）、`setup`/`main`/`teardown` 编排与 `setup_failure_policy`（`fail_fast | dependents_only`）、DDT（YAML / CSV / Excel `.xlsx`）、`for_each` / `skip_if` / `repeat` / `poll_until` / 固定协程池压测 `load_profile`、10 个企业加密/签名函数（国密 SM3/SM4、AES-CBC、RSA、JWT）及只读 PG/SQLite/Redis `data_checks`。
 - **企业生产与集群部署**：PostgreSQL 16 + Redis 7 + 无状态 FastAPI API + 独立 `api-pilot worker` 进程池；OIDC / OAuth2 + PKCE 单点登录、项目 RBAC 与不可变审计；`/metrics?scope=process|cluster|all` 与预置 Grafana 大盘；SQLite 热备、PG 事务级备份恢复与跨方言逻辑快照。
 
@@ -150,6 +151,13 @@ uv run api-pilot export-pytest --suite-id 1 --env-id 1 --out reports/suite_pytes
 # 4. 数据库迁移检查与多场景 AI 黄金评测
 uv run api-pilot migrate --status
 uv run api-pilot eval-llm --scenario all --llm-mode mock --min-score 0.95
+
+# 5. 启动薄层原生 MCP Server（供 Cursor / Claude Code / Antigravity 接入）
+$env:APIPILOT_SERVER_URL = "http://127.0.0.1:8000"; $env:APIPILOT_API_TOKEN = "ap_live_xxx"
+uv run api-pilot mcp
+
+# 6. 启动本地回环无侵入 HTTP 录制代理（导出去重脱敏 HAR 1.2 并可选推送，不覆盖权威 OpenAPI）
+uv run api-pilot record --listen 127.0.0.1:8888 --target http://127.0.0.1:8001 --har-out reports/recorded.har
 ```
 
 ---
@@ -168,6 +176,7 @@ powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 - 架构决策账本（ADR）：[docs/DECISIONS.md](docs/DECISIONS.md)
 - 生产部署与运维 Runbook：[docs/PRODUCTION_RUNBOOK.md](docs/PRODUCTION_RUNBOOK.md)
 - CI/CD 与无头 CLI 指南：[docs/CI_CD.md](docs/CI_CD.md)
+- AI Coding MCP 与流量录制指南：[docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md)
 - 安全政策与漏洞披露：[SECURITY.md](SECURITY.md)
 - 参与贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
 - 版本更新日志：[CHANGELOG.md](CHANGELOG.md)

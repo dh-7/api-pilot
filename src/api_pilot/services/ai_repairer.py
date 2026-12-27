@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from api_pilot.core.async_utils import LoopSemaphoreCache
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.llm_client import LLMClient, LLMClientError
+from api_pilot.core.llm_client import LLMClient, LLMClientError, resolve_llm_config
 from api_pilot.core.security import redact_sensitive_payload
 from api_pilot.models import (
     ApiEndpoint,
@@ -22,6 +22,7 @@ from api_pilot.models import (
     CaseResult,
     CaseRevision,
     Environment,
+    Project,
     TestCase,
     TestRun,
     TestSuite,
@@ -29,6 +30,12 @@ from api_pilot.models import (
 from api_pilot.models.base import utc_now
 from api_pilot.schemas.test_case import TestCaseSpec
 from api_pilot.services.ai_diagnoser import NON_REPAIRABLE_CATEGORIES, REPAIRABLE_CATEGORIES
+from api_pilot.services.ai_gen.models import (
+    CancelCheck,
+    ProgressCallback,
+    _notify_progress,
+    _raise_if_cancelled,
+)
 from api_pilot.services.case_risk import assess_single_case_risk_with_db
 from api_pilot.services.case_storage import (
     apply_spec_to_case,
@@ -39,6 +46,7 @@ from api_pilot.services.case_storage import (
     save_case_yaml,
     save_project_data_file,
 )
+from api_pilot.services.domain_context import merge_and_render_domain_context
 from api_pilot.services.isolated_executor import (
     build_env_execution_payload,
     run_isolated_executor,
@@ -56,9 +64,10 @@ STRICT GUARDRAILS:
 3. Keep "summary" concise (<= 2 sentences) and output compact JSON only.
 4. For scope='case_spec', return raw JSON: {"summary": "...", "patched_case": {...}}.
 5. For scope='data_file', return raw JSON: {"summary": "...", "dataset_row_patch": {...}}.
-6. Fields auth_profile, data_checks, load_profile, and request.method are locked by platform
-   guardrails and cannot be changed. When the diagnosis root_cause cites a bound auth_profile
-   mismatch, describe it accurately in "summary" rather than fabricating environment slot bugs."""
+6. Fields auth_profile, data_checks, load_profile, pre_vars (including external helper hooks),
+   and request.method are locked by platform guardrails and cannot be changed. When the diagnosis
+   root_cause cites a bound auth_profile mismatch, describe it accurately in "summary" rather than
+   fabricating environment slot bugs."""
 
 
 class RepairNotFoundError(LookupError):
@@ -96,8 +105,13 @@ def _extract_expected_status_codes(assertions: list[dict[str, Any]]) -> set[int]
 _ASSERTION_STRENGTH_WEIGHT: dict[str, int] = {
     "status_code": 1,
     "response_time_lt": 1,
+    "ttfb_lt": 1,
     "header_exists": 1,
     "jsonpath_exists": 1,
+    "sse_event_count_gte": 2,
+    "sse_any_data_contains": 2,
+    "sse_concat_contains": 2,
+    "sse_last_jsonpath_eq": 3,
     "jsonpath_ne": 2,
     "jsonpath_contains": 2,
     "jsonpath_any_eq": 2,
@@ -189,9 +203,9 @@ def _enforce_repair_invariants(
     orig_spec: dict[str, Any],
     patched_spec: dict[str, Any],
 ) -> dict[str, Any]:
-    """锁定 AI 修复补丁的高敏字段与 HTTP 方法，在生成/验证/应用三阶段保持一致护栏。"""
+    """锁定 AI 修复补丁的高敏字段（含 pre_vars/外部 Helper Hook）与 HTTP 方法，三阶段一致生效。"""
     enforced = dict(patched_spec)
-    for locked_key in ("auth_profile", "data_checks", "load_profile"):
+    for locked_key in ("auth_profile", "data_checks", "load_profile", "pre_vars"):
         if locked_key in orig_spec:
             enforced[locked_key] = orig_spec[locked_key]
         else:
@@ -199,9 +213,14 @@ def _enforce_repair_invariants(
 
     orig_req = orig_spec.get("request")
     patched_req = enforced.get("request")
-    if isinstance(orig_req, dict) and isinstance(patched_req, dict) and orig_req.get("method"):
+    if isinstance(orig_req, dict) and isinstance(patched_req, dict):
         next_req = dict(patched_req)
-        next_req["method"] = orig_req["method"]
+        if orig_req.get("method"):
+            next_req["method"] = orig_req["method"]
+        if "stream_mode" in orig_req:
+            next_req["stream_mode"] = orig_req["stream_mode"]
+        else:
+            next_req.pop("stream_mode", None)
         enforced["request"] = next_req
     return enforced
 
@@ -274,8 +293,11 @@ async def generate_repair_proposal(
     llm_client: LLMClient | None = None,
     cases_dir: Path | None = None,
     user_id: int | None = None,
+    progress_callback: ProgressCallback | None = None,
+    cancel_check: CancelCheck | None = None,
 ) -> CaseRepairProposal:
     """基于诊断归因生成受控 AI 增量修复提案（严格拦截 real_bug 与断言放宽）。"""
+    _raise_if_cancelled(cancel_check)
     case_result = db.get(CaseResult, crid)
     if case_result is None:
         raise RepairNotFoundError(f"Case result {crid} not found")
@@ -316,6 +338,12 @@ async def generate_repair_proposal(
         db.get(ApiEndpoint, hydrated_case.endpoint_id)
         if hydrated_case.endpoint_id is not None
         else None
+    )
+    project_row = db.get(Project, hydrated_case.project_id)
+    merged_domain = merge_and_render_domain_context(
+        project_context=getattr(project_row, "domain_context", None) if project_row else None,
+        endpoint_contexts=[getattr(endpoint, "domain_context", None)] if endpoint else (),
+        purpose="repair",
     )
 
     active_cases_dir = cases_dir or resolve_cases_dir()
@@ -405,6 +433,7 @@ async def generate_repair_proposal(
         "actual_response": safe_actual_resp,
         "assertion_results": safe_assertions,
         "error_msg": safe_error_msg,
+        "domain_context": merged_domain.structured_payload,
     }
     prompt_endpoint_ctx = (
         {
@@ -426,6 +455,12 @@ async def generate_repair_proposal(
         if diagnosis_suggestion
         else ""
     )
+    domain_ctx_section = (
+        f"\nDomain Knowledge Context (read-only business invariants):\n"
+        f"{merged_domain.prompt_text}\n\n"
+        if merged_domain.prompt_text
+        else ""
+    )
     messages = [
         {"role": "system", "content": _REPAIR_SYSTEM_PROMPT},
         {
@@ -436,7 +471,8 @@ async def generate_repair_proposal(
                 f"{diag_suggest_line}"
                 f"Target scope: {target_scope}\n"
                 f"Endpoint contract:\n"
-                f"{json.dumps(prompt_endpoint_ctx, ensure_ascii=False, indent=2)}\n\n"
+                f"{json.dumps(prompt_endpoint_ctx, ensure_ascii=False, indent=2)}\n"
+                f"{domain_ctx_section}"
                 f"Original case spec:\n"
                 f"{serialize_bounded_json(orig_spec_dict, max_chars=8000)}\n\n"
                 f"Target dataset row (if data_file): "
@@ -449,16 +485,40 @@ async def generate_repair_proposal(
         },
     ]
 
+    _raise_if_cancelled(cancel_check)
+    await _notify_progress(
+        progress_callback,
+        "repairing",
+        "正在结合领域上下文与接口契约生成受控修复提案...",
+    )
     active_client = llm_client or LLMClient()
+    resolved_repair_cfg = resolve_llm_config(
+        db,
+        llm_config_id=llm_config_id,
+        task_type="repair",
+        settings=active_client._settings,
+    )
+    # 显式传入 max_tokens 保障默认 <= 4096 控量，同时允许任务路由/模型配置覆盖为更精细预算
+    repair_max_tokens = (
+        resolved_repair_cfg.max_tokens if resolved_repair_cfg.max_tokens is not None else 4096
+    )
     completion = await active_client.chat_completion(
         db,
         messages,
         llm_config_id=llm_config_id,
-        max_tokens=4096,
+        task_type="repair",
+        max_tokens=repair_max_tokens,
         mock_context=mock_context,
         operation_type="repair",
         project_id=hydrated_case.project_id,
         user_id=user_id,
+    )
+
+    _raise_if_cancelled(cancel_check)
+    await _notify_progress(
+        progress_callback,
+        "validating",
+        "正在执行反断言放宽护栏与 Unified Diff 校验...",
     )
 
     try:
@@ -527,6 +587,9 @@ async def generate_repair_proposal(
                 "category": category,
                 "target_scope": target_scope,
                 "summary": summary,
+                "llm_mode": completion.mode,
+                "llm_provider": completion.config.provider,
+                "llm_model": completion.config.model,
             }
         ],
     )
@@ -676,7 +739,7 @@ async def verify_repair_proposal(
         target_payload["for_each"] = (
             patched_spec.for_each.model_dump() if patched_spec.for_each is not None else None
         )
-        # 保留原用例 auth_profile、data_checks 与 load_profile，严禁补丁篡改鉴权/DB 校验/压测
+        # 保留原用例 auth_profile、data_checks、load_profile 与 pre_vars，严禁补丁篡改外部 Hook
         orig_auth_profile = getattr(test_case, "auth_profile", None)
         if orig_auth_profile:
             target_payload["auth_profile"] = orig_auth_profile
@@ -686,6 +749,11 @@ async def verify_repair_proposal(
         orig_load_profile = getattr(test_case, "load_profile", None)
         if orig_load_profile:
             target_payload["load_profile"] = orig_load_profile
+        orig_pre_vars = list(getattr(test_case, "pre_vars", None) or [])
+        if orig_pre_vars:
+            target_payload["pre_vars"] = orig_pre_vars
+        else:
+            target_payload.pop("pre_vars", None)
 
     execution_cases.append(target_payload)
 

@@ -4,7 +4,14 @@ import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from api_pilot.schemas.pre_vars import (
+    HelperHookConfig,
+    PreVarPresetConfig,
+    validate_helper_hooks_map,
+    validate_pre_var_presets_map,
+)
 
 _SERVICE_ALIAS_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
 _RESERVED_AUTH_PROFILES: frozenset[str] = frozenset({"default", "none"})
@@ -244,6 +251,8 @@ class EnvironmentCreate(BaseModel):
     auth_config: EnvironmentAuthConfig | None = None
     auth_profiles: dict[str, EnvironmentAuthConfig] = Field(default_factory=dict)
     data_sources: dict[str, DataSourceConfig] = Field(default_factory=dict)
+    pre_var_presets: dict[str, PreVarPresetConfig] = Field(default_factory=dict)
+    helper_hooks: dict[str, HelperHookConfig] = Field(default_factory=dict)
 
     @field_validator("service_urls")
     @classmethod
@@ -271,6 +280,22 @@ class EnvironmentCreate(BaseModel):
     ) -> dict[str, DataSourceConfig]:
         return _validate_data_sources_map(value)
 
+    @field_validator("pre_var_presets")
+    @classmethod
+    def _check_pre_var_presets(
+        cls,
+        value: dict[str, PreVarPresetConfig],
+    ) -> dict[str, PreVarPresetConfig]:
+        return validate_pre_var_presets_map(value)
+
+    @field_validator("helper_hooks")
+    @classmethod
+    def _check_helper_hooks(
+        cls,
+        value: dict[str, HelperHookConfig],
+    ) -> dict[str, HelperHookConfig]:
+        return validate_helper_hooks_map(value)
+
 
 class EnvironmentUpdate(BaseModel):
     """Payload to update an existing test environment."""
@@ -285,6 +310,8 @@ class EnvironmentUpdate(BaseModel):
     auth_config: EnvironmentAuthConfig | None = None
     auth_profiles: dict[str, EnvironmentAuthConfig] | None = None
     data_sources: dict[str, DataSourceConfig] | None = None
+    pre_var_presets: dict[str, PreVarPresetConfig] | None = None
+    helper_hooks: dict[str, HelperHookConfig] | None = None
 
     @field_validator("service_urls")
     @classmethod
@@ -320,11 +347,31 @@ class EnvironmentUpdate(BaseModel):
             return None
         return _validate_data_sources_map(value)
 
+    @field_validator("pre_var_presets")
+    @classmethod
+    def _check_pre_var_presets(
+        cls,
+        value: dict[str, PreVarPresetConfig] | None,
+    ) -> dict[str, PreVarPresetConfig] | None:
+        if value is None:
+            return None
+        return validate_pre_var_presets_map(value)
+
+    @field_validator("helper_hooks")
+    @classmethod
+    def _check_helper_hooks(
+        cls,
+        value: dict[str, HelperHookConfig] | None,
+    ) -> dict[str, HelperHookConfig] | None:
+        if value is None:
+            return None
+        return validate_helper_hooks_map(value)
+
 
 class EnvironmentRead(BaseModel):
     """Serialized test environment representation."""
 
-    model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
     id: int
     project_id: int
@@ -339,7 +386,28 @@ class EnvironmentRead(BaseModel):
     auth_config: dict[str, Any] | None = None
     auth_profiles: dict[str, Any] = Field(default_factory=dict)
     data_sources: dict[str, Any] = Field(default_factory=dict)
+    pre_var_presets: dict[str, Any] = Field(default_factory=dict)
+    helper_hooks: dict[str, Any] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices("helper_hooks_masked", "helper_hooks"),
+    )
     created_at: datetime
+
+    @field_validator("helper_hooks")
+    @classmethod
+    def _strip_raw_secret_headers(cls, value: dict[str, Any]) -> dict[str, Any]:
+        """兜底剥离任何非脱敏的 secret_headers 原字段，确保 API 绝不泄露明文或密文。"""
+        if not isinstance(value, dict):
+            return {}
+        safe: dict[str, Any] = {}
+        for name, cfg in value.items():
+            if not isinstance(cfg, dict):
+                continue
+            item = {k: v for k, v in cfg.items() if k != "secret_headers"}
+            item.setdefault("secret_headers_masked", {})
+            item.setdefault("secret_header_keys", [])
+            safe[str(name)] = item
+        return safe
 
 
 class EnvironmentYamlImportResult(BaseModel):

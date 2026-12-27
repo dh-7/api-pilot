@@ -293,6 +293,7 @@ def _cmd_eval_llm(args: argparse.Namespace) -> int:
             llm_config_id=args.llm_config_id,
             llm_timeout_seconds=args.timeout,
             scenario=args.scenario,
+            domain_context_mode=getattr(args, "domain_context_mode", "none"),
             settings=settings,
         )
     )

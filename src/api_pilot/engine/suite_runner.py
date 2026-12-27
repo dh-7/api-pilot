@@ -30,42 +30,75 @@ from api_pilot.engine.case_runner import (
 )
 from api_pilot.engine.env_auth import _EnvAuthManager, _MultiProfileAuthRegistry
 from api_pilot.engine.http_transport import _disable_cookie_persistence
+from api_pilot.engine.pre_vars import (
+    case_uses_helper_hook,
+    expand_case_pre_var_steps,
+    run_test_helper_probe,
+)
 
 _REF_TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)(?:\.[^}]*)?\s*\}\}")
 _REF_PATH_BRACE_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 
 
-def _extract_referenced_vars(case_payload: dict[str, Any]) -> set[str]:
-    """精准提取用例引用的上下文根变量名（杜绝 json.dumps 子串匹配误杀短变量名）。"""
+def _extract_referenced_vars(
+    case_payload: dict[str, Any],
+    *,
+    env_pre_var_presets: dict[str, Any] | None = None,
+) -> set[str]:
+    """精准提取用例引用的外部上下文根变量名（按序排除本用例前序 pre_vars 自产变量）。"""
     found: set[str] = set()
+    produced_by_pre_vars: set[str] = set()
 
-    def _walk(node: Any) -> None:
+    def _walk(node: Any, *, exclude: set[str] | None = None) -> None:
         if isinstance(node, str):
             for m in _REF_TEMPLATE_VAR_RE.findall(node):
-                found.add(m)
+                if not exclude or m not in exclude:
+                    found.add(m)
         elif isinstance(node, dict):
             for v in node.values():
-                _walk(v)
+                _walk(v, exclude=exclude)
         elif isinstance(node, list):
             for item in node:
-                _walk(item)
+                _walk(item, exclude=exclude)
+
+    # 先按执行顺序扫描展开后的 pre_vars（前序产出变量不计作外部依赖）
+    expanded_pre, _err = expand_case_pre_var_steps(
+        case_payload.get("pre_vars"),
+        env_pre_var_presets,
+    )
+    for step in expanded_pre:
+        kind = str(step.get("kind") or "expr").strip().lower()
+        if kind == "expr":
+            _walk(step.get("expr"), exclude=produced_by_pre_vars)
+            vname = str(step.get("name") or "").strip()
+            if vname:
+                produced_by_pre_vars.add(vname)
+        elif kind == "helper":
+            _walk(step.get("query"), exclude=produced_by_pre_vars)
+            _walk(step.get("json_body"), exclude=produced_by_pre_vars)
+            for ext in step.get("extract") or []:
+                if isinstance(ext, dict):
+                    vname = str(ext.get("var_name") or "").strip()
+                    if vname:
+                        produced_by_pre_vars.add(vname)
 
     req = case_payload.get("request") or {}
-    _walk(req)
-    _walk(case_payload.get("assertions") or [])
-    _walk(case_payload.get("dataset_rows") or [])
-    _walk(case_payload.get("data_checks") or [])
+    _walk(req, exclude=produced_by_pre_vars)
+    _walk(case_payload.get("assertions") or [], exclude=produced_by_pre_vars)
+    _walk(case_payload.get("dataset_rows") or [], exclude=produced_by_pre_vars)
+    _walk(case_payload.get("data_checks") or [], exclude=produced_by_pre_vars)
 
     if isinstance(req, dict) and isinstance(req.get("path"), str):
         for m in _REF_PATH_BRACE_RE.findall(req["path"]):
-            found.add(m)
+            if m not in produced_by_pre_vars:
+                found.add(m)
 
     for_each = case_payload.get("for_each")
     if isinstance(for_each, dict):
         items_var = str(for_each.get("items_var") or "").strip()
         if items_var:
             root = items_var.split(".", 1)[0].strip()
-            if root and root.isidentifier():
+            if root and root.isidentifier() and root not in produced_by_pre_vars:
                 found.add(root)
 
     skip_if = case_payload.get("skip_if")
@@ -74,12 +107,15 @@ def _extract_referenced_vars(case_payload: dict[str, Any]) -> set[str]:
         if isinstance(left_val, str):
             cleaned_left = left_val.strip()
             if "{{" in cleaned_left:
-                _walk(cleaned_left)
+                _walk(cleaned_left, exclude=produced_by_pre_vars)
             else:
                 root = cleaned_left.split(".", 1)[0].strip()
-                if root and root.isidentifier():
+                if root and root.isidentifier() and root not in produced_by_pre_vars:
                     found.add(root)
 
+    # 剥离引擎内置只读请求元变量
+    found.discard("_req_method")
+    found.discard("_req_path")
     return found
 
 
@@ -103,13 +139,17 @@ def _extract_case_declared_vars(case_payload: dict[str, Any]) -> set[str]:
 def _is_stateless_independent(
     case_payload: dict[str, Any],
     extracted_vars: set[str],
+    *,
+    env_pre_var_presets: dict[str, Any] | None = None,
 ) -> bool:
-    """判定用例是否满足批次内并发安全条件：无上游依赖、不产出变量、无流控且不消费上游提取变量。"""
+    """判定用例是否并发安全：无上游依赖、不产出变量、无 Helper 副作用且不消费上游变量。"""
     if case_payload.get("depends_on"):
         return False
     if case_payload.get("extract"):
         return False
     if case_payload.get("for_each") or case_payload.get("skip_if"):
+        return False
+    if case_uses_helper_hook(case_payload, env_pre_var_presets):
         return False
     data_checks = case_payload.get("data_checks") or []
     if isinstance(data_checks, list):
@@ -118,7 +158,10 @@ def _is_stateless_independent(
                 return False
     if not extracted_vars:
         return True
-    referenced = _extract_referenced_vars(case_payload)
+    referenced = _extract_referenced_vars(
+        case_payload,
+        env_pre_var_presets=env_pre_var_presets,
+    )
     return not (referenced & extracted_vars)
 
 
@@ -239,6 +282,10 @@ def execute_suite_run(
     auth_config = input_payload.get("auth_config")
     auth_profiles = input_payload.get("auth_profiles")
     data_sources = input_payload.get("data_sources")
+    pre_var_presets = input_payload.get("pre_var_presets")
+    helper_hooks = input_payload.get("helper_hooks")
+    active_pre_var_presets = pre_var_presets if isinstance(pre_var_presets, dict) else None
+    active_helper_hooks = helper_hooks if isinstance(helper_hooks, dict) else None
     raw_allowed = input_payload.get("allowed_target_hosts")
     allowed_target_hosts = (
         tuple(str(h).strip() for h in raw_allowed if isinstance(h, str) and h.strip())
@@ -271,6 +318,15 @@ def execute_suite_run(
             sync_client_factory=sync_client_factory,
             disable_cookie_persistence_fn=disable_cookie_persistence_fn,
             env_auth_manager_cls=env_auth_manager_cls,
+        )
+    if input_payload.get("mode") == "test_helper":
+        return run_test_helper_probe(
+            input_payload,
+            global_vars=global_vars,
+            allow_private_networks=allow_private_networks,
+            allowed_target_hosts=allowed_target_hosts,
+            verify_tls=verify_tls,
+            sync_client_factory=sync_client_factory,
         )
 
     parallelism = max(1, min(20, int(input_payload.get("parallelism") or 1)))
@@ -420,7 +476,10 @@ def execute_suite_run(
                     if dep_status in {"failed", "error", "skipped"}:
                         return f"Skipped due to dependency '{dep_code}' ({dep_status})"
             if setup_failure_policy == "dependents_only" and missing_extracted_vars:
-                referenced = _extract_referenced_vars(case_payload)
+                referenced = _extract_referenced_vars(
+                    case_payload,
+                    env_pre_var_presets=active_pre_var_presets,
+                )
                 unresolved_missing = sorted(
                     v
                     for v in (referenced & set(missing_extracted_vars.keys()))
@@ -470,6 +529,9 @@ def execute_suite_run(
                 auth_export_var=auth_export_var,
                 auth_export_vars=auth_export_vars_set,
                 data_sources=active_data_sources,
+                pre_var_presets=active_pre_var_presets,
+                helper_hooks=active_helper_hooks,
+                sync_client_factory=sync_client_factory,
             )
 
         def _flush_parallel_batch(batch: list[dict[str, Any]]) -> None:
@@ -542,7 +604,11 @@ def execute_suite_run(
                     and not uses_failed_default_auth
                     and dep_skip_preview is None
                     and not str(case_payload.get("pre_skip_reason") or "").strip()
-                    and _is_stateless_independent(case_payload, extracted_vars)
+                    and _is_stateless_independent(
+                        case_payload,
+                        extracted_vars,
+                        env_pre_var_presets=active_pre_var_presets,
+                    )
                 ):
                     parallel_batch.append(case_payload)
                     continue

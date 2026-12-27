@@ -44,7 +44,12 @@ export type AssertionType =
   | 'rps_gt'
   | 'success_count_lte'
   | 'repeat_statuses_eq'
-  | 'repeat_consistent_jsonpath';
+  | 'repeat_consistent_jsonpath'
+  | 'ttfb_lt'
+  | 'sse_event_count_gte'
+  | 'sse_any_data_contains'
+  | 'sse_concat_contains'
+  | 'sse_last_jsonpath_eq';
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS';
 export type TestRunStatus =
   | 'pending'

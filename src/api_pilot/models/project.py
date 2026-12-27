@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, event
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, event, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api_pilot.core.db import Base
@@ -30,6 +30,12 @@ class Project(Base):
     auto_approve_on_trial_pass: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
+        nullable=False,
+    )
+    domain_context: Mapped[dict[str, Any]] = mapped_column(
+        JsonVariant,
+        default=dict,
+        server_default=text("'{}'"),
         nullable=False,
     )
     created_at: Mapped[datetime] = mapped_column(
@@ -112,6 +118,18 @@ class Environment(Base):
         default=dict,
         nullable=False,
     )
+    pre_var_presets: Mapped[dict[str, Any]] = mapped_column(
+        JsonVariant,
+        default=dict,
+        server_default=text("'{}'"),
+        nullable=False,
+    )
+    helper_hooks: Mapped[dict[str, Any]] = mapped_column(
+        JsonVariant,
+        default=dict,
+        server_default=text("'{}'"),
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,
@@ -144,10 +162,70 @@ class Environment(Base):
         merged.update(self.decrypted_secret_vars)
         return merged
 
+    @property
+    def decrypted_helper_hooks(self) -> dict[str, dict[str, Any]]:
+        """返回内存解密 secret_headers 后的 helper_hooks 副本，仅限执行期注入子进程使用。"""
+        raw = self.helper_hooks
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for name, cfg in raw.items():
+            if not isinstance(cfg, dict):
+                continue
+            item = dict(cfg)
+            item["headers"] = dict(cfg.get("headers") or {})
+            item["secret_headers"] = decrypt_secret_dict(cfg.get("secret_headers"))
+            out[str(name)] = item
+        return out
+
+    @property
+    def helper_hooks_masked(self) -> dict[str, dict[str, Any]]:
+        """返回脱敏后的 helper_hooks 视图（永不暴露 secret_headers 明文或密文）。"""
+        raw = self.helper_hooks
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for name, cfg in raw.items():
+            if not isinstance(cfg, dict):
+                continue
+            sec_raw = cfg.get("secret_headers")
+            sec_dict = sec_raw if isinstance(sec_raw, dict) else {}
+            item = {k: v for k, v in cfg.items() if k != "secret_headers"}
+            item["headers"] = dict(cfg.get("headers") or {})
+            item["secret_headers_masked"] = mask_secret_dict(sec_dict)
+            item["secret_header_keys"] = sorted(str(k) for k in sec_dict)
+            out[str(name)] = item
+        return out
+
+    @property
+    def helper_secret_values(self) -> list[str]:
+        """提取全部已解密的 helper_hooks.secret_headers 值列表，供全链路脱敏注册。"""
+        values: list[str] = []
+        for cfg in self.decrypted_helper_hooks.values():
+            for v in (cfg.get("secret_headers") or {}).values():
+                if isinstance(v, str) and v:
+                    values.append(v)
+        return values
+
 
 @event.listens_for(Environment, "before_insert")
 @event.listens_for(Environment, "before_update")
 def _encrypt_environment_secrets(_mapper: Any, _connection: Any, target: Environment) -> None:
-    """Ensure Environment.secret_vars values are always encrypted at rest."""
+    """Ensure Environment.secret_vars and helper_hooks.*.secret_headers are encrypted at rest."""
     if target.secret_vars:
         target.secret_vars = encrypt_secret_dict(target.secret_vars)
+    if isinstance(target.helper_hooks, dict) and target.helper_hooks:
+        encrypted_hooks: dict[str, Any] = {}
+        changed = False
+        for name, cfg in target.helper_hooks.items():
+            if not isinstance(cfg, dict):
+                encrypted_hooks[name] = cfg
+                continue
+            item = dict(cfg)
+            sec_headers = item.get("secret_headers")
+            if isinstance(sec_headers, dict) and sec_headers:
+                item["secret_headers"] = encrypt_secret_dict(sec_headers)
+                changed = True
+            encrypted_hooks[name] = item
+        if changed:
+            target.helper_hooks = encrypted_hooks

@@ -35,16 +35,21 @@ from api_pilot.core.llm_client import (
     LLMQuotaExceededError,
 )
 from api_pilot.core.security import parse_csv_list, read_upload_bytes_limited
-from api_pilot.models import ApiEndpoint, Environment
+from api_pilot.models import ApiEndpoint, Environment, Project
 from api_pilot.schemas import (
     CurlImportRequest,
     CurlImportResponse,
+    DomainContextSpec,
     EndpointCoverageReport,
+    EndpointDomainContextRead,
     EndpointRead,
     GenerateCasesRequest,
     GenerateCasesResponse,
     GenerateFlowRequest,
     GenerateFlowResponse,
+    GraphQLTextDiffRequest,
+    GraphQLTextImportRequest,
+    GraphQLUrlImportRequest,
     HarImportResponse,
     OpenAPIDiffResult,
     OpenAPIImportResult,
@@ -58,6 +63,8 @@ from api_pilot.schemas import (
 )
 from api_pilot.services import (
     OpenAPIUrlFetchError,
+    diff_graphql_for_project,
+    diff_graphql_text_for_project,
     diff_openapi_for_project,
     diff_openapi_url_for_project,
     evaluate_endpoint_coverage,
@@ -65,6 +72,9 @@ from api_pilot.services import (
     generate_flow_for_endpoints,
     generate_test_cases_for_endpoint,
     import_curl_to_project,
+    import_graphql_for_project,
+    import_graphql_text_for_project,
+    import_graphql_url_for_project,
     import_har_to_project,
     import_openapi_for_project,
     import_openapi_url_for_project,
@@ -72,8 +82,20 @@ from api_pilot.services import (
     list_project_endpoints_paginated,
     resolve_cases_dir,
 )
-from api_pilot.services.auth_service import AuthPrincipal
-from api_pilot.specs import CurlParseError, HarParseError, OpenAPIParseError, PostmanParseError
+from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
+from api_pilot.services.domain_context import (
+    build_endpoint_budget_preview,
+    compute_domain_context_stats,
+    dump_domain_context_for_storage,
+    parse_domain_context,
+)
+from api_pilot.specs import (
+    CurlParseError,
+    GraphQLParseError,
+    HarParseError,
+    OpenAPIParseError,
+    PostmanParseError,
+)
 
 router = APIRouter(prefix="/projects/{pid}", tags=["endpoints"])
 endpoint_actions_router = APIRouter(tags=["endpoints"])
@@ -217,6 +239,174 @@ async def diff_openapi_url(
             max_response_bytes=settings.max_upload_bytes,
         )
     except (OpenAPIParseError, OpenAPIUrlFetchError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post("/graphql/import", response_model=OpenAPIImportResult)
+def import_graphql_file(
+    pid: int,
+    file: Annotated[UploadFile, File(...)],
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    endpoint_path: Annotated[str, Query(max_length=300)] = "/graphql",
+    sync_deprecated: Annotated[bool, Query()] = False,
+    remove_deprecated: Annotated[bool, Query()] = False,
+) -> OpenAPIImportResult:
+    """上传 GraphQL Introspection JSON 或 SDL（.graphql/.gql）文件导入为标准化端点资产。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
+    try:
+        result = import_graphql_for_project(
+            db,
+            pid,
+            raw_bytes,
+            endpoint_path=endpoint_path,
+            sync_deprecated=sync_deprecated,
+            remove_deprecated=remove_deprecated,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except GraphQLParseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    endpoints = [EndpointRead.model_validate(ep) for ep in result.endpoints]
+    return OpenAPIImportResult(
+        project_id=pid,
+        total=len(endpoints),
+        created=result.created,
+        updated=result.updated,
+        deprecated=result.deprecated,
+        removed=result.removed,
+        endpoints=endpoints,
+    )
+
+
+@router.post("/graphql/import-text", response_model=OpenAPIImportResult)
+def import_graphql_text_route(
+    pid: int,
+    payload: GraphQLTextImportRequest,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> OpenAPIImportResult:
+    """粘贴 GraphQL Introspection JSON 或 SDL 文本导入端点资产。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    try:
+        result = import_graphql_text_for_project(
+            db,
+            pid,
+            payload.schema_text,
+            endpoint_path=payload.endpoint_path,
+            sync_deprecated=payload.sync_deprecated,
+            remove_deprecated=payload.remove_deprecated,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except GraphQLParseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    endpoints = [EndpointRead.model_validate(ep) for ep in result.endpoints]
+    return OpenAPIImportResult(
+        project_id=pid,
+        total=len(endpoints),
+        created=result.created,
+        updated=result.updated,
+        deprecated=result.deprecated,
+        removed=result.removed,
+        endpoints=endpoints,
+    )
+
+
+@router.post("/graphql/import-url", response_model=OpenAPIImportResult)
+async def import_graphql_url_route(
+    pid: int,
+    payload: GraphQLUrlImportRequest,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> OpenAPIImportResult:
+    """向远端 GraphQL 端点执行受控 Introspection 查询并同步端点资产。"""
+    require_project_access(db, principal, pid, min_role="maintainer")
+    if db.in_transaction():
+        db.rollback()
+    await enforce_debug_rate_limit_async(request, principal, settings)
+    try:
+        result = await import_graphql_url_for_project(
+            db,
+            pid,
+            payload.url,
+            endpoint_path=payload.endpoint_path,
+            headers=payload.headers,
+            timeout_seconds=payload.timeout_seconds,
+            sync_deprecated=payload.sync_deprecated,
+            remove_deprecated=payload.remove_deprecated,
+            allow_private_networks=settings.allow_private_network_urls,
+            allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
+            max_response_bytes=settings.max_upload_bytes,
+            cases_dir=resolve_cases_dir(settings),
+        )
+    except (GraphQLParseError, OpenAPIUrlFetchError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    endpoints = [EndpointRead.model_validate(ep) for ep in result.endpoints]
+    return OpenAPIImportResult(
+        project_id=pid,
+        total=len(endpoints),
+        created=result.created,
+        updated=result.updated,
+        deprecated=result.deprecated,
+        removed=result.removed,
+        endpoints=endpoints,
+    )
+
+
+@router.post("/graphql/diff", response_model=OpenAPIDiffResult)
+def diff_graphql_file_route(
+    pid: int,
+    file: Annotated[UploadFile, File(...)],
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    endpoint_path: Annotated[str, Query(max_length=300)] = "/graphql",
+) -> OpenAPIDiffResult:
+    """上传 GraphQL Introspection JSON 或 SDL 预览字段级 Diff 与受影响用例分析。"""
+    require_project_access(db, principal, pid, min_role="viewer")
+    raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
+    try:
+        return diff_graphql_for_project(db, pid, raw_bytes, endpoint_path=endpoint_path)
+    except GraphQLParseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post("/graphql/diff-text", response_model=OpenAPIDiffResult)
+def diff_graphql_text_route(
+    pid: int,
+    payload: GraphQLTextDiffRequest,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> OpenAPIDiffResult:
+    """粘贴 GraphQL Introspection JSON 或 SDL 预览字段级 Diff 与受影响用例分析。"""
+    require_project_access(db, principal, pid, min_role="viewer")
+    try:
+        return diff_graphql_text_for_project(
+            db, pid, payload.schema_text, endpoint_path=payload.endpoint_path
+        )
+    except GraphQLParseError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
@@ -403,6 +593,77 @@ def get_project_coverage(
         pid,
         cases_dir=resolve_cases_dir(settings),
         include_spec_deprecated=include_spec_deprecated,
+    )
+
+
+@endpoint_actions_router.get(
+    "/endpoints/{eid}/domain-context",
+    response_model=EndpointDomainContextRead,
+)
+def get_endpoint_domain_context(
+    eid: int,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> EndpointDomainContextRead:
+    """获取端点级持久化领域业务上下文及与项目级合并后的 Prompt 预算预览（viewer+）。"""
+    endpoint = get_or_404(db, ApiEndpoint, eid, "Endpoint")
+    project = require_project_access(db, principal, endpoint.project_id, min_role="viewer")
+    spec = parse_domain_context(getattr(endpoint, "domain_context", None))
+    return EndpointDomainContextRead(
+        endpoint_id=endpoint.id,
+        project_id=endpoint.project_id,
+        domain_context=spec,
+        stats=compute_domain_context_stats(spec),
+        budget_preview=build_endpoint_budget_preview(
+            getattr(project, "domain_context", None),
+            spec,
+        ),
+    )
+
+
+@endpoint_actions_router.put(
+    "/endpoints/{eid}/domain-context",
+    response_model=EndpointDomainContextRead,
+)
+def update_endpoint_domain_context(
+    eid: int,
+    payload: DomainContextSpec,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> EndpointDomainContextRead:
+    """更新端点级持久化领域业务上下文（maintainer+，不修改 contract_hash，写审计日志）。"""
+    endpoint = get_or_404(db, ApiEndpoint, eid, "Endpoint")
+    project = require_project_access(db, principal, endpoint.project_id, min_role="maintainer")
+    endpoint.domain_context = dump_domain_context_for_storage(payload)
+    db.commit()
+    db.refresh(endpoint)
+    stats = compute_domain_context_stats(payload)
+    record_audit_log(
+        db,
+        action="endpoint.update_domain_context",
+        resource_type="endpoint",
+        resource_id=endpoint.id,
+        project_id=endpoint.project_id,
+        principal=principal,
+        detail={
+            "method": endpoint.method,
+            "path": endpoint.path,
+            "business_rules_count": stats.business_rules_count,
+            "state_machines_count": stats.state_machines_count,
+            "error_codes_count": stats.error_codes_count,
+            "role_matrix_count": stats.role_matrix_count,
+            "total_chars": stats.total_chars,
+        },
+        request=request,
+    )
+    proj_ctx = getattr(project, "domain_context", None) if isinstance(project, Project) else None
+    return EndpointDomainContextRead(
+        endpoint_id=endpoint.id,
+        project_id=endpoint.project_id,
+        domain_context=payload,
+        stats=stats,
+        budget_preview=build_endpoint_budget_preview(proj_ctx, payload),
     )
 
 

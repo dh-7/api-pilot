@@ -360,10 +360,53 @@ def _build_target_app_mock_cases(
     return _lookup_table(_TARGET_APP_TABLE, method, path, strategies)
 
 
+def _domain_ctx_has_closed_transition_rule(
+    ep_description: str | None,
+    domain_ctx: dict[str, Any] | None,
+) -> bool:
+    """判断接口文档或持久化领域上下文是否明确声明了 closed 终态不可回退规则。"""
+    if isinstance(ep_description, str) and "closed" in ep_description.lower():
+        return True
+    if not isinstance(domain_ctx, dict):
+        return False
+    for sm in domain_ctx.get("state_machines") or []:
+        if isinstance(sm, dict) and sm.get("forbidden_transitions"):
+            joined = " ".join(str(x) for x in sm["forbidden_transitions"]).lower()
+            if "closed" in joined:
+                return True
+    for rule in domain_ctx.get("business_rules") or []:
+        if "closed" in str(rule).lower():
+            return True
+    return False
+
+
 def _build_ticketing_mock_cases(
-    method: str, path: str, strategies: Sequence[CaseType]
+    method: str,
+    path: str,
+    strategies: Sequence[CaseType],
+    *,
+    ep_description: str | None = None,
+    domain_context: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]] | None:
-    """为 ticketing 工单评测靶标提供离线确定性用例模板（含 T1/T2 缺陷探测）。"""
+    """为 ticketing 工单评测靶标提供离线确定性用例模板（无规则文档缺失时客观漏测状态机终态）。"""
+    key = (method.upper(), path)
+    if key == ("POST", "/tickets/{ticket_id}/transition") and not (
+        _domain_ctx_has_closed_transition_rule(ep_description, domain_context)
+    ):
+        # 模拟 OpenAPI 缺少状态机说明且无持久化领域规则时的真实漏测（仅发 404 探测）
+        if "negative" in strategies:
+            return [
+                _c(
+                    "POST /tickets/{ticket_id}/transition - 异常 - 不存在工单返回404",
+                    "negative",
+                    "POST",
+                    "/tickets/99999/transition",
+                    [404],
+                    headers=_TICKET_HDR,
+                    body={"target_status": "in_progress"},
+                )
+            ]
+        return []
     return _lookup_table(_TICKETING_TABLE, method, path, strategies)
 
 
@@ -639,9 +682,21 @@ def _generate_mock_diagnosis(mock_context: dict[str, Any]) -> str:
         )
     if method == "POST" and "/tickets/" in path and trim_path.endswith("/transition") and sc == 200:
         ts = req_body.get("target_status")
+        ep_desc = ep_info.get("description") if isinstance(ep_info, dict) else None
+        dom_ctx = mock_context.get("domain_context") if isinstance(mock_context, dict) else None
+        if not _domain_ctx_has_closed_transition_rule(ep_desc, dom_ctx):
+            # 复现 DOGFOODING_REPORT F3：文档缺失且无持久化领域规则时易将状态机缺陷误判为数据问题
+            return _diag_resp(
+                "invalid_test_data", 0.68, True,
+                f"{prefix}缺少状态机文档依据，服务端返回 HTTP 200 允许流转至 {ts}，"
+                "疑似测试数据前置状态与预期不符。",
+                [*ev, f"target_status={ts}, HTTP 200"],
+                "请核实目标工单前置状态并更新测试用例预期。",
+            )
         return _diag_resp(
             "real_bug", 0.95, False,
-            f"{prefix}状态机校验缺失：允许 closed 终态工单回退为 {ts}（返回 HTTP 200）。",
+            f"{prefix}状态机校验缺失：根据领域状态机规范，禁止 closed 终态工单回退为 {ts}"
+            "（服务端返回 HTTP 200）。",
             [*ev, f"target_status={ts}, HTTP 200"],
             "请在状态流转接口拦截终态回退并返回 HTTP 409 Conflict。",
         )
@@ -961,6 +1016,121 @@ def _enrich_mock_eight_elements(
     return enriched
 
 
+def _build_graphql_mock_cases(
+    req_schema: dict[str, Any],
+    strategies: Sequence[CaseType],
+) -> list[dict[str, Any]] | None:
+    """为 GraphQL 契约端点生成离线确定性测试用例（默认正向查 $.errors 不存在，负向查错误结构）。"""
+    if req_schema.get("protocol") != "graphql" or not isinstance(req_schema.get("graphql"), dict):
+        return None
+    gql_meta = req_schema["graphql"]
+    ep_path = str(gql_meta.get("endpoint_path") or "/graphql")
+    op_type = str(gql_meta.get("operation_type") or "query")
+    field_name = str(gql_meta.get("field_name") or gql_meta.get("operation_name") or "operation")
+    op_name = str(gql_meta.get("operation_name") or field_name)
+    default_query = str(gql_meta.get("default_query") or f"{op_type} {{ {field_name} }}")
+    raw_args = gql_meta.get("arguments")
+    valid_vars: dict[str, Any] = {}
+    first_req_arg: str | None = None
+    if isinstance(raw_args, dict):
+        for arg_name, arg_info in raw_args.items():
+            if not isinstance(arg_info, dict):
+                continue
+            arg_schema = arg_info.get("schema") if isinstance(arg_info.get("schema"), dict) else {}
+            valid_vars[str(arg_name)] = sample_valid_value(arg_schema, field_name=str(arg_name))
+            if arg_info.get("required") and first_req_arg is None:
+                first_req_arg = str(arg_name)
+
+    def _gql_req(
+        *,
+        query: str = default_query,
+        variables: dict[str, Any] | None = None,
+        headers: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return _req(
+            "POST",
+            ep_path,
+            headers=headers,
+            extra={
+                "graphql": {
+                    "query": query,
+                    "variables": dict(variables if variables is not None else valid_vars),
+                    "operation_name": op_name,
+                }
+            },
+        )
+
+    out: list[dict[str, Any]] = []
+    for strat in strategies:
+        if strat == "positive":
+            out.append(
+                {
+                    "name": f"GraphQL {op_type} {field_name} - 正向 - 正常执行且无 errors",
+                    "case_type": "positive",
+                    "coverage_points": ["positive:valid"],
+                    "request": _gql_req(),
+                    "extract": [],
+                    "assertions": [
+                        _a("status_code", "", 200),
+                        _a("jsonpath_exists", "$.errors", False),
+                        _a("jsonpath_exists", f"$.data.{field_name}", True),
+                    ],
+                }
+            )
+        elif strat == "boundary":
+            bad_vars = dict(valid_vars)
+            if first_req_arg is not None:
+                bad_vars[first_req_arg] = 0 if isinstance(bad_vars[first_req_arg], int) else ""
+            out.append(
+                {
+                    "name": f"GraphQL {op_type} {field_name} - 边界 - 参数边界值探测",
+                    "case_type": "boundary",
+                    "request": _gql_req(variables=bad_vars),
+                    "extract": [],
+                    "assertions": [
+                        _a("status_code", "", [200, 400, 422]),
+                        _a("jsonpath_exists", "$.errors", True),
+                    ],
+                }
+            )
+        elif strat == "negative":
+            neg_vars = {k: v for k, v in valid_vars.items() if k != first_req_arg}
+            neg_query = (
+                default_query
+                if first_req_arg is not None
+                else f"{op_type} {op_name} {{ __nonExistentField }}"
+            )
+            out.append(
+                {
+                    "name": (
+                        f"GraphQL {op_type} {field_name} - 异常 - 缺失变量或非法字段返回错误"
+                    ),
+                    "case_type": "negative",
+                    "request": _gql_req(query=neg_query, variables=neg_vars),
+                    "extract": [],
+                    "assertions": [
+                        _a("status_code", "", [200, 400]),
+                        _a("jsonpath_exists", "$.errors", True),
+                        _a("jsonpath_exists", "$.errors[0].message", True),
+                    ],
+                }
+            )
+        elif strat == "security":
+            out.append(
+                {
+                    "name": f"GraphQL {op_type} {field_name} - 安全 - 未授权访问错误响应校验",
+                    "case_type": "security",
+                    "request": _gql_req(headers=_EMPTY_AUTH),
+                    "extract": [],
+                    "assertions": [
+                        _a("status_code", "", [200, 401, 403]),
+                        _a("jsonpath_exists", "$.errors", True),
+                    ],
+                }
+            )
+    return out
+
+
 def generate_mock_completion(
     messages: list[dict[str, str]],
     resolved: Any,
@@ -986,14 +1156,18 @@ def generate_mock_completion(
         return json.dumps({"cases": _enrich_mock_eight_elements(flow_cases)}, ensure_ascii=False)
 
     ep_tags: Sequence[str] | None = None
+    ep_desc_val: str | None = None
     cov_level, req_max, load_prof = "standard", None, None
     biz_rules: list[str] = []
     role_matrix: list[str] = []
+    domain_ctx_val: dict[str, Any] | None = None
     if task == "generate_cases" and mock_context:
         ep = mock_context.get("endpoint") or {}
         method, path = str(ep.get("method", "GET")).upper(), str(ep.get("path", "/"))
         raw_tags = ep.get("tags")
         ep_tags = raw_tags if isinstance(raw_tags, list) else None
+        raw_ep_desc = ep.get("description")
+        ep_desc_val = str(raw_ep_desc) if isinstance(raw_ep_desc, str) else None
         req_s = dict(ep.get("request_schema") or {})
         resp_s = dict(ep.get("response_schema") or {})
         cov_level = str(mock_context.get("coverage_level") or "standard")
@@ -1003,15 +1177,26 @@ def generate_mock_completion(
         load_prof = dict(raw_lp) if isinstance(raw_lp, dict) else None
         biz_rules = [str(r) for r in (mock_context.get("business_rules") or []) if str(r).strip()]
         role_matrix = [str(r) for r in (mock_context.get("role_matrix") or []) if str(r).strip()]
+        raw_dom = mock_context.get("domain_context")
+        domain_ctx_val = dict(raw_dom) if isinstance(raw_dom, dict) and raw_dom else None
         raw_s = mock_context.get("strategies") or ["positive", "boundary", "negative", "security"]
         strategies: list[CaseType] = [cast(CaseType, s) for s in raw_s if s in _ALLOWED_STRATS]
     else:
         method, path, strategies = _parse_context_from_messages(messages)
         req_s, resp_s = {}, {}
 
+    ticketing_cases = _build_ticketing_mock_cases(
+        method,
+        path,
+        strategies,
+        ep_description=ep_desc_val,
+        domain_context=domain_ctx_val,
+    )
+    is_ticketing_ep = ticketing_cases is not None
     cases = (
-        _build_target_app_mock_cases(method, path, strategies)
-        or _build_ticketing_mock_cases(method, path, strategies)
+        _build_graphql_mock_cases(req_s, strategies)
+        or _build_target_app_mock_cases(method, path, strategies)
+        or ticketing_cases
         or _build_rbac_mock_cases(method, path, strategies)
     )
     if cases is None:
@@ -1036,7 +1221,7 @@ def generate_mock_completion(
                 coverage_points=["security:invalid_token"],
             ))
 
-    if biz_rules or role_matrix:
+    if (biz_rules or role_matrix) and not is_ticketing_ep:
         tpl_req = dict(cases[0]["request"]) if cases else _req(method, path)
         ok_code = extract_primary_2xx_status(method, resp_s)
         for idx, rule_text in enumerate(biz_rules, start=1):

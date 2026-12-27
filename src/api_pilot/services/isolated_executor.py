@@ -45,6 +45,9 @@ def build_raw_env_execution_payload(
     auth_config: dict[str, Any] | None = None,
     auth_profiles: dict[str, Any] | None = None,
     data_sources: dict[str, Any] | None = None,
+    pre_var_presets: dict[str, Any] | None = None,
+    helper_hooks: dict[str, Any] | None = None,
+    helper_probe: dict[str, Any] | None = None,
     cases: list[dict[str, Any]],
     settings: Settings | None = None,
     run_id: int = 0,
@@ -76,13 +79,27 @@ def build_raw_env_execution_payload(
         else bool(allow_private_network_urls)
     )
 
+    sensitive_vals = [v for v in decrypted_secrets.values() if v]
+    if isinstance(helper_hooks, dict):
+        for h_cfg in helper_hooks.values():
+            if isinstance(h_cfg, dict) and isinstance(h_cfg.get("secret_headers"), dict):
+                for sv in h_cfg["secret_headers"].values():
+                    if isinstance(sv, str) and sv and sv not in sensitive_vals:
+                        sensitive_vals.append(sv)
+    if isinstance(helper_probe, dict):
+        p_cfg = helper_probe.get("helper_config")
+        if isinstance(p_cfg, dict) and isinstance(p_cfg.get("secret_headers"), dict):
+            for sv in p_cfg["secret_headers"].values():
+                if isinstance(sv, str) and sv and sv not in sensitive_vals:
+                    sensitive_vals.append(sv)
+
     payload: dict[str, Any] = {
         "run_id": run_id,
         "env_id": env_id,
         "base_url": base_url,
         "global_vars": effective_global,
         "secret_keys": list(secret_keys_tuple),
-        "sensitive_values": [v for v in decrypted_secrets.values() if v],
+        "sensitive_values": sensitive_vals,
         "mask_request_headers": resolved_mask,
         "allow_private_network_urls": resolved_allow_private,
         "allowed_target_hosts": list(parse_csv_list(active_settings.allowed_target_hosts)),
@@ -102,12 +119,16 @@ def build_raw_env_execution_payload(
         "auth_config": dict(auth_config) if isinstance(auth_config, dict) else None,
         "auth_profiles": dict(auth_profiles) if isinstance(auth_profiles, dict) else {},
         "data_sources": dict(data_sources) if isinstance(data_sources, dict) else {},
+        "pre_var_presets": dict(pre_var_presets) if isinstance(pre_var_presets, dict) else {},
+        "helper_hooks": dict(helper_hooks) if isinstance(helper_hooks, dict) else {},
         "data_source_sqlite_root": active_settings.data_source_sqlite_root,
         "platform_db_path": active_settings.database_url,
         "platform_redis_url": active_settings.redis_url,
         "run_data_checks": bool(data_sources),
         "cases": cases,
     }
+    if helper_probe is not None:
+        payload["helper_probe"] = dict(helper_probe)
     if include_extracted_vars:
         payload["include_extracted_vars"] = True
     if mode:
@@ -132,6 +153,8 @@ def build_env_execution_payload(
     auth_cfg = getattr(env, "auth_config", None)
     auth_profiles = getattr(env, "auth_profiles", None)
     data_sources = getattr(env, "data_sources", None)
+    pre_var_presets = getattr(env, "pre_var_presets", None)
+    helper_hooks = env.decrypted_helper_hooks
     return build_raw_env_execution_payload(
         env_id=env.id,
         base_url=env.base_url,
@@ -143,6 +166,8 @@ def build_env_execution_payload(
         auth_config=dict(auth_cfg) if isinstance(auth_cfg, dict) else None,
         auth_profiles=dict(auth_profiles) if isinstance(auth_profiles, dict) else {},
         data_sources=dict(data_sources) if isinstance(data_sources, dict) else {},
+        pre_var_presets=dict(pre_var_presets) if isinstance(pre_var_presets, dict) else {},
+        helper_hooks=helper_hooks,
         cases=cases,
         settings=settings,
         run_id=run_id,

@@ -1,9 +1,18 @@
-"""OpenAPI, cURL, HAR, and Postman specification parser layer."""
+"""OpenAPI, GraphQL, cURL, HAR, and Postman specification parser layer."""
 
 from api_pilot.specs.curl_parser import (
     CurlParseError as CurlParseError,
     ParsedCurlRequest as ParsedCurlRequest,
     parse_curl_command as parse_curl_command,
+)
+from api_pilot.specs.graphql_parser import (
+    GRAPHQL_INTROSPECTION_QUERY as GRAPHQL_INTROSPECTION_QUERY,
+    GraphQLParseError as GraphQLParseError,
+    normalize_graphql_endpoint_path as normalize_graphql_endpoint_path,
+    parse_graphql_bytes as parse_graphql_bytes,
+    parse_graphql_introspection_dict as parse_graphql_introspection_dict,
+    parse_graphql_sdl as parse_graphql_sdl,
+    parse_graphql_text as parse_graphql_text,
 )
 from api_pilot.specs.har_parser import (
     HarParseError as HarParseError,

@@ -19,8 +19,13 @@ import {
 import { Upload } from 'lucide-vue-next';
 import { useAsyncAction } from '@/composables/useAsyncAction';
 import {
+  diffGraphQLFile,
+  diffGraphQLText,
   diffOpenApiUrl,
   importCurlCommand,
+  importGraphQLFile,
+  importGraphQLText,
+  importGraphQLUrl,
   importHarArchive,
   importOpenApiUrl,
   importPostmanCollection,
@@ -41,7 +46,7 @@ const emit = defineEmits<{
 
 const message = useMessage();
 const { runAction } = useAsyncAction(message);
-const activeTab = ref<'url' | 'curl' | 'postman' | 'har'>('url');
+const activeTab = ref<'url' | 'graphql' | 'curl' | 'postman' | 'har'>('url');
 
 const urlForm = reactive({
   url: '',
@@ -84,6 +89,122 @@ const harOptions = reactive({
   suite_name: '',
 });
 const harImporting = ref(false);
+
+const graphqlForm = reactive({
+  endpoint_path: '/graphql',
+  url: '',
+  schema_text: '',
+  sync_deprecated: false,
+  remove_deprecated: false,
+});
+const graphqlImporting = ref(false);
+const graphqlDiffLoading = ref(false);
+const graphqlDiffPreview = ref<OpenAPIDiffResult | null>(null);
+
+watch(
+  () => props.show,
+  (visible) => {
+    if (visible) {
+      graphqlDiffPreview.value = null;
+    }
+  },
+);
+
+async function handleImportGraphqlUrl(): Promise<void> {
+  if (!graphqlForm.url.trim()) {
+    message.warning('请输入 GraphQL 端点 URL');
+    return;
+  }
+  await runAction(async () => {
+    const res = await importGraphQLUrl(props.projectId, {
+      url: graphqlForm.url.trim(),
+      endpoint_path: graphqlForm.endpoint_path.trim() || null,
+      sync_deprecated: graphqlForm.sync_deprecated,
+      remove_deprecated: graphqlForm.remove_deprecated,
+    });
+    message.success(
+      `GraphQL Introspection 导入完成：共 ${res.total} 个操作（新增 ${res.created}，更新 ${res.updated}）`,
+    );
+    emit('update:show', false);
+    emit('imported');
+  }, { loadingRef: graphqlImporting });
+}
+
+async function handleDiffGraphqlText(): Promise<void> {
+  if (!graphqlForm.schema_text.trim()) {
+    message.warning('请粘贴 GraphQL Introspection JSON 或 SDL 文本');
+    return;
+  }
+  graphqlDiffPreview.value = null;
+  await runAction(async () => {
+    graphqlDiffPreview.value = await diffGraphQLText(props.projectId, {
+      schema_text: graphqlForm.schema_text,
+      endpoint_path: graphqlForm.endpoint_path.trim() || '/graphql',
+    });
+  }, { loadingRef: graphqlDiffLoading });
+}
+
+async function handleImportGraphqlText(): Promise<void> {
+  if (!graphqlForm.schema_text.trim()) {
+    message.warning('请粘贴 GraphQL Introspection JSON 或 SDL 文本');
+    return;
+  }
+  await runAction(async () => {
+    const res = await importGraphQLText(props.projectId, {
+      schema_text: graphqlForm.schema_text,
+      endpoint_path: graphqlForm.endpoint_path.trim() || '/graphql',
+      sync_deprecated: graphqlForm.sync_deprecated,
+      remove_deprecated: graphqlForm.remove_deprecated,
+    });
+    message.success(
+      `GraphQL 契约导入完成：共 ${res.total} 个操作（新增 ${res.created}，更新 ${res.updated}）`,
+    );
+    graphqlForm.schema_text = '';
+    graphqlDiffPreview.value = null;
+    emit('update:show', false);
+    emit('imported');
+  }, { loadingRef: graphqlImporting });
+}
+
+async function handleGraphqlFileUpload(options: UploadCustomRequestOptions): Promise<void> {
+  const file = options.file.file;
+  if (!file) {
+    options.onError();
+    return;
+  }
+  const ok = await runAction(async () => {
+    const res = await importGraphQLFile(props.projectId, file, {
+      endpoint_path: graphqlForm.endpoint_path.trim() || '/graphql',
+      sync_deprecated: graphqlForm.sync_deprecated,
+      remove_deprecated: graphqlForm.remove_deprecated,
+    });
+    message.success(
+      `GraphQL 文件导入完成：共 ${res.total} 个操作（新增 ${res.created}，更新 ${res.updated}）`,
+    );
+    emit('update:show', false);
+    emit('imported');
+    options.onFinish();
+    return true;
+  }, { loadingRef: graphqlImporting });
+  if (!ok) options.onError();
+}
+
+async function handleGraphqlDiffUpload(options: UploadCustomRequestOptions): Promise<void> {
+  const file = options.file.file;
+  if (!file) {
+    options.onError();
+    return;
+  }
+  graphqlDiffPreview.value = null;
+  const ok = await runAction(async () => {
+    graphqlDiffPreview.value = await diffGraphQLFile(props.projectId, file, {
+      endpoint_path: graphqlForm.endpoint_path.trim() || '/graphql',
+    });
+    options.onFinish();
+    return true;
+  }, { loadingRef: graphqlDiffLoading });
+  if (!ok) options.onError();
+}
 
 async function handleDiffOpenApiUrl(): Promise<void> {
   if (!urlForm.url.trim()) {
@@ -286,6 +407,102 @@ async function handleHarUpload(options: UploadCustomRequestOptions): Promise<voi
             </div>
           </NAlert>
         </NSpace>
+      </NTabPane>
+
+      <NTabPane name="graphql" tab="GraphQL 契约">
+        <NForm label-placement="top" size="small">
+          <div class="ep-grid-2">
+            <NFormItem label="GraphQL HTTP 路径（用于操作映射与发包）">
+              <NInput
+                v-model:value="graphqlForm.endpoint_path"
+                class="mono-text"
+                placeholder="/graphql"
+              />
+            </NFormItem>
+            <NFormItem label="在线端点 URL（发送标准 Introspection 查询）">
+              <NSpace :size="6" :wrap="false" style="width: 100%">
+                <NInput
+                  v-model:value="graphqlForm.url"
+                  class="mono-text"
+                  placeholder="http://127.0.0.1:8001/graphql"
+                />
+                <NButton
+                  type="primary"
+                  secondary
+                  :loading="graphqlImporting"
+                  @click="handleImportGraphqlUrl"
+                >
+                  拉取导入
+                </NButton>
+              </NSpace>
+            </NFormItem>
+          </div>
+
+          <NFormItem label="粘贴 Introspection JSON 或 SDL 文本（type Query / Mutation）">
+            <NInput
+              v-model:value="graphqlForm.schema_text"
+              type="textarea"
+              :rows="5"
+              class="mono-text"
+              placeholder='type Query { product(id: Int!): Product } 或 {"data":{"__schema":{...}}}'
+            />
+          </NFormItem>
+
+          <NSpace :size="16" align="center" style="margin-bottom: 12px">
+            <NSwitch v-model:value="graphqlForm.sync_deprecated" />
+            <span>标记已移除操作为「已废弃」</span>
+            <NSwitch v-model:value="graphqlForm.remove_deprecated" />
+            <span>直接删除已废弃操作</span>
+          </NSpace>
+
+          <NSpace :size="8" wrap>
+            <NButton :loading="graphqlDiffLoading" @click="handleDiffGraphqlText">
+              文本差量对比
+            </NButton>
+            <NButton type="primary" :loading="graphqlImporting" @click="handleImportGraphqlText">
+              导入文本契约
+            </NButton>
+            <NUpload
+              accept=".json,.graphql,.gql"
+              :show-file-list="false"
+              :custom-request="handleGraphqlFileUpload"
+              :disabled="graphqlImporting"
+            >
+              <NButton secondary :loading="graphqlImporting">
+                <template #icon><Upload :size="14" /></template>
+                上传 Introspection / SDL 文件
+              </NButton>
+            </NUpload>
+            <NUpload
+              accept=".json,.graphql,.gql"
+              :show-file-list="false"
+              :custom-request="handleGraphqlDiffUpload"
+              :disabled="graphqlDiffLoading"
+            >
+              <NButton quaternary :loading="graphqlDiffLoading">文件 Diff 预览</NButton>
+            </NUpload>
+          </NSpace>
+        </NForm>
+
+        <NAlert v-if="graphqlDiffPreview" type="info" style="margin-top: 12px">
+          GraphQL 对比结果：共 {{ graphqlDiffPreview.total_incoming }} 个操作 · 新增
+          {{ graphqlDiffPreview.added.length }} · 变更 {{ graphqlDiffPreview.changed.length }} ·
+          废弃 {{ graphqlDiffPreview.deprecated.length }} · 未变化
+          {{ graphqlDiffPreview.unchanged_count }}
+        </NAlert>
+        <NAlert
+          v-if="
+            graphqlDiffPreview?.impact_analysis &&
+            graphqlDiffPreview.impact_analysis.total_changes > 0
+          "
+          :type="graphqlDiffPreview.impact_analysis.breaking_changes > 0 ? 'warning' : 'info'"
+          title="GraphQL 字段级契约影响分析"
+          style="margin-top: 8px"
+        >
+          检测 {{ graphqlDiffPreview.impact_analysis.total_changes }} 项变更（破坏性
+          {{ graphqlDiffPreview.impact_analysis.breaking_changes }} 项），影响
+          {{ graphqlDiffPreview.impact_analysis.impacted_case_count }} 条关联用例。
+        </NAlert>
       </NTabPane>
 
       <NTabPane name="curl" tab="cURL 快速导入">

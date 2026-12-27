@@ -311,12 +311,16 @@ async def run_llm_golden_evaluation(
     llm_config_id: int | None = None,
     llm_timeout_seconds: int | None = None,
     scenario: str = "ecommerce",
+    domain_context_mode: str = "none",
     settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """在隔离靶场上执行双版本差分黄金评测（支持 ecommerce / ticketing / all 多场景）。"""
+    """在隔离靶场上执行双版本差分黄金评测（支持多场景与持久化领域上下文消融对比）。"""
     normalized_scenario = (scenario or "ecommerce").strip().lower()
     if normalized_scenario not in {"ecommerce", "ticketing", "rbac", "all"}:
         raise ValueError(f"Unsupported eval-llm scenario: {scenario!r}")
+    normalized_dc_mode = (domain_context_mode or "none").strip().lower()
+    if normalized_dc_mode not in {"none", "persisted", "compare"}:
+        raise ValueError(f"Unsupported domain_context_mode: {domain_context_mode!r}")
 
     if normalized_scenario == "all":
         ec_report = await run_llm_golden_evaluation(
@@ -324,6 +328,7 @@ async def run_llm_golden_evaluation(
             llm_config_id=llm_config_id,
             llm_timeout_seconds=llm_timeout_seconds,
             scenario="ecommerce",
+            domain_context_mode="none",
             settings=settings,
         )
         tk_report = await run_llm_golden_evaluation(
@@ -331,6 +336,7 @@ async def run_llm_golden_evaluation(
             llm_config_id=llm_config_id,
             llm_timeout_seconds=llm_timeout_seconds,
             scenario="ticketing",
+            domain_context_mode=normalized_dc_mode,
             settings=settings,
         )
         rbac_report = await run_llm_golden_evaluation(
@@ -338,10 +344,263 @@ async def run_llm_golden_evaluation(
             llm_config_id=llm_config_id,
             llm_timeout_seconds=llm_timeout_seconds,
             scenario="rbac",
+            domain_context_mode="none",
             settings=settings,
         )
         return _aggregate_multi_scenario_reports([ec_report, tk_report, rbac_report])
 
+    if normalized_dc_mode == "compare" and normalized_scenario == "ticketing":
+        baseline_rep = await _run_single_scenario_eval(
+            llm_mode=llm_mode,
+            llm_config_id=llm_config_id,
+            llm_timeout_seconds=llm_timeout_seconds,
+            scenario="ticketing",
+            use_persisted_domain_context=False,
+            minimal_doc=True,
+            settings=settings,
+        )
+        enriched_rep = await _run_single_scenario_eval(
+            llm_mode=llm_mode,
+            llm_config_id=llm_config_id,
+            llm_timeout_seconds=llm_timeout_seconds,
+            scenario="ticketing",
+            use_persisted_domain_context=True,
+            minimal_doc=True,
+            settings=settings,
+        )
+        diag_ablation = await _run_ticketing_f3_diagnosis_ablation(
+            llm_mode=llm_mode,
+            llm_config_id=llm_config_id,
+            llm_timeout_seconds=llm_timeout_seconds,
+            settings=settings,
+        )
+        delta = {
+            "defect_recall_delta": round(
+                float(enriched_rep["defect_recall"]) - float(baseline_rep["defect_recall"]),
+                4,
+            ),
+            "diagnosis_real_bug_precision_delta": round(
+                float(enriched_rep["diagnosis_real_bug_precision"])
+                - float(baseline_rep["diagnosis_real_bug_precision"]),
+                4,
+            ),
+            "false_positive_rate_delta": round(
+                float(enriched_rep["false_positive_rate"])
+                - float(baseline_rep["false_positive_rate"]),
+                4,
+            ),
+            "overall_score_delta": round(
+                float(enriched_rep["overall_score"]) - float(baseline_rep["overall_score"]),
+                4,
+            ),
+        }
+        return {
+            **enriched_rep,
+            "domain_context_mode": "compare",
+            "domain_context_comparison": {
+                "baseline_without_domain_context": {
+                    "defect_recall": baseline_rep["defect_recall"],
+                    "detected_defects": baseline_rep["detected_defects"],
+                    "diagnosis_real_bug_precision": baseline_rep["diagnosis_real_bug_precision"],
+                    "false_positive_rate": baseline_rep["false_positive_rate"],
+                    "overall_score": baseline_rep["overall_score"],
+                },
+                "with_persisted_domain_context": {
+                    "defect_recall": enriched_rep["defect_recall"],
+                    "detected_defects": enriched_rep["detected_defects"],
+                    "diagnosis_real_bug_precision": enriched_rep["diagnosis_real_bug_precision"],
+                    "false_positive_rate": enriched_rep["false_positive_rate"],
+                    "overall_score": enriched_rep["overall_score"],
+                },
+                "delta": delta,
+                "f3_state_machine_diagnosis_ablation": diag_ablation,
+            },
+        }
+
+    return await _run_single_scenario_eval(
+        llm_mode=llm_mode,
+        llm_config_id=llm_config_id,
+        llm_timeout_seconds=llm_timeout_seconds,
+        scenario=normalized_scenario,
+        use_persisted_domain_context=(normalized_dc_mode == "persisted"),
+        minimal_doc=(normalized_dc_mode == "persisted" and normalized_scenario == "ticketing"),
+        settings=settings,
+    )
+
+
+async def _run_ticketing_f3_diagnosis_ablation(
+    *,
+    llm_mode: str | None = None,
+    llm_config_id: int | None = None,
+    llm_timeout_seconds: int | None = None,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """针对 F3 类状态机终态回退故障执行受控诊断消融对比（无领域规则 vs 注入持久化领域规则）。"""
+    from api_pilot.services.eval_scenarios.ticketing import (
+        TICKETING_ENDPOINT_DOMAIN_CONTEXTS,
+        TICKETING_PROJECT_DOMAIN_CONTEXT,
+        create_ticketing_app,
+    )
+
+    base_settings = settings or get_settings()
+    update_map: dict[str, Any] = {"allow_private_network_urls": True}
+    if llm_mode in {"mock", "openai_compatible"}:
+        update_map["llm_mode"] = llm_mode
+    if llm_timeout_seconds is not None and llm_timeout_seconds > 0:
+        update_map["llm_timeout_seconds"] = int(llm_timeout_seconds)
+    eval_settings = base_settings.model_copy(update=update_map)
+    llm_client = LLMClient(settings=eval_settings)
+    seed_llm_cfg = (
+        _snapshot_source_llm_config(base_settings, llm_config_id=llm_config_id)
+        if (eval_settings.llm_mode == "openai_compatible" or llm_config_id is not None)
+        else None
+    )
+
+    openapi_bytes = json.dumps(
+        create_ticketing_app(minimal_doc=True).openapi(), ensure_ascii=False
+    ).encode("utf-8")
+
+    with tempfile.TemporaryDirectory(prefix="apipilot-eval-f3-") as tmp_dir:
+        db_file = Path(tmp_dir) / "ablation.db"
+        engine = create_db_engine(f"sqlite:///{db_file}")
+        init_db(engine)
+        factory = sessionmaker(
+            bind=engine,
+            autocommit=False,
+            autoflush=False,
+            expire_on_commit=False,
+        )
+        try:
+            with factory() as db:
+                if seed_llm_cfg is not None:
+                    db.add(
+                        LLMConfig(
+                            id=int(seed_llm_cfg["id"]),
+                            name=str(seed_llm_cfg["name"]),
+                            provider=str(seed_llm_cfg["provider"]),
+                            base_url=str(seed_llm_cfg["base_url"]),
+                            api_key=str(seed_llm_cfg["api_key"]),
+                            model=str(seed_llm_cfg["model"]),
+                            is_default=bool(seed_llm_cfg["is_default"]),
+                        )
+                    )
+                    db.commit()
+                proj = Project(name="F3AblationProject")
+                db.add(proj)
+                db.commit()
+                db.refresh(proj)
+                imported = import_openapi_for_project(db, proj.id, openapi_bytes)
+                trans_ep = next(
+                    ep for ep in imported.endpoints if ep.path == "/tickets/{ticket_id}/transition"
+                )
+                tc = TestCase(
+                    project_id=proj.id,
+                    endpoint_id=trans_ep.id,
+                    case_code="TC_F3_CLOSED_TRANSITION",
+                    module="tickets",
+                    name="流转工单状态-closed终态禁止回退in_progress",
+                    case_type="negative",
+                    priority="P0",
+                    preconditions=["工单 #1 状态为 closed"],
+                    expected_result="返回 HTTP 409 拒绝终态回退",
+                    request_data={
+                        "method": "POST",
+                        "path": "/tickets/1/transition",
+                        "headers": {"Authorization": "Bearer ***"},
+                        "query": {},
+                        "json_body": {"target_status": "in_progress"},
+                    },
+                    assertions=[{"type": "status_code", "target": "", "expected": 409}],
+                )
+                db.add(tc)
+                db.commit()
+                db.refresh(tc)
+                suite = TestSuite(project_id=proj.id, name="F3Suite", case_ids=[tc.id])
+                db.add(suite)
+                db.commit()
+                db.refresh(suite)
+                run_row = TestRun(
+                    suite_id=suite.id,
+                    status="completed",
+                    total=1,
+                    passed=0,
+                    failed=1,
+                    skipped=0,
+                )
+                db.add(run_row)
+                db.commit()
+                db.refresh(run_row)
+                cr = CaseResult(
+                    run_id=run_row.id,
+                    case_id=tc.id,
+                    case_name=tc.name,
+                    status="failed",
+                    duration_ms=25,
+                    actual_request={
+                        "method": "POST",
+                        "path": "/tickets/1/transition",
+                        "json_body": {"target_status": "in_progress"},
+                    },
+                    actual_response={
+                        "status_code": 200,
+                        "json": {"code": 0, "data": {"id": 1, "status": "in_progress"}},
+                    },
+                    assertion_results=[
+                        {
+                            "type": "status_code",
+                            "target": "",
+                            "expected": 409,
+                            "actual": 200,
+                            "passed": False,
+                            "error": "Expected status 409, got 200",
+                        }
+                    ],
+                    error_msg="Expected status 409, got 200",
+                )
+                db.add(cr)
+                db.commit()
+                db.refresh(cr)
+
+                # 对照组：无持久化领域上下文
+                base_diag = await diagnose_case_result(
+                    db, cr.id, llm_config_id=llm_config_id, llm_client=llm_client
+                )
+                baseline_cat = str(base_diag.diagnosis_category or "indeterminate")
+
+                # 实验组：写入项目级与端点级持久化领域上下文后重新诊断
+                proj.domain_context = dict(TICKETING_PROJECT_DOMAIN_CONTEXT)
+                trans_ep.domain_context = dict(
+                    TICKETING_ENDPOINT_DOMAIN_CONTEXTS[("POST", "/tickets/{ticket_id}/transition")]
+                )
+                db.commit()
+
+                ctx_diag = await diagnose_case_result(
+                    db, cr.id, llm_config_id=llm_config_id, llm_client=llm_client
+                )
+                with_ctx_cat = str(ctx_diag.diagnosis_category or "indeterminate")
+
+                return {
+                    "baseline_category": baseline_cat,
+                    "with_domain_context_category": with_ctx_cat,
+                    "improved_to_real_bug": (
+                        baseline_cat != "real_bug" and with_ctx_cat == "real_bug"
+                    ),
+                }
+        finally:
+            engine.dispose()
+
+
+async def _run_single_scenario_eval(
+    *,
+    llm_mode: str | None = None,
+    llm_config_id: int | None = None,
+    llm_timeout_seconds: int | None = None,
+    scenario: str = "ecommerce",
+    use_persisted_domain_context: bool = False,
+    minimal_doc: bool = False,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    normalized_scenario = scenario
     base_settings = settings or get_settings()
     update_map: dict[str, Any] = {"allow_private_network_urls": True}
     if llm_mode in {"mock", "openai_compatible"}:
@@ -356,20 +615,29 @@ async def run_llm_golden_evaluation(
         seed_llm_cfg = _snapshot_source_llm_config(base_settings, llm_config_id=llm_config_id)
 
     env_auth_profiles: dict[str, Any] = {}
+    project_domain_context: dict[str, Any] = {}
+    endpoint_domain_contexts: dict[tuple[str, str], dict[str, Any]] = {}
     if normalized_scenario == "ticketing":
         from api_pilot.services.eval_scenarios.ticketing import (
             TICKETING_DEFECT_CATALOG,
+            TICKETING_ENDPOINT_DOMAIN_CONTEXTS,
             TICKETING_ENV_AUTH_CONFIG,
             TICKETING_ENV_GLOBAL_VARS,
+            TICKETING_PROJECT_DOMAIN_CONTEXT,
             create_ticketing_app,
             reset_ticketing_state,
         )
 
-        target_asgi = create_ticketing_app()
+        target_asgi = create_ticketing_app(minimal_doc=minimal_doc)
         reset_fn = reset_ticketing_state
         defect_catalog = TICKETING_DEFECT_CATALOG
         env_auth_config: dict[str, Any] = dict(TICKETING_ENV_AUTH_CONFIG)
         env_global_vars: dict[str, Any] = dict(TICKETING_ENV_GLOBAL_VARS)
+        if use_persisted_domain_context:
+            project_domain_context = dict(TICKETING_PROJECT_DOMAIN_CONTEXT)
+            endpoint_domain_contexts = {
+                k: dict(v) for k, v in TICKETING_ENDPOINT_DOMAIN_CONTEXTS.items()
+            }
         target_keys = [
             ("POST", "/tickets/auth/login"),
             ("POST", "/tickets"),
@@ -465,6 +733,8 @@ async def run_llm_golden_evaluation(
                 env_auth_config=env_auth_config,
                 env_auth_profiles=env_auth_profiles,
                 env_global_vars=env_global_vars,
+                project_domain_context=project_domain_context,
+                endpoint_domain_contexts=endpoint_domain_contexts,
             )
         finally:
             engine.dispose()
@@ -580,6 +850,8 @@ async def _execute_golden_eval_session(
     env_auth_config: dict[str, Any] | None = None,
     env_auth_profiles: dict[str, Any] | None = None,
     env_global_vars: dict[str, Any] | None = None,
+    project_domain_context: dict[str, Any] | None = None,
+    endpoint_domain_contexts: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if target_app is None or reset_fn is None:
         from target_app.main import app as default_app, reset_state as default_reset
@@ -605,7 +877,10 @@ async def _execute_golden_eval_session(
             llm_config_id=llm_config_id,
             settings=eval_settings,
         )
-        proj = Project(name="GoldenEvalProject")
+        proj = Project(
+            name="GoldenEvalProject",
+            domain_context=dict(project_domain_context or {}),
+        )
         db.add(proj)
         db.commit()
         db.refresh(proj)
@@ -628,6 +903,14 @@ async def _execute_golden_eval_session(
             cases_dir=cases_dir,
         )
         ep_map = {(ep.method.upper(), ep.path): ep for ep in summary.endpoints}
+        if endpoint_domain_contexts:
+            for ep_key, ep_dom in endpoint_domain_contexts.items():
+                ep_row = ep_map.get(ep_key)
+                if ep_row is not None and ep_dom:
+                    ep_row.domain_context = dict(ep_dom)
+            db.commit()
+            for ep_row in summary.endpoints:
+                db.refresh(ep_row)
 
         total_gen_tasks = 0
         first_pass_tasks = 0
@@ -1137,6 +1420,51 @@ def render_eval_markdown_report(report: dict[str, Any]) -> str:
         for defect_id, desc in catalog_to_show.items():
             status_txt = "已检出" if defect_id in detected else "未检出"
             lines.append(f"| `{defect_id}` | {desc} | {status_txt} |")
+
+    dc_cmp = report.get("domain_context_comparison")
+    if isinstance(dc_cmp, dict):
+        base_d = dc_cmp.get("baseline_without_domain_context") or {}
+        with_d = dc_cmp.get("with_persisted_domain_context") or {}
+        delta_d = dc_cmp.get("delta") or {}
+        f3_d = dc_cmp.get("f3_state_machine_diagnosis_ablation") or {}
+        lines.extend(
+            [
+                "",
+                "## 3.5 持久化领域业务上下文消融对比（文档缺失对照组 vs 规则注入实验组）",
+                (
+                    "| 评估指标 | 无领域规则（对照组） | "
+                    "注入持久化领域规则（实验组） | 提升幅度 (Delta) |"
+                ),
+                "|---|---:|---:|---:|",
+                (
+                    f"| 真实缺陷召回率 (`defect_recall`) | {_pct(base_d.get('defect_recall'))} "
+                    f"| {_pct(with_d.get('defect_recall'))} "
+                    f"| {_pct(delta_d.get('defect_recall_delta'))} |"
+                ),
+                (
+                    f"| 真实缺陷诊断精确率 | {_pct(base_d.get('diagnosis_real_bug_precision'))} "
+                    f"| {_pct(with_d.get('diagnosis_real_bug_precision'))} "
+                    f"| {_pct(delta_d.get('diagnosis_real_bug_precision_delta'))} |"
+                ),
+                (
+                    f"| 误报率 (`false_positive_rate`) | {_pct(base_d.get('false_positive_rate'))} "
+                    f"| {_pct(with_d.get('false_positive_rate'))} "
+                    f"| {_pct(delta_d.get('false_positive_rate_delta'))} |"
+                ),
+                (
+                    f"| 综合得分 (`overall_score`) "
+                    f"| {float(base_d.get('overall_score', 0.0)):.4f} "
+                    f"| {float(with_d.get('overall_score', 0.0)):.4f} "
+                    f"| {float(delta_d.get('overall_score_delta', 0.0)):+.4f} |"
+                ),
+            ]
+        )
+        if f3_d:
+            lines.append(
+                f"\n- **F3 状态机终态回退诊断消融**：对照组=`{f3_d.get('baseline_category')}` → "
+                f"注入持久化规则=`{f3_d.get('with_domain_context_category')}`"
+                f"（成功纠正为 `real_bug`：{f3_d.get('improved_to_real_bug')}）"
+            )
 
     case_diffs = report.get("case_diffs") or []
     if case_diffs:

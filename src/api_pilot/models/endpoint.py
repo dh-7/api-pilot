@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api_pilot.core.db import Base
@@ -59,6 +59,13 @@ class ApiEndpoint(Base):
     )
     contract_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     contract_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 持久化端点级领域业务规则（不参与 contract_hash 计算，重复导入 OpenAPI 时保持保留）
+    domain_context: Mapped[dict[str, Any]] = mapped_column(
+        JsonVariant,
+        default=dict,
+        server_default=text("'{}'"),
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,

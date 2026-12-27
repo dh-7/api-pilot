@@ -1,4 +1,4 @@
-"""AI 生成测试用例的前置与后置卫生校验门面（H1 ~ H19）。
+"""AI 生成测试用例的前置与后置卫生校验门面（H1 ~ H20）。
 
 具体规则实现与声明式管线已拆包至 ``api_pilot.services.hygiene``，
 本模块作为薄 Facade 保留全部既有公开与测试导入符号，确保 100% 向后兼容。
@@ -15,6 +15,7 @@ from api_pilot.services.hygiene.assertion_rules import (
     _apply_h14_exists_expected_normalize,
     _apply_h15_leak_pattern_schema_conflict,
     _apply_h18_body_text_assertion_hygiene,
+    _apply_h20_graphql_errors_guard,
 )
 from api_pilot.services.hygiene.auth_rules import (
     _apply_h5_unauth_header_guard,
@@ -80,4 +81,5 @@ __all__ = [
     "_apply_h17_high_risk_mutation",
     "_apply_h18_body_text_assertion_hygiene",
     "_apply_h19_auth_profile_hygiene",
+    "_apply_h20_graphql_errors_guard",
 ]

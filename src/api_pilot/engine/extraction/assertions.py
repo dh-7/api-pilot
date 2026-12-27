@@ -1,4 +1,4 @@
-"""33 类断言评估器与 OpenAPI JSON Schema 归一化校验。"""
+"""38 类断言评估器（含 5 类 SSE 流式断言）与 OpenAPI JSON Schema 归一化校验。"""
 
 from __future__ import annotations
 
@@ -225,6 +225,7 @@ def evaluate_assertions(
     load_metrics: dict[str, Any] | None = None,
     repeat_statuses: list[int] | None = None,
     repeat_responses_json: list[Any] | None = None,
+    sse_metrics: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate all configured assertions (rendering {{var}} templates) and return results."""
     results: list[dict[str, Any]] = []
@@ -672,6 +673,108 @@ def evaluate_assertions(
                     passed = op_fn(a_num, e_num)
                     if not passed:
                         error = f"{metric_key}={a_num} was not {op_desc} {e_num}"
+
+        elif assertion_type == "ttfb_lt":
+            if not isinstance(sse_metrics, dict) or sse_metrics.get("ttfb_ms") is None:
+                error = "SSE metric 'ttfb_ms' not available (requires stream_mode='sse')"
+            else:
+                actual = sse_metrics["ttfb_ms"]
+                a_num, e_num = _as_finite_number(actual), _as_finite_number(expected)
+                if a_num is None or e_num is None or e_num <= 0:
+                    error = f"Invalid ttfb_lt threshold: {expected!r}"
+                else:
+                    passed = a_num < e_num
+                    if not passed:
+                        error = f"SSE TTFB {a_num}ms was not less than {e_num}ms"
+
+        elif assertion_type == "sse_event_count_gte":
+            if not isinstance(sse_metrics, dict) or sse_metrics.get("event_count") is None:
+                error = "SSE metric 'event_count' not available (requires stream_mode='sse')"
+            else:
+                actual = int(sse_metrics["event_count"])
+                e_num = _as_finite_number(expected)
+                if e_num is None or e_num < 0 or not e_num.is_integer():
+                    error = f"Invalid integer threshold for sse_event_count_gte: {expected!r}"
+                else:
+                    passed = actual >= int(e_num)
+                    if not passed:
+                        error = f"SSE event_count {actual} was less than {int(e_num)}"
+
+        elif assertion_type == "sse_any_data_contains":
+            if not isinstance(sse_metrics, dict):
+                error = "SSE events not available (requires stream_mode='sse')"
+            else:
+                needle = "" if expected is None else str(expected)
+                if not needle:
+                    error = "sse_any_data_contains requires a non-empty expected substring"
+                else:
+                    raw_events = (
+                        sse_metrics.get("all_events")
+                        if isinstance(sse_metrics.get("all_events"), list)
+                        else sse_metrics.get("events")
+                    )
+                    events_list = raw_events if isinstance(raw_events, list) else []
+                    event_filter = target.strip()
+                    matched_data: str | None = None
+                    for ev in events_list:
+                        if not isinstance(ev, dict) or ev.get("is_sentinel"):
+                            continue
+                        if event_filter and str(ev.get("event") or "message") != event_filter:
+                            continue
+                        ev_data = str(ev.get("data") or "")
+                        if needle in ev_data:
+                            matched_data = ev_data[:500]
+                            break
+                    passed = matched_data is not None
+                    non_sentinel_cnt = sum(
+                        1 for e in events_list if isinstance(e, dict) and not e.get("is_sentinel")
+                    )
+                    actual = (
+                        matched_data
+                        if matched_data is not None
+                        else f"{non_sentinel_cnt} events inspected"
+                    )
+                    if not passed:
+                        scope = f"event='{event_filter}' " if event_filter else ""
+                        error = f"No SSE {scope}event data contained {needle!r}"
+
+        elif assertion_type == "sse_concat_contains":
+            if not isinstance(sse_metrics, dict):
+                error = "SSE concat_text not available (requires stream_mode='sse')"
+            else:
+                needle = "" if expected is None else str(expected)
+                if not needle:
+                    error = "sse_concat_contains requires a non-empty expected substring"
+                else:
+                    full_concat = str(
+                        sse_metrics.get("full_concat_text")
+                        if sse_metrics.get("full_concat_text") is not None
+                        else sse_metrics.get("concat_text") or ""
+                    )
+                    actual = full_concat[:500]
+                    passed = needle in full_concat
+                    if not passed:
+                        error = f"SSE concatenated text does not contain {needle!r}"
+
+        elif assertion_type == "sse_last_jsonpath_eq":
+            if not isinstance(sse_metrics, dict):
+                error = "SSE last_event_json not available (requires stream_mode='sse')"
+            else:
+                last_json = sse_metrics.get("last_event_json")
+                if last_json is None:
+                    error = "No valid JSON frame found in SSE stream"
+                else:
+                    matched, value, lookup_err = _evaluate_jsonpath_target(last_json, target)
+                    if not matched:
+                        error = lookup_err
+                    else:
+                        actual = value
+                        passed = _json_values_equal(actual, expected)
+                        if not passed:
+                            error = (
+                                f"SSE last JSONPath '{target}' expected {expected!r}, "
+                                f"got {actual!r}"
+                            )
         else:
             error = f"Unsupported assertion type: {assertion_type}"
 

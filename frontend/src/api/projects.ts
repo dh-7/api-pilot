@@ -1,8 +1,10 @@
 import { deleteJson, getJson, postJson, postUpload, putJson } from './client';
 import type {
   DeleteResponse,
+  DomainContextSpec,
   ProjectBundleImportResult,
   ProjectCreate,
+  ProjectDomainContextRead,
   ProjectRead,
   ProjectUpdate,
 } from './types';
@@ -16,6 +18,12 @@ export const createProject = (payload: ProjectCreate) =>
 
 export const updateProject = (pid: number, payload: ProjectUpdate) =>
   putJson<ProjectRead>(`/api/v1/projects/${pid}`, payload);
+
+export const getProjectDomainContext = (pid: number) =>
+  getJson<ProjectDomainContextRead>(`/api/v1/projects/${pid}/domain-context`);
+
+export const updateProjectDomainContext = (pid: number, payload: DomainContextSpec) =>
+  putJson<ProjectDomainContextRead>(`/api/v1/projects/${pid}/domain-context`, payload);
 
 export const deleteProject = (pid: number) =>
   deleteJson<DeleteResponse>(`/api/v1/projects/${pid}`);

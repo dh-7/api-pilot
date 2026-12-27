@@ -14,6 +14,7 @@ import type {
   HttpMethod,
   LoadProfile,
   PollConfig,
+  PreVarStep,
   RetryPolicy,
   SkipCondition,
   TestCaseCreate,
@@ -53,17 +54,21 @@ export interface CaseFormState {
   path: string;
   headers: Record<string, unknown>;
   query: Record<string, unknown>;
-  bodyMode: 'none' | 'json' | 'form' | 'multipart' | 'raw';
+  bodyMode: 'none' | 'json' | 'form' | 'multipart' | 'raw' | 'graphql';
   jsonBodyRaw: string;
   formBody: Record<string, unknown>;
   multipartBody: Record<string, unknown>;
   rawBodyRaw: string;
+  graphqlQuery: string;
+  graphqlVariablesRaw: string;
+  graphqlOperationName: string;
   timeoutMs: number | null;
   advanced: CaseAdvancedModel;
   extract: ExtractRule[];
   assertions: AssertionDraft[];
   auth_profile: string | null;
   data_checks: DataCheckRule[];
+  pre_vars: PreVarStep[];
   data_file: string | null;
   parameters: Array<Record<string, unknown>>;
   is_ai_generated: boolean;
@@ -125,7 +130,7 @@ const mkGroup = (key: string, label: string, types: AssertionType[]): SelectGrou
   children: toOptions(types, formatAssertionTypeLabel),
 });
 
-/** 33 类断言按高频程度与语义分 4 组，标签统一复用 format.ts 字典。 */
+/** 38 类断言按高频程度与语义分 5 组（含 5 类 SSE 流式断言），标签统一复用 format.ts 字典。 */
 export const ASSERTION_TYPE_GROUPS: SelectGroupOption[] = [
   mkGroup('common', '常用', [
     'status_code', 'jsonpath_eq', 'jsonpath_ne', 'jsonpath_contains',
@@ -144,6 +149,10 @@ export const ASSERTION_TYPE_GROUPS: SelectGroupOption[] = [
   mkGroup('perf_and_replay', '安全、并发与重放', [
     'p95_latency_lt', 'p99_latency_lt', 'error_rate_lt', 'rps_gt',
     'success_count_lte', 'repeat_statuses_eq', 'repeat_consistent_jsonpath',
+  ]),
+  mkGroup('sse_stream', 'SSE 流式响应', [
+    'ttfb_lt', 'sse_event_count_gte', 'sse_any_data_contains',
+    'sse_concat_contains', 'sse_last_jsonpath_eq',
   ]),
 ];
 
@@ -179,6 +188,9 @@ export function createEmptyCaseFormState(): CaseFormState {
     formBody: {},
     multipartBody: {},
     rawBodyRaw: '',
+    graphqlQuery: '',
+    graphqlVariablesRaw: '{}',
+    graphqlOperationName: '',
     timeoutMs: null,
     advanced: {
       cookies: {},
@@ -190,6 +202,7 @@ export function createEmptyCaseFormState(): CaseFormState {
       retry: null,
       pollUntil: null,
       loadProfile: null,
+      sseStream: null,
       dependsOn: [],
       coveragePoints: [],
     },
@@ -197,6 +210,7 @@ export function createEmptyCaseFormState(): CaseFormState {
     assertions: [makeAssertionDraft('status_code', '', '200')],
     auth_profile: null,
     data_checks: [],
+    pre_vars: [],
     data_file: null,
     parameters: [],
     is_ai_generated: false,
@@ -241,40 +255,72 @@ export function applySourceDataToFormState(
     retry: req?.retry ? clonePlainJson(req.retry) : null,
     pollUntil: fromPollConfigPayload(req?.poll_until),
     loadProfile: src.load_profile ? clonePlainJson(src.load_profile) : null,
+    sseStream:
+      req?.stream_mode === 'sse'
+        ? {
+            max_events: req.max_events ?? 100,
+            stream_timeout_ms: req.stream_timeout_ms ?? 15000,
+            stop_on_data: req.stop_on_data ?? '',
+          }
+        : null,
     dependsOn: Array.isArray(src.depends_on) ? [...src.depends_on] : [],
     coveragePoints: Array.isArray(src.coverage_points) ? [...src.coverage_points] : [],
   };
 
-  if (req?.raw_body !== null && req?.raw_body !== undefined) {
+  if (req?.graphql && typeof req.graphql === 'object') {
+    form.bodyMode = 'graphql';
+    form.graphqlQuery = String(req.graphql.query ?? '');
+    form.graphqlVariablesRaw = JSON.stringify(req.graphql.variables ?? {}, null, 2);
+    form.graphqlOperationName = String(req.graphql.operation_name ?? '');
+    form.rawBodyRaw = '';
+    form.jsonBodyRaw = '';
+    form.formBody = {};
+    form.multipartBody = {};
+  } else if (req?.raw_body !== null && req?.raw_body !== undefined) {
     form.bodyMode = 'raw';
     form.rawBodyRaw = req.raw_body;
     form.jsonBodyRaw = '';
     form.formBody = {};
     form.multipartBody = {};
+    form.graphqlQuery = '';
+    form.graphqlVariablesRaw = '{}';
+    form.graphqlOperationName = '';
   } else if (req?.multipart_body) {
     form.bodyMode = 'multipart';
     form.multipartBody = clonePlainJson(req.multipart_body);
     form.formBody = {};
     form.jsonBodyRaw = '';
     form.rawBodyRaw = '';
+    form.graphqlQuery = '';
+    form.graphqlVariablesRaw = '{}';
+    form.graphqlOperationName = '';
   } else if (req?.form_body) {
     form.bodyMode = 'form';
     form.formBody = { ...req.form_body };
     form.multipartBody = {};
     form.jsonBodyRaw = '';
     form.rawBodyRaw = '';
+    form.graphqlQuery = '';
+    form.graphqlVariablesRaw = '{}';
+    form.graphqlOperationName = '';
   } else if (req?.json_body !== null && req?.json_body !== undefined) {
     form.bodyMode = 'json';
     form.jsonBodyRaw = JSON.stringify(req.json_body, null, 2);
     form.formBody = {};
     form.multipartBody = {};
     form.rawBodyRaw = '';
+    form.graphqlQuery = '';
+    form.graphqlVariablesRaw = '{}';
+    form.graphqlOperationName = '';
   } else {
     form.bodyMode = 'none';
     form.jsonBodyRaw = '';
     form.formBody = {};
     form.multipartBody = {};
     form.rawBodyRaw = '';
+    form.graphqlQuery = '';
+    form.graphqlVariablesRaw = '{}';
+    form.graphqlOperationName = '';
   }
 
   form.extract = (src.extract ?? []).map((rule) => ({
@@ -292,6 +338,7 @@ export function applySourceDataToFormState(
   );
   form.auth_profile = src.auth_profile ? String(src.auth_profile).trim() : null;
   form.data_checks = Array.isArray(src.data_checks) ? clonePlainJson(src.data_checks) : [];
+  form.pre_vars = Array.isArray(src.pre_vars) ? clonePlainJson(src.pre_vars) : [];
   form.data_file = src.data_file ?? null;
   form.parameters = (src.parameters ?? []).map((row) => ({ ...row }));
   form.is_ai_generated = Boolean(src.is_ai_generated);
@@ -319,6 +366,7 @@ export function countActiveStrategies(advanced: CaseAdvancedModel): number {
   if (advanced.retry) count += 1;
   if (advanced.pollUntil) count += 1;
   if (advanced.loadProfile) count += 1;
+  if (advanced.sseStream) count += 1;
   if (advanced.dependsOn.length > 0) count += 1;
   return count;
 }
@@ -331,7 +379,27 @@ export function buildRequestAndRulesFromForm(form: CaseFormState) {
   let formBody: Record<string, unknown> | null = null;
   let multipartBody: Record<string, unknown> | null = null;
   let rawBody: string | null = null;
-  if (form.bodyMode === 'raw') {
+  let graphql: { query: string; variables: Record<string, unknown>; operation_name?: string | null } | null = null;
+  if (form.bodyMode === 'graphql') {
+    const cleanQuery = form.graphqlQuery.trim();
+    if (!cleanQuery) {
+      throw new Error('请输入 GraphQL Query / Mutation 语句');
+    }
+    let varsObj: Record<string, unknown> = {};
+    if (form.graphqlVariablesRaw.trim()) {
+      const parsedVars = JSON.parse(form.graphqlVariablesRaw) as unknown;
+      if (typeof parsedVars !== 'object' || parsedVars === null || Array.isArray(parsedVars)) {
+        throw new Error('GraphQL Variables 必须是合法 JSON 对象');
+      }
+      varsObj = parsedVars as Record<string, unknown>;
+    }
+    const opName = form.graphqlOperationName.trim();
+    graphql = {
+      query: cleanQuery,
+      variables: varsObj,
+      ...(opName ? { operation_name: opName } : {}),
+    };
+  } else if (form.bodyMode === 'raw') {
     rawBody = form.rawBodyRaw;
   } else if (form.bodyMode === 'json' && form.jsonBodyRaw.trim()) {
     jsonBody = JSON.parse(form.jsonBodyRaw);
@@ -349,6 +417,7 @@ export function buildRequestAndRulesFromForm(form: CaseFormState) {
   }));
   const pollUntil = toPollConfigPayload(form.advanced.pollUntil);
   const hasCookies = Object.keys(form.advanced.cookies || {}).length > 0;
+  const sse = form.advanced.sseStream;
 
   return {
     request: {
@@ -360,7 +429,16 @@ export function buildRequestAndRulesFromForm(form: CaseFormState) {
       ...(formBody !== null ? { form_body: formBody } : {}),
       ...(multipartBody !== null ? { multipart_body: multipartBody } : {}),
       ...(rawBody !== null ? { raw_body: rawBody } : {}),
+      ...(graphql !== null ? { graphql } : {}),
       ...(form.timeoutMs !== null ? { timeout_ms: form.timeoutMs } : {}),
+      ...(sse
+        ? {
+            stream_mode: 'sse' as const,
+            ...(sse.max_events !== null ? { max_events: sse.max_events } : {}),
+            ...(sse.stream_timeout_ms !== null ? { stream_timeout_ms: sse.stream_timeout_ms } : {}),
+            ...(sse.stop_on_data.trim() ? { stop_on_data: sse.stop_on_data.trim() } : {}),
+          }
+        : {}),
       ...(form.advanced.repeat > 1 ? { repeat: form.advanced.repeat } : {}),
       ...(hasCookies ? { cookies: clonePlainJson(form.advanced.cookies) } : {}),
       ...(form.advanced.repeatRerender ? { repeat_rerender: true } : {}),
@@ -414,6 +492,7 @@ export function buildPayloadFromForm(
     coverage_points: [...form.advanced.coveragePoints],
     auth_profile: form.auth_profile?.trim() ? form.auth_profile.trim() : null,
     data_checks: clonePlainJson(form.data_checks ?? []),
+    pre_vars: clonePlainJson(form.pre_vars ?? []),
     request,
     extract,
     assertions,
@@ -460,7 +539,20 @@ export function extractRequestSpecFromYamlObj(req: Record<string, unknown>) {
       ? { multipart_body: req.multipart_body as Record<string, unknown> }
       : {}),
     ...(typeof req.raw_body === 'string' ? { raw_body: req.raw_body } : {}),
+    ...(typeof req.graphql === 'object' && req.graphql !== null && !Array.isArray(req.graphql)
+      ? {
+          graphql: clonePlainJson(
+            req.graphql as { query: string; variables?: Record<string, unknown>; operation_name?: string | null },
+          ),
+        }
+      : {}),
     ...(typeof req.timeout_ms === 'number' ? { timeout_ms: req.timeout_ms } : {}),
+    ...(req.stream_mode === 'sse' ? { stream_mode: 'sse' as const } : {}),
+    ...(typeof req.max_events === 'number' ? { max_events: req.max_events } : {}),
+    ...(typeof req.stream_timeout_ms === 'number' ? { stream_timeout_ms: req.stream_timeout_ms } : {}),
+    ...(typeof req.stop_on_data === 'string' && req.stop_on_data.trim()
+      ? { stop_on_data: req.stop_on_data.trim() }
+      : {}),
     ...(typeof req.repeat === 'number' ? { repeat: req.repeat } : {}),
     ...(typeof req.cookies === 'object' && req.cookies !== null && !Array.isArray(req.cookies)
       ? { cookies: clonePlainJson(req.cookies as Record<string, unknown>) }
@@ -529,6 +621,7 @@ export function parseYamlToPayload(
     coverage_points: Array.isArray(obj.coverage_points) ? obj.coverage_points.map(String) : [],
     auth_profile: typeof obj.auth_profile === 'string' && obj.auth_profile.trim() ? obj.auth_profile.trim() : null,
     data_checks: Array.isArray(obj.data_checks) ? clonePlainJson(obj.data_checks as DataCheckRule[]) : [],
+    pre_vars: Array.isArray(obj.pre_vars) ? clonePlainJson(obj.pre_vars as PreVarStep[]) : [],
     request: extractRequestSpecFromYamlObj(req),
     extract: Array.isArray(obj.extract) ? (obj.extract as ExtractRule[]) : [],
     assertions: Array.isArray(obj.assertions) ? (obj.assertions as AssertionRule[]) : [],
@@ -578,6 +671,7 @@ export function buildDebugDraftFromYaml(
         : null,
     auth_profile: typeof obj.auth_profile === 'string' && obj.auth_profile.trim() ? obj.auth_profile.trim() : null,
     data_checks: Array.isArray(obj.data_checks) ? clonePlainJson(obj.data_checks as DataCheckRule[]) : [],
+    pre_vars: Array.isArray(obj.pre_vars) ? clonePlainJson(obj.pre_vars as PreVarStep[]) : [],
   };
 }
 
@@ -596,6 +690,7 @@ export function buildDebugDraftFromForm(form: CaseFormState): CaseDebugDraft {
     load_profile: form.advanced.loadProfile ? clonePlainJson(form.advanced.loadProfile) : null,
     auth_profile: form.auth_profile?.trim() ? form.auth_profile.trim() : null,
     data_checks: clonePlainJson(form.data_checks ?? []),
+    pre_vars: clonePlainJson(form.pre_vars ?? []),
   };
 }
 

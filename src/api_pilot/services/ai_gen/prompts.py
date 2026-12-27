@@ -94,7 +94,9 @@ Rules:
   "body_contains", "body_not_contains", "binary_sha256_eq", "binary_size_gte",
   "jsonpath_gt", "jsonpath_gte", "jsonpath_lt", "jsonpath_lte",
   "p95_latency_lt", "p99_latency_lt", "error_rate_lt", "rps_gt", "success_count_lte",
-  "repeat_statuses_eq", "repeat_consistent_jsonpath".
+  "repeat_statuses_eq", "repeat_consistent_jsonpath",
+  "ttfb_lt", "sse_event_count_gte", "sse_any_data_contains",
+  "sse_concat_contains", "sse_last_jsonpath_eq".
 - For "status_code", "expected" may be a single integer (e.g., 200) OR a list of acceptable
   integers (e.g., [403, 404] for multi-tenant isolation, or [401, 422] when auth varies).
 - Use "jsonpath_eq" ONLY for literal equality; when asserting a scalar field (boolean or enum)
@@ -123,6 +125,9 @@ Rules:
     "request.repeat_rerender" (bool), "request.delay_before_ms" (0..60000).
   * "request.retry": {"max_retries": 2, "backoff_ms": 200, "allow_non_idempotent": false};
     "request.poll_until": {"interval_ms": 500, "timeout_ms": 15000, "until_assertions": [...]}.
+  * Optional SSE streaming fields on "request" (mutually exclusive with load_profile, for_each,
+    poll_until, and repeat > 1): "stream_mode": "sse", "max_events" (1..500),
+    "stream_timeout_ms" (200..300000), "stop_on_data" (e.g. "[DONE]").
   * "extract" supports 6 sources via {"var_name": "...",
     "source": "json|header|cookie|regex|text|binary", "expression": "...",
     "match_mode": "first|all|count|last", "required": false, "default": null,
@@ -139,10 +144,18 @@ Rules:
   define an "error_responses" JSON object schema ("properties") for a 4xx/5xx status code, NEVER
   fabricate JSONPath assertions on guessed error body keys such as $.status, $.message, $.code, or
   $.detail; assert ONLY HTTP "status_code" and safety assertions like "body_not_contains".
-- Request body options (use at most one of json_body, form_body, multipart_body, raw_body;
-  optional timeout_ms): "json_body" (JSON), "form_body" (x-www-form-urlencoded dict),
+- Request body options (use at most one of json_body, form_body, multipart_body, raw_body,
+  graphql; optional timeout_ms): "json_body" (JSON), "form_body" (x-www-form-urlencoded dict),
   "multipart_body" (dict), "raw_body" (raw string for malformed JSON or text/plain probes),
+  "graphql" ({"query": "...", "variables": {...}, "operation_name": "..."} for GraphQL POST),
   "timeout_ms" (integer ms, 100~300000).
+- GraphQL rules (when Request Schema has protocol="graphql"):
+  * Always set request.method="POST", request.path to the HTTP path WITHOUT "#..." fragment
+    (e.g. "/graphql"), and use request.graphql instead of json_body.
+  * For "positive" cases, ALWAYS assert status_code=200 AND {"type": "jsonpath_exists",
+    "target": "$.errors", "expected": false} alongside $.data.<field> checks.
+  * For "negative", "boundary", and "security" cases, assert either HTTP 4xx or GraphQL error
+    envelope {"type": "jsonpath_exists", "target": "$.errors", "expected": true}.
 - Negative/boundary payload hygiene:
   * Never place malformed raw JSON strings inside "json_body" (use "raw_body" instead when
     testing malformed JSON syntax); test schema violations with missing required fields, {},
@@ -196,11 +209,14 @@ Rules:
   reopening/reverting a terminal state, unauthorized or cross-role access), NEVER include 200/201
   in status_code.expected; assert strictly the rejection codes (e.g., [400, 422], [400, 409, 422],
   [401, 403], or [403, 404]).
-- Business-rule & state-machine priority: Read Summary/Description carefully and prioritize
-  dedicated high-value boundary/negative/security cases for explicit invariants (positive/range
-  requirements, terminal-state transition bans, owner/admin authorization rules). When probing a
-  path parameter referencing a business resource ID, prefer realistic seed/existing IDs such as 1
-  over spending the entire budget on repetitive malformed-JSON or 415 templates.
+- Business-rule & state-machine priority: Read Summary/Description and any provided Domain
+  Knowledge Context (state machines, forbidden transitions, error codes, role matrix, code
+  summary) carefully. Prioritize dedicated high-value boundary/negative/security cases for
+  explicit invariants (positive/range requirements, terminal-state / forbidden transitions,
+  documented business error codes, owner/admin authorization rules). Never allow 200/201 for
+  explicitly forbidden state transitions. When probing a path parameter referencing a business
+  resource ID, prefer realistic seed/existing IDs such as 1 over spending the entire budget on
+  repetitive malformed-JSON or 415 templates.
 - Environment auto-auth cooperation: When Environment Context indicates "auto_auth=enabled", omit
   hardcoded Authorization headers on protected cases and NEVER invent undefined {{access_token}}
   placeholders; do not emit a credential-less phase="setup" login step in chained flows when the
@@ -392,6 +408,8 @@ def format_baseline_request_for_prompt(
             compact["multipart_body"] = body_payload
         elif body_kind == "raw":
             compact["raw_body"] = body_payload
+        elif body_kind == "graphql":
+            compact["graphql"] = body_payload
         else:
             compact["json_body"] = body_payload
     rendered = json.dumps(compact, ensure_ascii=False, indent=2)
@@ -411,6 +429,7 @@ def build_generation_messages(
     load_profile: LoadProfile | None = None,
     business_rules: Sequence[str] | None = None,
     role_matrix: Sequence[str] | None = None,
+    domain_context_text: str | None = None,
     baseline_request: dict[str, Any] | None = None,
     env_context_text: str | None = None,
     probe_context_text: str | None = None,
@@ -457,6 +476,24 @@ def build_generation_messages(
     raw_desc = getattr(endpoint, "description", None)
     desc_text = raw_desc.strip()[:1500] if isinstance(raw_desc, str) and raw_desc.strip() else ""
     desc_line = f"- Description: {desc_text}\n" if desc_text else ""
+    gql_line = ""
+    if (
+        isinstance(endpoint.request_schema, dict)
+        and endpoint.request_schema.get("protocol") == "graphql"
+        and isinstance(endpoint.request_schema.get("graphql"), dict)
+    ):
+        gql_meta = endpoint.request_schema["graphql"]
+        gql_path = str(
+            gql_meta.get("endpoint_path") or endpoint.path.split("#", 1)[0] or "/graphql"
+        )
+        gql_op = str(gql_meta.get("operation_type") or "query")
+        gql_field = str(gql_meta.get("field_name") or "")
+        gql_line = (
+            f"- Protocol: GRAPHQL ({gql_op} {gql_field}, HTTP POST {gql_path}; "
+            "use request.graphql={query, variables, operation_name}, NEVER put '#...' in "
+            "request.path; positive cases MUST assert jsonpath_exists $.errors == false; "
+            "negative/security cases MUST verify $.errors or HTTP 4xx).\n"
+        )
     posture_line = ""
     if auth_posture == "public":
         posture_line = (
@@ -491,20 +528,29 @@ def build_generation_messages(
         if load_profile
         else ""
     )
-    rules_section = (
-        "- Business Rules / State Machine Constraints (cover via dedicated cases):\n"
-        + "\n".join(f"  * {r}" for r in business_rules if str(r).strip())
-        + "\n"
-        if business_rules
-        else ""
-    )
-    roles_section = (
-        "- Role / RBAC Matrix (cover with coverage_points=['security:vertical_rbac']):\n"
-        + "\n".join(f"  * {r}" for r in role_matrix if str(r).strip())
-        + "\n"
-        if role_matrix
-        else ""
-    )
+    if domain_context_text:
+        domain_section = (
+            f"\nDomain Knowledge Context (merged project/endpoint/request rules):\n"
+            f"{domain_context_text}\n"
+        )
+        rules_section = ""
+        roles_section = ""
+    else:
+        domain_section = ""
+        rules_section = (
+            "- Business Rules / State Machine Constraints (cover via dedicated cases):\n"
+            + "\n".join(f"  * {r}" for r in business_rules if str(r).strip())
+            + "\n"
+            if business_rules
+            else ""
+        )
+        roles_section = (
+            "- Role / RBAC Matrix (cover with coverage_points=['security:vertical_rbac']):\n"
+            + "\n".join(f"  * {r}" for r in role_matrix if str(r).strip())
+            + "\n"
+            if role_matrix
+            else ""
+        )
     baseline_obj = (
         baseline_request if baseline_request is not None else build_baseline_request(endpoint)
     )
@@ -567,6 +613,7 @@ def build_generation_messages(
         f"- Path: {endpoint.path}\n"
         f"- Summary: {endpoint.summary or '(none)'}\n"
         f"{desc_line}"
+        f"{gql_line}"
         f"- Tags: {tags_text}\n"
         f"- Strategies: {strategies_text}\n"
         f"- Coverage Level: {coverage_level}\n"
@@ -574,6 +621,7 @@ def build_generation_messages(
         f"{vars_section}"
         f"{env_section}"
         f"{lp_section}"
+        f"{domain_section}"
         f"{rules_section}"
         f"{roles_section}\n"
         f"{same_as_note}"
@@ -606,6 +654,7 @@ def build_flow_generation_messages(
     max_cases: int | None = None,
     business_rules: Sequence[str] | None = None,
     role_matrix: Sequence[str] | None = None,
+    domain_context_text: str | None = None,
     available_vars: Sequence[str] | None = None,
     env_context_text: str | None = None,
     probe_contexts_by_ep: dict[int, str] | None = None,
@@ -697,20 +746,29 @@ def build_flow_generation_messages(
             "  * Mark cleanup DELETE steps with phase='teardown' so cleanup runs "
             "even if main steps fail.\n"
         )
-    rules_block = (
-        "- Business Rules to enforce:\n"
-        + "\n".join(f"  * {r}" for r in business_rules if str(r).strip())
-        + "\n"
-        if business_rules
-        else ""
-    )
-    roles_block = (
-        "- Role / RBAC Matrix to verify:\n"
-        + "\n".join(f"  * {r}" for r in role_matrix if str(r).strip())
-        + "\n"
-        if role_matrix
-        else ""
-    )
+    if domain_context_text:
+        domain_block = (
+            f"\nDomain Knowledge Context (merged project/endpoint/request rules):\n"
+            f"{domain_context_text}\n\n"
+        )
+        rules_block = ""
+        roles_block = ""
+    else:
+        domain_block = ""
+        rules_block = (
+            "- Business Rules to enforce:\n"
+            + "\n".join(f"  * {r}" for r in business_rules if str(r).strip())
+            + "\n"
+            if business_rules
+            else ""
+        )
+        roles_block = (
+            "- Role / RBAC Matrix to verify:\n"
+            + "\n".join(f"  * {r}" for r in role_matrix if str(r).strip())
+            + "\n"
+            if role_matrix
+            else ""
+        )
     scenario_line = f"Scenario Goal: {scenario}\n\n" if scenario else ""
     env_line = (
         f"Environment Context (non-secret values & secret key names): {env_context_text}\n\n"
@@ -750,6 +808,7 @@ def build_flow_generation_messages(
         "- If Environment Context indicates auto_auth=enabled, chain core business resource steps "
         "directly without adding a credential-less login phase='setup' step (to avoid setup "
         "fail-fast skipping downstream cases); use auth_profile for multi-role steps.\n"
+        f"{domain_block}"
         f"{rules_block}"
         f"{roles_block}"
         f"{mode_rules}"

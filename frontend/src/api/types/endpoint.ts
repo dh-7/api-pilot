@@ -1,4 +1,5 @@
 import type { TestCaseRead } from './case';
+import type { DomainContextSpec } from './project';
 import type { TestSuiteRead } from './run';
 
 export interface EndpointRead {
@@ -11,6 +12,7 @@ export interface EndpointRead {
   tags: string[];
   request_schema: Record<string, unknown>;
   response_schema: Record<string, unknown>;
+  domain_context?: DomainContextSpec;
   is_deprecated?: boolean;
   created_at: string;
 }
@@ -37,6 +39,27 @@ export interface OpenAPIUrlDiffRequest {
   url: string;
   headers?: Record<string, string>;
   timeout_seconds?: number;
+}
+
+export interface GraphQLTextImportRequest {
+  schema_text: string;
+  endpoint_path?: string;
+  sync_deprecated?: boolean;
+  remove_deprecated?: boolean;
+}
+
+export interface GraphQLTextDiffRequest {
+  schema_text: string;
+  endpoint_path?: string;
+}
+
+export interface GraphQLUrlImportRequest {
+  url: string;
+  endpoint_path?: string | null;
+  headers?: Record<string, string>;
+  timeout_seconds?: number;
+  sync_deprecated?: boolean;
+  remove_deprecated?: boolean;
 }
 
 export interface EndpointDiffItem {

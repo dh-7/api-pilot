@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import {
   NButton,
   NCheckbox,
+  NCollapse,
+  NCollapseItem,
   NForm,
   NFormItem,
   NInput,
@@ -11,13 +13,15 @@ import {
   NRadioGroup,
   NSelect,
   NSpace,
+  NTag,
   type SelectOption,
 } from 'naive-ui';
 import { Plus, Trash2 } from 'lucide-vue-next';
-import type { ExtractMatchMode, ExtractRule, ExtractSource } from '@/api/types';
+import type { ExtractMatchMode, ExtractRule, ExtractSource, PreVarStep } from '@/api/types';
 import MultipartBodyEditor from '@/components/cases/MultipartBodyEditor.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import KeyValueEditor from '@/components/common/KeyValueEditor.vue';
+import PreVarsEditor from '@/components/common/PreVarsEditor.vue';
 import TemplateInsertPopover from '@/components/common/TemplateInsertPopover.vue';
 import {
   BINARY_EXTRACT_OPTIONS,
@@ -36,11 +40,25 @@ interface Props {
   form: Readonly<CaseFormState>;
   availableVariables: AvailableVariableItem[];
   authProfileOptions?: SelectOption[];
+  preVarPresetOptions?: SelectOption[];
+  helperHookOptions?: SelectOption[];
 }
 
 const props = withDefaults(defineProps<Props>(), {
   authProfileOptions: () => [],
+  preVarPresetOptions: () => [],
+  helperHookOptions: () => [],
 });
+
+const preVarFlowPreview = computed<string[]>(() =>
+  (props.form.pre_vars ?? []).map((st) => {
+    const kind = st.kind ?? ('preset' in st ? 'preset' : 'helper' in st ? 'helper' : 'expr');
+    if (kind === 'preset' && 'preset' in st) return `@preset:${st.preset || '?'}`;
+    if (kind === 'helper' && 'helper' in st) return `⚡${st.helper || '?'}`;
+    const exprStep = st as Extract<PreVarStep, { expr: string }>;
+    return `${exprStep.name || '?'}${exprStep.sensitive ? ' 🔒' : ''}`;
+  }),
+);
 
 const emit = defineEmits<{
   patch: [updates: Partial<CaseFormState>];
@@ -52,6 +70,16 @@ const emit = defineEmits<{
 const pathInputRef = ref<NaiveInputLike | null>(null);
 const jsonBodyEditorRef = ref<InstanceType<typeof CodeEditor> | null>(null);
 const rawBodyInputRef = ref<NaiveInputLike | null>(null);
+const graphqlQueryInputRef = ref<NaiveInputLike | null>(null);
+const graphqlVarsEditorRef = ref<InstanceType<typeof CodeEditor> | null>(null);
+
+function handleBodyModeChange(val: CaseFormState['bodyMode']): void {
+  if (val === 'graphql' && props.form.method !== 'POST') {
+    emit('patch', { bodyMode: val, method: 'POST' });
+    return;
+  }
+  emit('patch', { bodyMode: val });
+}
 
 function updateExtractField(idx: number, patch: Partial<ExtractRule>): void {
   const current = props.form.extract[idx];
@@ -134,6 +162,37 @@ defineExpose({ focusPathInput });
       />
     </NFormItem>
 
+    <NCollapse style="margin-bottom: 12px">
+      <NCollapseItem
+        :title="`前置变量预处理管道 (pre_vars · ${form.pre_vars.length} 步)`"
+        name="case-pre-vars"
+      >
+        <template v-if="preVarFlowPreview.length > 0" #header-extra>
+          <NSpace :size="4" align="center" wrap>
+            <NTag
+              v-for="(label, pIdx) in preVarFlowPreview.slice(0, 4)"
+              :key="pIdx"
+              size="tiny"
+              :bordered="false"
+              class="mono-text"
+            >
+              {{ label }}
+            </NTag>
+            <span v-if="preVarFlowPreview.length > 4" style="font-size: 11px; opacity: 0.65">
+              +{{ preVarFlowPreview.length - 4 }}
+            </span>
+          </NSpace>
+        </template>
+        <PreVarsEditor
+          :model-value="form.pre_vars"
+          :available-variables="availableVariables"
+          :preset-options="preVarPresetOptions"
+          :helper-options="helperHookOptions"
+          @update:model-value="(val) => emit('patch', { pre_vars: val })"
+        />
+      </NCollapseItem>
+    </NCollapse>
+
     <NFormItem label="Headers">
       <KeyValueEditor
         :model-value="form.headers"
@@ -159,17 +218,70 @@ defineExpose({ focusPathInput });
       <NRadioGroup
         :value="form.bodyMode"
         size="small"
-        @update:value="(val) => emit('patch', { bodyMode: val })"
+        @update:value="(val) => handleBodyModeChange(val)"
       >
         <NRadioButton value="none">无 Body</NRadioButton>
         <NRadioButton value="json">JSON Body</NRadioButton>
+        <NRadioButton value="graphql">GraphQL</NRadioButton>
         <NRadioButton value="form">Form 表单</NRadioButton>
         <NRadioButton value="multipart">Multipart 上传</NRadioButton>
         <NRadioButton value="raw">Raw 原始报文</NRadioButton>
       </NRadioGroup>
     </NFormItem>
 
-    <NFormItem v-if="form.bodyMode === 'json'" label="JSON Body">
+    <NSpace v-if="form.bodyMode === 'graphql'" vertical style="width: 100%; margin-bottom: 12px" :size="8">
+      <NFormItem label="Operation Name（可选）">
+        <NInput
+          :value="form.graphqlOperationName"
+          class="mono-text"
+          placeholder="如 getProduct 或 createOrder"
+          @update:value="(val) => emit('patch', { graphqlOperationName: val })"
+        />
+      </NFormItem>
+      <NFormItem label="GraphQL Query / Mutation" required>
+        <NSpace vertical style="width: 100%" :size="4">
+          <NSpace justify="end">
+            <TemplateInsertPopover
+              :variables="availableVariables"
+              @insert="
+                (s) =>
+                  insertIntoNaiveInput(graphqlQueryInputRef, form.graphqlQuery, s, (val) => {
+                    emit('patch', { graphqlQuery: val });
+                  })
+              "
+            />
+          </NSpace>
+          <NInput
+            ref="graphqlQueryInputRef"
+            :value="form.graphqlQuery"
+            type="textarea"
+            :rows="5"
+            class="mono-text"
+            placeholder="query product($id: Int!) {&#10;  product(id: $id) { id name price }&#10;}"
+            @update:value="(val) => emit('patch', { graphqlQuery: val })"
+          />
+        </NSpace>
+      </NFormItem>
+      <NFormItem label="GraphQL Variables (JSON 对象，支持 {{var}} 模板渲染)">
+        <CodeEditor
+          ref="graphqlVarsEditorRef"
+          :model-value="form.graphqlVariablesRaw"
+          language="json"
+          min-height="100px"
+          max-height="220px"
+          @update:model-value="(val) => emit('patch', { graphqlVariablesRaw: val })"
+        >
+          <template #toolbar-extra>
+            <TemplateInsertPopover
+              :variables="availableVariables"
+              @insert="(s) => graphqlVarsEditorRef?.insertText(s)"
+            />
+          </template>
+        </CodeEditor>
+      </NFormItem>
+    </NSpace>
+
+    <NFormItem v-else-if="form.bodyMode === 'json'" label="JSON Body">
       <CodeEditor
         ref="jsonBodyEditorRef"
         :model-value="form.jsonBodyRaw"

@@ -30,6 +30,7 @@ from api_pilot.models import (
     CaseResult,
     Environment,
     LLMConfig,
+    TestCase,
     TestRun,
     TestSuite,
 )
@@ -41,10 +42,19 @@ from api_pilot.schemas.test_case import (
     GenerateCasesRequest,
     GenerateFlowRequest,
 )
-from api_pilot.services.ai_diagnoser import diagnose_case_result
+from api_pilot.services.ai_diagnoser import (
+    NON_REPAIRABLE_CATEGORIES,
+    REPAIRABLE_CATEGORIES,
+    diagnose_case_result,
+)
 from api_pilot.services.ai_generator import (
     generate_flow_for_endpoints,
     generate_test_cases_for_endpoint,
+)
+from api_pilot.services.ai_repairer import (
+    RepairNotAllowedError,
+    RepairNotFoundError,
+    generate_repair_proposal,
 )
 from api_pilot.services.case_storage import resolve_cases_dir
 from api_pilot.services.portable_yaml import sync_project_suites_yaml
@@ -674,6 +684,115 @@ def _finalize_ai_job(
                 job_id,
             )
         return won
+
+
+def submit_repair_proposal_job(
+    db: Session,
+    *,
+    case_result_id: int,
+    project_id: int,
+    llm_config_id: int | None = None,
+    created_by: int | None = None,
+    settings: Settings | None = None,
+    llm_client: LLMClient | None = None,
+) -> AiGenerationJob:
+    """异步提交单条失败用例结果的受控自愈提案生成任务（前置拦截 real_bug 并按 crid 去重防并发）。"""
+    import json
+
+    active_settings = settings or get_settings()
+    case_result = db.get(CaseResult, case_result_id)
+    if case_result is None:
+        raise RepairNotFoundError(f"Case result {case_result_id} not found")
+    if case_result.status not in {"failed", "error"}:
+        raise RepairNotAllowedError(
+            f"Case result {case_result_id} status is '{case_result.status}'; "
+            "only failed/error can be repaired"
+        )
+    if case_result.case_id is None:
+        raise RepairNotAllowedError(
+            f"Case result {case_result_id} is not linked to a persisted TestCase"
+        )
+    test_case = db.get(TestCase, case_result.case_id)
+    if test_case is None:
+        raise RepairNotFoundError(f"Linked test case {case_result.case_id} not found")
+
+    category = (case_result.diagnosis_category or "").strip()
+    if not category and case_result.ai_diagnosis:
+        try:
+            parsed_diag = json.loads(case_result.ai_diagnosis)
+            if isinstance(parsed_diag, dict) and isinstance(parsed_diag.get("category"), str):
+                category = parsed_diag["category"].strip()
+        except json.JSONDecodeError:
+            category = ""
+    if not category:
+        raise RepairNotAllowedError(
+            f"Case result {case_result_id} has not been diagnosed yet; run AI diagnosis first"
+        )
+    if category in NON_REPAIRABLE_CATEGORIES or category not in REPAIRABLE_CATEGORIES:
+        raise RepairNotAllowedError(
+            f"Auto-repair is forbidden for diagnosis category '{category}'. "
+            "Only outdated_case, contract_change, or invalid_test_data may generate repair patches."
+        )
+
+    _validate_common_submit_preconditions(
+        db,
+        project_id=project_id,
+        env_id=None,
+        llm_config_id=llm_config_id,
+        settings=active_settings,
+    )
+
+    coord = get_coordinator(active_settings)
+    dedup_lock_key = f"ai_job:submit:repair:{case_result_id}"
+    lock_token = coord.acquire_lock(dedup_lock_key, ttl_seconds=5)
+    if lock_token is None:
+        raise AiJobConflictError(
+            f"Case result {case_result_id} repair proposal submission is already in progress"
+        )
+    try:
+        existing_active = db.scalars(
+            select(AiGenerationJob).where(
+                AiGenerationJob.project_id == project_id,
+                AiGenerationJob.job_type == "repair_proposal",
+                AiGenerationJob.status.in_(_ACTIVE_AI_JOB_STATUSES),
+            )
+        ).all()
+        for active_job in existing_active:
+            req_payload = active_job.request_payload or {}
+            if int(req_payload.get("case_result_id") or 0) == int(case_result_id):
+                raise AiJobConflictError(
+                    f"Case result {case_result_id} already has an active repair_proposal "
+                    f"job #{active_job.id}"
+                )
+
+        case_label = (test_case.case_code or f"#{test_case.id}").strip()
+        return _persist_and_schedule_job(
+            db,
+            project_id=project_id,
+            created_by=created_by,
+            job_type="repair_proposal",
+            title=f"AI 自愈提案 {case_label}（CR #{case_result_id}）",
+            stage_message="排队等待生成受控修复提案",
+            progress_total=1,
+            request_payload={
+                "case_result_id": int(case_result_id),
+                "case_id": int(test_case.id),
+                "diagnosis_category": category,
+                "llm_config_id": llm_config_id,
+                "user_id": created_by,
+            },
+            result_summary={
+                "case_result_id": int(case_result_id),
+                "case_id": int(test_case.id),
+                "proposal_id": None,
+                "diagnosis_category": category,
+            },
+            settings=active_settings,
+            llm_client=llm_client,
+        )
+    finally:
+        with suppress(Exception):
+            coord.release_lock(dedup_lock_key, lock_token)
 
 
 def submit_diagnose_run_job(
@@ -1516,6 +1635,58 @@ async def execute_ai_generation_job(
                         )
 
                     work = asyncio.create_task(_run_diagnose_coordinator())
+                    local_handle.work_task = work
+                    await work
+                elif job_type == "repair_proposal":
+                    async def _run_repair_proposal() -> None:
+                        crid = int(payload["case_result_id"])
+                        rep_llm_id = payload.get("llm_config_id")
+                        rep_user_id = payload.get("user_id")
+                        with session_factory() as rep_db:
+                            proposal = await generate_repair_proposal(
+                                rep_db,
+                                crid,
+                                llm_config_id=rep_llm_id,
+                                llm_client=active_client,
+                                cases_dir=active_cases_dir,
+                                user_id=rep_user_id,
+                                progress_callback=_on_stage,
+                                cancel_check=_is_cancelled,
+                            )
+                            audit_first = (
+                                proposal.audit_log[0]
+                                if isinstance(proposal.audit_log, list)
+                                and proposal.audit_log
+                                and isinstance(proposal.audit_log[0], dict)
+                                else {}
+                            )
+                            summary: dict[str, Any] = {
+                                "case_result_id": int(proposal.case_result_id),
+                                "case_id": int(proposal.case_id),
+                                "proposal_id": int(proposal.id),
+                                "diagnosis_category": str(proposal.diagnosis_category),
+                                "target_scope": str(proposal.target_scope),
+                                "summary": str(proposal.summary),
+                                "llm_mode": audit_first.get("llm_mode"),
+                                "llm_provider": audit_first.get("llm_provider"),
+                                "llm_model": audit_first.get("llm_model"),
+                            }
+                        await asyncio.to_thread(
+                            _finalize_ai_job,
+                            session_factory,
+                            job_id,
+                            status="completed",
+                            stage="done",
+                            stage_message=(
+                                f"自愈提案 #{summary['proposal_id']} 已生成，"
+                                "请审阅 Diff 并执行隔离验证"
+                            ),
+                            progress_completed=1,
+                            result_summary=summary,
+                            expected_worker_id=worker_id,
+                        )
+
+                    work = asyncio.create_task(_run_repair_proposal())
                     local_handle.work_task = work
                     await work
                 else:

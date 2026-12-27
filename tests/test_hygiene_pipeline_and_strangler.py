@@ -47,11 +47,11 @@ def _make_spec(**overrides: Any) -> TestCaseSpec:
 
 
 def test_hygiene_pipeline_registry_completeness_and_ordering() -> None:
-    """校验 HYGIENE_RULES 声明式注册表覆盖全部 H1~H19 且 pre/post 顺序严格锁定。"""
-    assert len(HYGIENE_RULES) == 19
+    """校验 HYGIENE_RULES 声明式注册表覆盖全部 H1~H20 且 pre/post 顺序严格锁定。"""
+    assert len(HYGIENE_RULES) == 20
     rule_ids = [r.id for r in HYGIENE_RULES]
-    assert len(set(rule_ids)) == 19
-    assert set(rule_ids) == {f"H{i}" for i in range(1, 20)}
+    assert len(set(rule_ids)) == 20
+    assert set(rule_ids) == {f"H{i}" for i in range(1, 21)}
 
     pre_rules = get_stage_rules("pre")
     post_rules = get_stage_rules("post")
@@ -77,6 +77,7 @@ def test_hygiene_pipeline_registry_completeness_and_ordering() -> None:
         "H12",
         "H5",
         "H17",
+        "H20",
     ]
 
     for stage_rules in (pre_rules, post_rules):

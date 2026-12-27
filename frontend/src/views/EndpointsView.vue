@@ -10,6 +10,7 @@ import {
   NInput,
   NSelect,
   NSpace,
+  NSpin,
   NTag,
   NUpload,
   useMessage,
@@ -19,6 +20,7 @@ import {
   type UploadCustomRequestOptions,
 } from 'naive-ui';
 import {
+  BookOpen,
   Boxes,
   ChevronDown,
   GitBranch,
@@ -33,14 +35,18 @@ import {
 import { extractApiErrorMessage } from '@/api/client';
 import {
   getEndpointCoveragePreview,
+  getEndpointDomainContext,
   getProjectCoverage,
   importOpenApi,
   listEndpoints,
   listEndpointsPaged,
+  updateEndpointDomainContext,
 } from '@/api/endpoints';
 import { listEnvironments } from '@/api/environments';
 import { listLlmConfigs } from '@/api/llmConfigs';
 import type {
+  DomainContextBudgetPreview,
+  DomainContextSpec,
   EndpointCoverageReport,
   EndpointRead,
   EnvironmentRead,
@@ -53,6 +59,7 @@ import CodeEditor from '@/components/common/CodeEditor.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import HttpMethodBadge from '@/components/common/HttpMethodBadge.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
+import DomainContextEditor from '@/components/domain/DomainContextEditor.vue';
 import EndpointDiffModal from '@/components/endpoints/EndpointDiffModal.vue';
 import EndpointGenerateModal from '@/components/endpoints/EndpointGenerateModal.vue';
 import EndpointImportModal from '@/components/endpoints/EndpointImportModal.vue';
@@ -62,6 +69,13 @@ import { useAsyncAction } from '@/composables/useAsyncAction';
 import { useTablePage } from '@/composables/useTablePage';
 import { useWindowWidth } from '@/composables/useWindowWidth';
 import { useProjectStore } from '@/stores/project';
+import {
+  cloneDomainContext,
+  createEmptyDomainContext,
+  hasDomainContextContent,
+  normalizeDomainContext,
+  validateDomainContextSpec,
+} from '@/utils/domainContext';
 import { formatEndpointSummary, formatJsonPretty, formatTagLabel } from '@/utils/format';
 import { buildDraftFromEndpoint } from '@/utils/responsePicker';
 
@@ -94,6 +108,57 @@ const hasActiveFilter = computed(() =>
 
 const detailDrawerVisible = ref(false);
 const selectedEndpoint = ref<EndpointRead | null>(null);
+
+const endpointDomainDrawerVisible = ref(false);
+const endpointDomainTarget = ref<EndpointRead | null>(null);
+const endpointDomainLoading = ref(false);
+const endpointDomainSaving = ref(false);
+const endpointDomainDraft = ref<DomainContextSpec>(createEmptyDomainContext());
+const endpointBudgetPreview = ref<DomainContextBudgetPreview | null>(null);
+
+async function openEndpointDomainDrawer(ep: EndpointRead): Promise<void> {
+  endpointDomainTarget.value = ep;
+  endpointDomainDraft.value = cloneDomainContext(ep.domain_context);
+  endpointBudgetPreview.value = null;
+  endpointDomainDrawerVisible.value = true;
+  await runAction(
+    async () => {
+      const res = await getEndpointDomainContext(ep.id);
+      endpointDomainDraft.value = cloneDomainContext(res.domain_context);
+      endpointBudgetPreview.value = res.budget_preview;
+    },
+    { loadingRef: endpointDomainLoading },
+  );
+}
+
+async function handleSaveEndpointDomainContext(): Promise<void> {
+  if (!endpointDomainTarget.value) return;
+  const err = validateDomainContextSpec(endpointDomainDraft.value);
+  if (err) {
+    message.warning(err);
+    return;
+  }
+  const targetId = endpointDomainTarget.value.id;
+  const payload = normalizeDomainContext(endpointDomainDraft.value);
+  await runAction(
+    async () => {
+      const res = await updateEndpointDomainContext(targetId, payload);
+      endpointDomainDraft.value = cloneDomainContext(res.domain_context);
+      endpointBudgetPreview.value = res.budget_preview;
+      endpoints.value = endpoints.value.map((item) =>
+        item.id === targetId ? { ...item, domain_context: res.domain_context } : item,
+      );
+      if (selectedEndpoint.value?.id === targetId) {
+        selectedEndpoint.value = { ...selectedEndpoint.value, domain_context: res.domain_context };
+      }
+      endpointDomainDrawerVisible.value = false;
+    },
+    {
+      loadingRef: endpointDomainSaving,
+      successMessage: '端点级领域业务规则已保存（不影响 OpenAPI 契约哈希）',
+    },
+  );
+}
 
 const quickDebugVisible = ref(false);
 const quickDebugDraft = ref<Partial<TestCaseCreate> | null>(null);
@@ -340,6 +405,9 @@ const columns = computed<DataTableColumns<EndpointRead>>(() => [
     render: (row) =>
       h(NSpace, { size: 6, align: 'center' }, () => [
         h('span', { class: 'mono-text', style: { fontWeight: '600' } }, row.path),
+        hasDomainContextContent(row.domain_context)
+          ? h(NTag, { type: 'success', size: 'tiny', bordered: false }, () => '业务规则')
+          : null,
         row.is_deprecated
           ? h(NTag, { type: 'warning', size: 'tiny', bordered: false }, () => '已废弃')
           : null,
@@ -368,7 +436,7 @@ const columns = computed<DataTableColumns<EndpointRead>>(() => [
   {
     title: '操作',
     key: 'actions',
-    width: 268,
+    width: 320,
     fixed: isActionsFixed.value ? 'right' : undefined,
     render: (row) =>
       h(NSpace, { size: 6 }, () => [
@@ -381,6 +449,16 @@ const columns = computed<DataTableColumns<EndpointRead>>(() => [
           NButton,
           { size: 'tiny', secondary: true, onClick: () => openDetailDrawer(row) },
           () => '契约',
+        ),
+        h(
+          NButton,
+          {
+            size: 'tiny',
+            type: 'info',
+            secondary: true,
+            onClick: () => openEndpointDomainDrawer(row),
+          },
+          () => '规则',
         ),
         h(
           NButton,
@@ -589,9 +667,24 @@ onBeforeUnmount(() => {
     </div>
 
     <NDrawer v-model:show="detailDrawerVisible" width="680" style="max-width: 95vw">
-      <NDrawerContent
-        :title="selectedEndpoint ? `${selectedEndpoint.method} ${selectedEndpoint.path}` : '接口契约'"
-      >
+      <NDrawerContent>
+        <template #header>
+          <NSpace align="center" justify="space-between" style="width: 100%; padding-right: 8px">
+            <span>
+              {{ selectedEndpoint ? `${selectedEndpoint.method} ${selectedEndpoint.path}` : '接口契约' }}
+            </span>
+            <NButton
+              v-if="selectedEndpoint"
+              size="tiny"
+              type="info"
+              secondary
+              @click="openEndpointDomainDrawer(selectedEndpoint)"
+            >
+              <template #icon><BookOpen :size="12" /></template>
+              编辑端点业务规则
+            </NButton>
+          </NSpace>
+        </template>
         <NSpace v-if="selectedEndpoint" vertical :size="16">
           <div><strong>摘要：</strong>{{ formatEndpointSummary(selectedEndpoint.summary) }}</div>
           <div v-if="selectedEndpoint.description">
@@ -629,6 +722,36 @@ onBeforeUnmount(() => {
             />
           </div>
         </NSpace>
+      </NDrawerContent>
+    </NDrawer>
+
+    <NDrawer v-model:show="endpointDomainDrawerVisible" width="760" style="max-width: 96vw">
+      <NDrawerContent
+        :title="
+          endpointDomainTarget
+            ? `端点领域规则 · ${endpointDomainTarget.method} ${endpointDomainTarget.path}`
+            : '端点领域业务规则'
+        "
+      >
+        <NSpin :show="endpointDomainLoading">
+          <DomainContextEditor
+            v-model="endpointDomainDraft"
+            :budget-preview="endpointBudgetPreview"
+            scope-label="端点级领域上下文（保存时自动与项目级合并预算）"
+          />
+        </NSpin>
+        <template #footer>
+          <NSpace justify="end">
+            <NButton @click="endpointDomainDrawerVisible = false">取消</NButton>
+            <NButton
+              type="primary"
+              :loading="endpointDomainSaving"
+              @click="handleSaveEndpointDomainContext"
+            >
+              保存端点规则
+            </NButton>
+          </NSpace>
+        </template>
       </NDrawerContent>
     </NDrawer>
 

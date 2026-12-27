@@ -21,6 +21,7 @@ import {
 import { Download } from 'lucide-vue-next';
 import type { TestCaseRead } from '@/api/types';
 import CodeEditor from '@/components/common/CodeEditor.vue';
+import PreVarsEditor from '@/components/common/PreVarsEditor.vue';
 import { downloadTextFile, formatCaseTypeLabel, formatJsonPretty, formatModuleLabel } from '@/utils/format';
 
 interface Props {
@@ -116,7 +117,12 @@ const emit = defineEmits<{
             <NDescriptionsItem label="类型">{{ formatCaseTypeLabel(detailCase.case_type) }}</NDescriptionsItem>
             <NDescriptionsItem label="优先级">{{ detailCase.priority }}</NDescriptionsItem>
             <NDescriptionsItem label="鉴权槽位">{{ detailCase.auth_profile || '默认环境 auth_config' }}</NDescriptionsItem>
-            <NDescriptionsItem label="数据校验">{{ detailCase.data_checks?.length ?? 0 }} 条</NDescriptionsItem>
+            <NDescriptionsItem label="数据校验 / 预处理">
+              {{ detailCase.data_checks?.length ?? 0 }} 条校验 · {{ detailCase.pre_vars?.length ?? 0 }} 步预处理
+            </NDescriptionsItem>
+            <NDescriptionsItem v-if="(detailCase.pre_vars?.length ?? 0) > 0" label="前置变量 (pre_vars)" :span="2">
+              <PreVarsEditor :model-value="detailCase.pre_vars ?? []" readonly />
+            </NDescriptionsItem>
             <NDescriptionsItem label="前置条件" :span="2">
               <ul class="compact-list">
                 <li v-for="(item, idx) in detailCase.preconditions" :key="idx">{{ item }}</li>

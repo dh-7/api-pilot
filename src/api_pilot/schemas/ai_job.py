@@ -14,7 +14,7 @@ from api_pilot.schemas.test_case import (
     _normalize_optional_text_list,
 )
 
-AiJobType = Literal["endpoint", "flow", "batch_endpoints", "diagnose_run"]
+AiJobType = Literal["endpoint", "flow", "batch_endpoints", "diagnose_run", "repair_proposal"]
 AiJobStatus = Literal[
     "pending",
     "running",
@@ -31,6 +31,7 @@ AiJobStage = Literal[
     "validating",
     "hygiene_and_saving",
     "diagnosing",
+    "repairing",
     "done",
 ]
 

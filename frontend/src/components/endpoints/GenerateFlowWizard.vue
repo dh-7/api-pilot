@@ -411,11 +411,14 @@ async function handleSavePreview(): Promise<void> {
             自动创建有序测试集 (TestSuite)
           </NCheckbox>
         </NSpace>
-        <div class="grid-2" style="margin-top: 12px">
-          <NFormItem label="业务状态机规则 (business_rules，可选)">
+        <div style="margin-top: 12px; font-size: 12px; color: var(--ap-text-3)">
+          提示：项目级与已选接口的持久化领域业务上下文会自动合并注入，下方字段用于本次串联流临时追加规则。
+        </div>
+        <div class="grid-2" style="margin-top: 6px">
+          <NFormItem label="临时业务状态机规则 (business_rules，可选)">
             <NDynamicTags v-model:value="form.business_rules" />
           </NFormItem>
-          <NFormItem label="角色权限矩阵 (role_matrix，可选)">
+          <NFormItem label="临时角色权限矩阵 (role_matrix，可选)">
             <NDynamicTags v-model:value="form.role_matrix" />
           </NFormItem>
         </div>

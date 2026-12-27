@@ -12,10 +12,13 @@ import {
   NPopconfirm,
   NSpace,
   NSwitch,
+  NTabPane,
+  NTabs,
   NTag,
   NUpload,
   useMessage,
   type DataTableColumns,
+  type SelectOption,
   type UploadCustomRequestOptions,
 } from 'naive-ui';
 import { Download, Globe, Plus, RefreshCw, Upload } from 'lucide-vue-next';
@@ -29,14 +32,23 @@ import {
   listEnvironments,
   updateEnvironment,
 } from '@/api/environments';
-import type { DataSourceConfig, EnvironmentAuthConfig, EnvironmentRead } from '@/api/types';
+import type {
+  DataSourceConfig,
+  EnvironmentAuthConfig,
+  EnvironmentRead,
+  HelperHookConfig,
+  PreVarPresetConfig,
+} from '@/api/types';
 import AuthConfigEditor from '@/components/environments/AuthConfigEditor.vue';
 import DataSourcesEditor from '@/components/environments/DataSourcesEditor.vue';
+import HelperHooksEditor from '@/components/environments/HelperHooksEditor.vue';
+import PreVarPresetsEditor from '@/components/environments/PreVarPresetsEditor.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import KeyValueEditor from '@/components/common/KeyValueEditor.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
 import { useProjectStore } from '@/stores/project';
 import { downloadTextFile, formatDateTime } from '@/utils/format';
+import type { AvailableVariableItem } from '@/utils/templateCatalog';
 
 const AUTH_PROFILE_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/;
 const RESERVED_AUTH_PROFILES = new Set(['default', 'none']);
@@ -53,6 +65,7 @@ const pid = computed(() => Number(route.params.pid));
 const environments = ref<EnvironmentRead[]>([]);
 
 const modalVisible = ref(false);
+const modalTab = ref('basic');
 const saving = ref(false);
 const editingEnvId = ref<number | null>(null);
 const maskSecrets = ref(true);
@@ -72,9 +85,26 @@ const form = reactive({
   auth_config: null as EnvironmentAuthConfig | null,
   auth_profiles: {} as Record<string, EnvironmentAuthConfig>,
   data_sources: {} as Record<string, DataSourceConfig>,
+  pre_var_presets: {} as Record<string, PreVarPresetConfig>,
+  helper_hooks: {} as Record<string, HelperHookConfig>,
 });
 
 const authProfileKeys = computed(() => Object.keys(form.auth_profiles).sort());
+const helperHookOptions = computed<SelectOption[]>(() =>
+  Object.keys(form.helper_hooks || {})
+    .sort()
+    .map((k) => ({ label: `${k} (${form.helper_hooks[k]?.method || 'POST'})`, value: k })),
+);
+const envAvailableVariables = computed<AvailableVariableItem[]>(() => {
+  const items: AvailableVariableItem[] = [];
+  for (const k of Object.keys(form.global_vars || {})) {
+    items.push({ name: k, snippet: `{{${k}}}`, origin: 'global', sourceLabel: '全局变量' });
+  }
+  for (const sk of Object.keys(form.secret_vars || {})) {
+    items.push({ name: sk, snippet: `{{${sk}}}`, origin: 'secret', sourceLabel: '加密密钥' });
+  }
+  return items;
+});
 
 const stringSecretVars = computed<Record<string, string>>(() =>
   Object.fromEntries(
@@ -112,8 +142,11 @@ function openCreateModal(): void {
   form.auth_config = null;
   form.auth_profiles = {};
   form.data_sources = {};
+  form.pre_var_presets = {};
+  form.helper_hooks = {};
   newProfileName.value = '';
   selectedProfileName.value = null;
+  modalTab.value = 'basic';
   modalVisible.value = true;
 }
 
@@ -135,9 +168,27 @@ function openEditModal(row: EnvironmentRead): void {
   form.data_sources = row.data_sources
     ? (JSON.parse(JSON.stringify(row.data_sources)) as Record<string, DataSourceConfig>)
     : {};
+  form.pre_var_presets = row.pre_var_presets
+    ? (JSON.parse(JSON.stringify(row.pre_var_presets)) as Record<string, PreVarPresetConfig>)
+    : {};
+  const mappedHooks: Record<string, HelperHookConfig> = {};
+  for (const [hk, hcfg] of Object.entries(row.helper_hooks || {})) {
+    mappedHooks[hk] = {
+      url: hcfg.url,
+      method: hcfg.method ?? 'POST',
+      headers: { ...(hcfg.headers || {}) },
+      secret_headers: { ...(hcfg.secret_headers_masked || {}) },
+      timeout_seconds: hcfg.timeout_seconds ?? 5,
+      max_response_bytes: hcfg.max_response_bytes ?? 262144,
+      verify_tls: hcfg.verify_tls ?? null,
+      description: hcfg.description ?? '',
+    };
+  }
+  form.helper_hooks = mappedHooks;
   newProfileName.value = '';
   const keys = Object.keys(form.auth_profiles).sort();
   selectedProfileName.value = keys[0] ?? null;
+  modalTab.value = 'basic';
   modalVisible.value = true;
 }
 
@@ -214,6 +265,18 @@ async function handleSave(): Promise<void> {
       return;
     }
   }
+  for (const [hName, hCfg] of Object.entries(form.helper_hooks || {})) {
+    if (!hCfg.url || !hCfg.url.trim()) {
+      message.warning(`外部 Helper [${hName}] 缺少目标 URL`);
+      return;
+    }
+  }
+  for (const [pName, pCfg] of Object.entries(form.pre_var_presets || {})) {
+    if (!pCfg.steps || pCfg.steps.length === 0) {
+      message.warning(`预处理预设 [${pName}] 至少需要 1 个步骤`);
+      return;
+    }
+  }
 
   const parsedAuthConfig: EnvironmentAuthConfig | null = form.auth_config;
   const serializedProfiles: Record<string, EnvironmentAuthConfig> = JSON.parse(
@@ -222,6 +285,12 @@ async function handleSave(): Promise<void> {
   const serializedDataSources: Record<string, DataSourceConfig> = JSON.parse(
     JSON.stringify(form.data_sources),
   ) as Record<string, DataSourceConfig>;
+  const serializedPresets: Record<string, PreVarPresetConfig> = JSON.parse(
+    JSON.stringify(form.pre_var_presets),
+  ) as Record<string, PreVarPresetConfig>;
+  const serializedHooks: Record<string, HelperHookConfig> = JSON.parse(
+    JSON.stringify(form.helper_hooks),
+  ) as Record<string, HelperHookConfig>;
 
   const stringHeaders = Object.fromEntries(
     Object.entries(form.default_headers).map(([k, v]) => [k, String(v ?? '')]),
@@ -243,6 +312,8 @@ async function handleSave(): Promise<void> {
     auth_config: parsedAuthConfig,
     auth_profiles: serializedProfiles,
     data_sources: serializedDataSources,
+    pre_var_presets: serializedPresets,
+    helper_hooks: serializedHooks,
   };
   await runAction(
     async () => {
@@ -334,6 +405,26 @@ const columns = computed<DataTableColumns<EnvironmentRead>>(() => [
         { size: 4, wrap: true },
         () => keys.slice(0, 4).map((k) => h(NTag, { size: 'tiny', type: 'warning', class: 'mono-text' }, () => k)),
       );
+    },
+  },
+  {
+    title: '预处理 / Helper',
+    key: 'pre_vars_helpers',
+    width: 150,
+    render: (row) => {
+      const presetCount = Object.keys(row.pre_var_presets || {}).length;
+      const hookCount = Object.keys(row.helper_hooks || {}).length;
+      if (presetCount === 0 && hookCount === 0) {
+        return h('span', { style: { opacity: '0.5' } }, '无');
+      }
+      return h(NSpace, { size: 4, wrap: true }, () => [
+        presetCount > 0
+          ? h(NTag, { size: 'tiny', type: 'primary', bordered: false }, () => `预设 ${presetCount}`)
+          : null,
+        hookCount > 0
+          ? h(NTag, { size: 'tiny', type: 'info', bordered: false }, () => `Helper ${hookCount}`)
+          : null,
+      ]);
     },
   },
   {
@@ -441,103 +532,143 @@ onMounted(() => {
       v-model:show="modalVisible"
       preset="card"
       :title="isEditMode ? '编辑环境' : '新建环境'"
-      style="width: 720px; max-width: 96vw"
+      style="width: 820px; max-width: 96vw"
     >
-      <NForm label-placement="top">
-        <NFormItem label="环境名称" required>
-          <NInput v-model:value="form.name" placeholder="例如：local-target-app" />
-        </NFormItem>
-        <NFormItem label="Base URL" required>
-          <NInput v-model:value="form.base_url" placeholder="http://127.0.0.1:8001" class="mono-text" />
-        </NFormItem>
-        <NFormItem label="全局变量 (global_vars)">
-          <KeyValueEditor
-            v-model="form.global_vars"
-            highlight-sensitive
-            sensitive-tooltip="该变量名包含敏感关键词，建议改存到下方的「静态加密密钥变量 (secret_vars)」以落库加密。"
-          />
-        </NFormItem>
-        <NFormItem label="默认公共请求头 (default_headers)">
-          <KeyValueEditor
-            v-model="form.default_headers"
-            raw-string
-            highlight-sensitive
-            sensitive-tooltip="该请求头包含敏感关键词，导出 YAML 开启脱敏时将被替换为掩码，运行快照也会自动脱敏。"
-          />
-        </NFormItem>
-        <NFormItem label="微服务别名路由映射 (service_urls，供 @alias/path 使用)">
-          <KeyValueEditor v-model="form.service_urls" raw-string />
-        </NFormItem>
-        <NFormItem label="TLS 证书校验 (verify_tls，测试自签证书时可关闭)">
-          <NSwitch v-model:value="form.verify_tls" />
-        </NFormItem>
-        <NFormItem label="静态加密密钥变量 (secret_vars，落库密文且不写入 YAML)">
-          <KeyValueEditor
-            v-model="form.secret_vars"
-            raw-string
-            highlight-sensitive
-            sensitive-tooltip="该值将以加密密文落库保存且不会写入导出的 YAML 文件，供 {{key}} 引用。"
-          />
-        </NFormItem>
-        <NFormItem label="自动登录 / OAuth2 鉴权向导 (auth_config)">
-          <AuthConfigEditor
-            ref="authEditorRef"
-            v-model="form.auth_config"
-            :project-id="pid"
-            :env-id="editingEnvId"
-            :base-url="form.base_url"
-            :verify-tls="form.verify_tls"
-            :service-urls="stringServiceUrls"
-            :global-vars="form.global_vars"
-            :secret-vars="stringSecretVars"
-          />
-        </NFormItem>
-        <NFormItem label="多角色身份槽位 (auth_profiles，供用例 auth_profile 指定)">
-          <NSpace vertical style="width: 100%" :size="8">
-            <NSpace :size="6" align="center" wrap>
-              <NInput
-                v-model:value="newProfileName"
-                size="small"
-                placeholder="新增角色名，如 admin / buyer"
-                class="mono-text"
-                style="width: 220px"
-                @keyup.enter="addAuthProfile"
+      <NTabs v-model:value="modalTab" type="line" size="small">
+        <NTabPane name="basic" tab="基础与变量">
+          <NForm label-placement="top" size="small">
+            <NFormItem label="环境名称" required>
+              <NInput v-model:value="form.name" placeholder="例如：local-target-app" />
+            </NFormItem>
+            <NFormItem label="Base URL" required>
+              <NInput v-model:value="form.base_url" placeholder="http://127.0.0.1:8001" class="mono-text" />
+            </NFormItem>
+            <NFormItem label="全局变量 (global_vars)">
+              <KeyValueEditor
+                v-model="form.global_vars"
+                highlight-sensitive
+                sensitive-tooltip="该变量名包含敏感关键词，建议改存到下方的「静态加密密钥变量 (secret_vars)」以落库加密。"
               />
-              <NButton size="small" secondary @click="addAuthProfile">添加角色槽位</NButton>
-              <NTag
-                v-for="pk in authProfileKeys"
-                :key="pk"
-                size="small"
-                class="mono-text"
-                :type="selectedProfileName === pk ? 'primary' : 'default'"
-                closable
-                style="cursor: pointer"
-                @click="selectedProfileName = pk"
-                @close.stop="removeAuthProfile(pk)"
-              >
-                {{ pk }}
-              </NTag>
-            </NSpace>
-            <AuthConfigEditor
-              v-if="selectedProfileName && form.auth_profiles[selectedProfileName]"
-              ref="profileEditorRef"
-              :model-value="form.auth_profiles[selectedProfileName]"
-              :project-id="pid"
-              :env-id="editingEnvId"
-              :profile-name="selectedProfileName"
-              :base-url="form.base_url"
-              :verify-tls="form.verify_tls"
-              :service-urls="stringServiceUrls"
-              :global-vars="form.global_vars"
-              :secret-vars="stringSecretVars"
-              @update:model-value="updateActiveProfileConfig"
-            />
-          </NSpace>
-        </NFormItem>
-        <NFormItem label="只读数据源 (data_sources，供用例 data_checks 引用)">
-          <DataSourcesEditor v-model="form.data_sources" />
-        </NFormItem>
-      </NForm>
+            </NFormItem>
+            <NFormItem label="默认公共请求头 (default_headers)">
+              <KeyValueEditor
+                v-model="form.default_headers"
+                raw-string
+                highlight-sensitive
+                sensitive-tooltip="该请求头包含敏感关键词，导出 YAML 开启脱敏时将被替换为掩码，运行快照也会自动脱敏。"
+              />
+            </NFormItem>
+            <NFormItem label="微服务别名路由映射 (service_urls，供 @alias/path 使用)">
+              <KeyValueEditor v-model="form.service_urls" raw-string />
+            </NFormItem>
+            <NFormItem label="TLS 证书校验 (verify_tls，测试自签证书时可关闭)">
+              <NSwitch v-model:value="form.verify_tls" />
+            </NFormItem>
+            <NFormItem label="静态加密密钥变量 (secret_vars，落库密文且不写入 YAML)">
+              <KeyValueEditor
+                v-model="form.secret_vars"
+                raw-string
+                highlight-sensitive
+                sensitive-tooltip="该值将以加密密文落库保存且不会写入导出的 YAML 文件，供 {{key}} 引用。"
+              />
+            </NFormItem>
+          </NForm>
+        </NTabPane>
+
+        <NTabPane name="auth" tab="自动鉴权">
+          <NForm label-placement="top" size="small">
+            <NFormItem label="自动登录 / OAuth2 鉴权向导 (auth_config)">
+              <AuthConfigEditor
+                ref="authEditorRef"
+                v-model="form.auth_config"
+                :project-id="pid"
+                :env-id="editingEnvId"
+                :base-url="form.base_url"
+                :verify-tls="form.verify_tls"
+                :service-urls="stringServiceUrls"
+                :global-vars="form.global_vars"
+                :secret-vars="stringSecretVars"
+              />
+            </NFormItem>
+            <NFormItem label="多角色身份槽位 (auth_profiles，供用例 auth_profile 指定)">
+              <NSpace vertical style="width: 100%" :size="8">
+                <NSpace :size="6" align="center" wrap>
+                  <NInput
+                    v-model:value="newProfileName"
+                    size="small"
+                    placeholder="新增角色名，如 admin / buyer"
+                    class="mono-text"
+                    style="width: 220px"
+                    @keyup.enter="addAuthProfile"
+                  />
+                  <NButton size="small" secondary @click="addAuthProfile">添加角色槽位</NButton>
+                  <NTag
+                    v-for="pk in authProfileKeys"
+                    :key="pk"
+                    size="small"
+                    class="mono-text"
+                    :type="selectedProfileName === pk ? 'primary' : 'default'"
+                    closable
+                    style="cursor: pointer"
+                    @click="selectedProfileName = pk"
+                    @close.stop="removeAuthProfile(pk)"
+                  >
+                    {{ pk }}
+                  </NTag>
+                </NSpace>
+                <AuthConfigEditor
+                  v-if="selectedProfileName && form.auth_profiles[selectedProfileName]"
+                  ref="profileEditorRef"
+                  :model-value="form.auth_profiles[selectedProfileName]"
+                  :project-id="pid"
+                  :env-id="editingEnvId"
+                  :profile-name="selectedProfileName"
+                  :base-url="form.base_url"
+                  :verify-tls="form.verify_tls"
+                  :service-urls="stringServiceUrls"
+                  :global-vars="form.global_vars"
+                  :secret-vars="stringSecretVars"
+                  @update:model-value="updateActiveProfileConfig"
+                />
+              </NSpace>
+            </NFormItem>
+          </NForm>
+        </NTabPane>
+
+        <NTabPane
+          name="pre-vars-hooks"
+          :tab="`预处理与 Helper (${Object.keys(form.pre_var_presets).length + Object.keys(form.helper_hooks).length})`"
+        >
+          <NForm label-placement="top" size="small">
+            <NFormItem label="受控外部 HTTP Helper 端点 (helper_hooks)">
+              <HelperHooksEditor
+                v-model="form.helper_hooks"
+                :project-id="pid"
+                :env-id="editingEnvId"
+                :verify-tls="form.verify_tls"
+                :global-vars="form.global_vars"
+                :secret-vars="stringSecretVars"
+                :available-variables="envAvailableVariables"
+              />
+            </NFormItem>
+            <NFormItem label="环境级可复用签名 / 预处理预设 (pre_var_presets)">
+              <PreVarPresetsEditor
+                v-model="form.pre_var_presets"
+                :available-variables="envAvailableVariables"
+                :helper-options="helperHookOptions"
+              />
+            </NFormItem>
+          </NForm>
+        </NTabPane>
+
+        <NTabPane name="data-sources" :tab="`只读数据源 (${Object.keys(form.data_sources).length})`">
+          <NForm label-placement="top" size="small">
+            <NFormItem label="只读数据源 (data_sources，供用例 data_checks 引用)">
+              <DataSourcesEditor v-model="form.data_sources" />
+            </NFormItem>
+          </NForm>
+        </NTabPane>
+      </NTabs>
 
       <template #footer>
         <NSpace justify="end">

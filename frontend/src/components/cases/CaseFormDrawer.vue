@@ -117,8 +117,31 @@ const selectedDebugEnv = computed(
     projectStore.activeEnvironment,
 );
 const availableVariables = computed(() =>
-  collectAvailableVariables(selectedDebugEnv.value, selectedPrereqCaseObjs.value, form.extract),
+  collectAvailableVariables(
+    selectedDebugEnv.value,
+    selectedPrereqCaseObjs.value,
+    form.extract,
+    form.pre_vars,
+  ),
 );
+const preVarPresetOptions = computed(() => {
+  const presets = selectedDebugEnv.value?.pre_var_presets ?? {};
+  return Object.keys(presets)
+    .sort()
+    .map((name) => ({
+      label: `${name}${presets[name]?.description ? ` · ${presets[name].description}` : ''}`,
+      value: name,
+    }));
+});
+const helperHookOptions = computed(() => {
+  const hooks = selectedDebugEnv.value?.helper_hooks ?? {};
+  return Object.keys(hooks)
+    .sort()
+    .map((name) => ({
+      label: `${name} (${hooks[name]?.method || 'POST'})`,
+      value: name,
+    }));
+});
 const authProfileOptions = computed(() => {
   const opts = [
     { label: 'none（不注入鉴权，测试 401/匿名访问）', value: 'none' },
@@ -171,6 +194,9 @@ const formConflicts = computed(() =>
     hasForEach: Boolean(form.advanced.forEach),
     hasParameters: form.parameters.length > 0,
     hasDataFile: Boolean(form.data_file),
+    hasSseStream: Boolean(form.advanced.sseStream),
+    isGraphql: form.bodyMode === 'graphql',
+    method: form.method,
   }),
 );
 
@@ -241,6 +267,8 @@ const inspectorHandlers = {
     pickAssertion({ type: 'binary_sha256_eq', target: '', expectedRaw: sha256 }),
   'pick-binary-size': (byteLength: number) =>
     pickAssertion({ type: 'binary_size_gte', target: '', expectedRaw: String(byteLength) }),
+  'pick-sse-assertion': (draft: { type: AssertionType; target: string; expectedRaw: string }) =>
+    pickAssertion(draft),
 };
 
 function handleSwitchViewMode(nextMode: 'form' | 'yaml'): void {
@@ -334,6 +362,9 @@ async function handleSubmit(): Promise<void> {
     hasForEach: Boolean(payload.for_each),
     hasParameters: (payload.parameters?.length ?? 0) > 0,
     hasDataFile: Boolean(payload.data_file),
+    hasSseStream: payload.request.stream_mode === 'sse',
+    isGraphql: Boolean(payload.request.graphql),
+    method: payload.request.method,
   });
   if (conflicts.length > 0) {
     message.error(conflicts[0]);
@@ -536,10 +567,12 @@ onBeforeUnmount(() => {
           </div>
 
           <NTabs v-else v-model:value="activeTab" type="line">
-            <NTabPane name="request" :tab="`请求与提取${form.extract.length > 0 ? ` (${form.extract.length})` : ''}`">
+            <NTabPane name="request" :tab="`请求与提取${form.extract.length + form.pre_vars.length > 0 ? ` (${form.pre_vars.length > 0 ? `${form.pre_vars.length}+` : ''}${form.extract.length})` : ''}`">
               <CaseRequestExtractTab
                 ref="requestTabRef" :form="form" :available-variables="availableVariables"
                 :auth-profile-options="authProfileOptions"
+                :pre-var-preset-options="preVarPresetOptions"
+                :helper-hook-options="helperHookOptions"
                 @patch="patchForm" @add-extract="addExtractRule" @update-extract="updateExtractRule"
                 @remove-extract="(idx) => form.extract.splice(idx, 1)"
               />
@@ -562,7 +595,10 @@ onBeforeUnmount(() => {
             <NTabPane name="advanced" :tab="`高阶策略${formConflicts.length > 0 ? ' (!)' : activeStrategyCount > 0 ? ` (${activeStrategyCount})` : ''}`">
               <CaseAdvancedPanel
                 v-model="form.advanced" :has-parameters="form.parameters.length > 0"
-                :has-data-file="Boolean(form.data_file)" :assertion-type-options="ASSERTION_TYPE_GROUPS"
+                :has-data-file="Boolean(form.data_file)"
+                :is-graphql="form.bodyMode === 'graphql'"
+                :method="form.method"
+                :assertion-type-options="ASSERTION_TYPE_GROUPS"
                 :available-variables="availableVariables"
               />
             </NTabPane>

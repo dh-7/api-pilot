@@ -6,6 +6,27 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 ReasoningEffort = Literal["none", "low", "medium", "high"]
+LLMTaskType = Literal[
+    "generate_fast",
+    "generate_standard",
+    "generate_flow",
+    "diagnose",
+    "repair",
+]
+LLM_TASK_TYPES: tuple[LLMTaskType, ...] = (
+    "generate_fast",
+    "generate_standard",
+    "generate_flow",
+    "diagnose",
+    "repair",
+)
+LLM_TASK_LABELS: dict[LLMTaskType, str] = {
+    "generate_fast": "精简生成（fast）",
+    "generate_standard": "标准/全维度生成",
+    "generate_flow": "多接口串联流生成",
+    "diagnose": "AI 根因诊断",
+    "repair": "AI 受控自愈提案",
+}
 
 
 class LLMConfigCreate(BaseModel):
@@ -65,3 +86,46 @@ class LLMConfigTestResult(BaseModel):
     provider: str
     model: str
     message: str
+
+
+class LLMTaskRouteItemUpdate(BaseModel):
+    """单条任务级模型分层路由更新项（llm_config_id=null 表示平滑回退全局默认）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_type: LLMTaskType
+    llm_config_id: int | None = Field(default=None, ge=1)
+    timeout_seconds: int | None = Field(default=None, ge=10, le=600)
+    reasoning_effort: ReasoningEffort | None = None
+    max_tokens: int | None = Field(default=None, ge=256, le=65536)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+
+
+class LLMTaskRoutesUpdateRequest(BaseModel):
+    """批量更新任务级 LLM 分层路由请求载荷。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    routes: list[LLMTaskRouteItemUpdate] = Field(min_length=1, max_length=10)
+
+
+class LLMTaskRouteRead(BaseModel):
+    """任务级 LLM 分层路由读模型（含有效回退解析信息）。"""
+
+    task_type: LLMTaskType
+    label: str
+    llm_config_id: int | None = None
+    timeout_seconds: int | None = None
+    reasoning_effort: ReasoningEffort | None = None
+    max_tokens: int | None = None
+    temperature: float | None = None
+    effective_config_id: int | None = None
+    effective_config_name: str
+    effective_provider: str
+    effective_model: str
+    effective_source: Literal["task_route", "db_default", "env_fallback"]
+    effective_timeout_seconds: int
+    effective_reasoning_effort: ReasoningEffort | None = None
+    effective_max_tokens: int | None = None
+    effective_temperature: float | None = None
+    updated_at: datetime | None = None

@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api_pilot.core.db import Base
@@ -56,6 +56,12 @@ class TestCase(Base):
     data_checks: Mapped[list[dict[str, Any]]] = mapped_column(
         JsonVariant,
         default=list,
+        nullable=False,
+    )
+    pre_vars: Mapped[list[dict[str, Any]]] = mapped_column(
+        JsonVariant,
+        default=list,
+        server_default=text("'[]'"),
         nullable=False,
     )
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)

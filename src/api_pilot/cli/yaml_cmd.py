@@ -25,6 +25,7 @@ from api_pilot.cli.common import (
 from api_pilot.core.config import get_settings
 from api_pilot.core.security import parse_csv_list, safe_load_yaml_bounded
 from api_pilot.models.base import utc_now
+from api_pilot.schemas.pre_vars import dump_pre_var_step
 from api_pilot.schemas.test_case import dump_extract_rule, dump_request_spec
 from api_pilot.services.case_storage import (
     CaseYamlError,
@@ -151,6 +152,8 @@ def _run_project_yaml_dir(
     auth_config: dict[str, Any] | None = None
     auth_profiles: dict[str, Any] = {}
     data_sources: dict[str, Any] = {}
+    pre_var_presets: dict[str, Any] = {}
+    helper_hooks: dict[str, Any] = {}
     secret_keys: list[str] = []
     sensitive_values: list[str] = []
     env_label = env_name or "cli"
@@ -186,6 +189,24 @@ def _run_project_yaml_dir(
             auth_profiles = dict(matched_env["auth_profiles"])
         if isinstance(matched_env.get("data_sources"), dict):
             data_sources = dict(matched_env["data_sources"])
+        if isinstance(matched_env.get("pre_var_presets"), dict):
+            pre_var_presets = dict(matched_env["pre_var_presets"])
+        if isinstance(matched_env.get("helper_hooks"), dict):
+            helper_hooks = {}
+            for h_name, h_cfg in matched_env["helper_hooks"].items():
+                if not isinstance(h_cfg, dict):
+                    continue
+                h_copy = dict(h_cfg)
+                if isinstance(h_copy.get("secret_headers"), dict):
+                    clean_sh: dict[str, str] = {}
+                    for hk, hv in h_copy["secret_headers"].items():
+                        hk_s = str(hk).strip()
+                        hv_s = "" if hv is None else str(hv)
+                        if hk_s and hv_s not in {"", "***", "****"}:
+                            clean_sh[hk_s] = hv_s
+                            sensitive_values.append(hv_s)
+                    h_copy["secret_headers"] = clean_sh
+                helper_hooks[str(h_name)] = h_copy
         if isinstance(matched_env.get("secret_vars"), dict):
             for sk, sv in matched_env["secret_vars"].items():
                 sk_s = str(sk).strip()
@@ -335,6 +356,11 @@ def _run_project_yaml_dir(
                 r.model_dump() if hasattr(r, "model_dump") else dict(r)
                 for r in spec.data_checks
             ]
+        if getattr(spec, "pre_vars", None):
+            case_item["pre_vars"] = [
+                dump_pre_var_step(s) if not isinstance(s, dict) else dict(s)
+                for s in spec.pre_vars
+            ]
         matched_resp_schema = _resolve_contract_response_schema(
             spec,
             contracts_exact,
@@ -368,6 +394,8 @@ def _run_project_yaml_dir(
             "auth_config": auth_config,
             "auth_profiles": auth_profiles,
             "data_sources": data_sources,
+            "pre_var_presets": pre_var_presets,
+            "helper_hooks": helper_hooks,
             "cases": execution_cases,
         },
         timeout_seconds=timeout_seconds,

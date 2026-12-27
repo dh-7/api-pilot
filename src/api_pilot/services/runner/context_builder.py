@@ -11,7 +11,9 @@ from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.security import (
+    mask_webhook_url,
     parse_csv_list,
+    sanitize_headers_snapshot,
 )
 from api_pilot.models import (
     ApiEndpoint,
@@ -246,6 +248,12 @@ def build_run_execution_context(
     auth_config = getattr(env, "auth_config", None)
     auth_profiles = getattr(env, "auth_profiles", None)
     data_sources = getattr(env, "data_sources", None)
+    pre_var_presets = getattr(env, "pre_var_presets", None)
+    decrypted_helper_hooks = env.decrypted_helper_hooks
+    all_sensitive_values = [v for v in decrypted_secrets.values() if v]
+    for hsv in env.helper_secret_values:
+        if hsv not in all_sensitive_values:
+            all_sensitive_values.append(hsv)
 
     input_payload: dict[str, Any] = {
         "run_id": run_id,
@@ -254,7 +262,7 @@ def build_run_execution_context(
         "base_url": effective_base_url,
         "global_vars": effective_global,
         "secret_keys": list(secret_keys_tuple),
-        "sensitive_values": [v for v in decrypted_secrets.values() if v],
+        "sensitive_values": all_sensitive_values,
         "mask_request_headers": mask_request_headers,
         "allow_private_network_urls": allow_private_network_urls,
         "allowed_target_hosts": list(parse_csv_list(runtime_settings.allowed_target_hosts)),
@@ -272,6 +280,8 @@ def build_run_execution_context(
         "auth_config": dict(auth_config) if isinstance(auth_config, dict) else None,
         "auth_profiles": dict(auth_profiles) if isinstance(auth_profiles, dict) else {},
         "data_sources": dict(data_sources) if isinstance(data_sources, dict) else {},
+        "pre_var_presets": dict(pre_var_presets) if isinstance(pre_var_presets, dict) else {},
+        "helper_hooks": decrypted_helper_hooks,
         "data_source_sqlite_root": runtime_settings.data_source_sqlite_root,
         "platform_db_path": runtime_settings.database_url,
         "platform_redis_url": runtime_settings.redis_url,
@@ -291,11 +301,25 @@ def build_run_execution_context(
                 if ds_copy.get("dsn"):
                     ds_copy["dsn"] = "***"
                 sanitized_ds[str(ds_name)] = ds_copy
+    sanitized_hooks: dict[str, Any] = {}
+    for h_name, h_cfg in decrypted_helper_hooks.items():
+        if not isinstance(h_cfg, dict):
+            continue
+        h_copy = {k: v for k, v in h_cfg.items() if k != "secret_headers"}
+        if isinstance(h_copy.get("url"), str):
+            h_copy["url"] = mask_webhook_url(h_copy["url"])
+        if isinstance(h_copy.get("headers"), dict):
+            h_copy["headers"] = sanitize_headers_snapshot(h_copy["headers"], mask_headers=True)
+        sec_h = h_cfg.get("secret_headers")
+        if isinstance(sec_h, dict) and sec_h:
+            h_copy["secret_headers"] = {str(k): "***" for k in sec_h}
+        sanitized_hooks[str(h_name)] = h_copy
     sanitized_payload = {
         **input_payload,
         "global_vars": sanitized_gvars,
         "sensitive_values": [],
         "data_sources": sanitized_ds,
+        "helper_hooks": sanitized_hooks,
         "data_source_sqlite_root": "",
         "platform_db_path": None,
         "platform_redis_url": None,

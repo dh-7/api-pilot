@@ -61,9 +61,10 @@ const filteredFuncs = computed(() => {
   );
 });
 
-function originTagType(origin: AvailableVariableItem['origin']): 'default' | 'warning' | 'success' | 'info' {
+function originTagType(origin: AvailableVariableItem['origin']): 'default' | 'warning' | 'success' | 'info' | 'primary' {
   if (origin === 'secret') return 'warning';
   if (origin === 'auth') return 'success';
+  if (origin === 'pre_var') return 'primary';
   if (origin === 'service_url' || origin === 'extracted') return 'info';
   return 'default';
 }

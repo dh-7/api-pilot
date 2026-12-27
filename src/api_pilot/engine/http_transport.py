@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import codecs
 import http.cookiejar
 import json
 import random
@@ -29,6 +30,11 @@ _NON_IDEMPOTENT_METHODS = frozenset({"POST", "PATCH"})
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_EXECUTOR_REDIRECTS = 5
 _DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+_DEFAULT_SSE_MAX_EVENTS = 100
+_DEFAULT_SSE_TIMEOUT_MS = 30_000
+_MAX_SSE_STORED_EVENTS = 50
+_MAX_SSE_EVENT_DATA_SNAPSHOT_CHARS = 2048
+_MAX_SSE_CONCAT_SNAPSHOT_CHARS = 16_384
 # RFC 9110 tchar 规则：避免冒号、空白、分隔符与控制字符触发 h11 LocalProtocolError
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
@@ -105,10 +111,11 @@ def _build_target_url(
     service_urls: dict[str, Any] | None = None,
 ) -> str:
     """Join base_url (or @service_alias base) and rendered request path cleanly."""
-    if path.startswith(("http://", "https://")):
-        return path
-    if path.startswith("@"):
-        raw_after = path[1:]
+    clean_input_path = path.split("#", 1)[0]
+    if clean_input_path.startswith(("http://", "https://")):
+        return clean_input_path
+    if clean_input_path.startswith("@"):
+        raw_after = clean_input_path[1:]
         split_idx = len(raw_after)
         for sep in ("/", "?"):
             pos = raw_after.find(sep)
@@ -128,7 +135,7 @@ def _build_target_url(
             return f"{svc_base}{rest}"
         return f"{svc_base}/{rest}"
     clean_base = base_url.rstrip("/")
-    clean_path = path.lstrip("/")
+    clean_path = clean_input_path.lstrip("/")
     return f"{clean_base}/{clean_path}" if clean_path else clean_base
 
 
@@ -310,6 +317,9 @@ def _prepare_request_kwargs(
         rendered_request.get("headers") or {},
         auth_header=auth_header,
     )
+    is_sse = str(rendered_request.get("stream_mode") or "").strip().lower() == "sse"
+    if is_sse and not any(k.lower() == "accept" for k in headers):
+        headers["Accept"] = "text/event-stream"
     cookies = dict(rendered_request.get("cookies") or {})
     if cookies:
         # Inject explicit Cookie header directly so client cookie jar remains empty & isolated.
@@ -356,6 +366,14 @@ def _prepare_request_kwargs(
         actual_request["cookies"] = cookies
     if timeout_ms is not None:
         actual_request["timeout_ms"] = timeout_ms
+    if is_sse:
+        actual_request["stream_mode"] = "sse"
+        if rendered_request.get("max_events") is not None:
+            actual_request["max_events"] = int(rendered_request["max_events"])
+        if rendered_request.get("stream_timeout_ms") is not None:
+            actual_request["stream_timeout_ms"] = int(rendered_request["stream_timeout_ms"])
+        if rendered_request.get("stop_on_data") is not None:
+            actual_request["stop_on_data"] = str(rendered_request["stop_on_data"])
 
     if rendered_request.get("multipart_body") is not None:
         mp_data, mp_files, mp_snapshot = _build_multipart_payload(
@@ -379,6 +397,17 @@ def _prepare_request_kwargs(
         raw_str = str(rendered_request["raw_body"])
         request_kwargs["content"] = raw_str.encode("utf-8")
         actual_request["raw_body"] = raw_str
+    elif isinstance(rendered_request.get("graphql"), dict):
+        gql_cfg = rendered_request["graphql"]
+        gql_payload: dict[str, Any] = {
+            "query": str(gql_cfg.get("query") or ""),
+            "variables": dict(gql_cfg.get("variables") or {}),
+        }
+        if gql_cfg.get("operation_name"):
+            gql_payload["operationName"] = str(gql_cfg["operation_name"])
+        request_kwargs["json"] = gql_payload
+        actual_request["graphql"] = dict(gql_cfg)
+        actual_request["json_body"] = gql_payload
     elif rendered_request["json_body"] is not None:
         request_kwargs["json"] = rendered_request["json_body"]
 
@@ -612,6 +641,454 @@ def _send_bounded_request(
     )
 
 
+class _SseFrameDecoder:
+    """遵循 WHATWG SSE 规范的增量 UTF-8 按行帧状态机（零无界行缓存，防跨块字符截断）。"""
+
+    def __init__(self) -> None:
+        self._utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._line_buf = ""
+        self._pending_cr = False
+        self._event_type = "message"
+        self._data_lines: list[str] = []
+        self._last_event_id: str | None = None
+
+    @property
+    def last_event_id(self) -> str | None:
+        return self._last_event_id
+
+    def _process_line(self, line: str) -> dict[str, Any] | None:
+        if line == "":
+            return self._dispatch_event()
+        if line.startswith(":"):
+            return None
+        field, sep, value = line.partition(":")
+        if sep == ":":
+            if value.startswith(" "):
+                value = value[1:]
+        else:
+            value = ""
+        if field == "event":
+            self._event_type = value or "message"
+        elif field == "data":
+            self._data_lines.append(value)
+        elif field == "id" and "\x00" not in value:
+            self._last_event_id = value
+        return None
+
+    def _dispatch_event(self) -> dict[str, Any] | None:
+        if not self._data_lines:
+            self._event_type = "message"
+            return None
+        data_text = "\n".join(self._data_lines)
+        ev = {
+            "event": self._event_type or "message",
+            "id": self._last_event_id,
+            "data": data_text,
+        }
+        self._event_type = "message"
+        self._data_lines = []
+        return ev
+
+    def feed_bytes(self, chunk: bytes) -> list[dict[str, Any]]:
+        text = self._utf8.decode(chunk, final=False)
+        return self._feed_text(text)
+
+    def finish(self) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = []
+        tail = self._utf8.decode(b"", final=True)
+        if tail:
+            events.extend(self._feed_text(tail))
+        if self._line_buf:
+            ev = self._process_line(self._line_buf)
+            self._line_buf = ""
+            if ev is not None:
+                events.append(ev)
+        ev = self._dispatch_event()
+        if ev is not None:
+            events.append(ev)
+        return events
+
+    def _feed_text(self, text: str) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = []
+        idx = 0
+        n = len(text)
+        if self._pending_cr:
+            self._pending_cr = False
+            if n > 0 and text[0] == "\n":
+                idx = 1
+        while idx < n:
+            ch = text[idx]
+            if ch == "\r":
+                ev = self._process_line(self._line_buf)
+                self._line_buf = ""
+                if ev is not None:
+                    events.append(ev)
+                if idx + 1 < n and text[idx + 1] == "\n":
+                    idx += 2
+                else:
+                    if idx + 1 == n:
+                        self._pending_cr = True
+                    idx += 1
+                continue
+            if ch == "\n":
+                ev = self._process_line(self._line_buf)
+                self._line_buf = ""
+                if ev is not None:
+                    events.append(ev)
+                idx += 1
+                continue
+            self._line_buf += ch
+            idx += 1
+        return events
+
+
+def _try_parse_sse_json(data_text: str) -> Any:
+    stripped = data_text.strip()
+    if not stripped or stripped[0] not in {"{", "["}:
+        return None
+    try:
+        return json.loads(stripped)
+    except ValueError:
+        return None
+
+
+def _send_sse_bounded_request(
+    client: httpx.Client,
+    request_kwargs: dict[str, Any],
+    *,
+    allow_private_networks: bool = True,
+    allowed_target_hosts: tuple[str, ...] = (),
+    max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+    max_events: int = _DEFAULT_SSE_MAX_EVENTS,
+    stream_timeout_ms: int | None = None,
+    stop_on_data: str | None = None,
+) -> tuple[httpx.Response, dict[str, Any]]:
+    """在既有 SSRF IP Pinning 与体积上限内按行消费 SSE 流并采集 TTFB、事件数与截断快照。"""
+    current_kwargs = dict(request_kwargs)
+    current_url = validate_outbound_url(
+        str(current_kwargs.get("url") or ""),
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_target_hosts,
+    )
+    current_kwargs["url"] = current_url
+
+    eff_max_events = max(1, min(500, int(max_events or _DEFAULT_SSE_MAX_EVENTS)))
+    base_timeout_s = float(current_kwargs.get("timeout") or (_DEFAULT_SSE_TIMEOUT_MS / 1000.0))
+    eff_timeout_s = (
+        max(0.2, min(300.0, float(stream_timeout_ms) / 1000.0))
+        if stream_timeout_ms is not None
+        else max(0.2, min(300.0, base_timeout_s))
+    )
+    current_kwargs["timeout"] = httpx.Timeout(
+        connect=min(10.0, eff_timeout_s),
+        read=eff_timeout_s,
+        write=min(10.0, eff_timeout_s),
+        pool=min(10.0, eff_timeout_s),
+    )
+    sentinel_clean = (
+        stop_on_data.strip()
+        if isinstance(stop_on_data, str) and stop_on_data.strip()
+        else None
+    )
+    crossed_origin = False
+    started_perf = time.perf_counter()
+    deadline = time.monotonic() + eff_timeout_s
+
+    def _consume_sse(resp: httpx.Response) -> tuple[httpx.Response, dict[str, Any]]:
+        headers_ms = max(0, int(round((time.perf_counter() - started_perf) * 1000)))
+        if resp.status_code >= 400:
+            err_chunks: list[bytes] = []
+            err_total = 0
+            for chunk in resp.iter_bytes():
+                err_total = _append_bounded_chunk(err_chunks, err_total, chunk, max_response_bytes)
+            decoded = _build_decoded_response(resp, err_chunks)
+            empty_snap: dict[str, Any] = {
+                "ttfb_ms": headers_ms,
+                "first_event_ms": None,
+                "event_count": 0,
+                "bytes_read": err_total,
+                "stopped_by_sentinel": False,
+                "truncated_reason": None,
+                "last_event_id": None,
+                "concat_text": "",
+                "last_event_json": None,
+                "events_stored": 0,
+                "events": [],
+            }
+            return decoded, {
+                "ttfb_ms": headers_ms,
+                "first_event_ms": None,
+                "event_count": 0,
+                "full_concat_text": "",
+                "last_event_json": None,
+                "all_events": [],
+                "snapshot": empty_snap,
+            }
+
+        decoder = _SseFrameDecoder()
+        raw_chunks: list[bytes] = []
+        total_bytes = 0
+        ttfb_ms: int | None = None
+        first_event_ms: int | None = None
+        event_count = 0
+        stopped_by_sentinel = False
+        truncated_reason: str | None = None
+        all_events: list[dict[str, Any]] = []
+        stored_events: list[dict[str, Any]] = []
+        concat_parts: list[str] = []
+        last_event_json: Any = None
+        frame_index = 0
+
+        def _handle_events(frames: list[dict[str, Any]], offset_ms: int) -> bool:
+            nonlocal first_event_ms, event_count, stopped_by_sentinel
+            nonlocal truncated_reason, last_event_json, frame_index
+            for frame in frames:
+                ev_data = str(frame["data"])
+                ev_type = str(frame["event"])
+                ev_id = frame["id"]
+                is_sentinel = bool(
+                    sentinel_clean is not None
+                    and (ev_data == sentinel_clean or ev_data.strip() == sentinel_clean)
+                )
+                parsed_json = None if is_sentinel else _try_parse_sse_json(ev_data)
+                if is_sentinel:
+                    if len(stored_events) < _MAX_SSE_STORED_EVENTS:
+                        stored_events.append(
+                            {
+                                "index": frame_index,
+                                "event": ev_type,
+                                "id": ev_id,
+                                "data": ev_data[:_MAX_SSE_EVENT_DATA_SNAPSHOT_CHARS],
+                                "json": None,
+                                "offset_ms": offset_ms,
+                                "is_sentinel": True,
+                            }
+                        )
+                    frame_index += 1
+                    stopped_by_sentinel = True
+                    return True
+
+                event_count += 1
+                if first_event_ms is None:
+                    first_event_ms = offset_ms
+                concat_parts.append(ev_data)
+                if parsed_json is not None:
+                    last_event_json = parsed_json
+                all_events.append(
+                    {
+                        "index": frame_index,
+                        "event": ev_type,
+                        "id": ev_id,
+                        "data": ev_data,
+                        "json": parsed_json,
+                        "offset_ms": offset_ms,
+                        "is_sentinel": False,
+                    }
+                )
+                if len(stored_events) < _MAX_SSE_STORED_EVENTS:
+                    stored_events.append(
+                        {
+                            "index": frame_index,
+                            "event": ev_type,
+                            "id": ev_id,
+                            "data": ev_data[:_MAX_SSE_EVENT_DATA_SNAPSHOT_CHARS],
+                            "json": _bound_persisted_json(parsed_json, ev_data),
+                            "offset_ms": offset_ms,
+                            "is_sentinel": False,
+                        }
+                    )
+                frame_index += 1
+                if event_count >= eff_max_events:
+                    truncated_reason = "max_events"
+                    return True
+            return False
+
+        try:
+            for chunk in resp.iter_bytes():
+                if not chunk:
+                    if time.monotonic() >= deadline:
+                        truncated_reason = "timeout"
+                        break
+                    continue
+                total_bytes = _append_bounded_chunk(
+                    raw_chunks, total_bytes, chunk, max_response_bytes
+                )
+                now_ms = max(0, int(round((time.perf_counter() - started_perf) * 1000)))
+                if ttfb_ms is None:
+                    ttfb_ms = now_ms
+                should_stop = _handle_events(decoder.feed_bytes(chunk), now_ms)
+                if should_stop:
+                    break
+                if time.monotonic() >= deadline:
+                    truncated_reason = "timeout"
+                    break
+            else:
+                end_ms = max(0, int(round((time.perf_counter() - started_perf) * 1000)))
+                _handle_events(decoder.finish(), end_ms)
+        except httpx.ReadTimeout:
+            truncated_reason = "timeout"
+
+        eff_ttfb = headers_ms if ttfb_ms is None else ttfb_ms
+        full_concat = "".join(concat_parts)
+        snapshot: dict[str, Any] = {
+            "ttfb_ms": eff_ttfb,
+            "first_event_ms": first_event_ms,
+            "event_count": event_count,
+            "bytes_read": total_bytes,
+            "stopped_by_sentinel": stopped_by_sentinel,
+            "truncated_reason": truncated_reason,
+            "last_event_id": decoder.last_event_id,
+            "concat_text": full_concat[:_MAX_SSE_CONCAT_SNAPSHOT_CHARS],
+            "last_event_json": _bound_persisted_json(last_event_json, full_concat),
+            "events_stored": len(stored_events),
+            "events": stored_events,
+        }
+        return _build_decoded_response(resp, raw_chunks), {
+            "ttfb_ms": eff_ttfb,
+            "first_event_ms": first_event_ms,
+            "event_count": event_count,
+            "full_concat_text": full_concat,
+            "last_event_json": last_event_json,
+            "all_events": all_events,
+            "snapshot": snapshot,
+        }
+
+    for _hop in range(_MAX_EXECUTOR_REDIRECTS + 1):
+        if crossed_origin:
+            with httpx.Client(
+                transport=_BorrowedTransport(client._transport),
+                follow_redirects=False,
+                timeout=client.timeout,
+            ) as active:
+                _disable_cookie_persistence(active)
+                with active.stream(follow_redirects=False, **current_kwargs) as resp:
+                    jumped, current_url, _ = _advance_redirect(
+                        resp.status_code, resp.headers.get("location"), current_url,
+                        current_kwargs, allow_private_networks=allow_private_networks,
+                        allowed_target_hosts=allowed_target_hosts,
+                    )
+                    if jumped:
+                        continue
+                    return _consume_sse(resp)
+        with client.stream(follow_redirects=False, **current_kwargs) as resp:
+            jumped, current_url, newly_crossed = _advance_redirect(
+                resp.status_code, resp.headers.get("location"), current_url, current_kwargs,
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+            )
+            if jumped:
+                crossed_origin = crossed_origin or newly_crossed
+                continue
+            return _consume_sse(resp)
+
+    raise SSRFBlockedError(
+        f"Too many redirects (>{_MAX_EXECUTOR_REDIRECTS}) while requesting "
+        f"{request_kwargs.get('url')!r}"
+    )
+
+
+def _send_sse_with_safe_retry(
+    client: httpx.Client,
+    request_kwargs: dict[str, Any],
+    retry_cfg: dict[str, Any] | None,
+    *,
+    allow_private_networks: bool = True,
+    allowed_target_hosts: tuple[str, ...] = (),
+    max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+    max_events: int = _DEFAULT_SSE_MAX_EVENTS,
+    stream_timeout_ms: int | None = None,
+    stop_on_data: str | None = None,
+    persist_cookies: bool = False,
+) -> tuple[
+    httpx.Response | None,
+    dict[str, Any] | None,
+    Exception | None,
+    int,
+    list[dict[str, Any]],
+    str | None,
+]:
+    """执行 SSE 流式请求并在建连错误/可恢复状态码阶段遵循非幂等保护重试。"""
+    _ = persist_cookies
+    method = str(request_kwargs.get("method", "GET")).upper()
+    max_retries = 0
+    backoff_ms = 200
+    multiplier = 2.0
+    retry_on_network = True
+    retry_statuses: set[int] = {502, 503, 504}
+    blocked_reason: str | None = None
+
+    if isinstance(retry_cfg, dict) and int(retry_cfg.get("max_retries") or 0) > 0:
+        allow_non_idempotent = bool(retry_cfg.get("allow_non_idempotent", False))
+        if method in _NON_IDEMPOTENT_METHODS and not allow_non_idempotent:
+            blocked_reason = (
+                f"Auto-retry blocked for non-idempotent {method} request "
+                "(set retry.allow_non_idempotent=true to override)"
+            )
+            max_retries = 0
+        else:
+            max_retries = min(5, max(0, int(retry_cfg.get("max_retries", 0))))
+            backoff_ms = max(50, min(10_000, int(retry_cfg.get("backoff_ms", 200))))
+            multiplier = max(1.0, min(5.0, float(retry_cfg.get("backoff_multiplier", 2.0))))
+            retry_on_network = bool(retry_cfg.get("retry_on_network_error", True))
+            raw_codes = retry_cfg.get("retry_on_status_codes")
+            if isinstance(raw_codes, list):
+                retry_statuses = {int(c) for c in raw_codes if isinstance(c, int)}
+
+    attempt_history: list[dict[str, Any]] = []
+    last_resp: httpx.Response | None = None
+    last_sse: dict[str, Any] | None = None
+    last_exc: Exception | None = None
+
+    for attempt in range(max_retries + 1):
+        t0 = time.perf_counter()
+        try:
+            resp, sse_rt = _send_sse_bounded_request(
+                client,
+                request_kwargs,
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+                max_response_bytes=max_response_bytes,
+                max_events=max_events,
+                stream_timeout_ms=stream_timeout_ms,
+                stop_on_data=stop_on_data,
+            )
+            elapsed = max(0, int(round((time.perf_counter() - t0) * 1000)))
+            attempt_history.append(
+                {
+                    "attempt": attempt + 1,
+                    "status_code": resp.status_code,
+                    "duration_ms": elapsed,
+                }
+            )
+            last_resp, last_sse, last_exc = resp, sse_rt, None
+            if attempt < max_retries and resp.status_code in retry_statuses:
+                delay_s = (backoff_ms * (multiplier**attempt)) / 1000.0
+                jitter = random.uniform(0.0, min(0.05, delay_s * 0.1))
+                time.sleep(delay_s + jitter)
+                continue
+            return resp, sse_rt, None, attempt + 1, attempt_history, blocked_reason
+        except (SSRFBlockedError, ValueError) as exc:
+            elapsed = max(0, int(round((time.perf_counter() - t0) * 1000)))
+            attempt_history.append(
+                {"attempt": attempt + 1, "error": str(exc), "duration_ms": elapsed}
+            )
+            return None, None, exc, attempt + 1, attempt_history, blocked_reason
+        except Exception as exc:
+            elapsed = max(0, int(round((time.perf_counter() - t0) * 1000)))
+            attempt_history.append(
+                {"attempt": attempt + 1, "error": str(exc), "duration_ms": elapsed}
+            )
+            last_exc, last_resp, last_sse = exc, None, None
+            if attempt < max_retries and retry_on_network:
+                delay_s = (backoff_ms * (multiplier**attempt)) / 1000.0
+                jitter = random.uniform(0.0, min(0.05, delay_s * 0.1))
+                time.sleep(delay_s + jitter)
+                continue
+            return None, None, exc, attempt + 1, attempt_history, blocked_reason
+
+    return last_resp, last_sse, last_exc, len(attempt_history) or 1, attempt_history, blocked_reason
+
+
 
 def _send_with_safe_retry(
     client: httpx.Client,
@@ -714,10 +1191,13 @@ __all__ = [
     "_AsyncBorrowedTransport",
     "_BorrowedTransport",
     "_DEFAULT_MAX_RESPONSE_BYTES",
+    "_DEFAULT_SSE_MAX_EVENTS",
+    "_DEFAULT_SSE_TIMEOUT_MS",
     "_MAX_EXECUTOR_REDIRECTS",
     "_NON_IDEMPOTENT_METHODS",
     "_NoStoreCookiePolicy",
     "_REDIRECT_STATUSES",
+    "_SseFrameDecoder",
     "_async_send_bounded_request",
     "_bound_persisted_json",
     "_build_multipart_payload",
@@ -730,5 +1210,7 @@ __all__ = [
     "_sanitize_http_header_name",
     "_sanitize_http_header_value",
     "_send_bounded_request",
+    "_send_sse_bounded_request",
+    "_send_sse_with_safe_retry",
     "_send_with_safe_retry",
 ]

@@ -21,18 +21,19 @@ down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-# V008~V014 增量迁移独立创建的表、列与索引，在离线 --sql 基线中剥离，确保全链脚本可顺序执行
+# V008~V016 增量迁移独立创建的表、列与索引，在离线 --sql 基线中剥离，确保全链脚本可顺序执行
 _POST_V007_TABLES: frozenset[str] = frozenset(
     {
         "project_data_files",
         "ai_generation_jobs",
         "mock_stubs",
         "project_mock_tokens",
+        "llm_task_routes",
     }
 )
 _POST_V007_COLUMNS: dict[str, frozenset[str]] = {
-    "projects": frozenset({"auto_approve_on_trial_pass"}),
-    "api_endpoints": frozenset({"description"}),
+    "projects": frozenset({"auto_approve_on_trial_pass", "domain_context"}),
+    "api_endpoints": frozenset({"description", "domain_context"}),
     "environments": frozenset(
         {
             "default_headers",
@@ -41,6 +42,8 @@ _POST_V007_COLUMNS: dict[str, frozenset[str]] = {
             "auth_config",
             "auth_profiles",
             "data_sources",
+            "pre_var_presets",
+            "helper_hooks",
         }
     ),
     "llm_configs": frozenset(
@@ -55,6 +58,7 @@ _POST_V007_COLUMNS: dict[str, frozenset[str]] = {
             "for_each",
             "auth_profile",
             "data_checks",
+            "pre_vars",
         }
     ),
     "test_suites": frozenset(

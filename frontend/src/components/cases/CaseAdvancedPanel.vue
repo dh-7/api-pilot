@@ -29,6 +29,8 @@ interface Props {
   modelValue: CaseAdvancedModel;
   hasParameters?: boolean;
   hasDataFile?: boolean;
+  isGraphql?: boolean;
+  method?: string;
   assertionTypeOptions: Array<SelectOption | SelectGroupOption>;
   availableVariables?: AvailableVariableItem[];
 }
@@ -36,6 +38,8 @@ interface Props {
 const props = withDefaults(defineProps<Props>(), {
   hasParameters: false,
   hasDataFile: false,
+  isGraphql: false,
+  method: 'GET',
   availableVariables: () => [],
 });
 
@@ -69,6 +73,9 @@ const conflicts = computed(() =>
     hasForEach: Boolean(props.modelValue.forEach),
     hasParameters: props.hasParameters,
     hasDataFile: props.hasDataFile,
+    hasSseStream: Boolean(props.modelValue.sseStream),
+    isGraphql: props.isGraphql,
+    method: props.method,
   }),
 );
 
@@ -161,6 +168,21 @@ function toggleLoadProfile(enabled: boolean): void {
       ? { concurrency: 5, total_requests: 20, timeout_seconds: 30 }
       : null,
   });
+}
+
+function toggleSseStream(enabled: boolean): void {
+  patch({
+    sseStream: enabled
+      ? { max_events: 100, stream_timeout_ms: 15000, stop_on_data: '[DONE]' }
+      : null,
+  });
+}
+
+function patchSseStream(
+  updates: Partial<NonNullable<CaseAdvancedModel['sseStream']>>,
+): void {
+  if (!props.modelValue.sseStream) return;
+  patch({ sseStream: { ...props.modelValue.sseStream, ...updates } });
 }
 
 function addPollAssertion(): void {
@@ -482,6 +504,45 @@ function removePollAssertion(idx: number): void {
             :max="300"
             style="width: 100%"
             @update:value="(v) => patchLoadProfile({ timeout_seconds: v ?? 30 })"
+          />
+        </NFormItem>
+      </div>
+    </NCard>
+
+    <NCard size="small" title="SSE 流式响应 (stream_mode='sse'，与压测/轮询/重放/循环互斥)">
+      <template #header-extra>
+        <NSwitch :value="Boolean(modelValue.sseStream)" @update:value="toggleSseStream" />
+      </template>
+      <div v-if="modelValue.sseStream" class="grid-3">
+        <NFormItem label="最大事件帧数 (max_events, 1~500)" label-placement="top" size="small">
+          <NInputNumber
+            :value="modelValue.sseStream.max_events"
+            :min="1"
+            :max="500"
+            clearable
+            placeholder="默认 100"
+            style="width: 100%"
+            @update:value="(v) => patchSseStream({ max_events: v })"
+          />
+        </NFormItem>
+        <NFormItem label="流读取总超时 (stream_timeout_ms)" label-placement="top" size="small">
+          <NInputNumber
+            :value="modelValue.sseStream.stream_timeout_ms"
+            :min="200"
+            :max="300000"
+            :step="1000"
+            clearable
+            placeholder="默认 30000"
+            style="width: 100%"
+            @update:value="(v) => patchSseStream({ stream_timeout_ms: v })"
+          />
+        </NFormItem>
+        <NFormItem label="终止哨兵 data (stop_on_data，可选)" label-placement="top" size="small">
+          <NInput
+            :value="modelValue.sseStream.stop_on_data"
+            class="mono-text"
+            placeholder="如 [DONE]"
+            @update:value="(v) => patchSseStream({ stop_on_data: v })"
           />
         </NFormItem>
       </div>
