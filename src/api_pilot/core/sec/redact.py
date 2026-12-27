@@ -141,17 +141,33 @@ def read_upload_bytes_limited(
     return b"".join(chunks)
 
 
-def mask_sensitive_value(value: str) -> str:
-    """Mask a secret credential while preserving unresolved {{placeholder}} tokens verbatim."""
+def _is_pure_placeholder(value: str) -> bool:
+    """仅当整串为单一 {{placeholder}} 占位符时返回 True，拦截 real_secret{{x}} 子串绕过。"""
+    return bool(_PLACEHOLDER_RE.fullmatch(value.strip()))
+
+
+def _is_placeholder_auth_or_token(value: str) -> bool:
+    """仅放行整串纯 {{...}} 或 '<Scheme> {{...}}' 占位符表达式。"""
+    stripped = value.strip()
+    if _is_pure_placeholder(stripped):
+        return True
+    scheme_match = _AUTH_SCHEME_RE.match(stripped)
+    if scheme_match and _is_pure_placeholder(scheme_match.group(2)):
+        return True
+    return False
+
+
+def mask_sensitive_value(value: str, *, allow_placeholder: bool = True) -> str:
+    """Mask a secret credential while preserving only pure unresolved {{placeholder}} tokens."""
     raw = str(value)
-    if _PLACEHOLDER_RE.search(raw):
+    if allow_placeholder and _is_pure_placeholder(raw):
         return raw
 
     scheme_match = _AUTH_SCHEME_RE.match(raw.strip())
     if scheme_match:
         scheme = scheme_match.group(1)
         secret = scheme_match.group(2).strip()
-        if _PLACEHOLDER_RE.search(secret):
+        if allow_placeholder and _is_pure_placeholder(secret):
             return raw
         masked_secret = (
             f"{secret[:3]}****{secret[-4:]}" if len(secret) >= 8 else "****"
@@ -189,9 +205,9 @@ def _build_snapshot_mask_pairs(sensitive_values: Sequence[str]) -> list[tuple[st
     pairs: dict[str, str] = {}
     for raw in sensitive_values:
         val = str(raw) if raw is not None else ""
-        if len(val) < 4 or _PLACEHOLDER_RE.search(val):
+        if len(val) < 4 or _is_pure_placeholder(val):
             continue
-        pairs.setdefault(val, mask_sensitive_value(val))
+        pairs.setdefault(val, mask_sensitive_value(val, allow_placeholder=False))
         for encoded in (quote(val, safe=""), quote_plus(val)):
             if encoded != val and len(encoded) >= 4:
                 pairs.setdefault(encoded, "***")
@@ -283,7 +299,7 @@ def _mask_sensitive_field_value(val: Any) -> Any:
     if val is None:
         return None
     if isinstance(val, str):
-        return val if _PLACEHOLDER_RE.search(val) else "***"
+        return val if _is_placeholder_auth_or_token(val) else "***"
     if isinstance(val, (int, float)):
         return "***"
     if isinstance(val, list):
@@ -303,7 +319,7 @@ def redact_sensitive_payload(
     cleaned_secrets: list[str] = []
     for raw in sensitive_values:
         val = str(raw) if raw is not None else ""
-        if len(val) >= 4 and not _PLACEHOLDER_RE.search(val):
+        if len(val) >= 4 and not _is_pure_placeholder(val):
             cleaned_secrets.append(val)
             encoded = quote(val, safe="")
             if encoded != val and len(encoded) >= 4:

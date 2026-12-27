@@ -15,6 +15,7 @@ from api_pilot.schemas.test_case import (
     TestCaseSpec,
     infer_module_from_path,
 )
+from api_pilot.services.case_risk import assess_cases_risk_with_db
 from api_pilot.services.case_storage import (
     apply_spec_to_case,
     save_case_yaml,
@@ -187,6 +188,9 @@ def import_curl_to_project(
         endpoint_id=endpoint.id if endpoint is not None else None,
     )
     apply_spec_to_case(test_case, spec, is_ai_generated=False)
+    risk = assess_cases_risk_with_db(db, [test_case]).get(id(test_case))
+    if risk is not None and risk.risk_level == "high":
+        test_case.review_status = "draft"
     db.add(test_case)
     save_case_yaml(db, test_case, cases_dir=cases_dir)
     return CurlImportResult(endpoint=endpoint, case=test_case)
@@ -251,6 +255,13 @@ def import_postman_to_project(
         )
         apply_spec_to_case(tc, spec, is_ai_generated=False)
         created_cases.append(tc)
+
+    if created_cases:
+        risk_map = assess_cases_risk_with_db(db, created_cases)
+        for tc in created_cases:
+            risk = risk_map.get(id(tc))
+            if risk is not None and risk.risk_level == "high":
+                tc.review_status = "draft"
 
     save_cases_yaml_batch(db, created_cases, cases_dir=cases_dir)
 
@@ -344,6 +355,13 @@ def import_har_to_project(
         )
         apply_spec_to_case(tc, spec, is_ai_generated=False)
         created_cases.append(tc)
+
+    if created_cases:
+        risk_map = assess_cases_risk_with_db(db, created_cases)
+        for tc in created_cases:
+            risk = risk_map.get(id(tc))
+            if risk is not None and risk.risk_level == "high":
+                tc.review_status = "draft"
 
     save_cases_yaml_batch(db, created_cases, cases_dir=cases_dir)
 

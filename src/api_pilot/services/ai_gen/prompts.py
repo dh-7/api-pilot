@@ -7,6 +7,11 @@ from collections.abc import Sequence
 from typing import Any
 
 from api_pilot.core.config import get_settings
+from api_pilot.core.sec.redact import (
+    _is_pure_placeholder,
+    _is_sensitive_key_name,
+    _redact_inline_secret_text,
+)
 from api_pilot.models import ApiEndpoint, Environment
 from api_pilot.schemas.test_case import (
     CaseType,
@@ -223,6 +228,11 @@ def format_environment_context(env: Environment | None) -> tuple[str | None, lis
                 if isinstance(raw_val, str)
                 else json.dumps(raw_val, ensure_ascii=False)
             )
+            # 严禁将 global_vars 中的敏感键值或内联凭据原样外发给外部 LLM
+            if _is_sensitive_key_name(k_str) and not _is_pure_placeholder(val_str):
+                non_secret_items.append(f"{k_str}=<redacted>")
+                continue
+            val_str = _redact_inline_secret_text(val_str)
             if len(val_str) > 120:
                 val_str = val_str[:120] + "…"
             non_secret_items.append(f"{k_str}={val_str}")

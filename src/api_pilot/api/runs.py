@@ -94,8 +94,12 @@ def _assert_run_project_access(
     min_role: ProjectRole = "viewer",
 ) -> None:
     suite = db.get(TestSuite, run.suite_id)
-    if suite is not None:
-        require_project_access(db, principal, suite.project_id, min_role=min_role)
+    if suite is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"TestSuite {run.suite_id} not found",
+        )
+    require_project_access(db, principal, suite.project_id, min_role=min_role)
 
 
 @router.get("/runs/{rid}", response_model=TestRunDetailRead)

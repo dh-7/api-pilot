@@ -15,6 +15,7 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, object_session
 
 from api_pilot.core.config import Settings, get_settings
@@ -561,7 +562,21 @@ def prepare_project_data_file_write(
             db.add(record)
         else:
             record.rows_json = normalized_rows
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            # 并发双 Worker 首次写同名数据文件撞唯一键时回滚并转为更新
+            db.rollback()
+            existing_rec = db.scalars(
+                select(ProjectDataFile).where(
+                    ProjectDataFile.project_id == project_id,
+                    ProjectDataFile.filename == filename,
+                )
+            ).first()
+            if existing_rec is None:
+                raise
+            existing_rec.rows_json = normalized_rows
+            db.commit()
 
     mirror_enabled = (
         get_settings().yaml_mirror_enabled if write_yaml_mirror is None else write_yaml_mirror

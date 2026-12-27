@@ -13,6 +13,7 @@ from api_pilot.api.deps import get_current_principal, require_superadmin
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.llm_client import create_async_openai_client, sanitize_llm_error_message
+from api_pilot.core.sec.crypto import encrypt_secret_value
 from api_pilot.core.security import (
     SSRFBlockedError,
     parse_csv_list,
@@ -80,7 +81,7 @@ def create_llm_config(
         name=payload.name,
         provider=payload.provider,
         base_url=validated_base_url,
-        api_key=payload.api_key,
+        api_key=encrypt_secret_value(payload.api_key, force=True),
         model=payload.model,
         is_default=payload.is_default,
         timeout_seconds=payload.timeout_seconds,
@@ -138,8 +139,18 @@ def update_llm_config(
                 detail=str(exc),
             ) from exc
 
-    if "api_key" in updates and not updates["api_key"]:
-        updates.pop("api_key")
+    if "api_key" in updates:
+        raw_key = updates["api_key"]
+        cleaned_key = str(raw_key).strip() if raw_key is not None else ""
+        # 空串或脱敏掩码占位符均视为“未修改密钥”，防止原样回传覆盖加密凭据
+        if (
+            not cleaned_key
+            or cleaned_key == cfg.api_key_masked
+            or (len(cleaned_key) >= 3 and set(cleaned_key) == {"*"})
+        ):
+            updates.pop("api_key")
+        else:
+            updates["api_key"] = encrypt_secret_value(str(raw_key), force=True)
 
     if updates.get("is_default") is True:
         db.execute(update(LLMConfig).where(LLMConfig.id != cid).values(is_default=False))

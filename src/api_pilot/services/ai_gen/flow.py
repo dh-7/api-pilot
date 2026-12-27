@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
-from contextlib import AsyncExitStack
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from pathlib import Path
 from typing import Any
 
@@ -89,7 +89,7 @@ async def generate_flow_for_endpoints(
     user_id: int | None = None,
     progress_callback: ProgressCallback | None = None,
     cancel_check: CancelCheck | None = None,
-    persist_lock: asyncio.Lock | None = None,
+    persist_lock: AbstractAsyncContextManager[Any] | None = None,
 ) -> AIFlowGenerationResult:
     """Generate an ordered variable-chained test flow across multiple endpoints."""
     _raise_if_cancelled(cancel_check)

@@ -24,6 +24,8 @@ from target_app.main import app as target_app, reset_state as reset_target_state
 @pytest.fixture(autouse=True)
 def _default_offline_test_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """为单元测试提供离线宽松默认环境变量，显式传参的 Settings(...) 仍优先覆盖。"""
+    monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.setenv("LLM_MODE", "mock")
     monkeypatch.setenv("AUTH_ENABLED", "false")
     monkeypatch.setenv("ALLOW_PRIVATE_NETWORK_URLS", "true")
     get_settings.cache_clear()

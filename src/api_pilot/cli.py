@@ -984,17 +984,25 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     import signal
 
     base_settings = get_settings()
-    update_fields: dict[str, Any] = {}
+    # 独立 Worker 强制按 worker 模式校验与运行，防止漏配 RUN_DISPATCH_MODE 绕过门禁
+    update_fields: dict[str, Any] = {"run_dispatch_mode": "worker"}
     if args.database_url:
         update_fields["database_url"] = str(args.database_url)
     if args.redis_url:
         update_fields["redis_url"] = str(args.redis_url)
     if args.enable_scheduler:
         update_fields["enable_scheduler"] = True
-    active_settings = (
-        base_settings.model_copy(update=update_fields) if update_fields else base_settings
-    )
+    active_settings = base_settings.model_copy(update=update_fields)
     configure_logging(app_env=active_settings.app_env)
+
+    # 独立 Worker 启动同样强制执行生产基线校验（Fail-Fast 拦截缺密钥/Redis/SQLite 误配）
+    from api_pilot.main import validate_production_baseline
+
+    try:
+        validate_production_baseline(active_settings, db_has_superadmin=True)
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
 
     engine = create_db_engine(active_settings.database_url)
     if active_settings.auto_migrate_on_startup:
@@ -1080,26 +1088,27 @@ def _cmd_worker_health(args: argparse.Namespace) -> int:
                 }
                 healthy = False
 
-    engine = create_db_engine(active_settings.database_url)
-    try:
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-        checks["database"] = {"ok": True}
-    except Exception as exc:
-        checks["database"] = {"ok": False, "error": str(exc)}
-        healthy = False
-    finally:
-        engine.dispose()
-
-    if active_settings.redis_url.strip():
+    if not getattr(args, "heartbeat_only", False):
+        engine = create_db_engine(active_settings.database_url)
         try:
-            ping_ok, latency_ms = get_coordinator(active_settings).ping()
-            checks["redis"] = {"ok": bool(ping_ok), "latency_ms": latency_ms}
-            if not ping_ok:
-                healthy = False
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            checks["database"] = {"ok": True}
         except Exception as exc:
-            checks["redis"] = {"ok": False, "error": str(exc)}
+            checks["database"] = {"ok": False, "error": str(exc)}
             healthy = False
+        finally:
+            engine.dispose()
+
+        if active_settings.redis_url.strip():
+            try:
+                ping_ok, latency_ms = get_coordinator(active_settings).ping()
+                checks["redis"] = {"ok": bool(ping_ok), "latency_ms": latency_ms}
+                if not ping_ok:
+                    healthy = False
+            except Exception as exc:
+                checks["redis"] = {"ok": False, "error": str(exc)}
+                healthy = False
 
     print(json.dumps({"healthy": healthy, "checks": checks}, ensure_ascii=False))
     return EXIT_SUCCESS if healthy else EXIT_TEST_FAILED
@@ -1305,6 +1314,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     wh_p.add_argument("--max-age-seconds", type=float, default=60.0)
     wh_p.add_argument("--skip-heartbeat-file", action="store_true")
+    wh_p.add_argument(
+        "--heartbeat-only",
+        action="store_true",
+        help="Only check worker heartbeat file freshness (recommended for K8s livenessProbe)",
+    )
     wh_p.add_argument("--health-file", type=str, default=None)
     wh_p.add_argument("--database-url", type=str, default=None)
     wh_p.add_argument("--redis-url", type=str, default=None)

@@ -390,7 +390,21 @@ async def _acquire_pooled_entry(
                 evicted_entry.retired = True
             entry_to_use = new_entry
     if evicted_entry is not None and evicted_entry.in_flight <= 0:
-        await _safe_close_client(evicted_entry.client)
+        try:
+            await _safe_close_client(evicted_entry.client)
+        except BaseException:
+            # 淘汰旧客户端期间若被取消，必须回滚新条目的 in_flight 计数防止 Socket 永不释放
+            if increment_in_flight:
+                should_close_new = False
+                with _pool_lock:
+                    entry_to_use.in_flight = max(0, entry_to_use.in_flight - 1)
+                    if entry_to_use.in_flight == 0 and entry_to_use.retired:
+                        should_close_new = True
+                        entry_to_use.retired = False
+                if should_close_new:
+                    with suppress(BaseException):
+                        await _safe_close_client(entry_to_use.client)
+            raise
     return entry_to_use
 
 
@@ -646,9 +660,9 @@ async def _reserve_quota_if_needed_async(
     if dist_token is None:
         raise LLMServiceUnavailableError("LLM quota lock contention, please retry")
     factory = session_factory_from_db(db)
-    # 提前提交主线程只读隐式事务，避免跨线程/SQLite 写锁竞争
-    if db.in_transaction():
-        db.commit()
+    # 仅在主线程为无脏改动的隐式只读事务时回滚释放读锁，严禁提前 commit() 破坏调用方事务边界
+    if db.in_transaction() and not db.new and not db.dirty and not db.deleted:
+        db.rollback()
     try:
         return await asyncio.to_thread(
             _create_pending_quota_reservation_in_factory,
@@ -847,9 +861,15 @@ class LLMClient:
             estimated_prompt_tokens=est_prompt,
             settings=active_settings,
         )
-        # 在进入长耗时 LLM 网络请求前释放只读隐式事务，归还连接池连接
-        if reserved_id is None and db.in_transaction():
-            db.commit()
+        # 仅无脏改动的只读隐式事务回滚释锁，严禁提前 commit() 破坏调用方事务
+        if (
+            reserved_id is None
+            and db.in_transaction()
+            and not db.new
+            and not db.dirty
+            and not db.deleted
+        ):
+            db.rollback()
         started = time.perf_counter()
         try:
             result = await self.complete_with_config(
@@ -1089,7 +1109,6 @@ class LLMClient:
                         break
 
                 if last_exc is None:
-                    _record_circuit_success(resolved)
                     break
                 if not _is_retryable_llm_error(last_exc):
                     break
@@ -1150,6 +1169,8 @@ class LLMClient:
             raise LLMInvocationError(
                 f"LLM completion returned empty content ({resolved.provider}/{resolved.model})"
             )
+        # 仅在校验 choices 与非空 content 通过后才重置断路器，防止 200 空响应误复位故障计数
+        _record_circuit_success(resolved)
 
         usage = getattr(response, "usage", None)
         prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0

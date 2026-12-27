@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from api_pilot.core.sec.crypto import encrypt_secret_dict
 from api_pilot.core.security import (
     SSRFBlockedError,
     safe_load_yaml_bounded,
@@ -22,6 +23,7 @@ from api_pilot.models.base import utc_now
 from api_pilot.schemas.environment import EnvironmentCreate
 from api_pilot.schemas.project import ProjectCreate
 from api_pilot.schemas.test_case import TestCaseCreate
+from api_pilot.services.case_risk import assess_cases_risk_with_db
 from api_pilot.services.case_storage import (
     CaseYamlError,
     apply_spec_to_case,
@@ -310,11 +312,14 @@ def _upsert_environments_from_items(
         except ValidationError as exc:
             raise PortableYamlError(f"environments[{idx}] invalid: {exc}") from exc
 
-        cleaned_secrets = {
-            str(k): str(v)
-            for k, v in (spec.secret_vars or {}).items()
-            if str(v).strip() not in {"", "***", "****"}
-        }
+        cleaned_secrets = encrypt_secret_dict(
+            {
+                str(k): str(v)
+                for k, v in (spec.secret_vars or {}).items()
+                if str(v).strip() not in {"", "***", "****"}
+            },
+            force=True,
+        )
         auth_dict = spec.auth_config.model_dump() if spec.auth_config is not None else None
         auth_profiles_dict = {
             k: v.model_dump() for k, v in (spec.auth_profiles or {}).items()
@@ -905,6 +910,7 @@ def import_project_bundle_yaml(
                 raise PortableYamlError(f"cases[{idx}] must be a mapping")
             clean_item = dict(item)
             clean_item.pop("endpoint_id", None)
+            raw_review_status = clean_item.pop("review_status", None)
             try:
                 spec = TestCaseCreate.model_validate(clean_item)
             except ValidationError as exc:
@@ -922,7 +928,27 @@ def import_project_bundle_yaml(
                 endpoint_id=linked_ep.id if linked_ep is not None else None,
             )
             apply_spec_to_case(tc, spec, is_ai_generated=spec.is_ai_generated)
+            # 尊重 Bundle 原始审核状态；未提供时高危写操作由下方门禁降级为 draft
+            if isinstance(raw_review_status, str) and raw_review_status in {
+                "draft",
+                "approved",
+                "rejected",
+            }:
+                tc.review_status = raw_review_status
             case_rows.append(tc)
+
+        if case_rows:
+            risk_map = assess_cases_risk_with_db(db, case_rows)
+            for tc in case_rows:
+                risk = risk_map.get(tc.id if tc.id is not None else id(tc))
+                if (
+                    risk is not None
+                    and risk.risk_level == "high"
+                    and tc.review_status == "approved"
+                ):
+                    tc.review_status = "draft"
+                    tc.reviewed_by = None
+                    tc.reviewed_at = None
         save_cases_yaml_batch(db, case_rows, cases_dir=cases_dir)
 
         raw_envs = parsed.get("environments") or []

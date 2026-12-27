@@ -26,6 +26,7 @@ from api_pilot.services.runner_service import (
     SuiteRunValidationError,
     create_and_schedule_suite_run,
     create_and_schedule_suite_run_async,
+    prepare_suite_run_for_dispatch,
 )
 
 logger = logging.getLogger(__name__)
@@ -250,18 +251,18 @@ async def trigger_schedule_now_async(
     return _record_schedule_triggered(db, sched, run)
 
 
-def dispatch_due_schedules(
+def _dispatch_due_schedules_prepare(
     session_factory: sessionmaker[Session],
     *,
     now: datetime | None = None,
     settings: Settings | None = None,
-) -> list[int]:
-    """扫描到期调度并通过分布式锁与原子条件 UPDATE 防重入触发回归，返回本次启动的 run_id 列表。"""
+) -> tuple[list[int], list[tuple[int, int, Callable[[], None]]]]:
+    """在工作线程内安全执行分布式锁抢占与 DB 入队，返回待主事件循环派发的 embedded 回调清单。"""
     active_settings = settings or get_settings()
     coord = get_coordinator(active_settings)
     lock_token = coord.acquire_lock("scheduler:dispatch", ttl_seconds=30)
     if lock_token is None:
-        return []
+        return [], []
     try:
         return _dispatch_due_schedules_locked(
             session_factory,
@@ -272,12 +273,48 @@ def dispatch_due_schedules(
         coord.release_lock("scheduler:dispatch", lock_token)
 
 
+def _run_deferred_embedded_dispatches(
+    triggered_run_ids: list[int],
+    deferred_dispatches: list[tuple[int, int, Callable[[], None]]],
+) -> list[int]:
+    """在具备 running event loop 的主协程中触发 embedded 异步运行，投递失败自动剔除。"""
+    failed_run_ids: set[int] = set()
+    for sched_id, run_id, schedule_fn in deferred_dispatches:
+        try:
+            schedule_fn()
+        except Exception:
+            failed_run_ids.add(run_id)
+            logger.exception(
+                "Failed to schedule embedded run %s for schedule %s",
+                run_id,
+                sched_id,
+            )
+    if not failed_run_ids:
+        return triggered_run_ids
+    return [rid for rid in triggered_run_ids if rid not in failed_run_ids]
+
+
+def dispatch_due_schedules(
+    session_factory: sessionmaker[Session],
+    *,
+    now: datetime | None = None,
+    settings: Settings | None = None,
+) -> list[int]:
+    """扫描到期调度并通过分布式锁与原子条件 UPDATE 防重入触发回归，返回本次启动的 run_id 列表。"""
+    triggered_run_ids, deferred = _dispatch_due_schedules_prepare(
+        session_factory,
+        now=now,
+        settings=settings,
+    )
+    return _run_deferred_embedded_dispatches(triggered_run_ids, deferred)
+
+
 def _dispatch_due_schedules_locked(
     session_factory: sessionmaker[Session],
     *,
     now: datetime | None = None,
     active_settings: Settings,
-) -> list[int]:
+) -> tuple[list[int], list[tuple[int, int, Callable[[], None]]]]:
     current_time = now if now is not None else utc_now()
     if current_time.tzinfo is None:
         current_time = current_time.replace(tzinfo=UTC)
@@ -285,6 +322,7 @@ def _dispatch_due_schedules_locked(
         current_time = current_time.astimezone(UTC)
 
     triggered_run_ids: list[int] = []
+    deferred_dispatches: list[tuple[int, int, Callable[[], None]]] = []
     with session_factory() as db:
         is_sqlite = db.get_bind() is not None and db.get_bind().dialect.name == "sqlite"
         # SQLite 将 DateTime 存储为无时区字符串，统一按 UTC naive 比较；PostgreSQL 保留 aware UTC
@@ -353,7 +391,7 @@ def _dispatch_due_schedules_locked(
                 continue
 
             try:
-                run = create_and_schedule_suite_run(
+                run, schedule_fn = prepare_suite_run_for_dispatch(
                     db,
                     suite,
                     env,
@@ -378,12 +416,14 @@ def _dispatch_due_schedules_locked(
                     refreshed.last_run_id = run.id
                     db.commit()
                 triggered_run_ids.append(run.id)
+                if schedule_fn is not None:
+                    deferred_dispatches.append((sched.id, run.id, schedule_fn))
             except SuiteRunValidationError as exc:
                 logger.warning("Schedule %s skipped due to suite validation: %s", sched.id, exc)
             except Exception:
                 logger.exception("Unexpected error dispatching schedule %s", sched.id)
 
-    return triggered_run_ids
+    return triggered_run_ids, deferred_dispatches
 
 
 def run_with_renewed_lock(
@@ -559,11 +599,14 @@ async def scheduler_loop(
     try:
         while True:
             try:
-                await asyncio.to_thread(
-                    dispatch_due_schedules,
+                triggered_run_ids, deferred = await asyncio.to_thread(
+                    _dispatch_due_schedules_prepare,
                     session_factory,
                     settings=active_settings,
                 )
+                # 回到主事件循环协程派发 embedded 异步任务，避免工作线程无 running loop 崩溃
+                if deferred:
+                    _run_deferred_embedded_dispatches(triggered_run_ids, deferred)
                 await asyncio.to_thread(maintenance_ticker.tick, session_factory)
             except Exception:
                 logger.exception("Error during scheduler tick")

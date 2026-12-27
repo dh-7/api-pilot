@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from api_pilot.core.sec.redact import _is_pure_placeholder
 from api_pilot.schemas.test_case import RequestSpec
+from api_pilot.specs.har_parser import (
+    _sanitize_har_payload_secrets,
+    sanitize_imported_headers,
+)
 
 _POSTMAN_PARAM_RE = re.compile(r"^:([A-Za-z_][A-Za-z0-9_]*)$")
 
@@ -143,22 +147,22 @@ def _apply_postman_auth(
         {str(k): str(v) for k, v in raw_entries.items()} if isinstance(raw_entries, dict) else {}
     )
     if auth_type == "bearer":
-        token = kv.get("token") or "{{auth_token}}"
-        headers.setdefault("Authorization", f"Bearer {token}")
+        raw_token = kv.get("token") or "{{auth_token}}"
+        safe_token = raw_token if _is_pure_placeholder(raw_token) else "{{auth_token}}"
+        headers.setdefault("Authorization", f"Bearer {safe_token}")
     elif auth_type == "basic":
-        user = kv.get("username", "")
-        pwd = kv.get("password", "")
-        encoded = base64.b64encode(f"{user}:{pwd}".encode()).decode("ascii")
-        headers.setdefault("Authorization", f"Basic {encoded}")
+        headers.setdefault("Authorization", "Basic {{access_token}}")
     elif auth_type == "apikey":
         key_name = kv.get("key", "")
-        key_val = kv.get("value", "{{api_key}}")
+        raw_val = kv.get("value", "{{api_key}}")
+        # 无论自定义头名或 query 参数名如何，非占位符的显式 auth.apikey 值一律占位符化
+        safe_val = raw_val if _is_pure_placeholder(raw_val) else "{{api_key}}"
         location = kv.get("in", "header").lower()
         if key_name:
             if location == "query":
-                query.setdefault(key_name, key_val)
+                query.setdefault(key_name, safe_val)
             else:
-                headers.setdefault(key_name, key_val)
+                headers.setdefault(key_name, safe_val)
 
 
 def _parse_postman_body(
@@ -244,6 +248,22 @@ def _walk_postman_items(
         _apply_postman_auth(req_auth, headers, query)
 
         json_body, form_body, multipart_body = _parse_postman_body(raw_req.get("body"))
+        # 统一将明文认证头、Query 与请求体（含 multipart 文本字段）敏感凭据占位符化
+        headers = sanitize_imported_headers(headers)
+        query = _sanitize_har_payload_secrets(query)
+        if json_body is not None:
+            json_body = _sanitize_har_payload_secrets(json_body)
+        if form_body is not None:
+            form_body = _sanitize_har_payload_secrets(form_body)
+        if multipart_body is not None:
+            multipart_body = {
+                k: (
+                    v
+                    if isinstance(v, dict)
+                    else _sanitize_har_payload_secrets(v, key_hint=str(k))
+                )
+                for k, v in multipart_body.items()
+            }
         module = "/".join(folder_stack)[:100] if folder_stack else "postman"
         item_name = str(entry.get("name") or f"{method} {path}").strip()[:255]
         desc_val = raw_req.get("description")

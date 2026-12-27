@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
-from contextlib import AsyncExitStack
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from pathlib import Path
 from typing import Any
 
@@ -104,7 +104,7 @@ async def generate_test_cases_for_endpoint(
     user_id: int | None = None,
     progress_callback: ProgressCallback | None = None,
     cancel_check: CancelCheck | None = None,
-    persist_lock: asyncio.Lock | None = None,
+    persist_lock: AbstractAsyncContextManager[Any] | None = None,
 ) -> AIGenerationResult:
     """Generate, validate, self-repair (up to max_retries), and optionally persist cases."""
     _raise_if_cancelled(cancel_check)

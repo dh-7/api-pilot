@@ -327,21 +327,25 @@ def _match_path_pattern(
     return True, False, captured
 
 
+_VALID_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
 def _sanitize_mock_response_headers(
     raw_headers: dict[str, Any],
 ) -> tuple[dict[str, str], str | None]:
-    """清洗响应头，按小写去重并剥离同源 Cookie/跳转/CORS 危险头，同时降级潜在 XSS MIME。"""
+    """清洗响应头：拦截非法头名与 CR/LF 头注入、剥离危险头并降级潜在 XSS MIME。"""
     sanitized: dict[str, str] = {}
     canonical_keys: dict[str, str] = {}
     content_type: str | None = None
     for raw_k, raw_v in raw_headers.items():
         k = str(raw_k).strip()
-        if not k:
+        if not k or not _VALID_HEADER_NAME_RE.match(k):
             continue
         lowered_k = k.lower()
         if lowered_k in _HOP_BY_HOP_HEADERS or lowered_k in _BLOCKED_MOCK_RESPONSE_HEADERS:
             continue
-        val = str(raw_v)
+        # 剔除 CR/LF/NUL 控制字符，防止响应头拆分注入或触发 ASGI 500
+        val = str(raw_v).replace("\r", "").replace("\n", "").replace("\x00", "")
         if lowered_k == "content-type":
             lowered_ct = val.lower()
             if any(

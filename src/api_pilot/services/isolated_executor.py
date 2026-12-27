@@ -170,39 +170,63 @@ async def run_isolated_executor(
 
     def _invoke_sync(cancel_evt: threading.Event) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="apipilot_isolated_exec_") as tmp_dir:
-            out_path = Path(tmp_dir) / "output.json"
+            tmp_root = Path(tmp_dir)
+            out_path = tmp_root / "output.json"
+            stdout_log = tmp_root / "stdout.log"
+            stderr_log = tmp_root / "stderr.log"
             proc_env = _build_subprocess_env(None, out_path, use_stdin=True, **rlimit_kw)
             cmd = [sys.executable, "-B", "-m", "api_pilot.engine.test_executor", "-", str(out_path)]
-            # 此处仅在异步回退分支使用，补齐 -B 避免只读根文件系统写 .pyc
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(PROJECT_ROOT),
-                env=proc_env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                **_subprocess_group_kwargs(),
-            )
-            assert proc.stdin is not None
-            try:
-                proc.stdin.write(serialized_input)
-                proc.stdin.close()
-            except OSError:
-                pass
-            deadline = time.monotonic() + safe_timeout
-            while proc.poll() is None:
-                if cancel_evt.is_set() or time.monotonic() >= deadline:
-                    _terminate_subprocess_tree(proc)
-                    with suppress(Exception):
-                        proc.communicate(timeout=2.0)
-                    if cancel_evt.is_set():
-                        raise RuntimeError("Isolated executor cancelled")
-                    raise subprocess.TimeoutExpired(cmd, safe_timeout)
-                time.sleep(0.05)
-            stdout_text, stderr_text = proc.communicate()
+            # stdout/stderr 重定向至临时文件 + 独立线程喂入 stdin，彻底消除 >64KB OS 管道缓冲区死锁
+            with (
+                stdout_log.open("w+", encoding="utf-8", errors="replace") as stdout_f,
+                stderr_log.open("w+", encoding="utf-8", errors="replace") as stderr_f,
+            ):
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(PROJECT_ROOT),
+                    env=proc_env,
+                    stdin=subprocess.PIPE,
+                    stdout=stdout_f,
+                    stderr=stderr_f,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    **_subprocess_group_kwargs(),
+                )
+                assert proc.stdin is not None
+                stdin_pipe = proc.stdin
+
+                def _feed_stdin() -> None:
+                    try:
+                        stdin_pipe.write(serialized_input)
+                    except OSError:
+                        pass
+                    finally:
+                        with suppress(OSError):
+                            stdin_pipe.close()
+
+                writer_thread = threading.Thread(target=_feed_stdin, daemon=True)
+                writer_thread.start()
+
+                deadline = time.monotonic() + safe_timeout
+                while proc.poll() is None:
+                    if cancel_evt.is_set() or time.monotonic() >= deadline:
+                        _terminate_subprocess_tree(proc)
+                        with suppress(Exception):
+                            proc.wait(timeout=2.0)
+                        writer_thread.join(timeout=1.0)
+                        if cancel_evt.is_set():
+                            raise RuntimeError("Isolated executor cancelled")
+                        raise subprocess.TimeoutExpired(cmd, safe_timeout)
+                    time.sleep(0.05)
+
+                writer_thread.join(timeout=2.0)
+                proc.wait(timeout=2.0)
+                stdout_f.flush()
+                stderr_f.flush()
+
+            stdout_text = stdout_log.read_text(encoding="utf-8", errors="replace")
+            stderr_text = stderr_log.read_text(encoding="utf-8", errors="replace")
             if proc.returncode != 0 or not out_path.is_file():
                 err_tail = (stderr_text or stdout_text or "").strip()[-400:]
                 raise RuntimeError(

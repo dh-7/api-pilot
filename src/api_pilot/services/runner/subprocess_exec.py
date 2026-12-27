@@ -119,6 +119,16 @@ def _terminate_subprocess_tree(
         with suppress(ProcessLookupError, PermissionError, OSError):
             killpg_fn(pid, sigkill_val)
             return
+    if os.name == "nt" and isinstance(pid, int) and pid > 0:
+        # Windows 上 proc.kill() 仅杀父进程，优先通过 taskkill /T /F 清理整棵进程树防孙进程残留
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
     with suppress(ProcessLookupError, OSError):
         proc.kill()
 
@@ -239,8 +249,11 @@ def _run_pytest_subprocess_sync(
         stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         _terminate_subprocess_tree(proc)
-        proc.communicate()
+        with suppress(Exception):
+            proc.communicate(timeout=2.0)
         raise
+    finally:
+        handle.sync_proc = None
     return proc.returncode, stdout_text, stderr_text
 
 def _compute_subprocess_timeout(

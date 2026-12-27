@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
+    enforce_debug_rate_limit_async,
     enforce_llm_rate_limit_async,
     get_current_principal,
     get_llm_client,
@@ -33,7 +34,7 @@ from api_pilot.core.llm_client import (
     LLMConfigNotFoundError,
     LLMQuotaExceededError,
 )
-from api_pilot.core.security import read_upload_bytes_limited
+from api_pilot.core.security import parse_csv_list, read_upload_bytes_limited
 from api_pilot.models import ApiEndpoint, Environment
 from api_pilot.schemas import (
     CurlImportRequest,
@@ -128,6 +129,7 @@ def import_openapi(
 async def import_openapi_from_url_route(
     pid: int,
     payload: OpenAPIUrlImportRequest,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
@@ -136,6 +138,7 @@ async def import_openapi_from_url_route(
     require_project_access(db, principal, pid, min_role="maintainer")
     if db.in_transaction():
         db.rollback()
+    await enforce_debug_rate_limit_async(request, principal, settings)
     try:
         result = await import_openapi_url_for_project(
             db,
@@ -146,6 +149,7 @@ async def import_openapi_from_url_route(
             sync_deprecated=payload.sync_deprecated,
             remove_deprecated=payload.remove_deprecated,
             allow_private_networks=settings.allow_private_network_urls,
+            allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
             max_response_bytes=settings.max_upload_bytes,
             cases_dir=resolve_cases_dir(settings),
         )
@@ -191,6 +195,7 @@ def diff_openapi_file(
 async def diff_openapi_url(
     pid: int,
     payload: OpenAPIUrlDiffRequest,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
@@ -199,6 +204,7 @@ async def diff_openapi_url(
     require_project_access(db, principal, pid, min_role="maintainer")
     if db.in_transaction():
         db.rollback()
+    await enforce_debug_rate_limit_async(request, principal, settings)
     try:
         return await diff_openapi_url_for_project(
             db,
@@ -207,6 +213,7 @@ async def diff_openapi_url(
             headers=payload.headers,
             timeout_seconds=payload.timeout_seconds,
             allow_private_networks=settings.allow_private_network_urls,
+            allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
             max_response_bytes=settings.max_upload_bytes,
         )
     except (OpenAPIParseError, OpenAPIUrlFetchError) as exc:

@@ -527,6 +527,8 @@ def _execute_single_request_core(
         data_check_rules = list(case_payload.get("data_checks") or [])
         dc_runtime = _DATA_CHECK_RUNTIME_VAR.get() or {}
         if data_check_rules and dc_runtime.get("enabled", True):
+            dc_extracted_vars: dict[str, Any] = {}
+            dc_local_sens: list[str] = []
             dc_assertions, dc_errs = run_data_checks(
                 data_check_rules,
                 data_sources,
@@ -538,7 +540,15 @@ def _execute_single_request_core(
                 sqlite_root=str(dc_runtime.get("sqlite_root") or ""),
                 platform_db_path=dc_runtime.get("platform_db_path"),
                 platform_redis_url=dc_runtime.get("platform_redis_url"),
+                extracted_out=dc_extracted_vars,
+                sensitive_out=dc_local_sens,
             )
+            # 回写共享上下文与全局脱敏集，保证下游用例可引用 data_checks 提取变量且敏感列不泄露
+            if dc_extracted_vars:
+                context_vars.update(dc_extracted_vars)
+                extracted.update(dc_extracted_vars)
+            if dc_local_sens:
+                _record_sensitive(dc_local_sens)
             assert_results.extend(dc_assertions)
             extra_errs.extend(dc_errs)
 
@@ -570,9 +580,16 @@ def _execute_single_request_core(
             ),
         }
         if include_extracted_vars:
+            preview_extract_rules: list[dict[str, Any]] = list(extract_rules)
+            for dc_rule in data_check_rules:
+                if not isinstance(dc_rule, dict):
+                    continue
+                for dc_ext in dc_rule.get("extract") or []:
+                    if isinstance(dc_ext, dict):
+                        preview_extract_rules.append({**dc_ext, "source": "data_check"})
             result["extracted_vars"] = _build_debug_extracted_preview(
                 extracted,
-                extract_rules,
+                preview_extract_rules,
                 snap_sensitive=snap_sens,
                 secret_keys=secret_keys,
                 auth_export_var=auth_export_var,
@@ -586,12 +603,16 @@ def _execute_single_request_core(
         )
         if profile_err is not None:
             return _build_error_result(profile_err, mask_keys=True)
-        if is_named_profile and resolved_auth_manager is not None:
-            _, prof_tok, _ = resolved_auth_manager.get_auth_snapshot()
-            if prof_tok:
-                # 仅合并入本用例私有上下文副本，严禁覆盖全局共享 context_vars
-                effective_context[resolved_auth_manager.export_var] = prof_tok
     auth_manager = resolved_auth_manager
+
+    # 单次原子快照读取认证 epoch/token/header，消除渲染与 401 判重之间的并发双读竞态
+    if auth_manager is not None:
+        seen_auth_epoch, seen_auth_token, active_auth_header = auth_manager.get_auth_snapshot()
+        if seen_auth_token:
+            # 仅合并入本用例私有上下文副本，严禁覆盖全局共享 context_vars
+            effective_context[auth_manager.export_var] = seen_auth_token
+    else:
+        seen_auth_epoch, seen_auth_token, active_auth_header = 0, None, None
 
     rendered_default_headers: dict[str, str] = {}
     if default_headers:
@@ -604,10 +625,6 @@ def _execute_single_request_core(
             rendered_default_headers = {
                 str(k): str(v) for k, v in raw_def_rendered.items() if v is not None
             }
-    if auth_manager is not None:
-        seen_auth_epoch, _, active_auth_header = auth_manager.get_auth_snapshot()
-    else:
-        seen_auth_epoch, active_auth_header = 0, None
 
     effective_coverage_points: list[str] = []
     if isinstance(row_vars, dict) and isinstance(row_vars.get("probe_point"), str):
@@ -715,6 +732,7 @@ def _execute_single_request_core(
             rendered_assertions_for_auth,
             poll_cfg if isinstance(poll_cfg, dict) else None,
             rendered_request=rendered_request,
+            used_token=seen_auth_token,
         )
     )
 
@@ -877,9 +895,23 @@ def _execute_single_request_core(
         for rep_idx in range(repeat_count):
             if rep_idx > 0 and repeat_rerender:
                 if auth_manager is not None:
-                    seen_auth_epoch, _, rep_auth_header = auth_manager.get_auth_snapshot()
+                    seen_auth_epoch, seen_auth_token, rep_auth_header = (
+                        auth_manager.get_auth_snapshot()
+                    )
+                    if seen_auth_token is not None:
+                        effective_context[auth_manager.export_var] = seen_auth_token
+                    if default_headers:
+                        raw_def_rep = render_template(
+                            default_headers,
+                            context_vars=effective_context,
+                            global_vars=effective_global_vars,
+                        )
+                        if isinstance(raw_def_rep, dict):
+                            rendered_default_headers = {
+                                str(k): str(v) for k, v in raw_def_rep.items() if v is not None
+                            }
                 else:
-                    seen_auth_epoch, rep_auth_header = 0, None
+                    seen_auth_epoch, seen_auth_token, rep_auth_header = 0, None, None
                 rendered_request = render_request_spec(
                     raw_request,
                     context_vars=effective_context,
@@ -1506,17 +1538,21 @@ def _extract_referenced_vars(case_payload: dict[str, Any]) -> set[str]:
     if isinstance(for_each, dict):
         items_var = str(for_each.get("items_var") or "").strip()
         if items_var:
-            found.add(items_var)
+            root = items_var.split(".", 1)[0].strip()
+            if root and root.isidentifier():
+                found.add(root)
 
     skip_if = case_payload.get("skip_if")
     if isinstance(skip_if, dict):
         left_val = skip_if.get("left")
         if isinstance(left_val, str):
             cleaned_left = left_val.strip()
-            if cleaned_left.isidentifier() and "{{" not in cleaned_left:
-                found.add(cleaned_left)
-            else:
+            if "{{" in cleaned_left:
                 _walk(cleaned_left)
+            else:
+                root = cleaned_left.split(".", 1)[0].strip()
+                if root and root.isidentifier():
+                    found.add(root)
 
     return found
 

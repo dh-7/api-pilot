@@ -282,32 +282,48 @@ async def _execute_run_in_background(
                 break
             except TimeoutError:
                 pass
-            await _drain_stream()
-            now_mono = time.monotonic()
-            if active_handle.cancel_requested:
-                return
-            if now_mono - last_cancel_check >= 0.6:
-                last_cancel_check = now_mono
-                if await asyncio.to_thread(_check_remote_cancel):
-                    active_handle.request_cancel()
+            try:
+                await _drain_stream()
+                now_mono = time.monotonic()
+                if active_handle.cancel_requested:
                     return
-            if now_mono - last_hb >= hb_interval:
-                still_ok = await asyncio.to_thread(
-                    _renew_run_lease,
-                    session_factory,
+                if now_mono - last_cancel_check >= 0.6:
+                    last_cancel_check = now_mono
+                    if await asyncio.to_thread(_check_remote_cancel):
+                        active_handle.request_cancel()
+                        return
+                if now_mono - last_hb >= hb_interval:
+                    still_ok = await asyncio.to_thread(
+                        _renew_run_lease,
+                        session_factory,
+                        run_id,
+                        worker_id=worker_id,
+                        lease_seconds=lease_seconds,
+                    )
+                    if not still_ok:
+                        active_handle.request_cancel()
+                        return
+                    last_hb = now_mono
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # 瞬时 DB/Redis 抖动仅记录告警并重试，防止崩溃退出误标成功批次为 failed
+                logger.warning(
+                    "Transient monitor loop error for run %s (will retry): %s",
                     run_id,
-                    worker_id=worker_id,
-                    lease_seconds=lease_seconds,
+                    exc,
                 )
-                if not still_ok:
-                    active_handle.request_cancel()
-                    return
-                last_hb = now_mono
 
+    won_terminal_transition = False
     try:
         async with sem:
             if active_handle.cancel_requested or await asyncio.to_thread(_check_remote_cancel):
-                await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+                won_terminal_transition = await asyncio.to_thread(
+                    _mark_run_cancelled,
+                    session_factory,
+                    run_id,
+                    worker_id=worker_id,
+                )
                 return
 
             should_continue = await asyncio.to_thread(
@@ -317,8 +333,16 @@ async def _execute_run_in_background(
                 worker_id=worker_id,
                 lease_seconds=lease_seconds,
             )
-            if not should_continue or active_handle.cancel_requested:
-                await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+            if not should_continue:
+                # 批次已达终态或已由其他 Worker 持有，严禁覆写状态或触发重复回调
+                return
+            if active_handle.cancel_requested:
+                won_terminal_transition = await asyncio.to_thread(
+                    _mark_run_cancelled,
+                    session_factory,
+                    run_id,
+                    worker_id=worker_id,
+                )
                 return
 
             use_stdin = stdin_payload_json is not None
@@ -423,13 +447,13 @@ async def _execute_run_in_background(
             finally:
                 if monitor_task is not None:
                     stop_monitor.set()
-                    with suppress(asyncio.CancelledError):
+                    with suppress(asyncio.CancelledError, Exception):
                         await monitor_task
 
             await _drain_stream()
 
             if active_handle.shutdown_requested and not active_handle.cancel_requested:
-                await asyncio.to_thread(
+                won_terminal_transition = await asyncio.to_thread(
                     finalize_incomplete_run,
                     session_factory,
                     run_id,
@@ -442,10 +466,20 @@ async def _execute_run_in_background(
                 return
 
             if active_handle.cancel_requested:
-                await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+                won_terminal_transition = await asyncio.to_thread(
+                    _mark_run_cancelled,
+                    session_factory,
+                    run_id,
+                    worker_id=worker_id,
+                )
                 return
             if await asyncio.to_thread(_check_remote_cancel):
-                await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+                won_terminal_transition = await asyncio.to_thread(
+                    _mark_run_cancelled,
+                    session_factory,
+                    run_id,
+                    worker_id=worker_id,
+                )
                 return
 
             if timed_out:
@@ -455,7 +489,7 @@ async def _execute_run_in_background(
                     timeout_seconds,
                     ingested_count,
                 )
-                await asyncio.to_thread(
+                won_terminal_transition = await asyncio.to_thread(
                     finalize_incomplete_run,
                     session_factory,
                     run_id,
@@ -467,12 +501,17 @@ async def _execute_run_in_background(
                 )
                 return
 
+            def _load_result_json() -> dict[str, Any] | None:
+                if not output_path.exists():
+                    return None
+                loaded = json.loads(output_path.read_text(encoding="utf-8"))
+                return loaded if isinstance(loaded, dict) else None
+
             result_payload: dict[str, Any] | None = None
-            if output_path.exists():
+            output_exists = await asyncio.to_thread(output_path.exists)
+            if output_exists:
                 try:
-                    loaded = json.loads(output_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        result_payload = loaded
+                    result_payload = await asyncio.to_thread(_load_result_json)
                 except (OSError, json.JSONDecodeError) as exc:
                     logger.warning("Suite run %s failed to parse result.json: %s", run_id, exc)
                     result_payload = None
@@ -487,7 +526,7 @@ async def _execute_run_in_background(
 
             if ingested_count > 0:
                 if result_payload is None and planned_items and ingested_count < len(planned_items):
-                    await asyncio.to_thread(
+                    won_terminal_transition = await asyncio.to_thread(
                         finalize_incomplete_run,
                         session_factory,
                         run_id,
@@ -500,7 +539,7 @@ async def _execute_run_in_background(
                         expected_worker_id=worker_id,
                     )
                 else:
-                    await asyncio.to_thread(
+                    won_terminal_transition = await asyncio.to_thread(
                         _finalize_streamed_run,
                         session_factory,
                         run_id,
@@ -508,7 +547,7 @@ async def _execute_run_in_background(
                         worker_id=worker_id,
                     )
             else:
-                await asyncio.to_thread(
+                won_terminal_transition = await asyncio.to_thread(
                     _persist_run_result,
                     session_factory,
                     run_id,
@@ -517,7 +556,7 @@ async def _execute_run_in_background(
                 )
     except asyncio.CancelledError:
         if active_handle.shutdown_requested and not active_handle.cancel_requested:
-            await asyncio.shield(
+            won_terminal_transition = await asyncio.shield(
                 asyncio.to_thread(
                     finalize_incomplete_run,
                     session_factory,
@@ -530,23 +569,38 @@ async def _execute_run_in_background(
                 )
             )
         else:
-            await asyncio.shield(
-                asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+            won_terminal_transition = await asyncio.shield(
+                asyncio.to_thread(
+                    _mark_run_cancelled,
+                    session_factory,
+                    run_id,
+                    worker_id=worker_id,
+                )
             )
     except Exception:
         if active_handle.cancel_requested or await asyncio.to_thread(_check_remote_cancel):
-            await asyncio.to_thread(_mark_run_cancelled, session_factory, run_id)
+            won_terminal_transition = await asyncio.to_thread(
+                _mark_run_cancelled,
+                session_factory,
+                run_id,
+                worker_id=worker_id,
+            )
             return
         logger.exception("Background suite run %s failed unexpectedly", run_id)
-        await asyncio.to_thread(_mark_run_failed, session_factory, run_id, worker_id=worker_id)
+        won_terminal_transition = await asyncio.to_thread(
+            _mark_run_failed, session_factory, run_id, worker_id=worker_id
+        )
     finally:
         _close_async_subprocess_transport(active_handle.async_proc)
         active_handle.async_proc = None
         _active_runs.pop(run_id, None)
-        await asyncio.to_thread(coord.clear_cancel_signal, run_id)
+        with suppress(Exception):
+            await asyncio.to_thread(coord.clear_cancel_signal, run_id)
         await asyncio.sleep(0)
-        await asyncio.to_thread(_sanitize_run_input_file, input_path, secret_keys)
-        if callback_url:
+        with suppress(Exception):
+            await asyncio.to_thread(_sanitize_run_input_file, input_path, secret_keys)
+        # 仅赢得终态 CAS 的节点派发 Webhook，杜绝 Reaper 与孤儿 Worker 重复发通知
+        if callback_url and won_terminal_transition:
             await _dispatch_run_callback(
                 session_factory,
                 run_id,

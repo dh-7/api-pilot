@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -214,8 +215,8 @@ def _prepare_pending_suite_run(
     )
 
 
-def _schedule_embedded_run_task(
-    db: Session,
+def _schedule_embedded_run_task_with_factory(
+    session_factory: sessionmaker[Session],
     *,
     test_run_id: int,
     runs_dir: Path,
@@ -233,12 +234,11 @@ def _schedule_embedded_run_task(
     input_path = run_dir / "input.json"
     output_path = run_dir / "result.json"
     stream_path = run_dir / "stream.ndjson"
-    session_factory = session_factory_from_db(db)
     handle = _ActiveRunHandle(run_id=test_run_id)
     _active_runs[test_run_id] = handle
     stdin_json = json.dumps(input_payload, ensure_ascii=False)
-    task = asyncio.create_task(
-        _execute_run_in_background(
+    try:
+        coro = _execute_run_in_background(
             run_id=test_run_id,
             input_path=input_path,
             output_path=output_path,
@@ -258,13 +258,53 @@ def _schedule_embedded_run_task(
             heartbeat_interval_seconds=runtime_settings.worker_heartbeat_interval_seconds,
             settings=runtime_settings,
         )
-    )
+        try:
+            task = asyncio.create_task(coro)
+        except Exception:
+            coro.close()
+            raise
+    except Exception:
+        # 投递失败时立即回收内存句柄并标记 DB 为 failed，防残留僵尸 pending 饿死定时调度
+        _active_runs.pop(test_run_id, None)
+        _mark_run_failed(session_factory, test_run_id, worker_id="embedded")
+        raise
     handle.task = task
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
 
 
-def create_and_schedule_suite_run(
+def _schedule_embedded_run_task(
+    db: Session,
+    *,
+    test_run_id: int,
+    runs_dir: Path,
+    input_payload: dict[str, Any],
+    planned_items: list[dict[str, Any]],
+    secret_keys_tuple: tuple[str, ...],
+    timeout_seconds: float,
+    callback_url: str | None,
+    callback_meta: dict[str, Any] | None,
+    max_concurrent_runs: int,
+    allow_private_network_urls: bool,
+    runtime_settings: Settings,
+) -> None:
+    _schedule_embedded_run_task_with_factory(
+        session_factory_from_db(db),
+        test_run_id=test_run_id,
+        runs_dir=runs_dir,
+        input_payload=input_payload,
+        planned_items=planned_items,
+        secret_keys_tuple=secret_keys_tuple,
+        timeout_seconds=timeout_seconds,
+        callback_url=callback_url,
+        callback_meta=callback_meta,
+        max_concurrent_runs=max_concurrent_runs,
+        allow_private_network_urls=allow_private_network_urls,
+        runtime_settings=runtime_settings,
+    )
+
+
+def prepare_suite_run_for_dispatch(
     db: Session,
     suite: TestSuite,
     env: Environment,
@@ -283,8 +323,8 @@ def create_and_schedule_suite_run(
     parent_run_id: int | None = None,
     timeout_seconds: int | None = None,
     settings: Settings | None = None,
-) -> TestRun:
-    """创建 pending 执行批次：worker 模式纯事务入队，embedded 模式附带内存级异步执行。"""
+) -> tuple[TestRun, Callable[[], None] | None]:
+    """完成 DB 入队与脱敏 input.json 落盘，embedded 模式返回待主事件循环调用的调度回调。"""
     runtime_settings = settings or get_settings()
     (
         test_run,
@@ -312,24 +352,79 @@ def create_and_schedule_suite_run(
     )
 
     if runtime_settings.run_dispatch_mode == "worker":
-        return test_run
+        return test_run, None
 
+    session_factory = session_factory_from_db(db)
     input_path = runs_dir / str(test_run.id) / "input.json"
-    _write_sanitized_input_sync(input_path, sanitized_payload)
-    _schedule_embedded_run_task(
+    try:
+        _write_sanitized_input_sync(input_path, sanitized_payload)
+    except Exception:
+        _mark_run_failed(session_factory, test_run.id, worker_id="embedded")
+        raise
+
+    run_id = test_run.id
+
+    def _schedule() -> None:
+        _schedule_embedded_run_task_with_factory(
+            session_factory,
+            test_run_id=run_id,
+            runs_dir=runs_dir,
+            input_payload=input_payload,
+            planned_items=planned_items,
+            secret_keys_tuple=secret_keys_tuple,
+            timeout_seconds=effective_timeout,
+            callback_url=callback_url,
+            callback_meta=callback_meta,
+            max_concurrent_runs=max_concurrent_runs,
+            allow_private_network_urls=allow_private_network_urls,
+            runtime_settings=runtime_settings,
+        )
+
+    return test_run, _schedule
+
+
+def create_and_schedule_suite_run(
+    db: Session,
+    suite: TestSuite,
+    env: Environment,
+    *,
+    runs_dir: Path,
+    cases_dir: Path | None = None,
+    callback_url: str | None = None,
+    callback_meta: dict[str, Any] | None = None,
+    max_concurrent_runs: int = 4,
+    mask_request_headers: bool = True,
+    allow_private_network_urls: bool = True,
+    trigger_source: str = "manual",
+    schedule_id: int | None = None,
+    allow_draft: bool = True,
+    case_id_filter: list[int] | None = None,
+    parent_run_id: int | None = None,
+    timeout_seconds: int | None = None,
+    settings: Settings | None = None,
+) -> TestRun:
+    """创建 pending 执行批次：worker 模式纯事务入队，embedded 模式附带内存级异步执行。"""
+    test_run, schedule_fn = prepare_suite_run_for_dispatch(
         db,
-        test_run_id=test_run.id,
+        suite,
+        env,
         runs_dir=runs_dir,
-        input_payload=input_payload,
-        planned_items=planned_items,
-        secret_keys_tuple=secret_keys_tuple,
-        timeout_seconds=effective_timeout,
+        cases_dir=cases_dir,
         callback_url=callback_url,
         callback_meta=callback_meta,
         max_concurrent_runs=max_concurrent_runs,
+        mask_request_headers=mask_request_headers,
         allow_private_network_urls=allow_private_network_urls,
-        runtime_settings=runtime_settings,
+        trigger_source=trigger_source,
+        schedule_id=schedule_id,
+        allow_draft=allow_draft,
+        case_id_filter=case_id_filter,
+        parent_run_id=parent_run_id,
+        timeout_seconds=timeout_seconds,
+        settings=settings,
     )
+    if schedule_fn is not None:
+        schedule_fn()
     return test_run
 
 
@@ -384,7 +479,14 @@ async def create_and_schedule_suite_run_async(
         return test_run
 
     input_path = runs_dir / str(test_run.id) / "input.json"
-    await asyncio.to_thread(_write_sanitized_input_sync, input_path, sanitized_payload)
+    session_factory = session_factory_from_db(db)
+    try:
+        await asyncio.to_thread(_write_sanitized_input_sync, input_path, sanitized_payload)
+    except Exception:
+        await asyncio.to_thread(
+            _mark_run_failed, session_factory, test_run.id, worker_id="embedded"
+        )
+        raise
     _schedule_embedded_run_task(
         db,
         test_run_id=test_run.id,

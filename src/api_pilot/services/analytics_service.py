@@ -147,20 +147,24 @@ def get_project_flaky_cases(
     safe_limit = max(1, min(limit, 100))
     safe_min_runs = max(1, min(min_runs, 20))
 
-    rows = list(
-        db.scalars(
-            select(CaseResult)
-            .join(TestRun, CaseResult.run_id == TestRun.id)
-            .join(TestSuite, TestRun.suite_id == TestSuite.id)
-            .where(TestSuite.project_id == project_id)
-            .order_by(CaseResult.id.asc())
-        ).all()
-    )
+    # 仅投影 Flaky 计算所需的 4 个轻标量列，避免加载大体积 actual_request/actual_response JSON
+    rows = db.execute(
+        select(
+            CaseResult.case_id,
+            CaseResult.case_name,
+            CaseResult.status,
+            CaseResult.attempts,
+        )
+        .join(TestRun, CaseResult.run_id == TestRun.id)
+        .join(TestSuite, TestRun.suite_id == TestSuite.id)
+        .where(TestSuite.project_id == project_id)
+        .order_by(CaseResult.id.asc())
+    ).all()
 
-    grouped: dict[tuple[int | None, str], list[CaseResult]] = defaultdict(list)
+    grouped: dict[tuple[int | None, str], list[tuple[str, int]]] = defaultdict(list)
     for row in rows:
-        key = (row.case_id, row.case_name)
-        grouped[key].append(row)
+        key = (row.case_id, str(row.case_name))
+        grouped[key].append((str(row.status), int(row.attempts or 1)))
 
     items: list[FlakyCaseItem] = []
     for (case_id, case_name), history in grouped.items():
@@ -169,15 +173,15 @@ def get_project_flaky_cases(
             continue
 
         # 仅对非 skipped 的实质执行计算翻转率（避免上游 Fail-Fast 干扰稳定度）
-        non_skipped = [r for r in window if r.status != "skipped"]
-        passed = sum(1 for r in window if r.status == "passed")
-        failed = sum(1 for r in window if r.status in {"failed", "error"})
-        skipped = sum(1 for r in window if r.status == "skipped")
+        non_skipped = [r for r in window if r[0] != "skipped"]
+        passed = sum(1 for r in window if r[0] == "passed")
+        failed = sum(1 for r in window if r[0] in {"failed", "error"})
+        skipped = sum(1 for r in window if r[0] == "skipped")
 
         transitions = 0
         prev_ok: bool | None = None
         for r in non_skipped:
-            cur_ok = r.status == "passed"
+            cur_ok = r[0] == "passed"
             if prev_ok is not None and cur_ok != prev_ok:
                 transitions += 1
             prev_ok = cur_ok
@@ -191,7 +195,7 @@ def get_project_flaky_cases(
         retry_recovered = sum(
             1
             for r in non_skipped
-            if r.status == "passed" and int(getattr(r, "attempts", 1) or 1) > 1
+            if r[0] == "passed" and r[1] > 1
         )
         retry_recovered_rate = (
             round(retry_recovered / eff_count, 4) if eff_count > 0 else 0.0
@@ -224,7 +228,7 @@ def get_project_flaky_cases(
                 retry_recovered_rate=retry_recovered_rate,
                 flaky_score=flaky_score,
                 stability=stability,
-                recent_statuses=[r.status for r in window[-10:]],
+                recent_statuses=[r[0] for r in window[-10:]],
             )
         )
 

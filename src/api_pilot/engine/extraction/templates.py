@@ -19,29 +19,42 @@ _MAX_RENDERED_STRING_CHARS = 1_048_576
 _MAX_REGEX_EXPRESSION_LEN = 500
 _MAX_REGEX_INPUT_CHARS = 65_536
 
-def _quantifier_bounds(pattern: str, idx: int) -> tuple[int, bool] | None:
-    """若 idx 处是正则量词，返回 (消费字符数, 是否无界 +/*/{m,})；? 或 {m}/{m,n} 为有界。"""
+def _quantifier_bounds(pattern: str, idx: int) -> tuple[int, bool, int, int | None] | None:
+    """若 idx 处是正则量词，返回 (消费字符数, 无界标志, 最小重复, 最大重复 None 表示无界)。"""
     if idx >= len(pattern):
         return None
     ch = pattern[idx]
-    if ch in {"+", "*"}:
+    if ch == "+":
         extra = 1 if idx + 1 < len(pattern) and pattern[idx + 1] in {"?", "+"} else 0
-        return 1 + extra, True
+        return 1 + extra, True, 1, None
+    if ch == "*":
+        extra = 1 if idx + 1 < len(pattern) and pattern[idx + 1] in {"?", "+"} else 0
+        return 1 + extra, True, 0, None
     if ch == "?":
         extra = 1 if idx + 1 < len(pattern) and pattern[idx + 1] in {"?", "+"} else 0
-        return 1 + extra, False
+        return 1 + extra, False, 0, 1
     if ch == "{":
         close = pattern.find("}", idx + 1)
         if close != -1:
             body = pattern[idx + 1 : close]
             if body and all(c.isdigit() or c == "," for c in body):
                 is_unbounded = False
+                min_repeat = 0
+                max_repeat: int | None = 1
                 if "," in body:
                     min_part, max_part = body.split(",", 1)
+                    if min_part.isdigit():
+                        min_repeat = int(min_part)
                     if min_part.isdigit() and max_part == "":
                         is_unbounded = True
+                        max_repeat = None
+                    elif max_part.isdigit():
+                        max_repeat = int(max_part)
+                elif body.isdigit():
+                    min_repeat = int(body)
+                    max_repeat = int(body)
                 extra = 1 if close + 1 < len(pattern) and pattern[close + 1] in {"?", "+"} else 0
-                return (close - idx + 1) + extra, is_unbounded
+                return (close - idx + 1) + extra, is_unbounded, min_repeat, max_repeat
     return None
 
 
@@ -100,11 +113,15 @@ def _is_unsafe_regex_pattern(pattern: str) -> bool:
                 atom_tok = pattern[class_start : i + 1]
                 q = _quantifier_bounds(pattern, i + 1)
                 if q is not None:
-                    q_len, unbounded = q
+                    q_len, unbounded, min_repeat, max_repeat = q
                     if stack:
                         if unbounded:
                             stack[-1]["has_unbounded"] = True
                         stack[-1]["has_quantifier"] = True
+                        if unbounded or max_repeat is None or min_repeat != max_repeat:
+                            stack[-1]["has_variable_quantifier"] = True
+                        if max_repeat is None or max_repeat >= 2:
+                            stack[-1]["has_multi_quantifier"] = True
                     bucket = _atom_char_bucket(atom_tok)
                     if unbounded:
                         if prev_unbounded_bucket is not None and _buckets_can_overlap(
@@ -133,7 +150,7 @@ def _is_unsafe_regex_pattern(pattern: str) -> bool:
                 close = pattern.find(")", i + 4)
                 if close != -1:
                     q = _quantifier_bounds(pattern, close + 1)
-                    if q is not None and q[1]:
+                    if q is not None and (q[1] or (q[3] is not None and q[3] >= 2)):
                         return True
                     if stack:
                         stack[-1]["has_backref"] = True
@@ -142,9 +159,12 @@ def _is_unsafe_regex_pattern(pattern: str) -> bool:
             stack.append(
                 {
                     "has_quantifier": False,
+                    "has_variable_quantifier": False,
+                    "has_multi_quantifier": False,
                     "has_unbounded": False,
                     "has_alt": False,
                     "has_backref": False,
+                    "nested_repeat_product": 1,
                 }
             )
             # 跳过分组前缀 (?:/(?= 等标志避免 '?' 被误认为量词
@@ -169,11 +189,38 @@ def _is_unsafe_regex_pattern(pattern: str) -> bool:
                 frame = stack.pop()
                 q = _quantifier_bounds(pattern, i + 1)
                 is_unbounded = q is not None and q[1]
+                min_repeat = q[2] if q is not None else 1
+                max_repeat = q[3] if q is not None else 1
+                is_group_variable = is_unbounded or (min_repeat != max_repeat)
+                is_multi_bounded = q is not None and not is_unbounded and (
+                    max_repeat is None or max_repeat >= 2
+                )
+                group_product = (
+                    frame["nested_repeat_product"] * max_repeat
+                    if (is_multi_bounded and max_repeat is not None)
+                    else frame["nested_repeat_product"]
+                )
+                # 拦截无界嵌套量词、可选/有界放大（(a?){25}/(a+){1,25}）及多层有界堆叠
                 if is_unbounded and (
                     frame["has_unbounded"]
                     or frame["has_quantifier"]
                     or frame["has_alt"]
                     or frame["has_backref"]
+                ):
+                    return True
+                if is_multi_bounded and (
+                    frame["has_unbounded"]
+                    or frame["has_backref"]
+                    or (
+                        max_repeat is not None
+                        and max_repeat >= 5
+                        and (
+                            frame["has_variable_quantifier"]
+                            or frame["has_multi_quantifier"]
+                            or frame["has_alt"]
+                        )
+                    )
+                    or (frame["nested_repeat_product"] >= 2 and group_product >= 8)
                 ):
                     return True
                 if stack:
@@ -183,8 +230,33 @@ def _is_unsafe_regex_pattern(pattern: str) -> bool:
                     stack[-1]["has_quantifier"] = (
                         stack[-1]["has_quantifier"] or frame["has_quantifier"] or (q is not None)
                     )
+                    stack[-1]["has_variable_quantifier"] = (
+                        stack[-1]["has_variable_quantifier"]
+                        or frame["has_variable_quantifier"]
+                        or is_group_variable
+                    )
+                    stack[-1]["has_multi_quantifier"] = (
+                        stack[-1]["has_multi_quantifier"]
+                        or frame["has_multi_quantifier"]
+                        or is_unbounded
+                        or is_multi_bounded
+                    )
                     stack[-1]["has_alt"] = stack[-1]["has_alt"] or frame["has_alt"]
                     stack[-1]["has_backref"] = stack[-1]["has_backref"] or frame["has_backref"]
+                    if is_multi_bounded and (
+                        frame["has_variable_quantifier"]
+                        or frame["has_multi_quantifier"]
+                        or frame["has_alt"]
+                        or frame["nested_repeat_product"] >= 2
+                        or is_group_variable
+                    ):
+                        stack[-1]["nested_repeat_product"] = max(
+                            stack[-1]["nested_repeat_product"], group_product
+                        )
+                    else:
+                        stack[-1]["nested_repeat_product"] = max(
+                            stack[-1]["nested_repeat_product"], frame["nested_repeat_product"]
+                        )
                 i += 1 + (q[0] if q is not None else 0)
                 continue
             i += 1
@@ -210,13 +282,17 @@ def _is_unsafe_regex_pattern(pattern: str) -> bool:
                 stack[-1]["has_backref"] = True
             q = _quantifier_bounds(pattern, i + 2)
             if q is not None:
-                q_len, unbounded = q
-                if is_backref and unbounded:
+                q_len, unbounded, min_repeat, max_repeat = q
+                if is_backref and (unbounded or (max_repeat is not None and max_repeat >= 2)):
                     return True
                 if stack:
                     if unbounded:
                         stack[-1]["has_unbounded"] = True
                     stack[-1]["has_quantifier"] = True
+                    if unbounded or max_repeat is None or min_repeat != max_repeat:
+                        stack[-1]["has_variable_quantifier"] = True
+                    if max_repeat is None or max_repeat >= 2:
+                        stack[-1]["has_multi_quantifier"] = True
                 bucket = _atom_char_bucket(atom_tok)
                 if unbounded:
                     if prev_unbounded_bucket is not None and _buckets_can_overlap(
@@ -235,11 +311,15 @@ def _is_unsafe_regex_pattern(pattern: str) -> bool:
         atom_tok = ch
         q = _quantifier_bounds(pattern, i + 1)
         if q is not None:
-            q_len, unbounded = q
+            q_len, unbounded, min_repeat, max_repeat = q
             if stack:
                 if unbounded:
                     stack[-1]["has_unbounded"] = True
                 stack[-1]["has_quantifier"] = True
+                if unbounded or max_repeat is None or min_repeat != max_repeat:
+                    stack[-1]["has_variable_quantifier"] = True
+                if max_repeat is None or max_repeat >= 2:
+                    stack[-1]["has_multi_quantifier"] = True
             bucket = _atom_char_bucket(atom_tok)
             if unbounded:
                 if prev_unbounded_bucket is not None and _buckets_can_overlap(

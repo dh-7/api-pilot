@@ -24,6 +24,11 @@ from api_pilot.api.deps import (
 )
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
+from api_pilot.core.sec.crypto import encrypt_secret_dict, encrypt_secret_value
+from api_pilot.core.sec.redact import (
+    redact_sensitive_payload,
+    sanitize_headers_snapshot,
+)
 from api_pilot.core.security import (
     SSRFBlockedError,
     read_upload_bytes_limited,
@@ -79,20 +84,45 @@ def _get_environment_or_404(
     return env
 
 
+def _mask_viewer_global_vars(global_vars: dict[str, Any] | None) -> dict[str, Any]:
+    """对 viewer 角色递归脱敏 global_vars（含嵌套对象、列表与内联凭据），防止明文外泄。"""
+    if not isinstance(global_vars, dict):
+        return {}
+    redacted = redact_sensitive_payload(global_vars, mask_sensitive_keys=True)
+    return redacted if isinstance(redacted, dict) else {}
+
+
 @router.get("", response_model=list[EnvironmentRead])
 def list_environments(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
-) -> list[Environment]:
-    """List all environments belonging to a project (viewer+)."""
+) -> list[EnvironmentRead]:
+    """List all environments belonging to a project (viewer+; masks sensitive global_vars)."""
     require_project_access(db, principal, pid, min_role="viewer")
+    effective_role = get_effective_project_role(db, principal, pid)
+    is_viewer_only = not principal.is_superadmin and (
+        effective_role is None or ROLE_LEVELS.get(effective_role, 0) < ROLE_LEVELS["maintainer"]
+    )
     stmt = (
         select(Environment)
         .where(Environment.project_id == pid)
         .order_by(Environment.id)
     )
-    return list(db.scalars(stmt).all())
+    rows = list(db.scalars(stmt).all())
+    if not is_viewer_only:
+        return [EnvironmentRead.model_validate(item) for item in rows]
+    return [
+        EnvironmentRead.model_validate(item).model_copy(
+            update={
+                "global_vars": _mask_viewer_global_vars(item.global_vars),
+                "default_headers": sanitize_headers_snapshot(
+                    item.default_headers, mask_headers=True
+                ),
+            }
+        )
+        for item in rows
+    ]
 
 
 def _validate_single_auth_urls(auth_config: dict[str, Any] | None) -> None:
@@ -157,11 +187,14 @@ def create_environment(
         auth_config=auth_dict,
         auth_profiles=auth_profiles_dict,
     )
-    cleaned_secrets = {
-        str(k): str(v)
-        for k, v in (payload.secret_vars or {}).items()
-        if str(k).strip() and str(v) != ""
-    }
+    cleaned_secrets = encrypt_secret_dict(
+        {
+            str(k): str(v)
+            for k, v in (payload.secret_vars or {}).items()
+            if str(k).strip() and str(v) != ""
+        },
+        force=True,
+    )
     env = Environment(
         project_id=pid,
         name=payload.name,
@@ -329,7 +362,8 @@ def update_environment(
                 if key_str in existing_secrets:
                     next_secrets[key_str] = existing_secrets[key_str]
             else:
-                next_secrets[key_str] = val_str
+                # 外部明文写入强制加密，防止伪造 enc:v1:/enc:v2: 前缀绕过加密破坏全平台密钥轮转
+                next_secrets[key_str] = encrypt_secret_value(val_str, force=True)
         env.secret_vars = next_secrets
 
     for field, value in updates.items():

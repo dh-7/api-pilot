@@ -385,6 +385,7 @@ class _EnvAuthManager:
         poll_cfg: dict[str, Any] | None,
         *,
         rendered_request: dict[str, Any] | None = None,
+        used_token: str | None = None,
     ) -> bool:
         if not self.enabled or not self.refresh_on_401:
             return False
@@ -420,7 +421,10 @@ class _EnvAuthManager:
                             return False
                         with self._lock:
                             cur_tok = self.current_token
-                        if cur_tok and cur_tok in hv_str:
+                        # 并行协程可能已刷新 current_token，同时比对快照 used_token 防误拒
+                        if (used_token and used_token in hv_str) or (
+                            cur_tok and cur_tok in hv_str
+                        ):
                             return True
                         return False
             return True

@@ -87,11 +87,13 @@ def _strip_sql_comments_and_literals(sql: str) -> str:
                 i += 1
             out.append(" ")
             continue
-        # 块注释 /* ... */
+        # 块注释 /* ... */（禁止嵌套 /*，消除 PG 嵌套注释与 SQLite 非嵌套注释词法分歧）
         if ch == "/" and nxt == "*":
             end = sql.find("*/", i + 2)
             if end == -1:
                 raise DataCheckError("Unterminated SQL block comment")
+            if "/*" in sql[i + 2 : end]:
+                raise DataCheckError("Nested SQL block comments are forbidden")
             i = end + 2
             out.append(" ")
             continue
@@ -491,10 +493,19 @@ def _execute_postgres_check(
     if "sslmode" in safe_opts:
         conn_kwargs["sslmode"] = safe_opts["sslmode"]
 
-    with psycopg.connect(**conn_kwargs, autocommit=False, row_factory=dict_row) as conn:
+    # prepare_threshold=0 叠加 prepare=True 强制走 Extended Query 协议，禁止回退 Simple Query 多语句
+    with psycopg.connect(
+        **conn_kwargs,
+        autocommit=False,
+        prepare_threshold=0,
+        row_factory=dict_row,
+    ) as conn:
         conn.read_only = True
         with conn.cursor() as cur:
-            cur.execute(bound_sql, bound_params or None)
+            if isinstance(cur, psycopg.Cursor):
+                cur.execute(bound_sql, bound_params or None, prepare=True)
+            else:
+                cur.execute(bound_sql, bound_params or None)
             rows = [dict(r) for r in cur.fetchmany(MAX_SQL_ROWS)]
         conn.rollback()
 
@@ -612,6 +623,8 @@ def run_data_checks(
     sqlite_root: str = "",
     platform_db_path: str | None = None,
     platform_redis_url: str | None = None,
+    extracted_out: dict[str, Any] | None = None,
+    sensitive_out: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """顺序执行用例级只读 data_checks，返回 (断言结果列表, 错误列表)。"""
     if not rules:
@@ -778,13 +791,20 @@ def run_data_checks(
 
         extract_rules = rule.get("extract") or []
         if extract_rules:
-            extract_variables(
+            dc_local_sens: list[str] = []
+            dc_extracted = extract_variables(
                 result_payload,
                 list(extract_rules),
                 context_vars,
                 extraction_errors=errors,
-                sensitive_values=all_secrets,
+                sensitive_values=dc_local_sens,
             )
+            if dc_local_sens:
+                all_secrets.extend(dc_local_sens)
+                if sensitive_out is not None:
+                    sensitive_out.extend(dc_local_sens)
+            if extracted_out is not None and dc_extracted:
+                extracted_out.update(dc_extracted)
 
         sub_assertions = rule.get("assertions") or []
         if sub_assertions:

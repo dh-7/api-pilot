@@ -719,17 +719,26 @@ def _detect_non_positive_id_2xx_anomaly(
     if not (200 <= status_code < 300):
         return None
 
+    def _parse_expected_code(val: Any) -> int | None:
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+        if isinstance(val, str) and val.strip().isdigit():
+            return int(val.strip())
+        return None
+
     expected_codes: list[int] = []
     for rule in context.expected_assertions:
         if not isinstance(rule, dict) or rule.get("type") != "status_code":
             continue
         exp = rule.get("expected")
-        if isinstance(exp, int) and not isinstance(exp, bool):
-            expected_codes.append(exp)
+        parsed_single = _parse_expected_code(exp)
+        if parsed_single is not None:
+            expected_codes.append(parsed_single)
         elif isinstance(exp, list):
-            expected_codes.extend(
-                x for x in exp if isinstance(x, int) and not isinstance(x, bool)
-            )
+            for x in exp:
+                parsed_item = _parse_expected_code(x)
+                if parsed_item is not None:
+                    expected_codes.append(parsed_item)
     if not expected_codes or not all(400 <= c < 500 for c in expected_codes):
         return None
 
@@ -740,41 +749,52 @@ def _detect_non_positive_id_2xx_anomaly(
             raw_actual_path = urlsplit(raw_url).path
         else:
             return None
-    actual_path = raw_actual_path.split("?", 1)[0].strip("/")
+    # 剥离 @service_alias 前缀并兼容 base_url 带路径前缀（如 /api/v1）的后缀对齐
+    cleaned_actual = raw_actual_path.split("?", 1)[0].strip()
+    if cleaned_actual.startswith("@") and "/" in cleaned_actual:
+        cleaned_actual = cleaned_actual.split("/", 1)[1]
+    actual_path = cleaned_actual.strip("/")
     template_path = context.endpoint_path.strip("/")
     actual_segs = actual_path.split("/") if actual_path else []
     template_segs = template_path.split("/") if template_path else []
-    if len(actual_segs) != len(template_segs):
+    if not template_segs or len(actual_segs) < len(template_segs):
         return None
+    aligned_actual_segs = actual_segs[-len(template_segs) :]
 
     has_non_positive_id = False
-    for tpl_seg, act_seg in zip(template_segs, actual_segs, strict=True):
-        if not (tpl_seg.startswith("{") and tpl_seg.endswith("}")):
-            continue
-        param_name = tpl_seg[1:-1].strip()
-        if not _ID_PARAM_NAME_RE.match(param_name):
-            continue
-        if _INT_LITERAL_RE.match(act_seg) and int(act_seg) <= 0:
-            has_non_positive_id = True
-            break
+    for tpl_seg, act_seg in zip(template_segs, aligned_actual_segs, strict=True):
+        if tpl_seg.startswith("{") and tpl_seg.endswith("}"):
+            param_name = tpl_seg[1:-1].strip()
+            if _ID_PARAM_NAME_RE.match(param_name) and _INT_LITERAL_RE.match(act_seg):
+                if int(act_seg) <= 0:
+                    has_non_positive_id = True
+        elif tpl_seg != act_seg:
+            # 静态路径段必须精确一致，防止误命中其他接口
+            return None
     if not has_non_positive_id:
         return None
 
-    resp_json = context.actual_response.get("json")
-    if isinstance(resp_json, dict):
-        raw_id = resp_json.get("id")
-        is_zero_id = (
-            raw_id == 0 and not isinstance(raw_id, bool) and isinstance(raw_id, int)
-        )
-        is_zero_time = any(
-            isinstance(v, str) and v.startswith(_ZERO_TIME_PREFIX)
-            for v in resp_json.values()
-        )
-        if is_zero_id or is_zero_time:
-            return "real_bug"
+    def _has_zero_entity_signal(node: Any, depth: int = 0) -> bool:
+        if depth > 4 or not isinstance(node, dict):
+            return False
+        raw_id = node.get("id")
+        if raw_id == 0 and isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            return True
+        if any(isinstance(v, str) and v.startswith(_ZERO_TIME_PREFIX) for v in node.values()):
+            return True
+        for key in ("data", "result", "item", "payload", "record", "object"):
+            child = node.get(key)
+            if isinstance(child, dict) and _has_zero_entity_signal(child, depth + 1):
+                return True
+        return False
 
-    if context.case_type in {"boundary", "negative"} and _response_schema_declares_status(
-        context.response_schema, "404"
+    resp_json = context.actual_response.get("json")
+    if _has_zero_entity_signal(resp_json):
+        return "real_bug"
+
+    if context.case_type in {"boundary", "negative"} and (
+        _response_schema_declares_status(context.response_schema, "404")
+        or _response_schema_declares_status(context.response_schema, "400")
     ):
         doc_text = f"{context.endpoint_summary or ''} {context.endpoint_description or ''}"
         if "idempotent" not in doc_text.lower() and "幂等" not in doc_text:

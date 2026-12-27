@@ -2,10 +2,11 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
+    enforce_debug_rate_limit_async,
     enforce_llm_rate_limit_async,
     get_current_principal,
     get_llm_client,
@@ -62,12 +63,15 @@ _VERIFY_REPAIR_ERRORS: dict[type[BaseException], int] = {
 
 def _assert_case_access(
     db: Session, principal: AuthPrincipal, case_id: int, *, min_role: ProjectRole = "viewer"
-) -> int | None:
+) -> int:
     tc = db.get(TestCase, case_id)
-    if tc is not None:
-        require_project_access(db, principal, tc.project_id, min_role=min_role)
-        return tc.project_id
-    return None
+    if tc is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"TestCase {case_id} not found",
+        )
+    require_project_access(db, principal, tc.project_id, min_role=min_role)
+    return tc.project_id
 
 
 @router.post(
@@ -134,14 +138,17 @@ def get_repair_proposal(
 async def verify_repair_proposal_route(
     pid: int,
     payload: VerifyRepairProposalRequest,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> CaseRepairProposal:
-    """在隔离沙箱子进程中验证修复提案（maintainer+）。"""
-    proposal = db.get(CaseRepairProposal, pid)
-    if proposal is not None:
-        _assert_case_access(db, principal, proposal.case_id, min_role="maintainer")
+    """在隔离沙箱子进程中验证修复提案（maintainer+，含速率限制与并发隔离）。"""
+    proposal = get_or_404(db, CaseRepairProposal, pid, "Repair proposal")
+    _assert_case_access(db, principal, proposal.case_id, min_role="maintainer")
+    if db.in_transaction():
+        db.rollback()
+    await enforce_debug_rate_limit_async(request, principal, settings)
     with map_domain_errors(_VERIFY_REPAIR_ERRORS):
         return await verify_repair_proposal(
             db, pid, env_id=payload.env_id, override_vars=payload.override_vars,

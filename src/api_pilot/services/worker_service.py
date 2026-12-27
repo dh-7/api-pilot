@@ -39,7 +39,11 @@ from api_pilot.services.runner_service import (
     build_run_execution_context,
     finalize_incomplete_run,
 )
-from api_pilot.services.scheduler_service import MaintenanceTicker, dispatch_due_schedules
+from api_pilot.services.scheduler_service import (
+    MaintenanceTicker,
+    _dispatch_due_schedules_prepare,
+    _run_deferred_embedded_dispatches,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -364,11 +368,13 @@ async def run_worker_loop(
         nonlocal maintenance_task
         while True:
             try:
-                await asyncio.to_thread(
-                    dispatch_due_schedules,
+                triggered_ids, deferred = await asyncio.to_thread(
+                    _dispatch_due_schedules_prepare,
                     session_factory,
                     settings=active_settings,
                 )
+                if deferred:
+                    _run_deferred_embedded_dispatches(triggered_ids, deferred)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

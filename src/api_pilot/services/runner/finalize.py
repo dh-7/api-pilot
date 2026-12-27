@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.models import (
@@ -49,24 +49,43 @@ def _mark_run_running(
     worker_id: str | None = None,
     lease_seconds: int = 45,
 ) -> bool:
-    """Transition a TestRun record to running unless already cancelled or terminal."""
+    """使用条件原子 UPDATE 将 TestRun 转为 running，防止覆盖并发取消/终态。"""
     now = utc_now()
     lease_exp = now + timedelta(seconds=max(10, int(lease_seconds)))
     with session_factory() as session:
-        run = session.get(TestRun, run_id)
-        if run is None or run.status in _TERMINAL_RUN_STATUSES:
-            return False
-        run.status = "running"
-        if run.started_at is None:
-            run.started_at = _db_time(session, now)
-        if run.claimed_at is None:
-            run.claimed_at = _db_time(session, now)
-        run.heartbeat_at = _db_time(session, now)
-        run.lease_expires_at = _db_time(session, lease_exp)
-        if worker_id and not run.worker_id:
-            run.worker_id = worker_id
+        db_now = _db_time(session, now)
+        db_lease = _db_time(session, lease_exp)
+        conds: list[Any] = [
+            TestRun.id == run_id,
+            TestRun.status.notin_(tuple(_TERMINAL_RUN_STATUSES)),
+        ]
+        values: dict[str, Any] = {
+            "status": "running",
+            "started_at": func.coalesce(TestRun.started_at, db_now),
+            "claimed_at": func.coalesce(TestRun.claimed_at, db_now),
+            "heartbeat_at": db_now,
+            "lease_expires_at": db_lease,
+        }
+        if worker_id:
+            conds.append(
+                or_(
+                    TestRun.worker_id.is_(None),
+                    TestRun.worker_id == "",
+                    TestRun.worker_id == worker_id,
+                )
+            )
+            values["worker_id"] = case(
+                (or_(TestRun.worker_id.is_(None), TestRun.worker_id == ""), worker_id),
+                else_=TestRun.worker_id,
+            )
+        upd = session.execute(
+            update(TestRun)
+            .where(*conds)
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
         session.commit()
-        return True
+        return int(getattr(upd, "rowcount", 0) or 0) == 1
 
 
 def _renew_run_lease(
@@ -76,19 +95,32 @@ def _renew_run_lease(
     worker_id: str | None = None,
     lease_seconds: int = 45,
 ) -> bool:
-    """续约运行租约并校验归属权与取消状态（返回 False 表示已失效或被收割）。"""
+    """原子条件续约运行租约并校验归属权与非终态（返回 False 表示已取消或被收割）。"""
     now = utc_now()
     lease_exp = now + timedelta(seconds=max(10, int(lease_seconds)))
     with session_factory() as session:
-        run = session.get(TestRun, run_id)
-        if run is None or run.status in _TERMINAL_RUN_STATUSES:
-            return False
-        if worker_id and run.worker_id and run.worker_id != worker_id:
-            return False
-        run.heartbeat_at = _db_time(session, now)
-        run.lease_expires_at = _db_time(session, lease_exp)
+        db_now = _db_time(session, now)
+        db_lease = _db_time(session, lease_exp)
+        conds: list[Any] = [
+            TestRun.id == run_id,
+            TestRun.status.notin_(tuple(_TERMINAL_RUN_STATUSES)),
+        ]
+        if worker_id:
+            conds.append(
+                or_(
+                    TestRun.worker_id.is_(None),
+                    TestRun.worker_id == "",
+                    TestRun.worker_id == worker_id,
+                )
+            )
+        upd = session.execute(
+            update(TestRun)
+            .where(*conds)
+            .values(heartbeat_at=db_now, lease_expires_at=db_lease)
+            .execution_options(synchronize_session=False)
+        )
         session.commit()
-        return True
+        return int(getattr(upd, "rowcount", 0) or 0) == 1
 
 
 def _mark_run_failed(
@@ -96,36 +128,68 @@ def _mark_run_failed(
     run_id: int,
     *,
     worker_id: str | None = None,
-) -> None:
-    """Transition a TestRun record to failed when subprocess orchestration breaks."""
+) -> bool:
+    """使用条件原子 UPDATE 将非终态 TestRun 置为 failed，返回是否赢得终态转换。"""
     with session_factory() as session:
-        run = session.get(TestRun, run_id)
-        if run is None or run.status in _TERMINAL_RUN_STATUSES:
-            return
-        if worker_id and run.worker_id and run.worker_id != worker_id:
+        now = _db_time(session, utc_now())
+        conds: list[Any] = [
+            TestRun.id == run_id,
+            TestRun.status.notin_(tuple(_TERMINAL_RUN_STATUSES)),
+        ]
+        if worker_id:
+            conds.append(
+                or_(
+                    TestRun.worker_id.is_(None),
+                    TestRun.worker_id == "",
+                    TestRun.worker_id == worker_id,
+                )
+            )
+        upd = session.execute(
+            update(TestRun)
+            .where(*conds)
+            .values(
+                status="failed",
+                lease_expires_at=None,
+                started_at=func.coalesce(TestRun.started_at, now),
+                finished_at=func.coalesce(TestRun.finished_at, now),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        session.commit()
+        won = int(getattr(upd, "rowcount", 0) or 0) == 1
+        if not won and worker_id:
             logger.warning(
-                "Skipping failed mark for run %s: owned by %s instead of %s",
+                "Skipping failed mark for run %s (terminal or owned by another worker than %s)",
                 run_id,
-                run.worker_id,
                 worker_id,
             )
-            return
-        now = _db_time(session, utc_now())
-        if run.started_at is None:
-            run.started_at = now
-        run.status = "failed"
-        run.lease_expires_at = None
-        run.finished_at = now
-        session.commit()
+        return won
 
 
-def _mark_run_cancelled(session_factory: sessionmaker[Session], run_id: int) -> None:
-    """使用条件 UPDATE 原子置为 cancelled，严禁覆盖已达终态的批次。"""
+def _mark_run_cancelled(
+    session_factory: sessionmaker[Session],
+    run_id: int,
+    *,
+    worker_id: str | None = None,
+) -> bool:
+    """使用条件 UPDATE 原子置为 cancelled，校验非终态与归属权，防孤儿节点误杀其他 Worker 批次。"""
     with session_factory() as session:
         now = _db_time(session, utc_now())
+        conds: list[Any] = [
+            TestRun.id == run_id,
+            TestRun.status.notin_(tuple(_TERMINAL_RUN_STATUSES)),
+        ]
+        if worker_id:
+            conds.append(
+                or_(
+                    TestRun.worker_id.is_(None),
+                    TestRun.worker_id == "",
+                    TestRun.worker_id == worker_id,
+                )
+            )
         stmt = (
             update(TestRun)
-            .where(TestRun.id == run_id, TestRun.status.notin_(tuple(_TERMINAL_RUN_STATUSES)))
+            .where(*conds)
             .values(
                 status="cancelled",
                 lease_expires_at=None,
@@ -134,8 +198,9 @@ def _mark_run_cancelled(session_factory: sessionmaker[Session], run_id: int) -> 
             )
             .execution_options(synchronize_session=False)
         )
-        session.execute(stmt)
+        res = session.execute(stmt)
         session.commit()
+        return int(getattr(res, "rowcount", 0) or 0) == 1
 
 
 def _build_case_result_model(
@@ -176,14 +241,10 @@ def _ingest_stream_items(
     *,
     worker_id: str | None = None,
 ) -> int:
-    """将子进程流式刷盘的 CaseExecutionResult 增量写入数据库并校验运行态与归属权。"""
+    """将子进程流式刷盘的 CaseExecutionResult 增量写入数据库，通过条件原子 UPDATE 防止终态脏写。"""
     if not items:
         return 0
     with session_factory() as session:
-        run = _load_owned_active_run(session, run_id, worker_id=worker_id)
-        # 显式要求 status == "running"（不改动 _load_owned_active_run 以保 _finalize_streamed_run）
-        if run is None or run.status != "running":
-            return -1
         candidate_ids = {
             item.get("case_id")
             for item in items
@@ -196,22 +257,58 @@ def _ingest_stream_items(
                     select(TestCase.id).where(TestCase.id.in_(candidate_ids))
                 ).all()
             )
-        inserted = 0
+        models: list[CaseResult] = []
+        delta_passed = 0
+        delta_skipped = 0
+        delta_failed = 0
+        delta_duration = 0
         for item in items:
             if not isinstance(item, dict):
                 continue
             cr = _build_case_result_model(run_id, item, valid_case_ids)
-            session.add(cr)
+            models.append(cr)
             if cr.status == "passed":
-                run.passed = int(run.passed or 0) + 1
+                delta_passed += 1
             elif cr.status == "skipped":
-                run.skipped = int(run.skipped or 0) + 1
+                delta_skipped += 1
             else:
-                run.failed = int(run.failed or 0) + 1
-            run.duration_ms = int(run.duration_ms or 0) + int(cr.duration_ms or 0)
-            inserted += 1
+                delta_failed += 1
+            delta_duration += int(cr.duration_ms or 0)
+        if not models:
+            return 0
+
+        # 先以条件原子 UPDATE 锁定 TestRun 行并校验 status == 'running' 与归属权，失败即回滚防脏插
+        conds: list[Any] = [
+            TestRun.id == run_id,
+            TestRun.status == "running",
+        ]
+        if worker_id:
+            conds.append(
+                or_(
+                    TestRun.worker_id.is_(None),
+                    TestRun.worker_id == "",
+                    TestRun.worker_id == worker_id,
+                )
+            )
+        upd = session.execute(
+            update(TestRun)
+            .where(*conds)
+            .values(
+                passed=func.coalesce(TestRun.passed, 0) + delta_passed,
+                skipped=func.coalesce(TestRun.skipped, 0) + delta_skipped,
+                failed=func.coalesce(TestRun.failed, 0) + delta_failed,
+                duration_ms=func.coalesce(TestRun.duration_ms, 0) + delta_duration,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if int(getattr(upd, "rowcount", 0) or 0) != 1:
+            session.rollback()
+            return -1
+
+        for cr in models:
+            session.add(cr)
         session.commit()
-        return inserted
+        return len(models)
 
 
 def _recompute_run_counts(session: Session, run: TestRun) -> None:
@@ -434,27 +531,72 @@ def _load_owned_active_run(
     return run
 
 
+def _claim_terminal_run(
+    session: Session,
+    run_id: int,
+    *,
+    target_status: str,
+    worker_id: str | None,
+    now: Any,
+) -> TestRun | None:
+    """通过条件原子 UPDATE 抢占 TestRun 终态转换，兼容 SQLite/PG 且严禁覆盖既有终态。"""
+    conds: list[Any] = [
+        TestRun.id == run_id,
+        TestRun.status.notin_(tuple(_TERMINAL_RUN_STATUSES)),
+    ]
+    if worker_id:
+        conds.append(
+            or_(
+                TestRun.worker_id.is_(None),
+                TestRun.worker_id == "",
+                TestRun.worker_id == worker_id,
+            )
+        )
+    upd = session.execute(
+        update(TestRun)
+        .where(*conds)
+        .values(
+            status=target_status,
+            lease_expires_at=None,
+            started_at=func.coalesce(TestRun.started_at, now),
+            finished_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if int(getattr(upd, "rowcount", 0) or 0) != 1:
+        session.rollback()
+        return None
+    run = session.get(TestRun, run_id)
+    if run is None:
+        session.rollback()
+        return None
+    return run
+
+
 def _finalize_streamed_run(
     session_factory: sessionmaker[Session],
     run_id: int,
     *,
     result_payload: dict[str, Any] | None,
     worker_id: str | None = None,
-) -> None:
+) -> bool:
     with session_factory() as session:
-        run = _load_owned_active_run(session, run_id, worker_id=worker_id)
+        now = _db_time(session, utc_now())
+        run = _claim_terminal_run(
+            session,
+            run_id,
+            target_status="completed",
+            worker_id=worker_id,
+            now=now,
+        )
         if run is None:
-            return
+            return False
         _recompute_run_counts(session, run)
         if isinstance(result_payload, dict) and isinstance(result_payload.get("duration_ms"), int):
             run.duration_ms = int(result_payload["duration_ms"])
-        run.status = "completed"
-        run.lease_expires_at = None
-        if run.started_at is None:
-            run.started_at = _db_time(session, utc_now())
-        run.finished_at = _db_time(session, utc_now())
         _auto_approve_trial_cases_in_session(session, run)
         session.commit()
+        return True
 
 
 def _persist_run_result(
@@ -463,25 +605,28 @@ def _persist_run_result(
     result_payload: dict[str, Any] | None,
     *,
     worker_id: str | None = None,
-) -> None:
+) -> bool:
     """Persist subprocess execution metrics and CaseResult rows in an isolated session."""
     with session_factory() as session:
-        run = _load_owned_active_run(session, run_id, worker_id=worker_id)
+        now = _db_time(session, utc_now())
+        is_valid = (
+            isinstance(result_payload, dict)
+            and isinstance(result_payload.get("case_results"), list)
+        )
+        run = _claim_terminal_run(
+            session,
+            run_id,
+            target_status="completed" if is_valid else "failed",
+            worker_id=worker_id,
+            now=now,
+        )
         if run is None:
-            return
-        if run.started_at is None:
-            run.started_at = _db_time(session, utc_now())
-
-        if (
-            not isinstance(result_payload, dict)
-            or not isinstance(result_payload.get("case_results"), list)
-        ):
-            run.status = "failed"
-            run.lease_expires_at = None
-            run.finished_at = _db_time(session, utc_now())
+            return False
+        if not is_valid:
             session.commit()
-            return
+            return True
 
+        assert isinstance(result_payload, dict)
         case_items = result_payload["case_results"]
         candidate_case_ids = {
             item.get("case_id")
@@ -501,14 +646,12 @@ def _persist_run_result(
                 continue
             session.add(_build_case_result_model(run_id, item, valid_case_ids))
 
-        run.status = "completed"
         run.total = int(result_payload.get("total", len(case_items)))
         run.passed = int(result_payload.get("passed", 0))
         run.failed = int(result_payload.get("failed", 0))
         run.skipped = int(result_payload.get("skipped", 0))
         run.duration_ms = int(result_payload.get("duration_ms", 0))
-        run.lease_expires_at = None
-        run.finished_at = _db_time(session, utc_now())
         session.flush()
         _auto_approve_trial_cases_in_session(session, run)
         session.commit()
+        return True

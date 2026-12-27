@@ -17,7 +17,11 @@ from api_pilot.api.suites import _resolve_runs_dir
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db, session_factory_from_db
 from api_pilot.core.redis_coord import get_coordinator
-from api_pilot.core.security import parse_csv_list
+from api_pilot.core.security import (
+    SSRFBlockedError,
+    parse_csv_list,
+    validate_static_outbound_url,
+)
 from api_pilot.models import Environment, TestSuite
 from api_pilot.schemas import TestRunStatus, WebhookTriggerRequest, WebhookTriggerResponse
 from api_pilot.services import (
@@ -128,10 +132,10 @@ def _authenticate_webhook_caller(
     return True, None
 
 
-def _resolve_suite_and_env(
+def _resolve_suite(
     db: Session,
     payload: WebhookTriggerRequest,
-) -> tuple[TestSuite, Environment]:
+) -> TestSuite:
     suite: TestSuite | None = None
     if payload.suite_id is not None:
         suite = db.get(TestSuite, payload.suite_id)
@@ -153,7 +157,14 @@ def _resolve_suite_and_env(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Target test suite not found",
         )
+    return suite
 
+
+def _resolve_env_for_suite(
+    db: Session,
+    suite: TestSuite,
+    payload: WebhookTriggerRequest,
+) -> Environment:
     env: Environment | None = None
     if payload.env_id is not None:
         env = db.get(Environment, payload.env_id)
@@ -173,9 +184,9 @@ def _resolve_suite_and_env(
     if env is None or env.project_id != suite.project_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Target environment not found in project {suite.project_id}",
+            detail="Target environment not found",
         )
-    return suite, env
+    return env
 
 
 @router.post("/trigger", response_model=WebhookTriggerResponse)
@@ -192,6 +203,39 @@ async def trigger_suite_webhook(
         db, settings, x_webhook_token, authorization
     )
     await asyncio.to_thread(_enforce_webhook_rate_limit, request, principal, settings)
+
+    # 受信任的全局 Secret/离线禁用鉴权调用方先做零 DNS 静态 SSRF 预检；
+    # 认证主体则严格先验项目权限再解析环境与执行带出站 DNS 的回调 URL 校验，防枚举与内网探测
+    if verified_secret and payload.callback_url and payload.callback_url.strip():
+        try:
+            validate_static_outbound_url(
+                payload.callback_url.strip(),
+                allow_private_networks=settings.allow_private_network_urls,
+                allowed_hosts=parse_csv_list(settings.allowed_target_hosts),
+            )
+        except SSRFBlockedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+    if not verified_secret and principal is not None and payload.project_id is not None:
+        require_project_access(db, principal, payload.project_id, min_role="maintainer")
+
+    suite = _resolve_suite(db, payload)
+    if not verified_secret and principal is not None:
+        try:
+            require_project_access(db, principal, suite.project_id, min_role="maintainer")
+        except HTTPException as exc:
+            # 经 suite_id 触发鉴权失败时不回显 suite.project_id，杜绝跨项目枚举
+            if exc.status_code == status.HTTP_403_FORBIDDEN and payload.project_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Forbidden: insufficient permissions for target suite",
+                ) from exc
+            raise
+
+    env = _resolve_env_for_suite(db, suite, payload)
     if payload.callback_url and payload.callback_url.strip():
         try:
             await parse_and_validate_webhook_url_async(
@@ -204,10 +248,6 @@ async def trigger_suite_webhook(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=str(exc),
             ) from exc
-
-    suite, env = _resolve_suite_and_env(db, payload)
-    if not verified_secret and principal is not None:
-        require_project_access(db, principal, suite.project_id, min_role="maintainer")
 
     runs_dir = _resolve_runs_dir(settings)
     cases_dir = resolve_cases_dir(settings)

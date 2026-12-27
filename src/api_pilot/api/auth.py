@@ -137,11 +137,24 @@ def get_auth_status(
 
 @router.get("/auth/oidc/authorize", response_model=None)
 async def oidc_authorize(
+    request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
     redirect_uri: Annotated[str | None, Query()] = None,
     redirect: Annotated[bool, Query()] = False,
 ) -> Response:
-    """生成企业 OIDC 单点登录授权跳转 URL 与一次性 state（种下 HttpOnly 绑定 Cookie）。"""
+    """生成企业 OIDC 单点登录授权跳转 URL 与一次性 state（含 IP 限流与 HttpOnly Cookie）。"""
+    client_ip = (
+        get_client_ip(request, trusted_proxies=parse_csv_list(settings.trusted_proxy_ips))
+        or "local"
+    )
+    coord = get_coordinator(settings)
+    oidc_limit = max(int(settings.rate_limit_login_per_minute) * 2, 30)
+    await asyncio.to_thread(
+        coord.check_rate_limit,
+        "oidc_authorize_ip",
+        client_ip,
+        limit_per_minute=oidc_limit,
+    )
     binding_token = secrets.token_urlsafe(24)
     binding_hash = hashlib.sha256(binding_token.encode("utf-8")).hexdigest()
     try:

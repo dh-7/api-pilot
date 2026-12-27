@@ -86,9 +86,17 @@ def encrypt_secret_value_v1(plaintext: str, *, secret_key: str | None = None) ->
     return f"{_ENC_V1_PREFIX}{token}"
 
 
-def encrypt_secret_value(plaintext: str, *, secret_key: str | None = None) -> str:
-    """使用标准 AES-256-GCM 对敏感字符串进行静态认证加密（enc:v2:<b64>）。"""
-    if plaintext == "" or is_encrypted_secret(plaintext):
+def encrypt_secret_value(
+    plaintext: str,
+    *,
+    secret_key: str | None = None,
+    force: bool = False,
+) -> str:
+    """使用标准 AES-256-GCM 对敏感字符串进行静态认证加密（enc:v2:<b64>）。
+
+    当 force=True 时无条件加密外部明文输入，防止伪造 enc:v1:/enc:v2: 前缀跳过加密破坏密钥轮转。
+    """
+    if plaintext == "" or (not force and is_encrypted_secret(plaintext)):
         return plaintext
     aes_key = _derive_aesgcm_key(secret_key)
     nonce = secrets.token_bytes(12)
@@ -166,6 +174,7 @@ def encrypt_secret_dict(
     mapping: dict[str, Any] | None,
     *,
     secret_key: str | None = None,
+    force: bool = False,
 ) -> dict[str, str]:
     """Encrypt all key-value pairs of a secret dictionary for database persistence."""
     if not isinstance(mapping, dict):
@@ -175,7 +184,11 @@ def encrypt_secret_dict(
         if val is None:
             continue
         str_val = str(val)
-        encrypted[str(key)] = encrypt_secret_value(str_val, secret_key=secret_key)
+        encrypted[str(key)] = encrypt_secret_value(
+            str_val,
+            secret_key=secret_key,
+            force=force,
+        )
     return encrypted
 
 
@@ -207,7 +220,10 @@ def mask_secret_dict(mapping: dict[str, Any] | None) -> dict[str, str]:
             plain = decrypt_secret_value(str(val))
         except SecretDecryptionError:
             plain = "****"
-        masked[str(key)] = mask_sensitive_value(plain) if plain else "****"
+        # secret_vars 中一律视为真实机密，禁止因包含 {{...}} 跳过脱敏
+        masked[str(key)] = (
+            mask_sensitive_value(plain, allow_placeholder=False) if plain else "****"
+        )
     return masked
 
 

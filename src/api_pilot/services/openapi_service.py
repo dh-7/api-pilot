@@ -120,6 +120,7 @@ async def import_openapi_url_for_project(
     sync_deprecated: bool = False,
     remove_deprecated: bool = False,
     allow_private_networks: bool = True,
+    allowed_hosts: tuple[str, ...] | None = None,
     max_response_bytes: int = 20 * 1024 * 1024,
     cases_dir: Path | None = None,
 ) -> EndpointUpsertSummary:
@@ -131,6 +132,7 @@ async def import_openapi_url_for_project(
         headers=headers,
         timeout_seconds=timeout_seconds,
         allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
         max_response_bytes=max_response_bytes,
     )
     parsed_endpoints = await asyncio.to_thread(parse_swagger_or_openapi_bytes, raw_bytes)
@@ -278,6 +280,7 @@ async def diff_openapi_url_for_project(
     headers: dict[str, str] | None = None,
     timeout_seconds: float = 15.0,
     allow_private_networks: bool = True,
+    allowed_hosts: tuple[str, ...] | None = None,
     max_response_bytes: int = 20 * 1024 * 1024,
 ) -> OpenAPIDiffResult:
     """Fetch remote OpenAPI/Swagger URL and preview endpoint diff."""
@@ -288,6 +291,7 @@ async def diff_openapi_url_for_project(
         headers=headers,
         timeout_seconds=timeout_seconds,
         allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
         max_response_bytes=max_response_bytes,
     )
     parsed_endpoints = await asyncio.to_thread(parse_swagger_or_openapi_bytes, raw_bytes)

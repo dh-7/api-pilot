@@ -11,6 +11,10 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from api_pilot.schemas.test_case import RequestSpec
+from api_pilot.specs.har_parser import (
+    _sanitize_har_payload_secrets,
+    sanitize_imported_headers,
+)
 
 _LINE_CONTINUATION_RE = re.compile(r"\\\r?\n")
 
@@ -210,11 +214,17 @@ def parse_curl_command(command: str) -> ParsedCurlRequest:
         raise CurlParseError("No target URL found in cURL command")
 
     split_url = urlsplit(url_token)
-    origin = (
-        f"{split_url.scheme}://{split_url.netloc}"
-        if split_url.scheme and split_url.netloc
-        else None
-    )
+    origin: str | None = None
+    if split_url.scheme and split_url.hostname:
+        host = split_url.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            port_part = f":{split_url.port}" if split_url.port is not None else ""
+        except ValueError:
+            port_part = ""
+        # 剥离 URL userinfo（user:pass@），严禁凭据进入 preconditions 落库
+        origin = f"{split_url.scheme}://{host}{port_part}"
     path = split_url.path or "/"
     if not path.startswith("/"):
         path = f"/{path}"
@@ -281,6 +291,23 @@ def parse_curl_command(command: str) -> ParsedCurlRequest:
             k: v
             for k, v in headers.items()
             if not (k.lower() == "content-type" and "multipart/form-data" in v.lower())
+        }
+
+    # 统一将明文认证头、Cookie、Query 与请求体（含 multipart 文本字段）敏感凭据占位符化
+    headers = sanitize_imported_headers(headers)
+    query = _sanitize_har_payload_secrets(query)
+    if json_body is not None:
+        json_body = _sanitize_har_payload_secrets(json_body)
+    if form_body is not None:
+        form_body = _sanitize_har_payload_secrets(form_body)
+    if multipart_body is not None:
+        multipart_body = {
+            k: (
+                v
+                if isinstance(v, dict)
+                else _sanitize_har_payload_secrets(v, key_hint=str(k))
+            )
+            for k, v in multipart_body.items()
         }
 
     return ParsedCurlRequest(

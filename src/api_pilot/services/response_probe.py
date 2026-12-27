@@ -19,6 +19,7 @@ from typing import Any, Literal
 import jsonschema
 
 from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.security import redact_sensitive_payload
 from api_pilot.engine.extractor import (
     _resolve_json_schema_for_assertion,
     find_unresolved_placeholders,
@@ -308,35 +309,30 @@ def redact_probe_data(
     *,
     sensitive_values: Sequence[str] = (),
 ) -> Any:
-    """对探测响应执行键名敏感脱敏与环境密钥原值擦除。"""
-    secret_literals = [s for s in sensitive_values if isinstance(s, str) and len(s) >= 4]
+    """对探测响应统一复用全链路脱敏（含敏感 dict/list 与内联凭据）并裁剪体积防挤占 Prompt。"""
+    cleaned = redact_sensitive_payload(
+        data,
+        sensitive_values=sensitive_values,
+        mask_sensitive_keys=True,
+    )
 
-    def _redact_text(text: str) -> str:
-        masked = text
-        for literal in secret_literals:
-            if literal in masked:
-                masked = masked.replace(literal, "***")
-        return masked
-
-    def _walk(node: Any) -> Any:
+    def _trim(node: Any) -> Any:
         if isinstance(node, dict):
             redacted: dict[str, Any] = {}
             for key, val in node.items():
                 key_str = str(key)
-                if _SENSITIVE_KEY_RE.search(key_str) and not isinstance(val, (dict, list)):
+                if _SENSITIVE_KEY_RE.search(key_str) and val is not None:
                     redacted[key_str] = "***"
                 else:
-                    redacted[key_str] = _walk(val)
+                    redacted[key_str] = _trim(val)
             return redacted
         if isinstance(node, list):
-            # 样例仅保留前 3 个元素，防止超长列表挤占 Prompt 空间
-            return [_walk(item) for item in node[:3]]
+            return [_trim(item) for item in node[:3]]
         if isinstance(node, str):
-            text = _redact_text(node)
-            return text[:300] + "…" if len(text) > 300 else text
+            return node[:300] + "…" if len(node) > 300 else node
         return node
 
-    return _walk(data)
+    return _trim(cleaned)
 
 
 def _check_response_schema_conformance(
@@ -416,19 +412,10 @@ async def probe_endpoints(
                     runtime_auth_vars.add(ev)
     sensitive_values = [v for v in env.decrypted_secret_vars.values() if v]
 
-    for idx, ep in enumerate(endpoints):
+    for ep in endpoints:
         ep_by_id[ep.id] = ep
         method = ep.method.upper()
         ep_profile = (endpoint_auth_profiles or {}).get(ep.id)
-        if idx >= max_endpoints:
-            observations[ep.id] = ProbeObservation(
-                endpoint_id=ep.id,
-                method=method,
-                path=ep.path,
-                status="skipped",
-                reason=f"超出单次最多探测 {max_endpoints} 个接口上限",
-            )
-            continue
 
         if method not in SAFE_PROBE_METHODS and not allow_unsafe:
             observations[ep.id] = ProbeObservation(
@@ -437,6 +424,16 @@ async def probe_endpoints(
                 path=ep.path,
                 status="skipped",
                 reason="非只读方法默认不探测（需显式开启允许探测写操作）",
+            )
+            continue
+
+        if len(probe_cases) >= max_endpoints:
+            observations[ep.id] = ProbeObservation(
+                endpoint_id=ep.id,
+                method=method,
+                path=ep.path,
+                status="skipped",
+                reason=f"超出单次最多探测 {max_endpoints} 个接口上限",
             )
             continue
 
@@ -546,7 +543,11 @@ async def probe_endpoints(
             continue
 
         resp_json = actual_resp.get("json")
-        if resp_json is not None:
+        # 512 KiB 响应体被执行器截断为 {"_truncated": true, "preview": ...} 时禁止按真实骨架提取
+        is_truncated_sentinel = (
+            isinstance(resp_json, dict) and resp_json.get("_truncated") is True
+        )
+        if resp_json is not None and not is_truncated_sentinel:
             skeleton, unknown_prefixes = extract_json_skeleton(resp_json)
             redacted = redact_probe_data(resp_json, sensitive_values=sensitive_values)
             excerpt_raw = json.dumps(redacted, ensure_ascii=False, indent=2)
@@ -563,11 +564,17 @@ async def probe_endpoints(
         else:
             skeleton = {}
             unknown_prefixes = []
-            raw_text = str(actual_resp.get("text") or "")
-            for secret_val in sensitive_values:
-                if len(secret_val) >= 4 and secret_val in raw_text:
-                    raw_text = raw_text.replace(secret_val, "***")
-            excerpt = raw_text[:MAX_EXCERPT_CHARS]
+            raw_text = (
+                str(resp_json.get("preview") or "")
+                if is_truncated_sentinel and isinstance(resp_json, dict)
+                else str(actual_resp.get("text") or "")
+            )
+            redacted_text = str(redact_probe_data(raw_text, sensitive_values=sensitive_values))
+            excerpt = (
+                redacted_text[:MAX_EXCERPT_CHARS] + "\n...(truncated)"
+                if is_truncated_sentinel or len(redacted_text) > MAX_EXCERPT_CHARS
+                else redacted_text
+            )
             conformance = None
 
         observations[eid] = ProbeObservation(

@@ -646,7 +646,7 @@ def parse_openapi_json(raw_json: str, *, max_depth: int = 64) -> list[ParsedEndp
         raise OpenAPIParseError("OpenAPI document is empty")
     try:
         parsed = json.loads(raw_json)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise OpenAPIParseError(f"Invalid JSON in OpenAPI document: {exc}") from exc
 
     if not isinstance(parsed, dict):
@@ -912,7 +912,7 @@ def parse_swagger_or_openapi_bytes(
             if stripped.startswith(("{", "["))
             else _normalize_yaml_value(safe_load_yaml_bounded(text))
         )
-    except (json.JSONDecodeError, yaml.YAMLError, ValueError) as exc:
+    except (json.JSONDecodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
         raise OpenAPIParseError(f"Invalid JSON/YAML in OpenAPI/Swagger document: {exc}") from exc
 
     if not isinstance(loaded, dict):
@@ -954,7 +954,7 @@ def _parse_yaml_or_json_object(raw_bytes: bytes, label: str) -> dict[str, Any]:
             if stripped.startswith(("{", "["))
             else _normalize_yaml_value(safe_load_yaml_bounded(text))
         )
-    except (json.JSONDecodeError, yaml.YAMLError, ValueError) as exc:
+    except (json.JSONDecodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
         raise OpenAPIParseError(f"{label} JSON/YAML 解析失败: {exc}") from exc
     if not isinstance(loaded, dict):
         raise OpenAPIParseError(f"{label} 根节点必须为对象")

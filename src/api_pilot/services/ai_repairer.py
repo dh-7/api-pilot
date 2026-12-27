@@ -9,9 +9,10 @@ from typing import Any
 
 import yaml
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from api_pilot.core.async_utils import LoopSemaphoreCache
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.llm_client import LLMClient, LLMClientError
 from api_pilot.core.security import redact_sensitive_payload
@@ -535,6 +536,9 @@ async def generate_repair_proposal(
     return proposal
 
 
+_VERIFY_SEMAPHORES = LoopSemaphoreCache()
+
+
 async def _run_isolated_executor_subprocess(
     payload: dict[str, Any],
     *,
@@ -696,10 +700,12 @@ async def verify_repair_proposal(
     )
     target_case_id = int(test_case.id)
     prereq_count = len(prereq_cases)
-    # 启动长达 60s 的隔离子进程验证前释放 DB 事务，归还连接池连接
+    # 启动长达 60s 的隔离子进程验证前释放 DB 事务，归还连接池连接，并经事件循环信号量限制并发
     if db.in_transaction():
         db.rollback()
-    exec_result = await _run_isolated_executor_subprocess(verify_payload)
+    verify_sem = _VERIFY_SEMAPHORES.get(max(1, min(int(active_settings.max_concurrent_runs), 4)))
+    async with verify_sem:
+        exec_result = await _run_isolated_executor_subprocess(verify_payload)
 
     target_results = [
         r for r in exec_result.get("case_results") or [] if r.get("case_id") == target_case_id
@@ -711,8 +717,8 @@ async def verify_repair_proposal(
     refreshed_proposal = db.get(CaseRepairProposal, proposal_id)
     if refreshed_proposal is None:
         raise RepairNotFoundError(f"Repair proposal {proposal_id} not found")
-    refreshed_proposal.status = "verified" if target_passed else "verification_failed"
-    refreshed_proposal.verification_result = {
+    new_status = "verified" if target_passed else "verification_failed"
+    verification_payload = {
         "env_id": env_id,
         "replay_prerequisites": replay_prerequisites,
         "prerequisites_replayed": prereq_count,
@@ -726,18 +732,41 @@ async def verify_repair_proposal(
     audit = list(refreshed_proposal.audit_log or [])
     audit.append(
         {
-            "action": "verified" if target_passed else "verification_failed",
+            "action": new_status,
             "timestamp": utc_now().isoformat(),
             "env_id": env_id,
             "prerequisites_replayed": prereq_count,
             "target_passed": target_passed,
         }
     )
-    refreshed_proposal.audit_log = audit
-    db.add(refreshed_proposal)
+    # 终态 CAS 保护：严禁将验证期间已被应用/拒绝的提案回退为 verified 重新开放二次 apply
+    upd = db.execute(
+        update(CaseRepairProposal)
+        .where(
+            CaseRepairProposal.id == proposal_id,
+            CaseRepairProposal.status.notin_(("applied", "rejected")),
+        )
+        .values(
+            status=new_status,
+            verification_result=verification_payload,
+            audit_log=audit,
+            updated_at=utc_now(),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if int(getattr(upd, "rowcount", 0) or 0) != 1:
+        db.rollback()
+        latest = db.get(CaseRepairProposal, proposal_id)
+        current_st = latest.status if latest is not None else "unknown"
+        raise RepairNotAllowedError(
+            f"Repair proposal {proposal_id} is already in terminal status '{current_st}'"
+        )
     db.commit()
-    db.refresh(refreshed_proposal)
-    return refreshed_proposal
+    db.expire_all()
+    final_proposal = db.get(CaseRepairProposal, proposal_id)
+    if final_proposal is None:
+        raise RepairNotFoundError(f"Repair proposal {proposal_id} not found")
+    return final_proposal
 
 
 def apply_repair_proposal(

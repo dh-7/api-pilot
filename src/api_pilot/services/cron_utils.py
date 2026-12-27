@@ -43,7 +43,8 @@ def _parse_cron_field(
         if not part:
             raise CronExpressionError(f"Invalid comma segment in Cron field '{field_name}'")
         step = 1
-        if "/" in part:
+        has_step = "/" in part
+        if has_step:
             range_part, step_str = part.split("/", 1)
             if not step_str.isdigit() or int(step_str) <= 0:
                 raise CronExpressionError(
@@ -71,7 +72,9 @@ def _parse_cron_field(
                 raise CronExpressionError(
                     f"Invalid value '{range_part}' in Cron field '{field_name}'"
                 )
-            start = end = int(range_part)
+            start = int(range_part)
+            # Vixie Cron：N/step 从 N 递增至字段上界 hi（如 5/15 -> 5,20,35,50）
+            end = hi if has_step else start
 
         max_allowed = 7 if map_seven_to_zero else hi
         if start < lo or end > max_allowed:

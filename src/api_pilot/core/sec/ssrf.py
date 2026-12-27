@@ -45,6 +45,8 @@ _ALWAYS_BLOCKED_NETWORKS = (
     ipaddress.ip_network("::/128"),
 )
 _NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NETWORK = ipaddress.ip_network("64:ff9b:1::/48")
+_SIIT_IPV4_TRANSLATED_NETWORK = ipaddress.ip_network("::ffff:0:0:0/96")
 
 
 class SSRFBlockedError(ValueError):
@@ -115,7 +117,7 @@ def _extract_embedded_ipv4s(
         embedded.append(ip.sixtofour)
     if ip.teredo is not None:
         embedded.extend(ip.teredo)
-    if ip in _NAT64_NETWORK:
+    if ip in _NAT64_NETWORK or ip in _NAT64_LOCAL_NETWORK or ip in _SIIT_IPV4_TRANSLATED_NETWORK:
         embedded.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
     return embedded
 
@@ -323,7 +325,11 @@ def validate_outbound_url(
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
         raise SSRFBlockedError(f"Outbound URL missing hostname: {url!r}")
-    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise SSRFBlockedError(f"Invalid port in outbound URL: {url!r}") from exc
+    port = raw_port or (443 if parsed.scheme.lower() == "https" else 80)
     resolve_and_pin_host(
         hostname,
         port,

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from api_pilot.core.sec.redact import _is_placeholder_auth_or_token, _is_pure_placeholder
 from api_pilot.schemas.test_case import AssertionRule, RequestSpec, infer_module_from_path
 
 _STATIC_EXTENSIONS: tuple[str, ...] = (
@@ -79,8 +80,8 @@ _SIMPLE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _sanitize_har_header_value(lowered_name: str, val: str) -> str:
-    """对 HAR 中的认证请求头进行占位符脱敏，严禁浏览器会话令牌明文落库与落盘。"""
-    if "{{" in val:
+    """对导入请求中的认证请求头进行占位符脱敏，严禁会话令牌明文落库与落盘。"""
+    if _is_placeholder_auth_or_token(val):
         return val
     if lowered_name == "authorization":
         m = _AUTH_SCHEME_PREFIX_RE.match(val.strip())
@@ -95,7 +96,7 @@ def _sanitize_har_header_value(lowered_name: str, val: str) -> str:
 
 
 def _sanitize_har_payload_secrets(value: Any, *, key_hint: str | None = None) -> Any:
-    """递归对 HAR query/form/json 请求参数中的明文敏感凭据字段占位符化。"""
+    """递归对导入 query/form/json 请求参数中的明文敏感凭据字段占位符化。"""
     if isinstance(value, dict):
         return {
             k: _sanitize_har_payload_secrets(v, key_hint=str(k))
@@ -104,10 +105,27 @@ def _sanitize_har_payload_secrets(value: Any, *, key_hint: str | None = None) ->
     if isinstance(value, list):
         return [_sanitize_har_payload_secrets(item, key_hint=key_hint) for item in value]
     if isinstance(value, str) and key_hint and _SENSITIVE_FIELD_RE.search(key_hint):
-        if value.strip() and "{{" not in value:
+        if value.strip() and not _is_pure_placeholder(value):
             clean_var = re.sub(r"[^A-Za-z0-9_]+", "_", key_hint.strip().lower()).strip("_")
             return f"{{{{{clean_var or 'secret_value'}}}}}"
     return value
+
+
+def sanitize_imported_headers(headers: dict[str, str]) -> dict[str, str]:
+    """统一清洗 cURL/Postman 导入请求头：脱敏敏感凭据头并剥离 Cookie 明文。"""
+    sanitized: dict[str, str] = {}
+    for key, val in headers.items():
+        lowered = str(key).strip().lower()
+        if lowered in _PLACEHOLDER_HEADER_NAMES or lowered in {
+            "cookie",
+            "proxy-authorization",
+            "x-csrf-token",
+            "x-xsrf-token",
+        }:
+            sanitized[key] = _sanitize_har_header_value(lowered, str(val))
+        else:
+            sanitized[key] = val
+    return sanitized
 
 
 class HarParseError(ValueError):

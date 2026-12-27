@@ -497,7 +497,7 @@ def create_online_backup(
             dst_conn.close()
             src_conn.close()
 
-        db_sha256 = hashlib.sha256(snapshot_db.read_bytes()).hexdigest()
+        db_sha256 = _sha256_file(snapshot_db)
         cases_file_count = (
             sum(1 for p in active_cases_dir.rglob("*") if p.is_file())
             if active_cases_dir.exists() and active_cases_dir.is_dir()
@@ -1126,7 +1126,7 @@ def rotate_encrypted_secrets(
         for cfg in llm_rows:
             if cfg.api_key:
                 plain = decrypt_secret_value(cfg.api_key, secret_key=old_key, strict=True)
-                cfg.api_key = encrypt_secret_value(plain, secret_key=new_key)
+                cfg.api_key = encrypt_secret_value(plain, secret_key=new_key, force=True)
                 rotated_llm_configs += 1
 
         env_rows = list(db.scalars(select(Environment)).all())
@@ -1137,7 +1137,9 @@ def rotate_encrypted_secrets(
                     if v is None:
                         continue
                     plain = decrypt_secret_value(str(v), secret_key=old_key, strict=True)
-                    next_secrets[str(k)] = encrypt_secret_value(plain, secret_key=new_key)
+                    next_secrets[str(k)] = encrypt_secret_value(
+                        plain, secret_key=new_key, force=True
+                    )
                     rotated_secret_entries += 1
                 env.secret_vars = next_secrets
                 rotated_environments += 1
