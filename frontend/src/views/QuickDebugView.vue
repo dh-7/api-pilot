@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import {
+  NAlert,
   NButton,
   NCard,
   NCollapse,
@@ -31,12 +32,14 @@ import type { CaseDebugResponse, TestCaseCreate } from '@/api/types';
 import CaseDataChecksEditor from '@/components/cases/CaseDataChecksEditor.vue';
 import CaseFormDrawer from '@/components/cases/CaseFormDrawer.vue';
 import ResponseInspector from '@/components/cases/ResponseInspector.vue';
+import WebSocketSpecEditor from '@/components/cases/WebSocketSpecEditor.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import HttpMethodBadge from '@/components/common/HttpMethodBadge.vue';
 import KeyValueEditor from '@/components/common/KeyValueEditor.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
 import PreVarsEditor from '@/components/common/PreVarsEditor.vue';
 import { useProjectStore } from '@/stores/project';
+import { createDefaultWebSocketSpec, normalizeWebSocketSpec } from '@/utils/caseFormHelpers';
 import { collectAvailableVariables } from '@/utils/templateCatalog';
 import {
   MAX_QUICK_DEBUG_TABS,
@@ -92,6 +95,8 @@ function makeDefaultTab(seq: number): QuickDebugTabDraft {
     sseMaxEvents: 50,
     sseStreamTimeoutMs: 15000,
     sseStopOnData: '[DONE]',
+    websocketEnabled: false,
+    websocket: createDefaultWebSocketSpec(),
     authProfile: null,
     preVars: [],
     dataChecks: [],
@@ -214,35 +219,49 @@ function handleLoadHistory(item: QuickDebugHistoryEntry): void {
 }
 
 function buildRequestFromTab(tab: QuickDebugTabDraft) {
+  const wsEnabled = Boolean(tab.websocketEnabled);
   let jsonBody: unknown = null;
   let rawBody: string | null = null;
   let graphql:
     | { query: string; variables: Record<string, unknown>; operation_name?: string }
     | null = null;
-  if (tab.bodyMode === 'graphql') {
-    const cleanQ = (tab.graphqlQuery ?? '').trim();
-    if (!cleanQ) {
-      throw new Error('请输入 GraphQL Query / Mutation');
-    }
-    let varsObj: Record<string, unknown> = {};
-    const rawVars = (tab.graphqlVariablesRaw ?? '').trim();
-    if (rawVars) {
-      const parsedVars = JSON.parse(rawVars) as unknown;
-      if (typeof parsedVars !== 'object' || parsedVars === null || Array.isArray(parsedVars)) {
-        throw new Error('GraphQL Variables 必须是 JSON 对象');
+  if (!wsEnabled) {
+    if (tab.bodyMode === 'graphql') {
+      const cleanQ = (tab.graphqlQuery ?? '').trim();
+      if (!cleanQ) {
+        throw new Error('请输入 GraphQL Query / Mutation');
       }
-      varsObj = parsedVars as Record<string, unknown>;
+      let varsObj: Record<string, unknown> = {};
+      const rawVars = (tab.graphqlVariablesRaw ?? '').trim();
+      if (rawVars) {
+        const parsedVars = JSON.parse(rawVars) as unknown;
+        if (typeof parsedVars !== 'object' || parsedVars === null || Array.isArray(parsedVars)) {
+          throw new Error('GraphQL Variables 必须是 JSON 对象');
+        }
+        varsObj = parsedVars as Record<string, unknown>;
+      }
+      const opName = (tab.graphqlOperationName ?? '').trim();
+      graphql = {
+        query: cleanQ,
+        variables: varsObj,
+        ...(opName ? { operation_name: opName } : {}),
+      };
+    } else if (tab.bodyMode === 'json' && tab.jsonBodyRaw.trim()) {
+      jsonBody = JSON.parse(tab.jsonBodyRaw);
+    } else if (tab.bodyMode === 'raw') {
+      rawBody = tab.rawBodyRaw;
     }
-    const opName = (tab.graphqlOperationName ?? '').trim();
-    graphql = {
-      query: cleanQ,
-      variables: varsObj,
-      ...(opName ? { operation_name: opName } : {}),
+  }
+  if (wsEnabled) {
+    return {
+      method: 'GET',
+      path: tab.path.trim() || '/',
+      headers: { ...tab.headers },
+      query: { ...tab.query },
+      cookies: { ...tab.cookies },
+      json_body: null,
+      websocket: normalizeWebSocketSpec(tab.websocket ?? createDefaultWebSocketSpec()),
     };
-  } else if (tab.bodyMode === 'json' && tab.jsonBodyRaw.trim()) {
-    jsonBody = JSON.parse(tab.jsonBodyRaw);
-  } else if (tab.bodyMode === 'raw') {
-    rawBody = tab.rawBodyRaw;
   }
   return {
     method: tab.bodyMode === 'graphql' ? 'POST' : tab.method,
@@ -262,6 +281,17 @@ function buildRequestFromTab(tab: QuickDebugTabDraft) {
         }
       : {}),
   };
+}
+
+function handleToggleWebSocket(tab: QuickDebugTabDraft, enabled: boolean): void {
+  tab.websocketEnabled = enabled;
+  if (!enabled) return;
+  tab.method = 'GET';
+  tab.bodyMode = 'none';
+  tab.sseEnabled = false;
+  if (!tab.websocket) {
+    tab.websocket = createDefaultWebSocketSpec();
+  }
 }
 
 async function handleSend(): Promise<void> {
@@ -352,7 +382,7 @@ function handleSaveAsCase(): void {
     priority: 'P1',
     auth_profile: tab.authProfile,
     request: req,
-    assertions: [{ type: 'status_code', target: '', expected: 200 }],
+    assertions: [{ type: 'status_code', target: '', expected: tab.websocketEnabled ? 101 : 200 }],
     extract: [],
     pre_vars: JSON.parse(JSON.stringify(tab.preVars ?? [])),
     data_checks: JSON.parse(JSON.stringify(tab.dataChecks ?? [])),
@@ -426,7 +456,12 @@ onMounted(() => {
             :tab="tab.title"
           >
             <div class="req-bar">
-              <NSelect v-model:value="tab.method" :options="methodOptions" style="width: 112px" />
+              <NSelect
+                v-model:value="tab.method"
+                :options="methodOptions"
+                :disabled="Boolean(tab.websocketEnabled)"
+                style="width: 112px"
+              />
               <NInput
                 v-model:value="tab.path"
                 class="mono-text"
@@ -497,6 +532,7 @@ onMounted(() => {
                   <NRadioGroup
                     :value="tab.bodyMode"
                     size="small"
+                    :disabled="Boolean(tab.websocketEnabled)"
                     @update:value="
                       (val) => {
                         tab.bodyMode = val;
@@ -511,11 +547,34 @@ onMounted(() => {
                   </NRadioGroup>
                 </NFormItem>
                 <NSpace align="center" :size="6" style="padding-top: 18px">
-                  <NSwitch v-model:value="tab.sseEnabled" size="small" />
+                  <NSwitch v-model:value="tab.sseEnabled" size="small" :disabled="Boolean(tab.websocketEnabled)" />
                   <span style="font-size: 12px">SSE 流式模式</span>
                 </NSpace>
+                <NSpace align="center" :size="6" style="padding-top: 18px">
+                  <NSwitch
+                    :value="Boolean(tab.websocketEnabled)"
+                    size="small"
+                    @update:value="(val) => handleToggleWebSocket(tab, val)"
+                  />
+                  <span style="font-size: 12px">WebSocket 模式</span>
+                </NSpace>
               </NSpace>
-              <div v-if="tab.sseEnabled" class="kv-grid" style="margin-bottom: 10px">
+              <NSpace
+                v-if="tab.websocketEnabled"
+                vertical
+                :size="8"
+                style="margin-bottom: 10px; width: 100%"
+              >
+                <NAlert type="info" size="small">
+                  WebSocket 模式固定使用 GET 方法，与请求体、SSE 流式、异步轮询、并发压测、集合循环及重放次数 &gt; 1 互斥；切换时已自动清理冲突配置。
+                </NAlert>
+                <WebSocketSpecEditor
+                  v-if="tab.websocket"
+                  :model-value="tab.websocket ?? createDefaultWebSocketSpec()"
+                  @update:model-value="(val) => (tab.websocket = val)"
+                />
+              </NSpace>
+              <div v-if="tab.sseEnabled && !tab.websocketEnabled" class="kv-grid" style="margin-bottom: 10px">
                 <NFormItem label="最大事件数 (max_events, 调试封顶 50)">
                   <NInputNumber
                     v-model:value="tab.sseMaxEvents"
@@ -541,7 +600,7 @@ onMounted(() => {
                   </NSpace>
                 </NFormItem>
               </div>
-              <NSpace v-if="tab.bodyMode === 'graphql'" vertical :size="8" style="width: 100%">
+              <NSpace v-if="!tab.websocketEnabled && tab.bodyMode === 'graphql'" vertical :size="8" style="width: 100%">
                 <NFormItem label="Operation Name（可选）">
                   <NInput
                     v-model:value="tab.graphqlOperationName"
@@ -569,14 +628,14 @@ onMounted(() => {
                 </NFormItem>
               </NSpace>
               <CodeEditor
-                v-else-if="tab.bodyMode === 'json'"
+                v-else-if="!tab.websocketEnabled && tab.bodyMode === 'json'"
                 v-model="tab.jsonBodyRaw"
                 language="json"
                 min-height="100px"
                 max-height="220px"
               />
               <NInput
-                v-else-if="tab.bodyMode === 'raw'"
+                v-else-if="!tab.websocketEnabled && tab.bodyMode === 'raw'"
                 v-model:value="tab.rawBodyRaw"
                 type="textarea"
                 :rows="4"

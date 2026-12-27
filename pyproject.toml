@@ -27,6 +27,13 @@ dependencies = [
     "mcp>=2.0.0,<3.0.0",
 ]
 
+[project.optional-dependencies]
+grpc = [
+    "grpcio>=1.68.0",
+    "grpcio-reflection>=1.68.0",
+    "protobuf>=5.28.0",
+]
+
 [project.scripts]
 api-pilot = "api_pilot.cli:main"
 

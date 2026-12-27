@@ -62,6 +62,9 @@ _MAX_DEBUG_POLL_TIMEOUT_MS = 30_000
 _MAX_DEBUG_FOR_EACH_ITERATIONS = 10
 _MAX_DEBUG_SSE_EVENTS = 50
 _MAX_DEBUG_SSE_TIMEOUT_MS = 15_000
+_MAX_DEBUG_WS_MESSAGES = 50
+_MAX_DEBUG_WS_CONNECT_TIMEOUT_MS = 15_000
+_MAX_DEBUG_WS_STEP_TIMEOUT_MS = 15_000
 
 _debug_loop_semaphores: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop,
@@ -93,12 +96,151 @@ def _get_debug_semaphore(max_concurrent: int) -> asyncio.Semaphore:
     return sem
 
 
+def _sanitize_ws_preview_value(value: Any, sensitive_values: Sequence[str]) -> Any:
+    """脱敏 WebSocket 调试预览中的单步数据（支持 JSON 字符串内嵌敏感键）。"""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                redacted = redact_sensitive_payload(
+                    parsed,
+                    sensitive_values,
+                    mask_sensitive_keys=True,
+                )
+                return json.dumps(redacted, ensure_ascii=False)
+        redacted_text = redact_sensitive_payload(
+            value,
+            sensitive_values,
+            mask_sensitive_keys=True,
+        )
+        return str(redacted_text)
+    return redact_sensitive_payload(value, sensitive_values, mask_sensitive_keys=True)
+
+
+def _build_ws_steps_preview(ws_cfg: dict[str, Any], sensitive_values: Sequence[str]) -> str:
+    """生成 WebSocket 会话步骤的可读调试预览。"""
+    raw_steps = ws_cfg.get("steps")
+    if not isinstance(raw_steps, list):
+        return ""
+    parts: list[str] = []
+    for raw_step in raw_steps:
+        if not isinstance(raw_step, dict):
+            continue
+        action = str(raw_step.get("action") or "").strip()
+        if not action:
+            continue
+        if action in {"send_text", "send_json"}:
+            sanitized_data = _sanitize_ws_preview_value(raw_step.get("data"), sensitive_values)
+            if isinstance(sanitized_data, (dict, list)):
+                data_text = json.dumps(sanitized_data, ensure_ascii=False)
+            else:
+                data_text = str(sanitized_data)
+            if len(data_text) > 120:
+                data_text = f"{data_text[:117]}..."
+            parts.append(f"{action}:{data_text}")
+        elif action == "recv":
+            expect = raw_step.get("expect_contains")
+            if isinstance(expect, str) and expect:
+                expect_safe = _sanitize_ws_preview_value(expect, sensitive_values)
+                parts.append(f"recv(expect_contains={expect_safe})")
+            else:
+                parts.append("recv")
+        elif action == "wait_ms":
+            parts.append(f"wait_ms({raw_step.get('data')})")
+        else:
+            parts.append(action)
+    if len(parts) > 12:
+        parts = [*parts[:12], "..."]
+    preview = " -> ".join(parts)
+    if len(preview) > 1000:
+        preview = f"{preview[:997]}..."
+    return preview
+
+
+def _build_sanitized_websocket_preview(
+    safe_req: dict[str, Any],
+    *,
+    sensitive_values: Sequence[str],
+) -> str:
+    """生成 websocat 调试命令与步骤预览，避免误生成无效 HTTP curl 命令。"""
+    ws_cfg = safe_req.get("websocket")
+    if not isinstance(ws_cfg, dict):
+        ws_cfg = {}
+    raw_url = str(safe_req.get("url") or "").strip()
+    query_pairs: list[tuple[str, str]] = []
+    ws_url = raw_url
+    if raw_url:
+        parts = urlsplit(raw_url)
+        mapped_scheme = {"http": "ws", "https": "wss", "ws": "ws", "wss": "wss"}.get(
+            parts.scheme.lower()
+        )
+        query_pairs.extend(parse_qsl(parts.query, keep_blank_values=True))
+        raw_query = safe_req.get("query")
+        if isinstance(raw_query, dict):
+            for k, v in raw_query.items():
+                if v is None:
+                    continue
+                if isinstance(v, (list, tuple)):
+                    for item in v:
+                        if item is not None:
+                            query_pairs.append((str(k), str(item)))
+                else:
+                    query_pairs.append((str(k), str(v)))
+        final_query = urlencode(query_pairs, doseq=True) if query_pairs else ""
+        ws_url = urlunsplit(
+            (mapped_scheme or "ws", parts.netloc, parts.path or "/", final_query, "")
+        )
+    elif isinstance(safe_req.get("path"), str):
+        ws_url = str(safe_req.get("path") or "")
+    if not ws_url:
+        ws_url = "ws://target"
+
+    tokens: list[str] = ["websocat"]
+    has_cookie_header = False
+    headers = safe_req.get("headers")
+    if isinstance(headers, dict):
+        for hk, hv in headers.items():
+            if hv is None:
+                continue
+            k_str = str(hk).strip()
+            if not k_str:
+                continue
+            if k_str.lower() == "cookie":
+                has_cookie_header = True
+            tokens.extend(["-H", shlex.quote(f"{k_str}: {hv}")])
+    cookies = safe_req.get("cookies")
+    if not has_cookie_header and isinstance(cookies, dict) and cookies:
+        cookie_pairs = [f"{ck}={cv}" for ck, cv in cookies.items() if cv is not None]
+        if cookie_pairs:
+            tokens.extend(["-H", shlex.quote(f"Cookie: {'; '.join(cookie_pairs)}")])
+    raw_subprotocols = ws_cfg.get("subprotocols")
+    if isinstance(raw_subprotocols, list):
+        clean_subprotocols = [str(item).strip() for item in raw_subprotocols if str(item).strip()]
+        if clean_subprotocols:
+            tokens.extend(
+                [
+                    "-H",
+                    shlex.quote(f"Sec-WebSocket-Protocol: {', '.join(clean_subprotocols)}"),
+                ]
+            )
+    tokens.append(shlex.quote(ws_url))
+    command = " ".join(tokens)
+    steps_preview = _build_ws_steps_preview(ws_cfg, sensitive_values)
+    if steps_preview:
+        return f"{command}  # WebSocket 调试预览: {steps_preview}"
+    return f"{command}  # WebSocket 调试预览"
+
+
 def build_sanitized_curl_command(
     actual_request: dict[str, Any],
     *,
     sensitive_values: Sequence[str] = (),
 ) -> str:
-    """严格基于脱敏后的 actual_request 快照生成标准 POSIX cURL 命令。"""
+    """严格基于脱敏后的 actual_request 快照生成标准 POSIX cURL 或 websocat 调试命令。"""
     if not isinstance(actual_request, dict):
         return ""
     safe_snap = sanitize_request_snapshot(
@@ -113,6 +255,22 @@ def build_sanitized_curl_command(
     )
     if not isinstance(safe_req, dict):
         return ""
+    raw_ws_value = safe_req.get("websocket")
+    if raw_ws_value is not None and not isinstance(raw_ws_value, dict):
+        dump_ws = getattr(raw_ws_value, "model_dump", None)
+        if callable(dump_ws):
+            dumped_ws = dump_ws(exclude_none=True)
+            if isinstance(dumped_ws, dict):
+                safe_req["websocket"] = redact_sensitive_payload(
+                    dumped_ws,
+                    sensitive_values,
+                    mask_sensitive_keys=True,
+                )
+    if isinstance(safe_req.get("websocket"), dict):
+        return _build_sanitized_websocket_preview(
+            safe_req,
+            sensitive_values=sensitive_values,
+        )
 
     method = str(safe_req.get("method") or "").strip().upper()
     raw_url = str(safe_req.get("url") or "").strip()
@@ -199,6 +357,66 @@ def build_sanitized_curl_command(
     return " ".join(tokens)
 
 
+def _clamp_debug_int(value: Any, *, default: int, minimum: int, maximum: int) -> int:
+    """将调试参数在安全边界内归一化，非法输入回退默认值。"""
+    try:
+        parsed = int(value) if value is not None else default
+    except (TypeError, ValueError):
+        parsed = default
+    return min(maximum, max(minimum, parsed))
+
+
+def _sanitize_websocket_debug_config(raw_ws: Any) -> dict[str, Any] | None:
+    """对 WebSocket 调试配置施加消息数、连接与单步超时安全封顶。"""
+    if raw_ws is None:
+        return None
+    if not isinstance(raw_ws, dict):
+        dump_fn = getattr(raw_ws, "model_dump", None)
+        if callable(dump_fn):
+            dumped = dump_fn(exclude_none=True)
+            if isinstance(dumped, dict):
+                raw_ws = dumped
+    if not isinstance(raw_ws, dict):
+        return None
+    ws_cfg = dict(raw_ws)
+    ws_cfg["max_messages"] = _clamp_debug_int(
+        ws_cfg.get("max_messages"),
+        default=_MAX_DEBUG_WS_MESSAGES,
+        minimum=1,
+        maximum=_MAX_DEBUG_WS_MESSAGES,
+    )
+    ws_cfg["connect_timeout_ms"] = _clamp_debug_int(
+        ws_cfg.get("connect_timeout_ms"),
+        default=5000,
+        minimum=200,
+        maximum=_MAX_DEBUG_WS_CONNECT_TIMEOUT_MS,
+    )
+    raw_steps = ws_cfg.get("steps")
+    if isinstance(raw_steps, list):
+        steps_out: list[Any] = []
+        for raw_step in raw_steps:
+            if not isinstance(raw_step, dict):
+                dump_step = getattr(raw_step, "model_dump", None)
+                if callable(dump_step):
+                    dumped_step = dump_step(exclude_none=True)
+                    if isinstance(dumped_step, dict):
+                        raw_step = dumped_step
+            if not isinstance(raw_step, dict):
+                steps_out.append(raw_step)
+                continue
+            step_copy = dict(raw_step)
+            if step_copy.get("timeout_ms") is not None:
+                step_copy["timeout_ms"] = _clamp_debug_int(
+                    step_copy.get("timeout_ms"),
+                    default=_MAX_DEBUG_WS_STEP_TIMEOUT_MS,
+                    minimum=100,
+                    maximum=_MAX_DEBUG_WS_STEP_TIMEOUT_MS,
+                )
+            steps_out.append(step_copy)
+        ws_cfg["steps"] = steps_out
+    return ws_cfg
+
+
 def _sanitize_debug_case_payload(
     raw_case: dict[str, Any],
     *,
@@ -222,6 +440,12 @@ def _sanitize_debug_case_payload(
         case_dict["case_id"] = _SENTINEL_TARGET_CASE_ID
 
     req = dict(case_dict.get("request") or {})
+    if req.get("websocket") is not None:
+        clamped_ws = _sanitize_websocket_debug_config(req.get("websocket"))
+        if clamped_ws is not None:
+            req["websocket"] = clamped_ws
+            # WebSocket 协议契约禁止 repeat > 1，调试侧强制归一为单次会话
+            req["repeat"] = 1
     raw_repeat = int(req.get("repeat") or 1)
     if raw_repeat > _MAX_DEBUG_REPEAT:
         if not is_prerequisite:

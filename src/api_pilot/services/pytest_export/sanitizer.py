@@ -99,6 +99,52 @@ def _sanitize_raw_body_for_export(raw_body: Any) -> Any:
     return raw_body
 
 
+def _sanitize_ws_step_data(data: Any) -> Any:
+    """脱敏 WebSocket 步骤载荷中的敏感键与内联明文凭据（保留模板占位符）。"""
+    if isinstance(data, (dict, list)):
+        return _mask_sensitive_mapping(data, mask_secrets=True)
+    if isinstance(data, str):
+        stripped = data.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                masked = _mask_sensitive_mapping(parsed, mask_secrets=True)
+                if masked != parsed:
+                    return json.dumps(masked, ensure_ascii=False)
+        return _sanitize_raw_body_for_export(data)
+    return data
+
+
+def _sanitize_websocket_config(websocket: dict[str, Any]) -> dict[str, Any]:
+    """脱敏导出的 request.websocket 配置，重点清洗 steps 的发送数据与期望片段。"""
+    ws_copy = dict(websocket)
+    if isinstance(ws_copy.get("headers"), dict):
+        ws_copy["headers"] = _sanitize_headers(ws_copy["headers"])
+    raw_steps = ws_copy.get("steps")
+    if isinstance(raw_steps, list):
+        sanitized_steps: list[Any] = []
+        for raw_step in raw_steps:
+            if not isinstance(raw_step, dict):
+                sanitized_steps.append(raw_step)
+                continue
+            step_copy = _mask_sensitive_mapping(raw_step, mask_secrets=True)
+            if not isinstance(step_copy, dict):
+                sanitized_steps.append(raw_step)
+                continue
+            if "data" in step_copy:
+                step_copy["data"] = _sanitize_ws_step_data(step_copy["data"])
+            if isinstance(step_copy.get("expect_contains"), str):
+                step_copy["expect_contains"] = _sanitize_ws_step_data(
+                    step_copy["expect_contains"]
+                )
+            sanitized_steps.append(step_copy)
+        ws_copy["steps"] = sanitized_steps
+    return ws_copy
+
+
 def _case_to_export_dict(
     case: TestCase,
     db: Session,
@@ -147,6 +193,8 @@ def _case_to_export_dict(
                 gql_copy["variables"], mask_secrets=True
             )
         req["graphql"] = gql_copy
+    if isinstance(req.get("websocket"), dict):
+        req["websocket"] = _sanitize_websocket_config(req["websocket"])
 
     raw_data_checks = list(getattr(case, "data_checks", None) or [])
     sanitized_checks: list[Any] = []

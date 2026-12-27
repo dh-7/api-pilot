@@ -1,5 +1,7 @@
 """Pydantic schemas for standardized TestCaseSpec (8 elements + executable) and CRUD."""
 
+import json
+import re
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import PurePosixPath
@@ -66,6 +68,10 @@ AssertionType = Literal[
     "sse_any_data_contains",
     "sse_concat_contains",
     "sse_last_jsonpath_eq",
+    "ws_message_count_gte",
+    "ws_any_message_contains",
+    "ws_last_jsonpath_eq",
+    "ws_close_code_eq",
 ]
 ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
 _PRIORITY_BY_CASE_TYPE: dict[CaseType, CasePriority] = {
@@ -136,6 +142,8 @@ def build_default_test_data(request: "RequestSpec") -> dict[str, Any]:
         data["stream_timeout_ms"] = request.stream_timeout_ms
     if request.stop_on_data is not None:
         data["stop_on_data"] = request.stop_on_data
+    if request.websocket is not None:
+        data["websocket"] = request.websocket.model_dump(exclude_none=True)
     if not data:
         data["path"] = request.path
     return data
@@ -270,6 +278,14 @@ def build_default_expected_result(assertions: Sequence["AssertionRule"]) -> str:
             parts.append(f"SSE 聚合文本包含 {rule.expected!r}")
         elif rule.type == "sse_last_jsonpath_eq":
             parts.append(f"SSE 末帧 JSONPath {rule.target} 等于 {rule.expected!r}")
+        elif rule.type == "ws_message_count_gte":
+            parts.append(f"WebSocket 消息数不少于 {rule.expected}")
+        elif rule.type == "ws_any_message_contains":
+            parts.append(f"WebSocket 任一条消息包含 {rule.expected!r}")
+        elif rule.type == "ws_last_jsonpath_eq":
+            parts.append(f"WebSocket 末帧 JSONPath {rule.target} 等于 {rule.expected!r}")
+        elif rule.type == "ws_close_code_eq":
+            parts.append(f"WebSocket 关闭码为 {rule.expected}")
     return "；".join(parts)
 
 
@@ -341,6 +357,77 @@ class GraphQLRequestSpec(BaseModel):
         return cleaned or None
 
 
+_WS_SUBPROTOCOL_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_MAX_WS_STEP_TEXT_CHARS = 262_144
+
+
+class WebSocketStepSpec(BaseModel):
+    """声明式 WebSocket 单步动作（文本/JSON 发送、接收或等待）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["send_text", "send_json", "recv", "wait_ms"]
+    data: Any = None
+    timeout_ms: int | None = Field(default=None, ge=100, le=60_000)
+    expect_contains: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def _validate_action_data(self) -> "WebSocketStepSpec":
+        if self.action == "send_text":
+            if "data" not in self.model_fields_set or not isinstance(self.data, str):
+                raise ValueError("send_text requires data to be a string")
+            if len(self.data) > _MAX_WS_STEP_TEXT_CHARS:
+                raise ValueError(
+                    f"send_text data must be at most {_MAX_WS_STEP_TEXT_CHARS} characters"
+                )
+        elif self.action == "send_json":
+            if "data" not in self.model_fields_set:
+                raise ValueError("send_json requires a data payload")
+            try:
+                json.dumps(self.data, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("send_json data must be JSON serializable") from exc
+        elif self.action == "wait_ms":
+            if (
+                not isinstance(self.data, int)
+                or isinstance(self.data, bool)
+                or self.data < 1
+                or self.data > 60_000
+            ):
+                raise ValueError("wait_ms requires data to be an integer between 1 and 60000")
+        elif self.data is not None:
+            raise ValueError("recv does not accept data")
+        return self
+
+
+class WebSocketSpec(BaseModel):
+    """声明式 WebSocket 会话规格（多步收发、子协议与资源上限）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    steps: list[WebSocketStepSpec] = Field(min_length=1, max_length=50)
+    subprotocols: list[str] = Field(default_factory=list, max_length=10)
+    connect_timeout_ms: int = Field(default=5000, ge=200, le=60_000)
+    max_messages: int = Field(default=100, ge=1, le=200)
+    max_message_bytes: int = Field(default=262_144, ge=1024, le=1_048_576)
+
+    @field_validator("subprotocols")
+    @classmethod
+    def _validate_subprotocols(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            token = str(item).strip()
+            if not token:
+                raise ValueError("subprotocol must not be empty")
+            if len(token) > 100:
+                raise ValueError("subprotocol must be at most 100 characters")
+            if not _WS_SUBPROTOCOL_TOKEN_RE.fullmatch(token):
+                raise ValueError(f"invalid subprotocol token: {item!r}")
+            if token not in cleaned:
+                cleaned.append(token)
+        return cleaned
+
+
 class RequestSpec(BaseModel):
     """Standardized HTTP request specification within TestCaseSpec."""
 
@@ -364,6 +451,7 @@ class RequestSpec(BaseModel):
     delay_before_ms: int | None = Field(default=None, ge=0, le=60_000)
     retry: RetryPolicy | None = None
     poll_until: PollConfig | None = None
+    websocket: WebSocketSpec | None = None
 
     @field_validator("stop_on_data")
     @classmethod
@@ -416,6 +504,28 @@ class RequestSpec(BaseModel):
                 raise ValueError("stream_mode='sse' cannot be combined with repeat > 1")
         if self.poll_until is not None and self.repeat > 1:
             raise ValueError("poll_until cannot be combined with repeat > 1")
+        if self.websocket is not None:
+            if self.method != "GET":
+                raise ValueError("WebSocket request requires HTTP method GET")
+            ws_conflicts = [
+                name
+                for name, val in (
+                    ("json_body", self.json_body),
+                    ("form_body", self.form_body),
+                    ("multipart_body", self.multipart_body),
+                    ("raw_body", self.raw_body),
+                    ("graphql", self.graphql),
+                    ("stream_mode", self.stream_mode),
+                    ("poll_until", self.poll_until),
+                )
+                if val is not None
+            ]
+            if self.repeat > 1:
+                ws_conflicts.append("repeat > 1")
+            if ws_conflicts:
+                raise ValueError(
+                    "WebSocket request cannot be combined with: " + ", ".join(ws_conflicts)
+                )
         return self
 
 
@@ -458,6 +568,8 @@ def dump_request_spec(request: RequestSpec) -> dict[str, Any]:
         data["retry"] = request.retry.model_dump()
     if request.poll_until is not None:
         data["poll_until"] = request.poll_until.model_dump()
+    if request.websocket is not None:
+        data["websocket"] = request.websocket.model_dump(exclude_none=True)
     return data
 
 
@@ -664,6 +776,11 @@ class TestCaseSpec(BaseModel):
         else:
             self.expected_result = self.expected_result.strip()
         self.case_code = self.case_code.strip()
+        if self.request.websocket is not None:
+            if self.load_profile is not None:
+                raise ValueError("load_profile cannot be combined with websocket request")
+            if self.for_each is not None:
+                raise ValueError("for_each cannot be combined with websocket request")
         if self.load_profile is not None:
             if self.request.stream_mode == "sse":
                 raise ValueError("load_profile cannot be combined with stream_mode='sse'")
@@ -1033,6 +1150,11 @@ class CaseDebugDraft(BaseModel):
 
     @model_validator(mode="after")
     def _check_draft_exclusivity(self) -> "CaseDebugDraft":
+        if self.request.websocket is not None:
+            if self.load_profile is not None:
+                raise ValueError("load_profile cannot be combined with websocket request")
+            if self.for_each is not None:
+                raise ValueError("for_each cannot be combined with websocket request")
         if self.load_profile is not None and self.request.stream_mode == "sse":
             raise ValueError("load_profile cannot be combined with stream_mode='sse'")
         if self.for_each is not None:

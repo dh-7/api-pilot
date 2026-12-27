@@ -65,8 +65,10 @@ import type {
   RepairProposalRead,
   RunComparisonRead,
   SseResponseSnapshot,
+  WebSocketResponseSnapshot,
 } from '@/api/types';
 import SseTimelineViewer from '@/components/cases/SseTimelineViewer.vue';
+import WsTimelineViewer from '@/components/cases/WsTimelineViewer.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
 import DiagnosisCard from '@/components/runs/DiagnosisCard.vue';
@@ -312,6 +314,23 @@ const sseSnapshot = computed<SseResponseSnapshot | null>(() => {
   return raw && typeof raw === 'object' && !Array.isArray(raw)
     ? (raw as SseResponseSnapshot)
     : null;
+});
+
+const wsSnapshot = computed<WebSocketResponseSnapshot | null>(() => {
+  const raw = selectedResult.value?.actual_response?.websocket;
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as WebSocketResponseSnapshot)
+    : null;
+});
+
+const wsHandshakeStatus = computed<number | null>(() => {
+  const sc = selectedResult.value?.actual_response?.status_code;
+  return typeof sc === 'number' ? sc : null;
+});
+
+const wsTtfbMs = computed<number | null>(() => {
+  const ttfb = selectedResult.value?.actual_response?.ttfb_ms;
+  return typeof ttfb === 'number' ? ttfb : null;
 });
 
 const llmOptions = computed<SelectOption[]>(() =>
@@ -978,6 +997,14 @@ onMounted(async () => {
 
           <NCard v-if="sseSnapshot" size="small" title="SSE 流式事件时间线">
             <SseTimelineViewer :sse="sseSnapshot" :interactive="false" />
+          </NCard>
+
+          <NCard v-if="wsSnapshot" size="small" title="WebSocket 会话时间线">
+            <WsTimelineViewer
+              :websocket="wsSnapshot"
+              :status-code="wsHandshakeStatus"
+              :ttfb-ms="wsTtfbMs"
+            />
           </NCard>
 
           <NCard size="small" title="断言明细">

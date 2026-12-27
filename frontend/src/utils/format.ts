@@ -188,6 +188,17 @@ const ASSERTION_TYPE_LABEL_MAP: Record<string, string> = {
   sse_any_data_contains: 'SSE 任一事件包含 (sse_any_data_contains)',
   sse_concat_contains: 'SSE 聚合文本包含 (sse_concat_contains)',
   sse_last_jsonpath_eq: 'SSE 末帧 JSONPath 等于 (sse_last_jsonpath_eq)',
+  ws_message_count_gte: 'WebSocket 消息数下限 (ws_message_count_gte)',
+  ws_any_message_contains: 'WebSocket 任意消息包含 (ws_any_message_contains)',
+  ws_last_jsonpath_eq: 'WebSocket 末帧 JSONPath 等于 (ws_last_jsonpath_eq)',
+  ws_close_code_eq: 'WebSocket 关闭码等于 (ws_close_code_eq)',
+};
+
+const ASSERTION_TYPE_DESCRIPTION_MAP: Record<string, string> = {
+  ws_message_count_gte: '校验 WebSocket 会话累计接收的消息帧数量不少于期望整数阈值。',
+  ws_any_message_contains: '校验任意一条已接收的 WebSocket 文本/JSON 消息包含期望关键字。',
+  ws_last_jsonpath_eq: '对 WebSocket 末帧可解析 JSON 执行 JSONPath 取值并与期望值严格比较。',
+  ws_close_code_eq: '校验 WebSocket 会话结束时的关闭码（close_code），默认正常关闭为 1000。',
 };
 
 export function formatCaseTypeLabel(caseType: string): string {
@@ -264,6 +275,10 @@ export function formatReviewStatusLabel(status: string | null | undefined): stri
 
 export function formatAssertionTypeLabel(type: string): string {
   return ASSERTION_TYPE_LABEL_MAP[type] ?? type;
+}
+
+export function formatAssertionTypeDescription(type: string): string {
+  return ASSERTION_TYPE_DESCRIPTION_MAP[type] ?? '';
 }
 
 export function getReviewStatusTagType(

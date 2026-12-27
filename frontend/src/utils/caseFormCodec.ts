@@ -19,12 +19,15 @@ import type {
   SkipCondition,
   TestCaseCreate,
   TestCaseRead,
+  WebSocketSpec,
 } from '@/api/types';
 import { formatAssertionTypeLabel, formatCaseTypeLabel } from '@/utils/format';
 import {
   clonePlainJson,
+  createDefaultWebSocketSpec,
   formatExpectedForInput,
   fromPollConfigPayload,
+  normalizeWebSocketSpec,
   parseExpectedValue,
   sanitizeExtractRules,
   toPollConfigPayload,
@@ -62,6 +65,8 @@ export interface CaseFormState {
   graphqlQuery: string;
   graphqlVariablesRaw: string;
   graphqlOperationName: string;
+  websocketEnabled: boolean;
+  websocket: WebSocketSpec;
   timeoutMs: number | null;
   advanced: CaseAdvancedModel;
   extract: ExtractRule[];
@@ -130,7 +135,7 @@ const mkGroup = (key: string, label: string, types: AssertionType[]): SelectGrou
   children: toOptions(types, formatAssertionTypeLabel),
 });
 
-/** 38 类断言按高频程度与语义分 5 组（含 5 类 SSE 流式断言），标签统一复用 format.ts 字典。 */
+/** 42 类断言按高频程度与语义分 6 组（含 5 类 SSE 与 4 类 WebSocket 断言），标签统一复用 format.ts 字典。 */
 export const ASSERTION_TYPE_GROUPS: SelectGroupOption[] = [
   mkGroup('common', '常用', [
     'status_code', 'jsonpath_eq', 'jsonpath_ne', 'jsonpath_contains',
@@ -153,6 +158,10 @@ export const ASSERTION_TYPE_GROUPS: SelectGroupOption[] = [
   mkGroup('sse_stream', 'SSE 流式响应', [
     'ttfb_lt', 'sse_event_count_gte', 'sse_any_data_contains',
     'sse_concat_contains', 'sse_last_jsonpath_eq',
+  ]),
+  mkGroup('ws_session', 'WebSocket 会话', [
+    'ws_message_count_gte', 'ws_any_message_contains',
+    'ws_last_jsonpath_eq', 'ws_close_code_eq',
   ]),
 ];
 
@@ -191,6 +200,8 @@ export function createEmptyCaseFormState(): CaseFormState {
     graphqlQuery: '',
     graphqlVariablesRaw: '{}',
     graphqlOperationName: '',
+    websocketEnabled: false,
+    websocket: createDefaultWebSocketSpec(),
     timeoutMs: null,
     advanced: {
       cookies: {},
@@ -239,24 +250,29 @@ export function applySourceDataToFormState(
   form.testDataJson = JSON.stringify(src.test_data ?? {}, null, 2);
 
   const req = src.request;
-  form.method = (req?.method as HttpMethod) || 'GET';
+  const hasWebsocket = Boolean(req?.websocket);
+  form.method = hasWebsocket ? 'GET' : ((req?.method as HttpMethod) || 'GET');
   form.path = req?.path ?? '/';
   form.headers = { ...(req?.headers ?? {}) };
   form.query = { ...(req?.query ?? {}) };
   form.timeoutMs = req?.timeout_ms ?? null;
+  form.websocketEnabled = hasWebsocket;
+  form.websocket = hasWebsocket
+    ? normalizeWebSocketSpec(req?.websocket)
+    : createDefaultWebSocketSpec();
 
   form.advanced = {
     cookies: req?.cookies ? clonePlainJson(req.cookies) : {},
     delayBeforeMs: req?.delay_before_ms ?? null,
-    repeat: req?.repeat ?? 1,
+    repeat: hasWebsocket ? 1 : (req?.repeat ?? 1),
     repeatRerender: Boolean(req?.repeat_rerender),
     skipIf: src.skip_if ? clonePlainJson(src.skip_if) : null,
-    forEach: src.for_each ? clonePlainJson(src.for_each) : null,
+    forEach: hasWebsocket || !src.for_each ? null : clonePlainJson(src.for_each),
     retry: req?.retry ? clonePlainJson(req.retry) : null,
-    pollUntil: fromPollConfigPayload(req?.poll_until),
-    loadProfile: src.load_profile ? clonePlainJson(src.load_profile) : null,
+    pollUntil: hasWebsocket ? null : fromPollConfigPayload(req?.poll_until),
+    loadProfile: hasWebsocket || !src.load_profile ? null : clonePlainJson(src.load_profile),
     sseStream:
-      req?.stream_mode === 'sse'
+      !hasWebsocket && req?.stream_mode === 'sse'
         ? {
             max_events: req.max_events ?? 100,
             stream_timeout_ms: req.stream_timeout_ms ?? 15000,
@@ -267,7 +283,16 @@ export function applySourceDataToFormState(
     coveragePoints: Array.isArray(src.coverage_points) ? [...src.coverage_points] : [],
   };
 
-  if (req?.graphql && typeof req.graphql === 'object') {
+  if (hasWebsocket) {
+    form.bodyMode = 'none';
+    form.jsonBodyRaw = '';
+    form.formBody = {};
+    form.multipartBody = {};
+    form.rawBodyRaw = '';
+    form.graphqlQuery = '';
+    form.graphqlVariablesRaw = '{}';
+    form.graphqlOperationName = '';
+  } else if (req?.graphql && typeof req.graphql === 'object') {
     form.bodyMode = 'graphql';
     form.graphqlQuery = String(req.graphql.query ?? '');
     form.graphqlVariablesRaw = JSON.stringify(req.graphql.variables ?? {}, null, 2);
@@ -375,38 +400,41 @@ export function buildRequestAndRulesFromForm(form: CaseFormState) {
   if (!form.path.trim()) {
     throw new Error('请输入请求路径 (path)');
   }
+  const wsEnabled = form.websocketEnabled;
   let jsonBody: unknown = null;
   let formBody: Record<string, unknown> | null = null;
   let multipartBody: Record<string, unknown> | null = null;
   let rawBody: string | null = null;
   let graphql: { query: string; variables: Record<string, unknown>; operation_name?: string | null } | null = null;
-  if (form.bodyMode === 'graphql') {
-    const cleanQuery = form.graphqlQuery.trim();
-    if (!cleanQuery) {
-      throw new Error('请输入 GraphQL Query / Mutation 语句');
-    }
-    let varsObj: Record<string, unknown> = {};
-    if (form.graphqlVariablesRaw.trim()) {
-      const parsedVars = JSON.parse(form.graphqlVariablesRaw) as unknown;
-      if (typeof parsedVars !== 'object' || parsedVars === null || Array.isArray(parsedVars)) {
-        throw new Error('GraphQL Variables 必须是合法 JSON 对象');
+  if (!wsEnabled) {
+    if (form.bodyMode === 'graphql') {
+      const cleanQuery = form.graphqlQuery.trim();
+      if (!cleanQuery) {
+        throw new Error('请输入 GraphQL Query / Mutation 语句');
       }
-      varsObj = parsedVars as Record<string, unknown>;
+      let varsObj: Record<string, unknown> = {};
+      if (form.graphqlVariablesRaw.trim()) {
+        const parsedVars = JSON.parse(form.graphqlVariablesRaw) as unknown;
+        if (typeof parsedVars !== 'object' || parsedVars === null || Array.isArray(parsedVars)) {
+          throw new Error('GraphQL Variables 必须是合法 JSON 对象');
+        }
+        varsObj = parsedVars as Record<string, unknown>;
+      }
+      const opName = form.graphqlOperationName.trim();
+      graphql = {
+        query: cleanQuery,
+        variables: varsObj,
+        ...(opName ? { operation_name: opName } : {}),
+      };
+    } else if (form.bodyMode === 'raw') {
+      rawBody = form.rawBodyRaw;
+    } else if (form.bodyMode === 'json' && form.jsonBodyRaw.trim()) {
+      jsonBody = JSON.parse(form.jsonBodyRaw);
+    } else if (form.bodyMode === 'form') {
+      formBody = { ...form.formBody };
+    } else if (form.bodyMode === 'multipart') {
+      multipartBody = clonePlainJson(form.multipartBody);
     }
-    const opName = form.graphqlOperationName.trim();
-    graphql = {
-      query: cleanQuery,
-      variables: varsObj,
-      ...(opName ? { operation_name: opName } : {}),
-    };
-  } else if (form.bodyMode === 'raw') {
-    rawBody = form.rawBodyRaw;
-  } else if (form.bodyMode === 'json' && form.jsonBodyRaw.trim()) {
-    jsonBody = JSON.parse(form.jsonBodyRaw);
-  } else if (form.bodyMode === 'form') {
-    formBody = { ...form.formBody };
-  } else if (form.bodyMode === 'multipart') {
-    multipartBody = clonePlainJson(form.multipartBody);
   }
 
   const cleanExtract = sanitizeExtractRules(form.extract);
@@ -415,39 +443,57 @@ export function buildRequestAndRulesFromForm(form: CaseFormState) {
     target: item.target.trim(),
     expected: parseExpectedValue(item.expectedRaw, item.type),
   }));
-  const pollUntil = toPollConfigPayload(form.advanced.pollUntil);
+  const pollUntil = wsEnabled ? null : toPollConfigPayload(form.advanced.pollUntil);
   const hasCookies = Object.keys(form.advanced.cookies || {}).length > 0;
-  const sse = form.advanced.sseStream;
+  const sse = wsEnabled ? null : form.advanced.sseStream;
+
+  const request = wsEnabled
+    ? {
+        method: 'GET',
+        path: form.path.trim(),
+        headers: { ...form.headers },
+        query: { ...form.query },
+        json_body: null,
+        ...(form.timeoutMs !== null ? { timeout_ms: form.timeoutMs } : {}),
+        ...(hasCookies ? { cookies: clonePlainJson(form.advanced.cookies) } : {}),
+        ...(form.advanced.repeatRerender ? { repeat_rerender: true } : {}),
+        ...(form.advanced.delayBeforeMs !== null
+          ? { delay_before_ms: form.advanced.delayBeforeMs }
+          : {}),
+        ...(form.advanced.retry ? { retry: clonePlainJson(form.advanced.retry) } : {}),
+        websocket: normalizeWebSocketSpec(form.websocket),
+      }
+    : {
+        method: form.method,
+        path: form.path.trim(),
+        headers: { ...form.headers },
+        query: { ...form.query },
+        json_body: jsonBody,
+        ...(formBody !== null ? { form_body: formBody } : {}),
+        ...(multipartBody !== null ? { multipart_body: multipartBody } : {}),
+        ...(rawBody !== null ? { raw_body: rawBody } : {}),
+        ...(graphql !== null ? { graphql } : {}),
+        ...(form.timeoutMs !== null ? { timeout_ms: form.timeoutMs } : {}),
+        ...(sse
+          ? {
+              stream_mode: 'sse' as const,
+              ...(sse.max_events !== null ? { max_events: sse.max_events } : {}),
+              ...(sse.stream_timeout_ms !== null ? { stream_timeout_ms: sse.stream_timeout_ms } : {}),
+              ...(sse.stop_on_data.trim() ? { stop_on_data: sse.stop_on_data.trim() } : {}),
+            }
+          : {}),
+        ...(form.advanced.repeat > 1 ? { repeat: form.advanced.repeat } : {}),
+        ...(hasCookies ? { cookies: clonePlainJson(form.advanced.cookies) } : {}),
+        ...(form.advanced.repeatRerender ? { repeat_rerender: true } : {}),
+        ...(form.advanced.delayBeforeMs !== null
+          ? { delay_before_ms: form.advanced.delayBeforeMs }
+          : {}),
+        ...(form.advanced.retry ? { retry: clonePlainJson(form.advanced.retry) } : {}),
+        ...(pollUntil ? { poll_until: pollUntil } : {}),
+      };
 
   return {
-    request: {
-      method: form.method,
-      path: form.path.trim(),
-      headers: { ...form.headers },
-      query: { ...form.query },
-      json_body: jsonBody,
-      ...(formBody !== null ? { form_body: formBody } : {}),
-      ...(multipartBody !== null ? { multipart_body: multipartBody } : {}),
-      ...(rawBody !== null ? { raw_body: rawBody } : {}),
-      ...(graphql !== null ? { graphql } : {}),
-      ...(form.timeoutMs !== null ? { timeout_ms: form.timeoutMs } : {}),
-      ...(sse
-        ? {
-            stream_mode: 'sse' as const,
-            ...(sse.max_events !== null ? { max_events: sse.max_events } : {}),
-            ...(sse.stream_timeout_ms !== null ? { stream_timeout_ms: sse.stream_timeout_ms } : {}),
-            ...(sse.stop_on_data.trim() ? { stop_on_data: sse.stop_on_data.trim() } : {}),
-          }
-        : {}),
-      ...(form.advanced.repeat > 1 ? { repeat: form.advanced.repeat } : {}),
-      ...(hasCookies ? { cookies: clonePlainJson(form.advanced.cookies) } : {}),
-      ...(form.advanced.repeatRerender ? { repeat_rerender: true } : {}),
-      ...(form.advanced.delayBeforeMs !== null
-        ? { delay_before_ms: form.advanced.delayBeforeMs }
-        : {}),
-      ...(form.advanced.retry ? { retry: clonePlainJson(form.advanced.retry) } : {}),
-      ...(pollUntil ? { poll_until: pollUntil } : {}),
-    },
+    request,
     extract: cleanExtract,
     assertions: cleanAssertions,
   };
@@ -485,9 +531,17 @@ export function buildPayloadFromForm(
     expected_result: form.expected_result.trim(),
     parameters: form.parameters,
     data_file: form.data_file || null,
-    load_profile: form.advanced.loadProfile ? clonePlainJson(form.advanced.loadProfile) : null,
+    load_profile: form.websocketEnabled
+      ? null
+      : form.advanced.loadProfile
+        ? clonePlainJson(form.advanced.loadProfile)
+        : null,
     skip_if: form.advanced.skipIf ? clonePlainJson(form.advanced.skipIf) : null,
-    for_each: form.advanced.forEach ? clonePlainJson(form.advanced.forEach) : null,
+    for_each: form.websocketEnabled
+      ? null
+      : form.advanced.forEach
+        ? clonePlainJson(form.advanced.forEach)
+        : null,
     depends_on: [...form.advanced.dependsOn],
     coverage_points: [...form.advanced.coveragePoints],
     auth_profile: form.auth_profile?.trim() ? form.auth_profile.trim() : null,
@@ -520,7 +574,25 @@ export function parseYamlObject(
 }
 
 export function extractRequestSpecFromYamlObj(req: Record<string, unknown>) {
-  return {
+  const rawWs = req.websocket;
+  const wsSpec =
+    typeof rawWs === 'object' && rawWs !== null && !Array.isArray(rawWs)
+      ? normalizeWebSocketSpec(rawWs as Partial<WebSocketSpec>)
+      : null;
+  const timeoutMs = typeof req.timeout_ms === 'number' ? req.timeout_ms : undefined;
+  const cookies =
+    typeof req.cookies === 'object' && req.cookies !== null && !Array.isArray(req.cookies)
+      ? clonePlainJson(req.cookies as Record<string, unknown>)
+      : undefined;
+  const repeatRerender =
+    typeof req.repeat_rerender === 'boolean' ? req.repeat_rerender : undefined;
+  const delayBeforeMs =
+    typeof req.delay_before_ms === 'number' ? req.delay_before_ms : undefined;
+  const retry =
+    typeof req.retry === 'object' && req.retry !== null && !Array.isArray(req.retry)
+      ? clonePlainJson(req.retry as RetryPolicy)
+      : undefined;
+  const base = {
     method: String(req.method || 'GET').toUpperCase(),
     path: String(req.path || '/'),
     headers: (typeof req.headers === 'object' && req.headers !== null ? req.headers : {}) as Record<
@@ -546,7 +618,7 @@ export function extractRequestSpecFromYamlObj(req: Record<string, unknown>) {
           ),
         }
       : {}),
-    ...(typeof req.timeout_ms === 'number' ? { timeout_ms: req.timeout_ms } : {}),
+    ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
     ...(req.stream_mode === 'sse' ? { stream_mode: 'sse' as const } : {}),
     ...(typeof req.max_events === 'number' ? { max_events: req.max_events } : {}),
     ...(typeof req.stream_timeout_ms === 'number' ? { stream_timeout_ms: req.stream_timeout_ms } : {}),
@@ -554,19 +626,32 @@ export function extractRequestSpecFromYamlObj(req: Record<string, unknown>) {
       ? { stop_on_data: req.stop_on_data.trim() }
       : {}),
     ...(typeof req.repeat === 'number' ? { repeat: req.repeat } : {}),
-    ...(typeof req.cookies === 'object' && req.cookies !== null && !Array.isArray(req.cookies)
-      ? { cookies: clonePlainJson(req.cookies as Record<string, unknown>) }
-      : {}),
-    ...(typeof req.repeat_rerender === 'boolean' ? { repeat_rerender: req.repeat_rerender } : {}),
-    ...(typeof req.delay_before_ms === 'number' ? { delay_before_ms: req.delay_before_ms } : {}),
-    ...(typeof req.retry === 'object' && req.retry !== null && !Array.isArray(req.retry)
-      ? { retry: clonePlainJson(req.retry as RetryPolicy) }
-      : {}),
+    ...(cookies !== undefined ? { cookies } : {}),
+    ...(repeatRerender !== undefined ? { repeat_rerender: repeatRerender } : {}),
+    ...(delayBeforeMs !== undefined ? { delay_before_ms: delayBeforeMs } : {}),
+    ...(retry !== undefined ? { retry } : {}),
     ...(typeof req.poll_until === 'object' &&
     req.poll_until !== null &&
     !Array.isArray(req.poll_until)
       ? { poll_until: clonePlainJson(req.poll_until as PollConfig) }
       : {}),
+  };
+  if (!wsSpec) {
+    return base;
+  }
+  // WebSocket 模式与请求体、SSE、轮询、重放 > 1 互斥，协议往返时执行互斥清理并固定 GET。
+  return {
+    method: 'GET',
+    path: base.path,
+    headers: base.headers,
+    query: base.query,
+    json_body: null,
+    ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+    ...(cookies !== undefined ? { cookies } : {}),
+    ...(repeatRerender !== undefined ? { repeat_rerender: repeatRerender } : {}),
+    ...(delayBeforeMs !== undefined ? { delay_before_ms: delayBeforeMs } : {}),
+    ...(retry !== undefined ? { retry } : {}),
+    websocket: wsSpec,
   };
 }
 
@@ -582,6 +667,8 @@ export function parseYamlToPayload(
   const requireName = opts?.requireName ?? true;
   const obj = parseYamlObject(rawYaml, { requireName });
   const req = obj.request as Record<string, unknown>;
+  const hasWebsocket =
+    typeof req.websocket === 'object' && req.websocket !== null && !Array.isArray(req.websocket);
   return {
     endpoint_id:
       'endpoint_id' in obj
@@ -606,7 +693,7 @@ export function parseYamlToPayload(
       : [],
     data_file: typeof obj.data_file === 'string' ? obj.data_file : null,
     load_profile:
-      typeof obj.load_profile === 'object' && obj.load_profile !== null
+      !hasWebsocket && typeof obj.load_profile === 'object' && obj.load_profile !== null
         ? (obj.load_profile as LoadProfile)
         : null,
     skip_if:
@@ -614,7 +701,7 @@ export function parseYamlToPayload(
         ? (obj.skip_if as SkipCondition)
         : null,
     for_each:
-      typeof obj.for_each === 'object' && obj.for_each !== null
+      !hasWebsocket && typeof obj.for_each === 'object' && obj.for_each !== null
         ? (obj.for_each as ForEachSpec)
         : null,
     depends_on: Array.isArray(obj.depends_on) ? obj.depends_on.map(String) : [],
@@ -642,6 +729,8 @@ export function buildDebugDraftFromYaml(
 ): CaseDebugDraft {
   const obj = parseYamlObject(rawYaml, { requireName: false });
   const req = obj.request as Record<string, unknown>;
+  const hasWebsocket =
+    typeof req.websocket === 'object' && req.websocket !== null && !Array.isArray(req.websocket);
   return {
     name: typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : '调试草稿',
     endpoint_id:
@@ -658,7 +747,7 @@ export function buildDebugDraftFromYaml(
         ? (obj.skip_if as SkipCondition)
         : null,
     for_each:
-      typeof obj.for_each === 'object' && obj.for_each !== null
+      !hasWebsocket && typeof obj.for_each === 'object' && obj.for_each !== null
         ? (obj.for_each as ForEachSpec)
         : null,
     parameters: Array.isArray(obj.parameters)
@@ -666,7 +755,7 @@ export function buildDebugDraftFromYaml(
       : [],
     data_file: typeof obj.data_file === 'string' ? obj.data_file : null,
     load_profile:
-      typeof obj.load_profile === 'object' && obj.load_profile !== null
+      !hasWebsocket && typeof obj.load_profile === 'object' && obj.load_profile !== null
         ? (obj.load_profile as LoadProfile)
         : null,
     auth_profile: typeof obj.auth_profile === 'string' && obj.auth_profile.trim() ? obj.auth_profile.trim() : null,
@@ -684,10 +773,18 @@ export function buildDebugDraftFromForm(form: CaseFormState): CaseDebugDraft {
     extract,
     assertions,
     skip_if: form.advanced.skipIf ? clonePlainJson(form.advanced.skipIf) : null,
-    for_each: form.advanced.forEach ? clonePlainJson(form.advanced.forEach) : null,
+    for_each: form.websocketEnabled
+      ? null
+      : form.advanced.forEach
+        ? clonePlainJson(form.advanced.forEach)
+        : null,
     parameters: form.parameters,
     data_file: form.data_file || null,
-    load_profile: form.advanced.loadProfile ? clonePlainJson(form.advanced.loadProfile) : null,
+    load_profile: form.websocketEnabled
+      ? null
+      : form.advanced.loadProfile
+        ? clonePlainJson(form.advanced.loadProfile)
+        : null,
     auth_profile: form.auth_profile?.trim() ? form.auth_profile.trim() : null,
     data_checks: clonePlainJson(form.data_checks ?? []),
     pre_vars: clonePlainJson(form.pre_vars ?? []),

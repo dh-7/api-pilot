@@ -64,6 +64,7 @@ from api_pilot.engine.http_transport import (
     _send_with_safe_retry,
 )
 from api_pilot.engine.pre_vars import evaluate_pre_vars_pipeline
+from api_pilot.engine.ws_transport import _run_websocket_case_branch
 
 
 def _execute_single_request_core(
@@ -113,6 +114,17 @@ def _execute_single_request_core(
     case_id = case_payload.get("case_id")
     case_name = case_name_override or str(case_payload.get("name", ""))
     raw_request = dict(case_payload.get("request") or {})
+    raw_ws_value = raw_request.get("websocket")
+    raw_ws_config: dict[str, Any] | None = None
+    if isinstance(raw_ws_value, dict):
+        raw_ws_config = dict(raw_ws_value)
+    elif raw_ws_value is not None:
+        ws_dump = getattr(raw_ws_value, "model_dump", None)
+        if callable(ws_dump):
+            dumped_ws = ws_dump(exclude_none=True)
+            if isinstance(dumped_ws, dict):
+                raw_ws_config = dumped_ws
+    is_websocket_request = raw_ws_config is not None
     extract_rules = list(case_payload.get("extract") or [])
     assertions = list(case_payload.get("assertions") or [])
     endpoint_response_schema = case_payload.get("endpoint_response_schema")
@@ -180,6 +192,7 @@ def _execute_single_request_core(
         repeat_statuses_val: list[int] | None = None,
         repeat_json_val: list[Any] | None = None,
         sse_runtime: dict[str, Any] | None = None,
+        ws_result: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return _build_case_response_result(
             resp_obj=resp_obj,
@@ -216,6 +229,7 @@ def _execute_single_request_core(
             repeat_statuses_val=repeat_statuses_val,
             repeat_json_val=repeat_json_val,
             sse_runtime=sse_runtime,
+            ws_result=ws_result,
         )
 
     if auth_registry is not None:
@@ -319,6 +333,20 @@ def _execute_single_request_core(
         render_errors=render_errors,
     )
     unresolved_vars = find_unresolved_placeholders(rendered_request)
+    rendered_ws_config: dict[str, Any] | None = None
+    if is_websocket_request and raw_ws_config is not None:
+        rendered_ws_raw = render_template(
+            raw_ws_config,
+            context_vars=effective_context,
+            global_vars=effective_global_vars,
+            render_errors=render_errors,
+        )
+        rendered_ws_config = (
+            rendered_ws_raw if isinstance(rendered_ws_raw, dict) else dict(raw_ws_config)
+        )
+        for token in find_unresolved_placeholders(rendered_ws_config):
+            if token not in unresolved_vars:
+                unresolved_vars.append(token)
     effective_auth_header = (
         None
         if (
@@ -397,6 +425,35 @@ def _execute_single_request_core(
             used_token=seen_auth_token,
         )
     )
+
+    if is_websocket_request and rendered_ws_config is not None:
+        return _run_websocket_case_branch(
+            base_url=base_url,
+            raw_ws_config=raw_ws_config or {},
+            rendered_ws_config=rendered_ws_config,
+            raw_request=raw_request,
+            rendered_request=rendered_request,
+            request_kwargs=request_kwargs,
+            actual_request=actual_request,
+            unresolved_vars=unresolved_vars,
+            render_errors=render_errors,
+            service_urls=service_urls,
+            default_headers=default_headers,
+            effective_context=effective_context,
+            effective_global_vars=effective_global_vars,
+            allow_private_networks=allow_private_networks,
+            allowed_target_hosts=allowed_target_hosts,
+            verify_tls=verify_tls,
+            is_named_profile=is_named_profile,
+            auth_manager=auth_manager,
+            seen_auth_epoch=seen_auth_epoch,
+            allow_401_refresh=allow_401_refresh,
+            effective_coverage_points=effective_coverage_points,
+            rerun_pre_vars=_run_case_pre_vars,
+            prepare_request_kwargs_fn=active_prepare_kwargs,
+            build_error_result_fn=_build_error_result,
+            evaluate_and_pack_response_fn=_evaluate_and_pack_response,
+        )
 
     def _dispatch_transport(
         cur_kwargs: dict[str, Any],

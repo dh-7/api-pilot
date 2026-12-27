@@ -112,6 +112,10 @@ _ASSERTION_STRENGTH_WEIGHT: dict[str, int] = {
     "sse_any_data_contains": 2,
     "sse_concat_contains": 2,
     "sse_last_jsonpath_eq": 3,
+    "ws_message_count_gte": 2,
+    "ws_any_message_contains": 2,
+    "ws_last_jsonpath_eq": 3,
+    "ws_close_code_eq": 2,
     "jsonpath_ne": 2,
     "jsonpath_contains": 2,
     "jsonpath_any_eq": 2,
@@ -221,6 +225,10 @@ def _enforce_repair_invariants(
             next_req["stream_mode"] = orig_req["stream_mode"]
         else:
             next_req.pop("stream_mode", None)
+        if orig_req.get("websocket") is not None:
+            next_req["websocket"] = orig_req["websocket"]
+        else:
+            next_req.pop("websocket", None)
         enforced["request"] = next_req
     return enforced
 

@@ -43,6 +43,7 @@ def extract_variables(
     sse_concat_text: str | None = None,
     extraction_errors: list[str] | None = None,
     sensitive_values: list[str] | None = None,
+    ws_concat_text: str | None = None,
 ) -> dict[str, Any]:
     """Extract variables from JSON, Header, Cookie, Regex, Text, or Binary metadata."""
     extracted: dict[str, Any] = {}
@@ -154,6 +155,12 @@ def extract_variables(
                     value = sse_concat_text
                 else:
                     err_detail = f"Extract '{var_name}': sse_concat requires stream_mode='sse'"
+            elif expr_low == "ws_concat":
+                if ws_concat_text is not None:
+                    found = True
+                    value = ws_concat_text
+                else:
+                    err_detail = f"Extract '{var_name}': ws_concat requires websocket request"
             else:
                 found = True
                 value = body_text.strip() if expr_low == "strip" else body_text

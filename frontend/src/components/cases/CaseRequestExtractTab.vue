@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import {
+  NAlert,
   NButton,
   NCheckbox,
   NCollapse,
@@ -13,16 +14,19 @@ import {
   NRadioGroup,
   NSelect,
   NSpace,
+  NSwitch,
   NTag,
   type SelectOption,
 } from 'naive-ui';
 import { Plus, Trash2 } from 'lucide-vue-next';
 import type { ExtractMatchMode, ExtractRule, ExtractSource, PreVarStep } from '@/api/types';
 import MultipartBodyEditor from '@/components/cases/MultipartBodyEditor.vue';
+import WebSocketSpecEditor from '@/components/cases/WebSocketSpecEditor.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import KeyValueEditor from '@/components/common/KeyValueEditor.vue';
 import PreVarsEditor from '@/components/common/PreVarsEditor.vue';
 import TemplateInsertPopover from '@/components/common/TemplateInsertPopover.vue';
+import { createDefaultWebSocketSpec } from '@/utils/caseFormHelpers';
 import {
   BINARY_EXTRACT_OPTIONS,
   EXTRACT_MATCH_MODE_OPTIONS,
@@ -81,6 +85,27 @@ function handleBodyModeChange(val: CaseFormState['bodyMode']): void {
   emit('patch', { bodyMode: val });
 }
 
+function handleWebSocketToggle(enabled: boolean): void {
+  if (!enabled) {
+    emit('patch', { websocketEnabled: false });
+    return;
+  }
+  emit('patch', {
+    websocketEnabled: true,
+    websocket: props.form.websocket ?? createDefaultWebSocketSpec(),
+    method: 'GET',
+    bodyMode: 'none',
+    advanced: {
+      ...props.form.advanced,
+      sseStream: null,
+      pollUntil: null,
+      repeat: 1,
+      loadProfile: null,
+      forEach: null,
+    },
+  });
+}
+
 function updateExtractField(idx: number, patch: Partial<ExtractRule>): void {
   const current = props.form.extract[idx];
   if (!current) return;
@@ -111,6 +136,7 @@ defineExpose({ focusPathInput });
         <NSelect
           :value="form.method"
           :options="METHOD_OPTIONS"
+          :disabled="form.websocketEnabled"
           @update:value="(val) => emit('patch', { method: val })"
         />
       </NFormItem>
@@ -214,10 +240,38 @@ defineExpose({ focusPathInput });
       />
     </NFormItem>
 
+    <NFormItem label="WebSocket 会话模式">
+      <NSpace align="center" :size="10" wrap>
+        <NSwitch
+          :value="form.websocketEnabled"
+          @update:value="handleWebSocketToggle"
+        />
+        <span class="ws-mode-hint">
+          启用原生 WebSocket 多步收发（固定 GET，与请求体、SSE 等互斥）
+        </span>
+      </NSpace>
+    </NFormItem>
+
+    <NSpace
+      v-if="form.websocketEnabled"
+      vertical
+      :size="8"
+      style="width: 100%; margin-bottom: 12px"
+    >
+      <NAlert type="info" size="small">
+        WebSocket 模式固定使用 GET 方法，与 JSON/Form/Raw/GraphQL 请求体、SSE 流式、异步轮询、并发压测、集合循环及重放次数 &gt; 1 互斥；启用时已自动切换为 GET 并清理冲突配置。
+      </NAlert>
+      <WebSocketSpecEditor
+        :model-value="form.websocket"
+        @update:model-value="(val) => emit('patch', { websocket: val })"
+      />
+    </NSpace>
+
     <NFormItem label="请求体类型">
       <NRadioGroup
         :value="form.bodyMode"
         size="small"
+        :disabled="form.websocketEnabled"
         @update:value="(val) => handleBodyModeChange(val)"
       >
         <NRadioButton value="none">无 Body</NRadioButton>
@@ -229,7 +283,7 @@ defineExpose({ focusPathInput });
       </NRadioGroup>
     </NFormItem>
 
-    <NSpace v-if="form.bodyMode === 'graphql'" vertical style="width: 100%; margin-bottom: 12px" :size="8">
+    <NSpace v-if="!form.websocketEnabled && form.bodyMode === 'graphql'" vertical style="width: 100%; margin-bottom: 12px" :size="8">
       <NFormItem label="Operation Name（可选）">
         <NInput
           :value="form.graphqlOperationName"
@@ -281,7 +335,7 @@ defineExpose({ focusPathInput });
       </NFormItem>
     </NSpace>
 
-    <NFormItem v-else-if="form.bodyMode === 'json'" label="JSON Body">
+    <NFormItem v-else-if="!form.websocketEnabled && form.bodyMode === 'json'" label="JSON Body">
       <CodeEditor
         ref="jsonBodyEditorRef"
         :model-value="form.jsonBodyRaw"
@@ -299,7 +353,7 @@ defineExpose({ focusPathInput });
       </CodeEditor>
     </NFormItem>
 
-    <NFormItem v-else-if="form.bodyMode === 'form'" label="Form Body (application/x-www-form-urlencoded)">
+    <NFormItem v-else-if="!form.websocketEnabled && form.bodyMode === 'form'" label="Form Body (application/x-www-form-urlencoded)">
       <KeyValueEditor
         :model-value="form.formBody"
         raw-string
@@ -310,14 +364,14 @@ defineExpose({ focusPathInput });
       />
     </NFormItem>
 
-    <NFormItem v-else-if="form.bodyMode === 'multipart'" label="Multipart 表单 / 文件上传">
+    <NFormItem v-else-if="!form.websocketEnabled && form.bodyMode === 'multipart'" label="Multipart 表单 / 文件上传">
       <MultipartBodyEditor
         :model-value="form.multipartBody"
         @update:model-value="(val) => emit('patch', { multipartBody: val })"
       />
     </NFormItem>
 
-    <NFormItem v-else-if="form.bodyMode === 'raw'" label="Raw Body（支持畸形 JSON 或 text/plain）">
+    <NFormItem v-else-if="!form.websocketEnabled && form.bodyMode === 'raw'" label="Raw Body（支持畸形 JSON 或 text/plain）">
       <NSpace vertical style="width: 100%" :size="4">
         <NSpace justify="end">
           <TemplateInsertPopover
@@ -439,6 +493,11 @@ defineExpose({ focusPathInput });
   display: grid;
   grid-template-columns: 130px 1fr 170px;
   gap: 12px;
+}
+
+.ws-mode-hint {
+  font-size: 12px;
+  color: var(--ap-text-3);
 }
 
 .extract-card {

@@ -154,6 +154,8 @@ def _apply_h8_load_assertion_guard(
     preferred_load_profile: LoadProfile | None,
 ) -> tuple[TestCaseSpec, list[HygieneWarning]]:
     """H8：负载性能断言缺少 load_profile 时自动补齐默认档位，冲突或非压测用例则剥离。"""
+    if spec.request.websocket is not None:
+        return spec, []
     if spec.parameters or spec.data_file:
         return spec, []
     if spec.load_profile is not None:

@@ -36,6 +36,8 @@ def _apply_h3_schema_assertion(
     observation: ProbeObservation | None,
 ) -> tuple[TestCaseSpec, list[HygieneWarning]]:
     warnings: list[HygieneWarning] = []
+    if spec.request.websocket is not None:
+        return spec, warnings
     if spec.case_type != "positive":
         return spec, warnings
     if (
@@ -427,6 +429,8 @@ def _apply_h13_no_body_status_guard(
     spec: TestCaseSpec,
 ) -> tuple[TestCaseSpec, list[HygieneWarning]]:
     """H13：HEAD 或期望含 204/205/304 的用例剥离无意义 JSON/Schema 响应体断言。"""
+    if spec.request.websocket is not None:
+        return spec, []
     if spec.parameters or spec.data_file:
         return spec, []
     is_head = spec.request.method.upper() == "HEAD"

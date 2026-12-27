@@ -12,8 +12,8 @@ from threading import RLock
 from typing import Annotated, Any
 
 import jwt
-from fastapi import Depends, FastAPI, HTTPException, Query, status
-from fastapi.responses import StreamingResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -684,6 +684,108 @@ async def demo_secure_sse_stream(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+def _resolve_ws_user(auth_header: str | None) -> _UserRecord | None:
+    """复用靶场 JWT 校验逻辑解析 WebSocket 握手 Bearer 令牌。"""
+    if not auth_header:
+        return None
+    scheme, _, credentials = auth_header.partition(" ")
+    token = credentials.strip()
+    if scheme.strip().lower() != "bearer" or not token:
+        return None
+    try:
+        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
+        subject = payload.get("sub")
+        user_id = int(subject) if subject is not None else -1
+    except (jwt.InvalidTokenError, ValueError, TypeError):
+        return None
+    with _store.lock:
+        return _store.users.get(user_id)
+
+
+def _parse_ws_echo_payload(raw_text: str) -> tuple[bool, Any]:
+    """解析 WebSocket 回显消息，返回 (是否请求优雅关闭, 回显数据)。"""
+    stripped = raw_text.strip()
+    if stripped == "close":
+        return True, None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("action") == "close":
+        return True, None
+    return False, parsed if parsed is not None else raw_text
+
+
+async def _receive_ws_text(websocket: WebSocket) -> str | None:
+    """读取下一帧文本消息（二进制帧按 UTF-8 解码），断开时返回 None。"""
+    message = await websocket.receive()
+    if message.get("type") == "websocket.disconnect":
+        return None
+    text_value = message.get("text")
+    if isinstance(text_value, str):
+        return text_value
+    bytes_value = message.get("bytes")
+    if isinstance(bytes_value, bytes):
+        return bytes_value.decode("utf-8", errors="replace")
+    return ""
+
+
+@app.websocket("/ws/echo")
+async def demo_ws_echo(websocket: WebSocket) -> None:
+    """内置离线 WebSocket 回显靶场端点（文本/JSON 回显与优雅关闭）。"""
+    await websocket.accept()
+    seq = 0
+    try:
+        while True:
+            raw_text = await _receive_ws_text(websocket)
+            if raw_text is None:
+                return
+            should_close, echo_value = _parse_ws_echo_payload(raw_text)
+            if should_close:
+                await websocket.close(code=1000)
+                return
+            seq += 1
+            await websocket.send_json({"echo": echo_value, "seq": seq})
+    except WebSocketDisconnect:
+        return
+
+
+@app.websocket("/ws/secure-echo")
+async def demo_ws_secure_echo(websocket: WebSocket) -> None:
+    """带 JWT 握手鉴权的离线 WebSocket 回显靶场端点。"""
+    user = _resolve_ws_user(websocket.headers.get("authorization"))
+    if user is None:
+        extensions = websocket.scope.get("extensions")
+        if isinstance(extensions, dict) and "websocket.http.response" in extensions:
+            await websocket.send_denial_response(
+                JSONResponse(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    content={"detail": "Invalid or missing access token"},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            )
+            return
+        await websocket.accept()
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    try:
+        while True:
+            raw_text = await _receive_ws_text(websocket)
+            if raw_text is None:
+                return
+            should_close, echo_value = _parse_ws_echo_payload(raw_text)
+            if should_close:
+                await websocket.close(code=1000)
+                return
+            await websocket.send_json({"user": user.username, "echo": echo_value})
+    except WebSocketDisconnect:
+        return
+
+
+# WebSocket 路由天然不进入 OpenAPI 契约（保持既有 7 路径 8 操作零回归）
 
 
 class _GraphQLDemoRequest(BaseModel):

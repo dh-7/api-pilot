@@ -1,4 +1,4 @@
-import type { DataCheckRule, HttpMethod, PreVarStep } from '@/api/types';
+import type { DataCheckRule, HttpMethod, PreVarStep, WebSocketSpec } from '@/api/types';
 
 export const MAX_QUICK_DEBUG_TABS = 10;
 export const MAX_QUICK_DEBUG_HISTORY = 30;
@@ -39,6 +39,8 @@ export interface QuickDebugTabDraft {
   sseMaxEvents?: number | null;
   sseStreamTimeoutMs?: number | null;
   sseStopOnData?: string;
+  websocketEnabled?: boolean;
+  websocket?: WebSocketSpec | null;
   authProfile: string | null;
   preVars?: PreVarStep[];
   dataChecks?: DataCheckRule[];
@@ -107,6 +109,51 @@ function sanitizeCookiesForSession(cookies: Record<string, unknown>): Record<str
     }
   }
   return out;
+}
+
+function sanitizeWebSocketValueForSession(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return sanitizeRawTextForSession(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeWebSocketValueForSession(item));
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_KEY_RE.test(k) && v !== null && v !== undefined && v !== '' && !isPlaceholder(v)) {
+        out[k] = '';
+      } else {
+        out[k] = sanitizeWebSocketValueForSession(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+/** 对 WebSocket steps 的出站 data 同时执行敏感键与内联密文（Bearer/sk-/key=value）脱敏。 */
+function sanitizeWebSocketSpecForSession(
+  spec: WebSocketSpec | null | undefined,
+): WebSocketSpec | null | undefined {
+  if (spec === null) return null;
+  if (!spec || typeof spec !== 'object') return spec;
+  const steps = Array.isArray(spec.steps)
+    ? spec.steps.map((step) => {
+        if (!step || typeof step !== 'object') return step;
+        const next: WebSocketSpec['steps'][number] = { ...step };
+        if (next.action === 'send_text' && typeof next.data === 'string') {
+          next.data = sanitizeRawTextForSession(next.data);
+        } else if (next.data !== undefined && next.data !== null) {
+          next.data = sanitizeWebSocketValueForSession(next.data);
+        }
+        return next;
+      })
+    : [];
+  return {
+    ...spec,
+    steps,
+  };
 }
 
 function sanitizeRedisArgsForSession(args: unknown[]): string[] {
@@ -237,6 +284,12 @@ export function sanitizeDraftForSession(draft: QuickDebugTabDraft): QuickDebugTa
       ? { sseStreamTimeoutMs: draft.sseStreamTimeoutMs }
       : {}),
     ...(draft.sseStopOnData !== undefined ? { sseStopOnData: draft.sseStopOnData } : {}),
+    ...(draft.websocketEnabled !== undefined
+      ? { websocketEnabled: Boolean(draft.websocketEnabled) }
+      : {}),
+    ...(draft.websocket !== undefined
+      ? { websocket: sanitizeWebSocketSpecForSession(draft.websocket) }
+      : {}),
     authProfile: draft.authProfile,
     preVars: sanitizePreVarsForSession(draft.preVars),
     dataChecks: safeDataChecks,
@@ -277,7 +330,11 @@ export function loadQuickDebugTabs(pid: number): QuickDebugTabDraft[] {
     const raw = sessionStorage.getItem(tabsStorageKey(pid));
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed.slice(0, MAX_QUICK_DEBUG_TABS) as QuickDebugTabDraft[]) : [];
+    return Array.isArray(parsed)
+      ? (parsed.slice(0, MAX_QUICK_DEBUG_TABS) as QuickDebugTabDraft[]).map((draft) =>
+          sanitizeDraftForSession(draft),
+        )
+      : [];
   } catch {
     return [];
   }
@@ -300,7 +357,10 @@ export function loadQuickDebugHistory(pid: number): QuickDebugHistoryEntry[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     return Array.isArray(parsed)
-      ? (parsed.slice(0, MAX_QUICK_DEBUG_HISTORY) as QuickDebugHistoryEntry[])
+      ? (parsed.slice(0, MAX_QUICK_DEBUG_HISTORY) as QuickDebugHistoryEntry[]).map((entry) => ({
+          ...entry,
+          draft: entry.draft ? sanitizeDraftForSession(entry.draft) : entry.draft,
+        }))
       : [];
   } catch {
     return [];

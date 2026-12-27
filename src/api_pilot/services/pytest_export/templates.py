@@ -74,7 +74,15 @@ import string
 import time
 import uuid
 from typing import Any
-from urllib.parse import quote, unquote, urljoin, urlsplit
+from urllib.parse import (
+    parse_qsl,
+    quote,
+    unquote,
+    urlencode,
+    urljoin,
+    urlsplit,
+    urlunsplit,
+)
 
 import httpx
 from jsonpath_ng.ext import parse as jsonpath_parse
@@ -386,6 +394,330 @@ def resolve_url(base_url: str, service_urls: dict[str, str], raw_path: str) -> s
     return f"{base_url.rstrip('/')}/{raw_path.lstrip('/')}"
 
 
+def _resolve_ws_url(
+    base_url: str,
+    service_urls: dict[str, str],
+    raw_path: str,
+    query: Any,
+) -> str:
+    if raw_path.lower().startswith(("ws://", "wss://")):
+        base_ws = raw_path
+    else:
+        resolved = resolve_url(base_url, service_urls, raw_path)
+        parts = urlsplit(resolved)
+        scheme_map = {"http": "ws", "https": "wss", "ws": "ws", "wss": "wss"}
+        mapped = scheme_map.get(parts.scheme.lower())
+        if mapped is None:
+            raise ValueError(f"Unsupported WebSocket scheme: {parts.scheme!r}")
+        base_ws = urlunsplit((mapped, parts.netloc, parts.path or "/", parts.query, ""))
+    parts = urlsplit(base_ws)
+    query_pairs = list(parse_qsl(parts.query, keep_blank_values=True))
+    if isinstance(query, dict):
+        for key, value in query.items():
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    if item is not None:
+                        query_pairs.append((str(key), str(item)))
+            else:
+                query_pairs.append((str(key), str(value)))
+    final_query = urlencode(query_pairs, doseq=True) if query_pairs else ""
+    return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", final_query, ""))
+
+
+def _ws_json_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    return bool(left == right)
+
+
+def _resolve_ws_metrics(ws_metrics: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(ws_metrics, dict):
+        return None
+    inner = ws_metrics.get("websocket")
+    if isinstance(inner, dict):
+        merged = dict(inner)
+        if ws_metrics.get("ttfb_ms") is not None and merged.get("ttfb_ms") is None:
+            merged["ttfb_ms"] = ws_metrics.get("ttfb_ms")
+        return merged
+    return ws_metrics
+
+
+def _ws_empty_result(
+    ws_url: str,
+    status_code: int,
+    headers: dict[str, str],
+    duration_ms: int,
+) -> dict[str, Any]:
+    return {
+        "status_code": status_code,
+        "ttfb_ms": duration_ms,
+        "duration_ms": duration_ms,
+        "headers": headers,
+        "text": "",
+        "json": None,
+        "websocket": {
+            "url": ws_url,
+            "subprotocol": None,
+            "close_code": 1000,
+            "message_count": 0,
+            "truncated": False,
+            "messages": [],
+            "concat_text": "",
+            "last_json": None,
+            "ttfb_ms": duration_ms,
+        },
+    }
+
+
+def _execute_ws_session(
+    ws_url: str,
+    ws_cfg: dict[str, Any],
+    headers: dict[str, str],
+    ctx: dict[str, Any],
+) -> dict[str, Any]:
+    import websockets.exceptions
+    import websockets.sync.client
+
+    started = time.perf_counter()
+    raw_steps = ws_cfg.get("steps")
+    steps = raw_steps if isinstance(raw_steps, list) else []
+    connect_timeout_s = max(
+        0.1,
+        float(ws_cfg.get("connect_timeout_ms") or 5000) / 1000.0,
+    )
+    max_messages = max(1, int(ws_cfg.get("max_messages") or 100))
+    max_bytes = max(1024, int(ws_cfg.get("max_message_bytes") or 262144))
+    raw_subprotocols = ws_cfg.get("subprotocols")
+    subprotocols = (
+        [str(item).strip() for item in raw_subprotocols if str(item).strip()]
+        if isinstance(raw_subprotocols, list)
+        else []
+    )
+    messages: list[dict[str, Any]] = []
+    concat_parts: list[str] = []
+    last_json: Any = None
+    truncated = False
+    close_code: int | None = None
+    response_headers: dict[str, str] = {}
+    negotiated: str | None = None
+    handshake_ms = 0
+
+    def _close_code_of(exc: Any, ws_obj: Any) -> int:
+        rcvd = getattr(exc, "rcvd", None)
+        code = getattr(rcvd, "code", None)
+        if isinstance(code, int):
+            return code
+        ws_code = getattr(ws_obj, "close_code", None)
+        if isinstance(ws_code, int):
+            return ws_code
+        return 1000
+
+    try:
+        with websockets.sync.client.connect(
+            ws_url,
+            additional_headers=headers or None,
+            subprotocols=subprotocols or None,
+            proxy=None,
+            max_size=max_bytes,
+            open_timeout=connect_timeout_s,
+            close_timeout=5,
+        ) as ws:
+            handshake_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+            handshake_resp = getattr(ws, "response", None)
+            raw_headers = getattr(handshake_resp, "headers", None)
+            if raw_headers is not None:
+                try:
+                    response_headers = {str(k): str(v) for k, v in raw_headers.items()}
+                except (TypeError, ValueError):
+                    response_headers = {}
+            subproto = getattr(ws, "subprotocol", None)
+            negotiated = subproto if isinstance(subproto, str) else None
+            for raw_step in steps:
+                if not isinstance(raw_step, dict):
+                    continue
+                action = str(raw_step.get("action") or "").strip()
+                raw_timeout = raw_step.get("timeout_ms")
+                if (
+                    isinstance(raw_timeout, (int, float))
+                    and not isinstance(raw_timeout, bool)
+                    and raw_timeout > 0
+                ):
+                    step_timeout_s = max(0.1, float(raw_timeout) / 1000.0)
+                else:
+                    step_timeout_s = connect_timeout_s
+                if action == "wait_ms":
+                    raw_wait = raw_step.get("data")
+                    if (
+                        isinstance(raw_wait, int)
+                        and not isinstance(raw_wait, bool)
+                        and raw_wait > 0
+                    ):
+                        time.sleep(min(raw_wait, 60000) / 1000.0)
+                    continue
+                if action == "send_text":
+                    rendered = render(raw_step.get("data"), ctx)
+                    if isinstance(rendered, str):
+                        text_out = rendered
+                    elif rendered is None:
+                        text_out = ""
+                    else:
+                        text_out = str(rendered)
+                    if len(text_out.encode("utf-8")) > max_bytes:
+                        raise ValueError(
+                            "WebSocket outbound message exceeds max_message_bytes "
+                            f"({max_bytes})"
+                        )
+                    try:
+                        ws.send(text_out)
+                    except websockets.exceptions.ConnectionClosed as exc:
+                        close_code = _close_code_of(exc, ws)
+                        break
+                    continue
+                if action == "send_json":
+                    payload_out = render(raw_step.get("data"), ctx)
+                    text_out = json.dumps(payload_out, ensure_ascii=False, allow_nan=False)
+                    if len(text_out.encode("utf-8")) > max_bytes:
+                        raise ValueError(
+                            "WebSocket outbound message exceeds max_message_bytes "
+                            f"({max_bytes})"
+                        )
+                    try:
+                        ws.send(text_out)
+                    except websockets.exceptions.ConnectionClosed as exc:
+                        close_code = _close_code_of(exc, ws)
+                        break
+                    continue
+                if action == "recv":
+                    if len(messages) >= max_messages:
+                        truncated = True
+                        break
+                    try:
+                        incoming = ws.recv(timeout=step_timeout_s)
+                    except TimeoutError as exc:
+                        raise TimeoutError(
+                            f"WebSocket recv timed out after {int(step_timeout_s * 1000)}ms"
+                        ) from exc
+                    except websockets.exceptions.ConnectionClosed as exc:
+                        close_code = _close_code_of(exc, ws)
+                        if close_code == 1009:
+                            truncated = True
+                        break
+                    if isinstance(incoming, bytes):
+                        frame_type = "binary"
+                        if len(incoming) > max_bytes:
+                            truncated = True
+                            incoming = incoming[:max_bytes]
+                        data_text = incoming.decode("utf-8", errors="replace")
+                    else:
+                        frame_type = "text"
+                        data_text = str(incoming)
+                        encoded = data_text.encode("utf-8")
+                        if len(encoded) > max_bytes:
+                            truncated = True
+                            data_text = encoded[:max_bytes].decode("utf-8", errors="replace")
+                    expect_contains = raw_step.get("expect_contains")
+                    if isinstance(expect_contains, str) and expect_contains:
+                        rendered_expect = render(expect_contains, ctx)
+                        expect_text = (
+                            rendered_expect
+                            if isinstance(rendered_expect, str)
+                            else str(rendered_expect)
+                        )
+                        if expect_text and expect_text not in data_text:
+                            raise ValueError(
+                                "WebSocket recv message does not contain expected substring "
+                                f"{expect_text!r}"
+                            )
+                    parsed_frame = None
+                    if data_text.strip():
+                        try:
+                            parsed_frame = json.loads(data_text.strip())
+                        except ValueError:
+                            parsed_frame = None
+                    last_json = parsed_frame
+                    offset_ms = max(
+                        0,
+                        int(round((time.perf_counter() - started) * 1000)),
+                    )
+                    messages.append(
+                        {
+                            "index": len(messages),
+                            "type": frame_type,
+                            "data": data_text,
+                            "json": parsed_frame,
+                            "offset_ms": offset_ms,
+                        }
+                    )
+                    concat_parts.append(data_text)
+                    if len(messages) >= max_messages:
+                        truncated = True
+                        break
+                    continue
+                raise ValueError(f"Unsupported WebSocket step action: {action!r}")
+            ws_close = getattr(ws, "close_code", None)
+            if close_code is None and isinstance(ws_close, int):
+                close_code = ws_close
+        after_close = getattr(ws, "close_code", None)
+        if close_code is None and isinstance(after_close, int):
+            close_code = after_close
+    except websockets.exceptions.InvalidStatus as exc:
+        duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+        response_obj = getattr(exc, "response", None)
+        status_code = int(getattr(response_obj, "status_code", 0) or 0)
+        raw_headers = getattr(response_obj, "headers", None)
+        headers_out: dict[str, str] = {}
+        if raw_headers is not None:
+            try:
+                headers_out = {str(k): str(v) for k, v in raw_headers.items()}
+            except (TypeError, ValueError):
+                headers_out = {}
+        return _ws_empty_result(ws_url, status_code, headers_out, duration_ms)
+    except ValueError as exc:
+        redirect_cause = exc.__cause__
+        if isinstance(redirect_cause, websockets.exceptions.InvalidStatus):
+            duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+            response_obj = redirect_cause.response
+            raw_headers = getattr(response_obj, "headers", None)
+            headers_out = {}
+            if raw_headers is not None:
+                try:
+                    headers_out = {str(k): str(v) for k, v in raw_headers.items()}
+                except (TypeError, ValueError):
+                    headers_out = {}
+            return _ws_empty_result(
+                ws_url,
+                int(getattr(response_obj, "status_code", 0) or 0),
+                headers_out,
+                duration_ms,
+            )
+        raise
+
+    duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+    concat_text = "".join(concat_parts)
+    final_close = close_code if close_code is not None else 1000
+    return {
+        "status_code": 101,
+        "ttfb_ms": handshake_ms,
+        "duration_ms": duration_ms,
+        "headers": response_headers,
+        "text": concat_text[:16384],
+        "json": last_json,
+        "websocket": {
+            "url": ws_url,
+            "subprotocol": negotiated,
+            "close_code": final_close,
+            "message_count": len(messages),
+            "truncated": truncated,
+            "messages": messages,
+            "concat_text": concat_text,
+            "last_json": last_json,
+            "ttfb_ms": handshake_ms,
+        },
+    }
+
+
 def _parse_exists_expected(expected: Any) -> bool:
     if expected is None:
         return True
@@ -414,6 +746,7 @@ def extract_vars(
     ctx: dict[str, Any],
     *,
     sse_concat_text: str | None = None,
+    ws_concat_text: str | None = None,
 ) -> None:
     for rule in rules or []:
         var_name = rule.get("var_name")
@@ -438,11 +771,15 @@ def extract_vars(
             if m:
                 found = [m.group(1) if m.groups() else m.group(0)]
         elif source == "text":
-            if expr.lower() == "sse_concat":
+            expr_low = expr.lower()
+            if expr_low == "sse_concat":
                 if sse_concat_text is not None:
                     found = [sse_concat_text]
+            elif expr_low == "ws_concat":
+                if ws_concat_text is not None:
+                    found = [ws_concat_text]
             else:
-                found = [resp.text.strip() if expr.lower() == "strip" else resp.text]
+                found = [resp.text.strip() if expr_low == "strip" else resp.text]
         if not found:
             if "default" in rule and rule["default"] is not None:
                 ctx[var_name] = rule["default"]
@@ -469,6 +806,7 @@ def check_assertions(
     ctx: dict[str, Any],
     repeat_statuses: list[int] | None = None,
     sse_metrics: dict[str, Any] | None = None,
+    ws_metrics: dict[str, Any] | None = None,
 ) -> None:
     for rule in assertions or []:
         a_type = rule.get("type")
@@ -544,11 +882,17 @@ def check_assertions(
         elif a_type == "repeat_statuses_eq" and repeat_statuses is not None:
             assert repeat_statuses == expected, f"repeat statuses {repeat_statuses} != {expected}"
         elif a_type == "ttfb_lt":
-            assert sse_metrics is not None and sse_metrics.get("ttfb_ms") is not None, (
-                "ttfb_lt requires stream_mode='sse'"
+            actual_ttfb: Any = None
+            ws_info = _resolve_ws_metrics(ws_metrics)
+            if sse_metrics is not None and sse_metrics.get("ttfb_ms") is not None:
+                actual_ttfb = sse_metrics.get("ttfb_ms")
+            elif ws_info is not None and ws_info.get("ttfb_ms") is not None:
+                actual_ttfb = ws_info.get("ttfb_ms")
+            assert actual_ttfb is not None, (
+                "ttfb_lt requires stream_mode='sse' or websocket"
             )
-            assert float(sse_metrics["ttfb_ms"]) < float(expected), (
-                f"ttfb {sse_metrics['ttfb_ms']}ms >= {expected}ms"
+            assert float(actual_ttfb) < float(expected), (
+                f"ttfb {actual_ttfb}ms >= {expected}ms"
             )
         elif a_type == "sse_event_count_gte":
             assert sse_metrics is not None, "sse_event_count_gte requires stream_mode='sse'"
@@ -578,6 +922,95 @@ def check_assertions(
             assert vals and vals[0] == expected and not (
                 isinstance(vals[0], bool) ^ isinstance(expected, bool)
             ), f"SSE last {target}: {vals} != {expected!r}"
+        elif a_type == "ws_message_count_gte":
+            ws_info = _resolve_ws_metrics(ws_metrics)
+            assert ws_info is not None, "ws_message_count_gte requires websocket request"
+            raw_count = ws_info.get("message_count")
+            if raw_count is None and isinstance(ws_info.get("messages"), list):
+                raw_count = len(ws_info["messages"])
+            actual_count = int(raw_count or 0)
+            assert actual_count >= int(expected), (
+                f"WebSocket message_count {actual_count} < {expected}"
+            )
+        elif a_type == "ws_any_message_contains":
+            ws_info = _resolve_ws_metrics(ws_metrics)
+            assert ws_info is not None, (
+                "ws_any_message_contains requires websocket request"
+            )
+            needle = "" if expected is None else str(expected)
+            assert needle, "ws_any_message_contains requires a non-empty expected substring"
+            raw_messages = ws_info.get("messages")
+            message_list = raw_messages if isinstance(raw_messages, list) else []
+            matched = False
+            for msg in message_list:
+                if isinstance(msg, str):
+                    if needle in msg:
+                        matched = True
+                        break
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                candidates: list[str] = []
+                msg_data = msg.get("data")
+                if msg_data is None:
+                    msg_data = msg.get("text")
+                if msg_data is not None:
+                    candidates.append(str(msg_data))
+                msg_json = msg.get("json")
+                if msg_json is not None:
+                    try:
+                        candidates.append(json.dumps(msg_json, ensure_ascii=False))
+                    except (TypeError, ValueError):
+                        pass
+                if any(needle in candidate for candidate in candidates):
+                    matched = True
+                    break
+            assert matched, f"No WebSocket message contained {needle!r}"
+        elif a_type == "ws_last_jsonpath_eq":
+            ws_info = _resolve_ws_metrics(ws_metrics)
+            assert ws_info is not None, (
+                "ws_last_jsonpath_eq requires websocket request"
+            )
+            if "last_json" in ws_info:
+                last_ws_json = ws_info.get("last_json")
+            else:
+                last_ws_json = resp_json
+            assert last_ws_json is not None, (
+                "No valid JSON frame found in WebSocket session"
+            )
+            vals = _jsonpath_values(last_ws_json, target)
+            assert vals and _ws_json_equal(vals[0], expected), (
+                f"WebSocket last {target}: {vals} != {expected!r}"
+            )
+        elif a_type == "ws_close_code_eq":
+            ws_info = _resolve_ws_metrics(ws_metrics)
+            assert ws_info is not None, "ws_close_code_eq requires websocket request"
+            raw_close = ws_info.get("close_code")
+            try:
+                actual_close = int(raw_close)
+            except (TypeError, ValueError):
+                raise AssertionError(
+                    f"WebSocket close_code unavailable: {raw_close!r}"
+                ) from None
+            if isinstance(expected, list):
+                matched_close = False
+                for item in expected:
+                    if isinstance(item, bool):
+                        continue
+                    try:
+                        if int(item) == actual_close:
+                            matched_close = True
+                            break
+                    except (TypeError, ValueError):
+                        continue
+            else:
+                try:
+                    matched_close = actual_close == int(expected)
+                except (TypeError, ValueError):
+                    matched_close = False
+            assert matched_close, (
+                f"WebSocket close_code expected {expected!r}, got {actual_close}"
+            )
 
 
 def _should_skip(skip_if: dict[str, Any] | None, ctx: dict[str, Any]) -> str | None:
@@ -806,6 +1239,41 @@ def run_case(
     is_sse = str(req.get("stream_mode") or "").strip().lower() == "sse"
     if is_sse and not any(k.lower() == "accept" for k in headers):
         headers["Accept"] = "text/event-stream"
+
+    ws_cfg = req.get("websocket")
+    if isinstance(ws_cfg, dict) and ws_cfg:
+        ws_url = _resolve_ws_url(base_url, service_urls, path, query)
+        ws_result = _execute_ws_session(ws_url, ws_cfg, headers, ctx)
+        ws_metrics = ws_result.get("websocket")
+        if not isinstance(ws_metrics, dict):
+            ws_metrics = {}
+        ws_headers = ws_result.get("headers")
+        ws_resp = httpx.Response(
+            status_code=int(ws_result.get("status_code") or 0),
+            headers=ws_headers if isinstance(ws_headers, dict) else {},
+            content=str(ws_result.get("text") or "").encode("utf-8"),
+        )
+        ws_duration = float(ws_result.get("duration_ms") or 0)
+        extract_vars(
+            case_def.get("extract") or [],
+            ws_resp,
+            ws_result.get("json"),
+            ctx,
+            ws_concat_text=str(ws_metrics.get("concat_text") or ""),
+        )
+        check_assertions(
+            case_def.get("assertions") or [],
+            ws_resp,
+            ws_result.get("json"),
+            ws_duration,
+            ctx,
+            ws_metrics=ws_metrics,
+        )
+        if case_def.get("data_checks"):
+            import pytest
+
+            pytest.skip("Requires external data_source configuration for data_checks")
+        return
 
     def _send_sse_once() -> tuple[httpx.Response, dict[str, Any], float]:
         max_events = max(1, min(500, int(req.get("max_events") or 100)))

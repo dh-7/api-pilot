@@ -1,4 +1,4 @@
-"""38 类断言评估器（含 5 类 SSE 流式断言）与 OpenAPI JSON Schema 归一化校验。"""
+"""42 类断言评估器（含 5 类 SSE 与 4 类 WebSocket 断言）与 JSON Schema 归一化校验。"""
 
 from __future__ import annotations
 
@@ -209,6 +209,29 @@ def _body_text(response_text: str | None, response_json: Any) -> str:
     return json.dumps(response_json, ensure_ascii=False) if response_json is not None else ""
 
 
+def _resolve_ws_metrics(
+    ws_metrics: dict[str, Any] | None,
+    actual_response: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """归一化 WebSocket 指标来源，兼容 ws_metrics 参数与 actual_response['websocket']。"""
+    if isinstance(ws_metrics, dict):
+        inner = ws_metrics.get("websocket")
+        source = inner if isinstance(inner, dict) else ws_metrics
+        if "ttfb_ms" in ws_metrics and "ttfb_ms" not in source:
+            return {**source, "ttfb_ms": ws_metrics["ttfb_ms"]}
+        return source
+    if isinstance(actual_response, dict):
+        inner = actual_response.get("websocket")
+        if isinstance(inner, dict):
+            enriched = dict(inner)
+            if actual_response.get("ttfb_ms") is not None and enriched.get("ttfb_ms") is None:
+                enriched["ttfb_ms"] = actual_response.get("ttfb_ms")
+            if actual_response.get("text") is not None and "text" not in enriched:
+                enriched["text"] = actual_response.get("text")
+            return enriched
+    return None
+
+
 def evaluate_assertions(
     assertions: list[dict[str, Any]],
     *,
@@ -226,6 +249,8 @@ def evaluate_assertions(
     repeat_statuses: list[int] | None = None,
     repeat_responses_json: list[Any] | None = None,
     sse_metrics: dict[str, Any] | None = None,
+    ws_metrics: dict[str, Any] | None = None,
+    actual_response: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate all configured assertions (rendering {{var}} templates) and return results."""
     results: list[dict[str, Any]] = []
@@ -675,17 +700,35 @@ def evaluate_assertions(
                         error = f"{metric_key}={a_num} was not {op_desc} {e_num}"
 
         elif assertion_type == "ttfb_lt":
-            if not isinstance(sse_metrics, dict) or sse_metrics.get("ttfb_ms") is None:
-                error = "SSE metric 'ttfb_ms' not available (requires stream_mode='sse')"
+            ttfb_source: str | None = None
+            ttfb_value: Any = None
+            if isinstance(sse_metrics, dict) and sse_metrics.get("ttfb_ms") is not None:
+                ttfb_source = "SSE"
+                ttfb_value = sse_metrics["ttfb_ms"]
             else:
-                actual = sse_metrics["ttfb_ms"]
+                ws_info = _resolve_ws_metrics(ws_metrics, actual_response)
+                if ws_info is not None and ws_info.get("ttfb_ms") is not None:
+                    ttfb_source = "WebSocket"
+                    ttfb_value = ws_info["ttfb_ms"]
+            if ttfb_source is None:
+                if ws_metrics is not None or actual_response is not None:
+                    error = (
+                        "TTFB metric 'ttfb_ms' not available "
+                        "(requires stream_mode='sse' or websocket)"
+                    )
+                else:
+                    error = "SSE metric 'ttfb_ms' not available (requires stream_mode='sse')"
+            else:
+                actual = ttfb_value
                 a_num, e_num = _as_finite_number(actual), _as_finite_number(expected)
                 if a_num is None or e_num is None or e_num <= 0:
                     error = f"Invalid ttfb_lt threshold: {expected!r}"
                 else:
                     passed = a_num < e_num
                     if not passed:
-                        error = f"SSE TTFB {a_num}ms was not less than {e_num}ms"
+                        error = (
+                            f"{ttfb_source} TTFB {a_num}ms was not less than {e_num}ms"
+                        )
 
         elif assertion_type == "sse_event_count_gte":
             if not isinstance(sse_metrics, dict) or sse_metrics.get("event_count") is None:
@@ -775,6 +818,120 @@ def evaluate_assertions(
                                 f"SSE last JSONPath '{target}' expected {expected!r}, "
                                 f"got {actual!r}"
                             )
+
+        elif assertion_type == "ws_message_count_gte":
+            ws_info = _resolve_ws_metrics(ws_metrics, actual_response)
+            if ws_info is None:
+                error = "WebSocket metrics not available (requires websocket request)"
+            else:
+                raw_count = ws_info.get("message_count")
+                if raw_count is None and isinstance(ws_info.get("messages"), list):
+                    raw_count = len(ws_info["messages"])
+                count_num = _as_finite_number(raw_count)
+                e_num = _as_finite_number(expected)
+                actual = raw_count
+                if count_num is None or not count_num.is_integer():
+                    error = "WebSocket message_count not available"
+                elif e_num is None or e_num < 0 or not e_num.is_integer():
+                    error = (
+                        f"Invalid integer threshold for ws_message_count_gte: {expected!r}"
+                    )
+                else:
+                    actual = int(count_num)
+                    passed = actual >= int(e_num)
+                    if not passed:
+                        error = (
+                            f"WebSocket message_count {actual} was less than {int(e_num)}"
+                        )
+
+        elif assertion_type == "ws_any_message_contains":
+            ws_info = _resolve_ws_metrics(ws_metrics, actual_response)
+            if ws_info is None:
+                error = "WebSocket messages not available (requires websocket request)"
+            else:
+                needle = "" if expected is None else str(expected)
+                if not needle:
+                    error = "ws_any_message_contains requires a non-empty expected substring"
+                else:
+                    raw_messages = ws_info.get("messages")
+                    message_list = raw_messages if isinstance(raw_messages, list) else []
+                    matched_text: str | None = None
+                    for msg in message_list:
+                        if isinstance(msg, str):
+                            if needle in msg:
+                                matched_text = msg[:500]
+                                break
+                            continue
+                        if not isinstance(msg, dict):
+                            continue
+                        candidates: list[str] = []
+                        msg_data = msg.get("data")
+                        if msg_data is None:
+                            msg_data = msg.get("text")
+                        if msg_data is not None:
+                            candidates.append(str(msg_data))
+                        msg_json = msg.get("json")
+                        if msg_json is not None:
+                            try:
+                                candidates.append(json.dumps(msg_json, ensure_ascii=False))
+                            except (TypeError, ValueError):
+                                pass
+                        for candidate in candidates:
+                            if needle in candidate:
+                                matched_text = candidate[:500]
+                                break
+                        if matched_text is not None:
+                            break
+                    passed = matched_text is not None
+                    actual = (
+                        matched_text
+                        if matched_text is not None
+                        else f"{len(message_list)} messages inspected"
+                    )
+                    if not passed:
+                        error = f"No WebSocket message contained {needle!r}"
+
+        elif assertion_type == "ws_last_jsonpath_eq":
+            ws_info = _resolve_ws_metrics(ws_metrics, actual_response)
+            if ws_info is None:
+                error = "WebSocket last_json not available (requires websocket request)"
+            else:
+                last_json = (
+                    ws_info.get("last_json")
+                    if "last_json" in ws_info
+                    else response_json
+                )
+                if last_json is None:
+                    error = "No valid JSON frame found in WebSocket session"
+                else:
+                    matched, value, lookup_err = _evaluate_jsonpath_target(last_json, target)
+                    if not matched:
+                        error = lookup_err
+                    else:
+                        actual = value
+                        passed = _json_values_equal(actual, expected)
+                        if not passed:
+                            error = (
+                                f"WebSocket last JSONPath '{target}' expected "
+                                f"{expected!r}, got {actual!r}"
+                            )
+
+        elif assertion_type == "ws_close_code_eq":
+            ws_info = _resolve_ws_metrics(ws_metrics, actual_response)
+            if ws_info is None:
+                error = "WebSocket close_code not available (requires websocket request)"
+            else:
+                raw_close_code = ws_info.get("close_code")
+                close_num = _as_finite_number(raw_close_code)
+                if close_num is None or not close_num.is_integer():
+                    error = f"WebSocket close_code unavailable: {raw_close_code!r}"
+                else:
+                    actual = int(close_num)
+                    passed = _match_status_code(actual, expected)
+                    if not passed:
+                        error = (
+                            f"WebSocket close_code expected {expected!r}, got {actual}"
+                        )
         else:
             error = f"Unsupported assertion type: {assertion_type}"
 

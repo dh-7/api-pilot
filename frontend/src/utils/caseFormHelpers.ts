@@ -6,6 +6,9 @@ import type {
   PollConfig,
   RequestSpec,
   RetryPolicy,
+  WebSocketSpec,
+  WebSocketStepAction,
+  WebSocketStepSpec,
 } from '@/api/types';
 
 const NUMERIC_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
@@ -26,6 +29,8 @@ const NUMERIC_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
   'success_count_lte',
   'ttfb_lt',
   'sse_event_count_gte',
+  'ws_message_count_gte',
+  'ws_close_code_eq',
 ]);
 
 // 以下断言期望值必须严格保留原始字符串（防纯数字 SHA-256 / 正则表达式 / 关键字被误转为 Number）
@@ -38,6 +43,7 @@ const STRING_LITERAL_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
   'binary_sha256_eq',
   'sse_any_data_contains',
   'sse_concat_contains',
+  'ws_any_message_contains',
 ]);
 
 // 混合类型断言：需要保留 string vs number/bool/null/object 差异的断言类型
@@ -49,6 +55,7 @@ const TYPED_VALUE_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
   'jsonpath_any_eq',
   'jsonpath_in',
   'sse_last_jsonpath_eq',
+  'ws_last_jsonpath_eq',
 ]);
 
 function looksLikeNonStringLiteral(raw: string): boolean {
@@ -188,6 +195,214 @@ export function clonePlainJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+export const WS_STEP_ACTIONS: ReadonlyArray<{ label: string; value: WebSocketStepAction }> = [
+  { label: '发送文本 (send_text)', value: 'send_text' },
+  { label: '发送 JSON (send_json)', value: 'send_json' },
+  { label: '接收消息 (recv)', value: 'recv' },
+  { label: '等待毫秒 (wait_ms)', value: 'wait_ms' },
+];
+
+/** 4 类 WebSocket 断言在表单中的推荐示例（用于占位提示与单测契约）。 */
+export const WS_ASSERTION_EXAMPLES: Record<
+  'ws_message_count_gte' | 'ws_any_message_contains' | 'ws_last_jsonpath_eq' | 'ws_close_code_eq',
+  { target: string; expectedRaw: string; hint: string }
+> = {
+  ws_message_count_gte: {
+    target: '',
+    expectedRaw: '1',
+    hint: '会话至少接收 1 条消息',
+  },
+  ws_any_message_contains: {
+    target: '',
+    expectedRaw: 'pong',
+    hint: '任意一条消息包含 pong',
+  },
+  ws_last_jsonpath_eq: {
+    target: '$.type',
+    expectedRaw: '"pong"',
+    hint: '末帧 JSONPath 取值等于字符串 pong',
+  },
+  ws_close_code_eq: {
+    target: '',
+    expectedRaw: '1000',
+    hint: '正常关闭码为 1000',
+  },
+};
+
+const WS_SUBPROTOCOL_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const WS_STEP_ALLOWED_KEYS = new Set(['action', 'data', 'timeout_ms', 'expect_contains']);
+
+export function createDefaultWebSocketSpec(): WebSocketSpec {
+  return {
+    steps: [{ action: 'recv', timeout_ms: 5000 }],
+    subprotocols: [],
+    connect_timeout_ms: 5000,
+    max_messages: 100,
+    max_message_bytes: 262144,
+  };
+}
+
+function readWsBoundedInt(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  label: string,
+): number {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${label} 必须为 ${min}~${max} 的整数`);
+  }
+  return value;
+}
+
+export function normalizeWebSocketStep(raw: unknown): WebSocketStepSpec {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('WebSocket 步骤必须是 JSON 对象');
+  }
+  const obj = raw as Record<string, unknown>;
+  const unknownKeys = Object.keys(obj).filter((key) => !WS_STEP_ALLOWED_KEYS.has(key));
+  if (unknownKeys.length > 0) {
+    throw new Error(`WebSocket 步骤包含不支持的字段: ${unknownKeys.join(', ')}`);
+  }
+  const action = obj.action;
+  if (action !== 'send_text' && action !== 'send_json' && action !== 'recv' && action !== 'wait_ms') {
+    throw new Error('WebSocket 步骤 action 必须为 send_text/send_json/recv/wait_ms');
+  }
+  const step: WebSocketStepSpec = { action };
+  if (action === 'send_text') {
+    if (typeof obj.data !== 'string') {
+      throw new Error('send_text 步骤必须提供字符串 data');
+    }
+    if (obj.data.length > 262144) {
+      throw new Error('send_text 步骤 data 最长 262144 字符');
+    }
+    step.data = obj.data;
+  } else if (action === 'send_json') {
+    if (!('data' in obj) || obj.data === undefined) {
+      throw new Error('send_json 步骤必须提供 data');
+    }
+    try {
+      const serialized = JSON.stringify(obj.data);
+      if (serialized === undefined) {
+        throw new Error('undefined');
+      }
+      step.data = JSON.parse(serialized) as unknown;
+    } catch {
+      throw new Error('send_json 步骤 data 必须可序列化为合法 JSON');
+    }
+  } else if (action === 'wait_ms') {
+    if (
+      typeof obj.data !== 'number' ||
+      !Number.isInteger(obj.data) ||
+      obj.data < 1 ||
+      obj.data > 60000
+    ) {
+      throw new Error('wait_ms 步骤 data 必须为 1~60000 的整数');
+    }
+    step.data = obj.data;
+  } else if (obj.data !== undefined && obj.data !== null) {
+    throw new Error('recv 步骤不接受 data');
+  }
+
+  if (obj.timeout_ms !== undefined && obj.timeout_ms !== null) {
+    if (
+      typeof obj.timeout_ms !== 'number' ||
+      !Number.isInteger(obj.timeout_ms) ||
+      obj.timeout_ms < 100 ||
+      obj.timeout_ms > 60000
+    ) {
+      throw new Error('WebSocket 步骤 timeout_ms 必须为 100~60000 的整数');
+    }
+    step.timeout_ms = obj.timeout_ms;
+  }
+  if (obj.expect_contains !== undefined && obj.expect_contains !== null) {
+    if (typeof obj.expect_contains !== 'string') {
+      throw new Error('expect_contains 必须为字符串');
+    }
+    if (obj.expect_contains.length > 500) {
+      throw new Error('expect_contains 最长 500 字符');
+    }
+    if (obj.expect_contains !== '') {
+      step.expect_contains = obj.expect_contains;
+    }
+  }
+  return step;
+}
+
+export function normalizeWebSocketSteps(input: unknown): WebSocketStepSpec[] {
+  if (!Array.isArray(input)) {
+    throw new Error('WebSocket steps 必须是 JSON 数组');
+  }
+  if (input.length < 1) {
+    throw new Error('WebSocket 至少需要 1 个步骤');
+  }
+  if (input.length > 50) {
+    throw new Error('WebSocket 步骤最多 50 个');
+  }
+  return input.map((item) => normalizeWebSocketStep(item));
+}
+
+export function parseWebSocketStepsJson(raw: string): WebSocketStepSpec[] {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error('请输入 WebSocket steps JSON');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new Error('WebSocket steps 必须是合法 JSON 数组');
+  }
+  return normalizeWebSocketSteps(parsed);
+}
+
+export function normalizeWebSocketSpec(raw: Partial<WebSocketSpec> | null | undefined): WebSocketSpec {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('WebSocket 配置必须是对象');
+  }
+  const steps = normalizeWebSocketSteps(raw.steps);
+  const rawSubprotocols = raw.subprotocols ?? [];
+  if (!Array.isArray(rawSubprotocols)) {
+    throw new Error('subprotocols 必须是字符串数组');
+  }
+  const subprotocols: string[] = [];
+  for (const item of rawSubprotocols) {
+    const token = String(item ?? '').trim();
+    if (!token) {
+      throw new Error('subprotocol 不能为空');
+    }
+    if (token.length > 100 || !WS_SUBPROTOCOL_TOKEN_RE.test(token)) {
+      throw new Error(`非法 subprotocol 令牌: ${token}`);
+    }
+    if (!subprotocols.includes(token)) {
+      subprotocols.push(token);
+    }
+  }
+  if (subprotocols.length > 10) {
+    throw new Error('subprotocols 最多 10 个');
+  }
+  return {
+    steps,
+    subprotocols,
+    connect_timeout_ms: readWsBoundedInt(
+      raw.connect_timeout_ms,
+      5000,
+      200,
+      60000,
+      'connect_timeout_ms',
+    ),
+    max_messages: readWsBoundedInt(raw.max_messages, 100, 1, 200, 'max_messages'),
+    max_message_bytes: readWsBoundedInt(
+      raw.max_message_bytes,
+      262144,
+      1024,
+      1048576,
+      'max_message_bytes',
+    ),
+  };
+}
+
 export function extractPreservedCaseExtras(src?: {
   request?: Partial<RequestSpec> | null;
   depends_on?: string[] | null;
@@ -232,6 +447,8 @@ export interface CaseConflictCheckInput {
   hasSseStream?: boolean;
   isGraphql?: boolean;
   method?: string;
+  hasWebsocket?: boolean;
+  hasRequestBody?: boolean;
 }
 
 export function validateCaseFormConflicts(input: CaseConflictCheckInput): string[] {
@@ -244,6 +461,29 @@ export function validateCaseFormConflicts(input: CaseConflictCheckInput): string
   }
   if (input.isGraphql && input.method && input.method.toUpperCase() !== 'POST') {
     conflicts.push('GraphQL 请求体模式必须使用 HTTP POST 方法');
+  }
+  if (input.hasWebsocket) {
+    if (input.method && input.method.toUpperCase() !== 'GET') {
+      conflicts.push('WebSocket 请求模式必须使用 HTTP GET 方法');
+    }
+    if (input.hasRequestBody) {
+      conflicts.push('WebSocket 请求模式不能与请求体（JSON/Form/Raw/GraphQL 等）同时启用');
+    }
+    if (input.hasSseStream) {
+      conflicts.push('WebSocket 请求模式不能与 SSE 流式模式 (stream_mode="sse") 同时启用');
+    }
+    if (input.hasPollUntil) {
+      conflicts.push('WebSocket 请求模式不能与异步轮询 (poll_until) 同时启用');
+    }
+    if (input.repeat > 1) {
+      conflicts.push('WebSocket 请求模式不能与重放次数 > 1 (repeat) 同时启用');
+    }
+    if (input.hasLoadProfile) {
+      conflicts.push('WebSocket 请求模式不能与并发压测 (load_profile) 同时启用');
+    }
+    if (input.hasForEach) {
+      conflicts.push('WebSocket 请求模式不能与集合循环 (for_each) 同时启用');
+    }
   }
   if (input.hasLoadProfile) {
     if (input.hasRetry) conflicts.push('并发压测 (load_profile) 不能与自动重试 (retry) 同时启用');

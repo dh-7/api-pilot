@@ -31,6 +31,8 @@ interface Props {
   hasDataFile?: boolean;
   isGraphql?: boolean;
   method?: string;
+  hasWebsocket?: boolean;
+  hasRequestBody?: boolean;
   assertionTypeOptions: Array<SelectOption | SelectGroupOption>;
   availableVariables?: AvailableVariableItem[];
 }
@@ -40,6 +42,8 @@ const props = withDefaults(defineProps<Props>(), {
   hasDataFile: false,
   isGraphql: false,
   method: 'GET',
+  hasWebsocket: false,
+  hasRequestBody: false,
   availableVariables: () => [],
 });
 
@@ -76,6 +80,8 @@ const conflicts = computed(() =>
     hasSseStream: Boolean(props.modelValue.sseStream),
     isGraphql: props.isGraphql,
     method: props.method,
+    hasWebsocket: props.hasWebsocket,
+    hasRequestBody: props.hasRequestBody,
   }),
 );
 
@@ -511,7 +517,11 @@ function removePollAssertion(idx: number): void {
 
     <NCard size="small" title="SSE 流式响应 (stream_mode='sse'，与压测/轮询/重放/循环互斥)">
       <template #header-extra>
-        <NSwitch :value="Boolean(modelValue.sseStream)" @update:value="toggleSseStream" />
+        <NSwitch
+          :value="Boolean(modelValue.sseStream)"
+          :disabled="hasWebsocket"
+          @update:value="toggleSseStream"
+        />
       </template>
       <div v-if="modelValue.sseStream" class="grid-3">
         <NFormItem label="最大事件帧数 (max_events, 1~500)" label-placement="top" size="small">

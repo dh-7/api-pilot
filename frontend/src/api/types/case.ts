@@ -36,6 +36,45 @@ export interface GraphQLRequestSpec {
   operation_name?: string | null;
 }
 
+export type WebSocketStepAction = 'send_text' | 'send_json' | 'recv' | 'wait_ms';
+
+export interface WebSocketStepSpec {
+  action: WebSocketStepAction;
+  data?: unknown;
+  timeout_ms?: number | null;
+  expect_contains?: string | null;
+}
+
+export interface WebSocketSpec {
+  steps: WebSocketStepSpec[];
+  subprotocols?: string[];
+  connect_timeout_ms?: number;
+  max_messages?: number;
+  max_message_bytes?: number;
+}
+
+export interface WebSocketMessageFrameSnapshot {
+  index: number;
+  type: 'text' | 'binary' | string;
+  data: string;
+  json?: unknown;
+  offset_ms: number;
+}
+
+export interface WebSocketResponseSnapshot {
+  url?: string;
+  subprotocol?: string | null;
+  close_code?: number | null;
+  message_count?: number;
+  truncated?: boolean;
+  messages?: WebSocketMessageFrameSnapshot[];
+  concat_text?: string;
+  last_json?: unknown;
+  /** 兼容内嵌于 websocket 快照的握手状态码与 TTFB（后端默认置于响应顶层）。 */
+  status_code?: number | null;
+  ttfb_ms?: number | null;
+}
+
 export interface SseEventFrameSnapshot {
   index: number;
   event: string;
@@ -81,6 +120,7 @@ export interface RequestSpec {
   delay_before_ms?: number | null;
   retry?: RetryPolicy | null;
   poll_until?: PollConfig | null;
+  websocket?: WebSocketSpec | null;
 }
 
 export type ExtractSource = 'json' | 'header' | 'cookie' | 'regex' | 'text' | 'binary';

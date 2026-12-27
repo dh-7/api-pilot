@@ -14,6 +14,13 @@ from api_pilot.specs.graphql_parser import (
     parse_graphql_sdl as parse_graphql_sdl,
     parse_graphql_text as parse_graphql_text,
 )
+from api_pilot.specs.grpc_reflection import (
+    GrpcDescriptorParseError as GrpcDescriptorParseError,
+    GrpcOptionalDependencyError as GrpcOptionalDependencyError,
+    fetch_grpc_reflection_descriptors as fetch_grpc_reflection_descriptors,
+    is_grpc_extra_installed as is_grpc_extra_installed,
+    parse_grpc_descriptor_json as parse_grpc_descriptor_json,
+)
 from api_pilot.specs.har_parser import (
     HarParseError as HarParseError,
     ParsedHarArchive as ParsedHarArchive,

@@ -17,6 +17,7 @@ import CaseDataChecksEditor from '@/components/cases/CaseDataChecksEditor.vue';
 import DdtGridEditor from '@/components/common/DdtGridEditor.vue';
 import TemplateInsertPopover from '@/components/common/TemplateInsertPopover.vue';
 import { ASSERTION_TYPE_GROUPS, type AssertionDraft } from '@/utils/caseFormCodec';
+import { WS_ASSERTION_EXAMPLES } from '@/utils/caseFormHelpers';
 import {
   insertIntoNaiveInput,
   type AvailableVariableItem,
@@ -45,6 +46,24 @@ const emit = defineEmits<{
 }>();
 
 const assertionExpectedRefs = new Map<number, NaiveInputLike>();
+
+function getWsAssertionExample(type: string) {
+  return (WS_ASSERTION_EXAMPLES as Record<string, { target: string; expectedRaw: string; hint: string }>)[
+    type
+  ];
+}
+
+function targetPlaceholder(type: string): string {
+  const example = getWsAssertionExample(type);
+  if (!example) return 'target (如 $.code)';
+  return example.target ? `target (如 ${example.target})` : 'target (WebSocket 指标无需路径)';
+}
+
+function expectedPlaceholder(type: string): string {
+  const example = getWsAssertionExample(type);
+  if (!example) return 'expected (如 200)';
+  return `expected (${example.hint}，如 ${example.expectedRaw})`;
+}
 
 function setAssertionExpectedRef(uid: number, el: unknown): void {
   if (el && typeof el === 'object') {
@@ -84,7 +103,7 @@ onBeforeUnmount(() => {
           />
           <NInput
             :value="rule.target"
-            placeholder="target (如 $.code)"
+            :placeholder="targetPlaceholder(rule.type)"
             class="mono-text"
             @update:value="(val) => emit('update-assertion', idx, { target: val })"
           />
@@ -92,7 +111,7 @@ onBeforeUnmount(() => {
             <NInput
               :ref="(el) => setAssertionExpectedRef(rule.uid, el)"
               :value="rule.expectedRaw"
-              placeholder="expected (如 200)"
+              :placeholder="expectedPlaceholder(rule.type)"
               class="mono-text"
               style="flex: 1; min-width: 0"
               @update:value="(val) => emit('update-assertion', idx, { expectedRaw: val })"

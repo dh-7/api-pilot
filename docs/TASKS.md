@@ -616,3 +616,12 @@
   - **Scope**: `src/api_pilot/services/pytest_exporter.py`、`src/api_pilot/services/pytest_export/{__init__,templates,sanitizer,packager}.py`
 - [x] **T31-4: 拆包契约回归单测与全栈唯一门禁 `scripts/verify.ps1` 验收**
   - **Scope**: `tests/test_phase31_strangler_contracts.py`、`docs/{TASKS,PROGRESS}.md`
+
+## Phase 32 协议边界扩展——原生 WebSocket 全链路支持与可选 gRPC Unary 反射适配器（零迁移）
+
+- [x] **T32-1: WebSocket 协议 Schema（42 类断言）、IP Pinning 传输层、提取/断言引擎与离线靶场**
+  - **Scope**: `src/api_pilot/schemas/{test_case,__init__}.py`、`src/api_pilot/engine/{ws_transport,case_runner,case_helpers,extraction/assertions,extraction/extractors}.py`、`src/target_app/main.py`
+- [x] **T32-2: WebSocket 调试/导出/自愈锁定/卫生跳过与可选依赖组 `api-pilot[grpc]` Unary 适配器**
+  - **Scope**: `pyproject.toml`、`src/api_pilot/services/{debug_service,ai_repairer,pytest_export/*,hygiene/*}.py`、`src/api_pilot/specs/{grpc_reflection,__init__}.py`、`src/api_pilot/engine/grpc_transport.py`
+- [x] **T32-3: 前端 WebSocket 编辑/时间线查看器/脱敏存储与前后端专项测试全量验收**
+  - **Scope**: `frontend/src/{api/types/*,utils/*,components/cases/*,views/*,__tests__/*}`、`tests/test_phase32_websocket_and_grpc.py`、`docs/{TASKS,PROGRESS}.md`

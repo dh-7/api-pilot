@@ -197,6 +197,8 @@ const formConflicts = computed(() =>
     hasSseStream: Boolean(form.advanced.sseStream),
     isGraphql: form.bodyMode === 'graphql',
     method: form.method,
+    hasWebsocket: form.websocketEnabled,
+    hasRequestBody: form.bodyMode !== 'none',
   }),
 );
 
@@ -365,6 +367,20 @@ async function handleSubmit(): Promise<void> {
     hasSseStream: payload.request.stream_mode === 'sse',
     isGraphql: Boolean(payload.request.graphql),
     method: payload.request.method,
+    hasWebsocket: Boolean(payload.request.websocket),
+    hasRequestBody:
+      payload.request.json_body !== null && payload.request.json_body !== undefined
+        ? true
+        : Boolean(
+            payload.request.form_body !== null &&
+              payload.request.form_body !== undefined,
+          ) ||
+          Boolean(
+            payload.request.multipart_body !== null &&
+              payload.request.multipart_body !== undefined,
+          ) ||
+          (payload.request.raw_body !== null && payload.request.raw_body !== undefined) ||
+          Boolean(payload.request.graphql),
   });
   if (conflicts.length > 0) {
     message.error(conflicts[0]);
@@ -598,6 +614,8 @@ onBeforeUnmount(() => {
                 :has-data-file="Boolean(form.data_file)"
                 :is-graphql="form.bodyMode === 'graphql'"
                 :method="form.method"
+                :has-websocket="form.websocketEnabled"
+                :has-request-body="form.bodyMode !== 'none'"
                 :assertion-type-options="ASSERTION_TYPE_GROUPS"
                 :available-variables="availableVariables"
               />

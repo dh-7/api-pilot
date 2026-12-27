@@ -48,6 +48,9 @@ _DATA_CHECK_RUNTIME_VAR: ContextVar[dict[str, Any] | None] = ContextVar(
 _MAX_DDT_ROWS = 1000
 _MAX_DDT_LOAD_ROWS = 5
 _MAX_REPEAT_RESPONSES_STORED = 20
+_MAX_WS_STORED_MESSAGES = 50
+_MAX_WS_MESSAGE_SNAPSHOT_CHARS = 2048
+_MAX_WS_CONCAT_SNAPSHOT_CHARS = 16_384
 # 兜底脱敏 SSE 文本/截断 JSON 片段中未解析为 dict 的内联敏感键值对
 _SSE_JSON_SECRET_PAIR_RE = re.compile(
     r'("(?P<key>[^"]*(?:token|password|secret|api_?key|authorization|'
@@ -140,6 +143,141 @@ def _redact_sse_response_fields(
             actual_resp["json"], sens_tuple, mask_sensitive_keys=True
         )
     return sens_tuple
+
+
+def _redact_ws_response_fields(
+    actual_resp: dict[str, Any],
+    base_sensitive: tuple[str, ...],
+) -> tuple[str, ...]:
+    """对 WebSocket 响应快照（每帧 data/JSON、concat_text 与 text）执行全链路脱敏。"""
+
+    def _redact_ws_text_field(text: str, sens: tuple[str, ...]) -> str:
+        return str(redact_sensitive_payload(text, sens, mask_sensitive_keys=True))
+
+    ws_snap = actual_resp.get("websocket")
+    if not isinstance(ws_snap, dict):
+        return base_sensitive
+    local_sens: list[str] = list(base_sensitive)
+    raw_messages = ws_snap.get("messages")
+    if isinstance(raw_messages, list):
+        for msg in raw_messages:
+            if not isinstance(msg, dict):
+                continue
+            raw_data = msg.get("data")
+            if isinstance(raw_data, str) and raw_data.strip().startswith(("{", "[")):
+                try:
+                    parsed = json.loads(raw_data)
+                except ValueError:
+                    continue
+                _collect_sensitive_values_from_obj(parsed, local_sens)
+            msg_json = msg.get("json")
+            if msg_json is not None:
+                _collect_sensitive_values_from_obj(msg_json, local_sens)
+    if "last_json" in ws_snap:
+        _collect_sensitive_values_from_obj(ws_snap["last_json"], local_sens)
+    if "json" in actual_resp:
+        _collect_sensitive_values_from_obj(actual_resp["json"], local_sens)
+
+    sens_tuple = tuple(dict.fromkeys(v for v in local_sens if isinstance(v, str) and v))
+    redacted_ws = redact_sensitive_payload(ws_snap, sens_tuple, mask_sensitive_keys=True)
+    if isinstance(redacted_ws, dict):
+        messages_out = redacted_ws.get("messages")
+        if isinstance(messages_out, list):
+            for msg in messages_out:
+                if not isinstance(msg, dict):
+                    continue
+                msg_data = msg.get("data")
+                if isinstance(msg_data, str):
+                    stripped = msg_data.strip()
+                    if stripped.startswith(("{", "[")):
+                        try:
+                            parsed = json.loads(stripped)
+                            masked_obj = redact_sensitive_payload(
+                                parsed, sens_tuple, mask_sensitive_keys=True
+                            )
+                            msg["data"] = json.dumps(masked_obj, ensure_ascii=False)
+                            continue
+                        except ValueError:
+                            pass
+                    msg["data"] = _redact_ws_text_field(msg_data, sens_tuple)
+                if msg.get("json") is not None:
+                    msg["json"] = redact_sensitive_payload(
+                        msg["json"], sens_tuple, mask_sensitive_keys=True
+                    )
+        if isinstance(redacted_ws.get("concat_text"), str):
+            redacted_ws["concat_text"] = _redact_ws_text_field(
+                redacted_ws["concat_text"], sens_tuple
+            )
+        if redacted_ws.get("last_json") is not None:
+            redacted_ws["last_json"] = redact_sensitive_payload(
+                redacted_ws["last_json"], sens_tuple, mask_sensitive_keys=True
+            )
+        actual_resp["websocket"] = redacted_ws
+    if isinstance(actual_resp.get("text"), str):
+        actual_resp["text"] = _redact_ws_text_field(actual_resp["text"], sens_tuple)
+    if actual_resp.get("json") is not None:
+        actual_resp["json"] = redact_sensitive_payload(
+            actual_resp["json"], sens_tuple, mask_sensitive_keys=True
+        )
+    return sens_tuple
+
+
+def _bound_ws_snapshot(
+    raw_ws: Any,
+    *,
+    fallback_text: str,
+) -> dict[str, Any] | None:
+    """限制落库 WebSocket 快照至 50 帧、单帧 2048 字符与聚合 16384 字符。"""
+    if not isinstance(raw_ws, dict):
+        return None
+    truncated = bool(raw_ws.get("truncated", False))
+    messages_out: list[dict[str, Any]] = []
+    raw_messages = raw_ws.get("messages")
+    if isinstance(raw_messages, list):
+        if len(raw_messages) > _MAX_WS_STORED_MESSAGES:
+            truncated = True
+        for msg in raw_messages[:_MAX_WS_STORED_MESSAGES]:
+            if not isinstance(msg, dict):
+                continue
+            item = dict(msg)
+            msg_data = item.get("data")
+            if isinstance(msg_data, str) and len(msg_data) > _MAX_WS_MESSAGE_SNAPSHOT_CHARS:
+                item["data"] = msg_data[:_MAX_WS_MESSAGE_SNAPSHOT_CHARS]
+                truncated = True
+            if item.get("json") is not None:
+                item["json"] = _bound_persisted_json(item["json"], str(msg_data or ""))
+            messages_out.append(item)
+    raw_concat = raw_ws.get("concat_text")
+    concat_text = str(raw_concat) if raw_concat is not None else fallback_text
+    if len(concat_text) > _MAX_WS_CONCAT_SNAPSHOT_CHARS:
+        concat_text = concat_text[:_MAX_WS_CONCAT_SNAPSHOT_CHARS]
+        truncated = True
+    raw_count = raw_ws.get("message_count")
+    message_count = (
+        int(raw_count)
+        if isinstance(raw_count, int) and not isinstance(raw_count, bool)
+        else len(messages_out)
+    )
+    raw_close = raw_ws.get("close_code")
+    close_code = (
+        int(raw_close)
+        if isinstance(raw_close, int) and not isinstance(raw_close, bool)
+        else 1000
+    )
+    snapshot: dict[str, Any] = {
+        "url": str(raw_ws.get("url") or ""),
+        "subprotocol": raw_ws.get("subprotocol"),
+        "close_code": close_code,
+        "message_count": message_count,
+        "truncated": truncated,
+        "messages": messages_out,
+        "concat_text": concat_text,
+        "last_json": _bound_persisted_json(raw_ws.get("last_json"), concat_text),
+    }
+    ttfb_ms = raw_ws.get("ttfb_ms")
+    if isinstance(ttfb_ms, (int, float)) and not isinstance(ttfb_ms, bool):
+        snapshot["ttfb_ms"] = int(ttfb_ms)
+    return snapshot
 
 
 def _finalize_case_outcome(
@@ -536,6 +674,7 @@ def _build_case_response_result(
     repeat_statuses_val: list[int] | None = None,
     repeat_json_val: list[Any] | None = None,
     sse_runtime: dict[str, Any] | None = None,
+    ws_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """汇总响应快照、断言与 data_checks 结果，生成全链路脱敏后的单用例结果。"""
     resp_json: Any = None
@@ -546,7 +685,60 @@ def _build_case_response_result(
     resp_bytes_raw = b""
     resp_sha256: str | None = None
     resp_byte_len: int | None = None
-    if resp_obj is not None:
+    ws_runtime: dict[str, Any] | None = None
+    ws_assert_metrics: dict[str, Any] | None = None
+    ws_concat_for_extract: str | None = None
+    if ws_result is not None:
+        raw_ws_snap = ws_result.get("websocket")
+        raw_ws_dict = raw_ws_snap if isinstance(raw_ws_snap, dict) else {}
+        ws_assert_metrics = dict(raw_ws_dict)
+        raw_concat = raw_ws_dict.get("concat_text")
+        raw_text_field = ws_result.get("text")
+        ws_concat_for_extract = (
+            str(raw_concat)
+            if raw_concat is not None
+            else (str(raw_text_field) if raw_text_field is not None else "")
+        )
+        ws_runtime = _bound_ws_snapshot(
+            raw_ws_snap,
+            fallback_text=(
+                str(raw_text_field) if raw_text_field is not None else ""
+            ),
+        )
+        if ws_runtime is None:
+            ws_runtime = {
+                "url": "",
+                "subprotocol": None,
+                "close_code": 1000,
+                "message_count": 0,
+                "truncated": False,
+                "messages": [],
+                "concat_text": str(raw_text_field or ""),
+                "last_json": ws_result.get("json"),
+            }
+        raw_ttfb = ws_result.get("ttfb_ms")
+        if (
+            isinstance(raw_ttfb, (int, float))
+            and not isinstance(raw_ttfb, bool)
+            and "ttfb_ms" not in ws_runtime
+        ):
+            ws_runtime["ttfb_ms"] = int(raw_ttfb)
+            ws_assert_metrics["ttfb_ms"] = int(raw_ttfb)
+        raw_status = ws_result.get("status_code")
+        resp_status = (
+            int(raw_status)
+            if isinstance(raw_status, (int, float)) and not isinstance(raw_status, bool)
+            else 0
+        )
+        raw_headers = ws_result.get("headers")
+        if isinstance(raw_headers, dict):
+            resp_headers = {str(k): str(v) for k, v in raw_headers.items()}
+        resp_json = ws_result.get("json")
+        resp_text_full = str(ws_result.get("text") or "")
+        resp_bytes_raw = resp_text_full.encode("utf-8")
+        resp_byte_len = len(resp_bytes_raw)
+        resp_sha256 = hashlib.sha256(resp_bytes_raw).hexdigest()
+    elif resp_obj is not None:
         resp_status = (
             int(load_metrics.get("dominant_status") or resp_obj.status_code)
             if load_metrics is not None
@@ -589,6 +781,7 @@ def _build_case_response_result(
         ),
         extraction_errors=extraction_errors,
         sensitive_values=local_sens,
+        ws_concat_text=ws_concat_for_extract,
     )
     record_sensitive(local_sens)
 
@@ -605,6 +798,10 @@ def _build_case_response_result(
         actual_resp["load_metrics"] = load_metrics
     if sse_runtime is not None and isinstance(sse_runtime.get("snapshot"), dict):
         actual_resp["sse"] = sse_runtime["snapshot"]
+    if ws_runtime is not None:
+        actual_resp["websocket"] = ws_runtime
+        if "ttfb_ms" in ws_runtime:
+            actual_resp["ttfb_ms"] = ws_runtime["ttfb_ms"]
     if resp_byte_len is not None:
         actual_resp["byte_length"] = resp_byte_len
     if resp_sha256 is not None:
@@ -630,6 +827,7 @@ def _build_case_response_result(
         repeat_statuses=repeat_statuses_val,
         repeat_responses_json=repeat_json_val,
         sse_metrics=sse_runtime,
+        ws_metrics=ws_assert_metrics,
     )
     extra_errs: list[str] = [*(base_errors or ()), *extraction_errors]
     data_check_rules = list(case_payload.get("data_checks") or [])
@@ -667,6 +865,9 @@ def _build_case_response_result(
     if "sse" in actual_resp:
         # SSE 事件样本快照、内嵌 JSON 帧、聚合文本与 text 预览强制全链路脱敏
         snap_sens = _redact_sse_response_fields(actual_resp, snap_sens)
+    if "websocket" in actual_resp:
+        # WebSocket 帧 data/内嵌 JSON、concat_text 与 text 预览强制全链路脱敏
+        snap_sens = _redact_ws_response_fields(actual_resp, snap_sens)
     result: dict[str, Any] = {
         "case_id": case_id,
         "case_name": case_name,

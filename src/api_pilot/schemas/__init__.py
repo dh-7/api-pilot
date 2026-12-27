@@ -151,6 +151,8 @@ from api_pilot.schemas.test_case import (
     TestCaseSpec as TestCaseSpec,
     TestCaseUpdate as TestCaseUpdate,
     TestCaseYamlImportResult as TestCaseYamlImportResult,
+    WebSocketSpec as WebSocketSpec,
+    WebSocketStepSpec as WebSocketStepSpec,
 )
 from api_pilot.schemas.test_suite import (
     CaseResultRead as CaseResultRead,

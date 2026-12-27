@@ -25,8 +25,10 @@ import type {
   ExtractedVarPreview,
   PrerequisiteDebugSummary,
   SseResponseSnapshot,
+  WebSocketResponseSnapshot,
 } from '@/api/types';
 import SseTimelineViewer from '@/components/cases/SseTimelineViewer.vue';
+import WsTimelineViewer from '@/components/cases/WsTimelineViewer.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
 import JsonTreePicker from '@/components/common/JsonTreePicker.vue';
 import { formatJsonPretty } from '@/utils/format';
@@ -157,6 +159,25 @@ const sseSnapshot = computed<SseResponseSnapshot | null>(() => {
   return raw && typeof raw === 'object' && !Array.isArray(raw)
     ? (raw as SseResponseSnapshot)
     : null;
+});
+
+const wsSnapshot = computed<WebSocketResponseSnapshot | null>(() => {
+  const raw = actualResp.value.websocket;
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as WebSocketResponseSnapshot)
+    : null;
+});
+
+const wsTtfbMs = computed<number | null>(() =>
+  typeof actualResp.value.ttfb_ms === 'number' ? actualResp.value.ttfb_ms : null,
+);
+
+const wsFrameCount = computed<number>(() => {
+  const ws = wsSnapshot.value;
+  if (!ws) return 0;
+  return typeof ws.message_count === 'number'
+    ? ws.message_count
+    : (ws.messages?.length ?? 0);
 });
 
 const assertionPassedCount = computed(
@@ -401,6 +422,9 @@ function formatByteSize(bytes: number | null): string {
           <NTag v-if="sseSnapshot" size="small" type="info" :bordered="false" class="mono-text">
             TTFB {{ sseSnapshot.ttfb_ms }}ms · {{ sseSnapshot.event_count }} 帧
           </NTag>
+          <NTag v-if="wsSnapshot" size="small" type="info" :bordered="false" class="mono-text">
+            WS close_code {{ wsSnapshot.close_code ?? '-' }} · {{ wsFrameCount }} 帧
+          </NTag>
           <NTag v-if="binaryByteLength !== null" size="small" :bordered="false" class="mono-text">
             {{ formatByteSize(binaryByteLength) }}
           </NTag>
@@ -479,6 +503,17 @@ function formatByteSize(bytes: number | null): string {
             :sse="sseSnapshot"
             interactive
             @pick-sse-assertion="emit('pick-sse-assertion', $event)"
+          />
+        </NTabPane>
+        <NTabPane
+          v-if="wsSnapshot"
+          name="websocket"
+          :tab="`WebSocket 时间线 (${wsFrameCount})`"
+        >
+          <WsTimelineViewer
+            :websocket="wsSnapshot"
+            :status-code="httpStatusCode"
+            :ttfb-ms="wsTtfbMs"
           />
         </NTabPane>
         <NTabPane name="body" tab="响应体">

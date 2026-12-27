@@ -49,7 +49,11 @@ export type AssertionType =
   | 'sse_event_count_gte'
   | 'sse_any_data_contains'
   | 'sse_concat_contains'
-  | 'sse_last_jsonpath_eq';
+  | 'sse_last_jsonpath_eq'
+  | 'ws_message_count_gte'
+  | 'ws_any_message_contains'
+  | 'ws_last_jsonpath_eq'
+  | 'ws_close_code_eq';
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH' | 'HEAD' | 'OPTIONS';
 export type TestRunStatus =
   | 'pending'
