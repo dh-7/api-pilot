@@ -1,81 +1,40 @@
 <script setup lang="ts">
-import {
-  computed,
-  h,
-  onMounted,
-  reactive,
-  ref,
-  watch,
-  type Component,
-} from 'vue';
+import { computed, onMounted, ref, watch, type Component } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NAlert,
   NBadge,
   NButton,
-  NDivider,
-  NDrawer,
-  NDrawerContent,
-  NDropdown,
-  NForm,
-  NFormItem,
-  NIcon,
-  NInput,
   NLayout,
   NLayoutContent,
   NLayoutHeader,
-  NLayoutSider,
-  NMenu,
-  NModal,
-  NPopover,
   NSelect,
   NSpace,
-  NTag,
   NTooltip,
-  useMessage,
-  type DropdownOption,
-  type MenuOption,
   type SelectOption,
 } from 'naive-ui';
 import {
-  Activity,
   Bot,
-  Boxes,
-  Clock,
   Compass,
-  Copy,
-  Eye,
-  FileCode2,
   FolderKanban,
-  Globe,
-  LayoutDashboard,
-  ListChecks,
   Menu,
   Moon,
   Search,
-  Shield,
   Sparkles,
   Sun,
-  Table2,
-  Terminal,
   Wrench,
 } from 'lucide-vue-next';
-import { changeOwnPassword } from '@/api/auth';
-import { extractApiErrorMessage } from '@/api/client';
 import AiGenerationJobsDrawer from '@/components/ai/AiGenerationJobsDrawer.vue';
+import AppEnvSwitcher from '@/components/layout/AppEnvSwitcher.vue';
+import AppSidebar from '@/components/layout/AppSidebar.vue';
+import AppUserMenu from '@/components/layout/AppUserMenu.vue';
 import CommandPalette from '@/components/layout/CommandPalette.vue';
 import { useWindowWidth } from '@/composables/useWindowWidth';
 import { useAiJobsStore } from '@/stores/aiJobs';
 import { useAppStore } from '@/stores/app';
 import { useAuthStore } from '@/stores/auth';
 import { useProjectStore } from '@/stores/project';
-import {
-  PROJECT_NAV_GROUPS,
-  getVisibleGlobalNavItems,
-  type GlobalNavIconName,
-  type ProjectNavIconName,
-} from '@/utils/navigation';
-import { clearAllQuickDebugStorage } from '@/utils/quickDebugStorage';
+import { getVisibleGlobalNavItems, type GlobalNavIconName } from '@/utils/navigation';
 
 const route = useRoute();
 const router = useRouter();
@@ -83,11 +42,8 @@ const appStore = useAppStore();
 const projectStore = useProjectStore();
 const authStore = useAuthStore();
 const aiJobsStore = useAiJobsStore();
-const message = useMessage();
 
-const pwdModalOpen = ref(false);
-const pwdSaving = ref(false);
-const pwdForm = reactive({ current: '', next: '' });
+const userMenuRef = ref<InstanceType<typeof AppUserMenu> | null>(null);
 const paletteOpen = ref(false);
 const mobileMenuOpen = ref(false);
 
@@ -100,6 +56,7 @@ watch(windowWidth, (w) => {
 const isMobile = computed(() => windowWidth.value < 768);
 const isCompactHeader = computed(() => windowWidth.value < 680);
 const isCompactPalette = computed(() => windowWidth.value < 1080);
+
 // 进入 768~1023px 平板视口时自动收起侧边栏，但仍允许用户手动点击折叠箭头展开
 watch(
   () => windowWidth.value < 1024,
@@ -110,30 +67,12 @@ watch(
   },
   { immediate: true },
 );
-const effectiveSiderCollapsed = computed(() => appStore.sidebarCollapsed);
-
-const PROJECT_ICON_MAP: Record<ProjectNavIconName, Component> = {
-  overview: LayoutDashboard,
-  endpoints: Boxes,
-  cases: FileCode2,
-  debug: Terminal,
-  'data-files': Table2,
-  suites: ListChecks,
-  runs: Activity,
-  environments: Globe,
-  'quality-ops': Clock,
-  access: Shield,
-};
 
 const GLOBAL_ICON_MAP: Record<GlobalNavIconName, Component> = {
   projects: FolderKanban,
   'llm-settings': Bot,
   admin: Wrench,
 };
-
-function renderIcon(icon: Component) {
-  return () => h(NIcon, null, { default: () => h(icon) });
-}
 
 const isProjectWorkspace = computed(() => Boolean(route.meta.requiresProject));
 
@@ -151,6 +90,7 @@ const canAccessAdmin = computed(
     !authStore.bootstrapError &&
     (authStore.isSuperadmin || !authStore.authEnabled),
 );
+
 const canFetchWorkspaceData = computed(
   () =>
     authStore.initialized &&
@@ -158,6 +98,7 @@ const canFetchWorkspaceData = computed(
     (!authStore.authEnabled || authStore.authenticated) &&
     !authStore.user?.must_change_password,
 );
+
 const visibleGlobalNavItems = computed(() => getVisibleGlobalNavItems(canAccessAdmin.value));
 
 const projectOptions = computed<SelectOption[]>(() =>
@@ -174,58 +115,13 @@ const envOptions = computed<SelectOption[]>(() =>
   })),
 );
 
-function handleEnvSwitch(envId: number | null): void {
-  if (!currentPid.value) {
-    return;
-  }
-  projectStore.setActiveEnvId(currentPid.value, envId);
-}
-
-async function copyEnvSnippet(snippet: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(snippet);
-    message.success(`已复制 ${snippet}`);
-  } catch {
-    message.error('复制失败，请检查浏览器剪贴板权限');
-  }
-}
-
-const groupedMenuOptions = computed<MenuOption[]>(() => {
-  if (!currentPid.value) {
-    return [];
-  }
-  return PROJECT_NAV_GROUPS.map((group) => ({
-    type: 'group',
-    label: group.label,
-    key: group.key,
-    children: group.items.map((item) => ({
-      label: item.label,
-      key: item.key,
-      icon: renderIcon(PROJECT_ICON_MAP[item.key]),
-    })),
-  }));
-});
-
-const collapsedMenuOptions = computed<MenuOption[]>(() => {
-  if (!currentPid.value) {
-    return [];
-  }
-  return PROJECT_NAV_GROUPS.flatMap((group) =>
-    group.items.map((item) => ({
-      label: item.label,
-      key: item.key,
-      icon: renderIcon(PROJECT_ICON_MAP[item.key]),
-    })),
-  );
-});
-
-const siderMenuOptions = computed<MenuOption[]>(() =>
-  effectiveSiderCollapsed.value ? collapsedMenuOptions.value : groupedMenuOptions.value,
+const activeNavKey = computed<string>(() =>
+  typeof route.meta.navKey === 'string' ? route.meta.navKey : 'overview',
 );
 
-const activeNavKey = computed<string>(() => {
-  return typeof route.meta.navKey === 'string' ? route.meta.navKey : 'overview';
-});
+const activeProjectName = computed(
+  () => projectStore.activeProject?.name ?? `项目 #${currentPid.value}`,
+);
 
 const healthDotClass = computed(() => {
   if (!appStore.health) {
@@ -244,10 +140,12 @@ const healthShortLabel = computed<string>(() => {
   return appStore.health.llm_mode === 'mock' ? 'Mock' : '在线';
 });
 
-const userInitial = computed(() => {
-  const name = authStore.user?.username?.trim() ?? '';
-  return name ? name.slice(0, 1).toUpperCase() : 'U';
-});
+function handleEnvSwitch(envId: number | null): void {
+  if (!currentPid.value) {
+    return;
+  }
+  projectStore.setActiveEnvId(currentPid.value, envId);
+}
 
 function handleMenuSelect(key: string): void {
   const pid = currentPid.value;
@@ -270,64 +168,6 @@ function handleProjectSwitch(pid: number): void {
 function goGlobalPath(path: string): void {
   mobileMenuOpen.value = false;
   void router.push(path);
-}
-
-const userMenuOptions = computed<DropdownOption[]>(() => {
-  const opts: DropdownOption[] = [{ label: '修改密码', key: 'change-password' }];
-  if (authStore.authEnabled) {
-    opts.push({ label: '退出登录', key: 'logout' });
-  }
-  return opts;
-});
-
-function handleUserMenuSelect(key: string): void {
-  if (key === 'change-password') {
-    pwdForm.current = '';
-    pwdForm.next = '';
-    pwdModalOpen.value = true;
-    return;
-  }
-  if (key === 'logout') {
-    aiJobsStore.clear();
-    projectStore.resetAll();
-    clearAllQuickDebugStorage();
-    void authStore.logout().finally(() => {
-      void router.replace('/login');
-    });
-  }
-}
-
-async function handleChangePassword(): Promise<void> {
-  const hasLetter = /[A-Za-z]/.test(pwdForm.next);
-  const hasDigit = /\d/.test(pwdForm.next);
-  if (!pwdForm.current || pwdForm.next.length < 8 || !hasLetter || !hasDigit) {
-    message.warning('请输入原密码及至少 8 位且同时包含字母与数字的新密码');
-    return;
-  }
-  pwdSaving.value = true;
-  try {
-    const res = await changeOwnPassword(pwdForm.current, pwdForm.next);
-    if (res.access_token) {
-      authStore.setToken(res.access_token);
-    }
-    if (authStore.user) {
-      authStore.user.must_change_password = false;
-    }
-    message.success('密码修改成功，旧设备登录凭据已自动失效');
-    pwdModalOpen.value = false;
-    // 解除强制改密态后补拉项目与环境上下文
-    if (canFetchWorkspaceData.value) {
-      void projectStore.loadProjects();
-      if (isProjectWorkspace.value && currentPid.value) {
-        aiJobsStore.bindProject(currentPid.value);
-        void projectStore.loadProjectEnvironments(currentPid.value);
-      }
-    }
-  } catch (err) {
-    message.error(extractApiErrorMessage(err));
-  } finally {
-    pwdSaving.value = false;
-  }
 }
 
 watch(
@@ -394,112 +234,7 @@ onMounted(async () => {
             />
           </template>
 
-          <div v-if="!isMobile && !isCompactHeader" class="ap-env-context">
-            <span class="ap-header-slash" aria-hidden="true">/</span>
-            <NSelect
-              class="ap-env-switcher"
-              :value="projectStore.activeEnvId"
-              :options="envOptions"
-              :loading="projectStore.envLoading"
-              placeholder="选择环境"
-              filterable
-              size="small"
-              @update:value="handleEnvSwitch"
-            />
-            <NPopover trigger="click" placement="bottom-start" :width="340">
-              <template #trigger>
-                <NButton
-                  size="small"
-                  quaternary
-                  circle
-                  :disabled="!projectStore.activeEnvironment"
-                  aria-label="查看当前环境变量与服务别名"
-                  title="查看当前环境变量与服务别名"
-                >
-                  <template #icon><Eye :size="15" /></template>
-                </NButton>
-              </template>
-              <div v-if="projectStore.activeEnvironment" class="ap-env-peek">
-                <div class="ap-env-peek-head">
-                  <span>{{ projectStore.activeEnvironment.name }}</span>
-                  <NButton
-                    text
-                    size="tiny"
-                    type="primary"
-                    @click="router.push(`/projects/${currentPid}/environments`)"
-                  >
-                    管理环境
-                  </NButton>
-                </div>
-                <div class="ap-env-peek-url mono-text">
-                  {{ projectStore.activeEnvironment.base_url }}
-                </div>
-                <NDivider style="margin: 8px 0" />
-                <div>
-                  <div class="ap-env-peek-label">点击复制变量占位符</div>
-                  <div class="ap-env-peek-tags">
-                    <NTag
-                      v-for="(_val, key) in projectStore.activeEnvironment.global_vars || {}"
-                      :key="`g-${key}`"
-                      size="tiny"
-                      class="ap-clickable mono-text"
-                      @click="copyEnvSnippet(`{{${String(key)}}}`)"
-                    >
-                      <template #icon><Copy :size="10" /></template>
-                      {{ String(key) }}
-                    </NTag>
-                    <NTag
-                      v-for="sk in projectStore.activeEnvironment.secret_keys || []"
-                      :key="`s-${sk}`"
-                      size="tiny"
-                      type="warning"
-                      class="ap-clickable mono-text"
-                      @click="copyEnvSnippet(`{{${sk}}}`)"
-                    >
-                      <template #icon><Copy :size="10" /></template>
-                      {{ sk }} (***)
-                    </NTag>
-                    <NTag
-                      v-for="(_url, alias) in projectStore.activeEnvironment.service_urls || {}"
-                      :key="`svc-${alias}`"
-                      size="tiny"
-                      type="info"
-                      class="ap-clickable mono-text"
-                      @click="copyEnvSnippet(`@${String(alias)}/`)"
-                    >
-                      <template #icon><Copy :size="10" /></template>
-                      @{{ String(alias) }}/
-                    </NTag>
-                    <NTag
-                      v-if="projectStore.activeEnvironment.auth_config?.export_var"
-                      size="tiny"
-                      type="success"
-                      class="ap-clickable mono-text"
-                      @click="
-                        copyEnvSnippet(
-                          `{{${String(projectStore.activeEnvironment.auth_config.export_var)}}}`,
-                        )
-                      "
-                    >
-                      <template #icon><Copy :size="10" /></template>
-                      {{ String(projectStore.activeEnvironment.auth_config.export_var) }} (自动登录)
-                    </NTag>
-                  </div>
-                  <div
-                    v-if="
-                      Object.keys(projectStore.activeEnvironment.global_vars || {}).length === 0 &&
-                      (projectStore.activeEnvironment.secret_keys || []).length === 0 &&
-                      Object.keys(projectStore.activeEnvironment.service_urls || {}).length === 0 &&
-                      !projectStore.activeEnvironment.auth_config?.export_var
-                    "
-                    class="ap-env-peek-empty"
-                  >
-                    暂无环境变量，可前往环境配置页添加
-                  </div>
-                </div>
-              </div>
-            </NPopover>
-          </div>
+          <AppEnvSwitcher v-if="!isMobile && !isCompactHeader" :project-id="currentPid" />
         </template>
 
         <nav v-else class="ap-global-nav" aria-label="平台全局导航">
@@ -587,88 +322,38 @@ onMounted(async () => {
           </template>
         </NButton>
 
-        <NDropdown
-          v-if="authStore.user"
-          :options="userMenuOptions"
-          trigger="click"
-          @select="handleUserMenuSelect"
-        >
-          <button
-            type="button"
-            class="ap-user-pill"
-            aria-label="当前用户菜单"
-            :title="authStore.user.username"
-          >
-            <span class="ap-user-avatar mono-text">{{ userInitial }}</span>
-            <span v-if="!isCompactHeader" class="ap-user-name">{{ authStore.user.username }}</span>
-          </button>
-        </NDropdown>
+        <AppUserMenu
+          ref="userMenuRef"
+          :compact="isCompactHeader"
+          :can-fetch-workspace-data="canFetchWorkspaceData"
+          :is-project-workspace="isProjectWorkspace"
+          :current-pid="currentPid"
+        />
       </div>
     </NLayoutHeader>
 
     <NLayout :has-sider="isProjectWorkspace && !isMobile" class="ap-body-layout">
-      <NLayoutSider
-        v-if="isProjectWorkspace && !isMobile"
-        bordered
-        collapse-mode="width"
-        :collapsed-width="64"
-        :width="236"
-        show-trigger
-        :collapsed="effectiveSiderCollapsed"
-        class="ap-sider"
+      <AppSidebar
+        :current-pid="currentPid"
+        :is-project-workspace="isProjectWorkspace"
+        :is-mobile="isMobile"
+        :collapsed="appStore.sidebarCollapsed"
+        :mobile-open="mobileMenuOpen"
+        :active-nav-key="activeNavKey"
+        :project-name="activeProjectName"
+        :project-options="projectOptions"
+        :project-loading="projectStore.loading"
+        :env-options="envOptions"
+        :active-env-id="projectStore.activeEnvId"
+        :env-loading="projectStore.envLoading"
+        :visible-global-nav-items="visibleGlobalNavItems"
         @update:collapsed="appStore.setSidebarCollapsed"
-      >
-        <div class="ap-sider-inner">
-          <div v-if="!effectiveSiderCollapsed" class="ap-sider-project">
-            <div class="ap-sider-project-meta">
-              <span>当前项目</span>
-              <span class="mono-text">#{{ currentPid }}</span>
-            </div>
-            <div class="ap-sider-project-name" :title="projectStore.activeProject?.name ?? ''">
-              {{ projectStore.activeProject?.name ?? `项目 #${currentPid}` }}
-            </div>
-          </div>
-
-          <div class="ap-sider-menu-scroll">
-            <NMenu
-              :collapsed="effectiveSiderCollapsed"
-              :collapsed-width="64"
-              :collapsed-icon-size="17"
-              :indent="18"
-              :value="activeNavKey"
-              :options="siderMenuOptions"
-              @update:value="handleMenuSelect"
-            />
-          </div>
-
-          <div class="ap-sider-footer" :class="{ 'is-collapsed': effectiveSiderCollapsed }">
-            <template v-for="item in visibleGlobalNavItems" :key="item.key">
-              <NTooltip v-if="effectiveSiderCollapsed" placement="right">
-                <template #trigger>
-                  <button
-                    type="button"
-                    class="ap-sider-util-btn is-icon-only"
-                    :aria-label="item.label"
-                    @click="goGlobalPath(item.path)"
-                  >
-                    <component :is="GLOBAL_ICON_MAP[item.key]" :size="16" />
-                  </button>
-                </template>
-                {{ item.label }}
-              </NTooltip>
-              <button
-                v-else
-                type="button"
-                class="ap-sider-util-btn"
-                @click="goGlobalPath(item.path)"
-              >
-                <component :is="GLOBAL_ICON_MAP[item.key]" :size="15" />
-                <span>{{ item.label }}</span>
-              </button>
-            </template>
-          </div>
-        </div>
-      </NLayoutSider>
+        @update:mobile-open="(val: boolean) => (mobileMenuOpen = val)"
+        @select-menu="handleMenuSelect"
+        @switch-project="handleProjectSwitch"
+        @switch-env="handleEnvSwitch"
+        @go-global="goGlobalPath"
+      />
 
       <NLayoutContent class="ap-content">
         <NAlert
@@ -679,7 +364,11 @@ onMounted(async () => {
         >
           <NSpace align="center" justify="space-between" style="width: 100%">
             <span>检测到当前账号仍在使用初始默认密码，请立即修改密码以确保生产安全。</span>
-            <NButton size="tiny" type="warning" @click="handleUserMenuSelect('change-password')">
+            <NButton
+              size="tiny"
+              type="warning"
+              @click="userMenuRef?.openChangePasswordModal()"
+            >
               立即修改密码
             </NButton>
           </NSpace>
@@ -688,68 +377,6 @@ onMounted(async () => {
         <slot />
       </NLayoutContent>
     </NLayout>
-
-    <NDrawer v-model:show="mobileMenuOpen" placement="left" width="272">
-      <NDrawerContent :title="projectStore.activeProject?.name ?? `项目 #${currentPid}`">
-        <div class="ap-mobile-drawer-body">
-          <div v-if="isProjectWorkspace && currentPid" class="ap-mobile-env-box">
-            <div class="ap-mobile-env-label">切换项目</div>
-            <NSelect
-              :value="currentPid"
-              :options="projectOptions"
-              :loading="projectStore.loading"
-              placeholder="选择项目"
-              filterable
-              size="small"
-              style="margin-bottom: 10px"
-              @update:value="(val: number | null) => val && handleProjectSwitch(val)"
-            />
-            <div class="ap-mobile-env-label">当前调试环境</div>
-            <NSelect
-              :value="projectStore.activeEnvId"
-              :options="envOptions"
-              :loading="projectStore.envLoading"
-              placeholder="选择调试环境"
-              size="small"
-              @update:value="handleEnvSwitch"
-            />
-          </div>
-          <NMenu
-            :value="activeNavKey"
-            :options="groupedMenuOptions"
-            @update:value="handleMenuSelect"
-          />
-          <NDivider style="margin: 12px 0 8px" />
-          <div class="ap-mobile-global-links">
-            <button
-              v-for="item in visibleGlobalNavItems"
-              :key="item.key"
-              type="button"
-              class="ap-sider-util-btn"
-              @click="goGlobalPath(item.path)"
-            >
-              <component :is="GLOBAL_ICON_MAP[item.key]" :size="15" />
-              <span>{{ item.label }}</span>
-            </button>
-          </div>
-        </div>
-      </NDrawerContent>
-    </NDrawer>
-
-    <NModal v-model:show="pwdModalOpen" preset="card" title="修改登录密码" style="width: 400px; max-width: 94vw">
-      <NForm label-placement="top">
-        <NFormItem label="当前密码">
-          <NInput v-model:value="pwdForm.current" type="password" show-password-on="click" />
-        </NFormItem>
-        <NFormItem label="新密码（至少 8 位，须含字母与数字）">
-          <NInput v-model:value="pwdForm.next" type="password" show-password-on="click" />
-        </NFormItem>
-        <NSpace justify="end">
-          <NButton @click="pwdModalOpen = false">取消</NButton>
-          <NButton type="primary" :loading="pwdSaving" @click="handleChangePassword">保存</NButton>
-        </NSpace>
-      </NForm>
-    </NModal>
 
     <CommandPalette
       v-model:show="paletteOpen"
@@ -839,20 +466,6 @@ onMounted(async () => {
 .ap-project-switcher {
   width: clamp(130px, 16vw, 210px);
   min-width: 120px;
-  flex-shrink: 1;
-}
-
-.ap-env-context {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex-shrink: 1;
-}
-
-.ap-env-switcher {
-  width: clamp(115px, 13vw, 175px);
-  min-width: 110px;
   flex-shrink: 1;
 }
 
@@ -948,142 +561,8 @@ onMounted(async () => {
   color: var(--ap-text-1);
 }
 
-.ap-user-pill {
-  height: 30px;
-  padding: 0 8px 0 4px;
-  border-radius: 999px;
-  border: 1px solid var(--ap-border);
-  background: var(--ap-bg-surface);
-  color: var(--ap-text-1);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-  font-family: var(--ap-font-sans);
-  font-size: 12.5px;
-  font-weight: 500;
-  transition: border-color var(--ap-duration-fast) var(--ap-ease);
-}
-
-.ap-user-pill:hover {
-  border-color: var(--ap-border-strong);
-}
-
-.ap-user-avatar {
-  width: 22px;
-  height: 22px;
-  border-radius: 999px;
-  background: var(--ap-accent-soft-strong);
-  color: var(--ap-accent);
-  font-size: 11px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.ap-user-name {
-  max-width: 96px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .ap-body-layout {
   min-height: calc(100vh - 52px);
-}
-
-.ap-sider :deep(.n-layout-sider-scroll-container) {
-  display: flex;
-  flex-direction: column;
-}
-
-.ap-sider-inner {
-  display: flex;
-  flex-direction: column;
-  min-height: calc(100vh - 52px);
-}
-
-.ap-sider-project {
-  padding: 14px 16px 12px;
-  border-bottom: 1px solid var(--ap-border);
-}
-
-.ap-sider-project-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11px;
-  color: var(--ap-text-3);
-  margin-bottom: 4px;
-}
-
-.ap-sider-project-name {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--ap-text-1);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ap-sider-menu-scroll {
-  flex: 1 1 auto;
-  padding: 6px 0 10px;
-}
-
-.ap-sider-menu-scroll :deep(.n-menu-item-group-title) {
-  font-size: 11px;
-  font-weight: 600;
-  padding-top: 8px;
-  padding-bottom: 2px;
-  height: auto;
-}
-
-.ap-sider-footer {
-  margin-top: auto;
-  padding: 8px 10px 12px;
-  border-top: 1px solid var(--ap-border);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.ap-sider-footer.is-collapsed {
-  align-items: center;
-  padding: 8px 6px 12px;
-}
-
-.ap-sider-util-btn {
-  width: 100%;
-  border: none;
-  background: transparent;
-  color: var(--ap-text-2);
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 7px 10px;
-  border-radius: var(--ap-radius-md);
-  cursor: pointer;
-  font-family: var(--ap-font-sans);
-  font-size: 12.5px;
-  font-weight: 500;
-  text-align: left;
-  transition:
-    background-color var(--ap-duration-fast) var(--ap-ease),
-    color var(--ap-duration-fast) var(--ap-ease);
-}
-
-.ap-sider-util-btn:hover {
-  background: var(--ap-bg-hover);
-  color: var(--ap-text-1);
-}
-
-.ap-sider-util-btn.is-icon-only {
-  width: 36px;
-  height: 34px;
-  padding: 0;
-  justify-content: center;
 }
 
 .ap-content {
@@ -1098,62 +577,6 @@ onMounted(async () => {
   box-sizing: border-box;
 }
 
-.ap-env-peek-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-weight: 600;
-  margin-bottom: 4px;
-}
-
-.ap-env-peek-url {
-  font-size: 12px;
-  color: var(--ap-text-2);
-  word-break: break-all;
-}
-
-.ap-env-peek-label {
-  font-size: 12px;
-  color: var(--ap-text-3);
-  margin-bottom: 6px;
-}
-
-.ap-env-peek-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.ap-env-peek-empty {
-  font-size: 12px;
-  color: var(--ap-text-3);
-}
-
-.ap-clickable {
-  cursor: pointer;
-}
-
-.ap-mobile-drawer-body {
-  display: flex;
-  flex-direction: column;
-}
-
-.ap-mobile-env-box {
-  margin-bottom: 12px;
-}
-
-.ap-mobile-env-label {
-  font-size: 12px;
-  color: var(--ap-text-3);
-  margin-bottom: 6px;
-}
-
-.ap-mobile-global-links {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
 @media (max-width: 767px) {
   .ap-header {
     padding: 0 12px;
@@ -1161,10 +584,6 @@ onMounted(async () => {
 
   .ap-content :deep(.n-layout-scroll-container) {
     padding: 14px 14px 24px;
-  }
-
-  .ap-user-pill {
-    padding: 0 4px;
   }
 }
 
