@@ -15,6 +15,9 @@ htmlcov/
 
 # Environment & local runtime artifacts
 .env
+.env.*
+!.env.example
+!.env.production.example
 *.db
 *.db-wal
 *.db-shm
@@ -23,7 +26,6 @@ htmlcov/
 /cases/
 /backups/
 /reports/
-.env.production
 
 # IDE & OS
 .vscode/

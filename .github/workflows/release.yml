@@ -1,8 +1,7 @@
 name: ApiPilot Release
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -65,12 +64,106 @@ jobs:
           npm run typecheck
           npm run test
           npm run build
+      - name: Dependency security audit (Python & Frontend)
+        run: |
+          uv export --frozen --no-dev --no-hashes -o /tmp/apipilot-prod-req.txt
+          uvx pip-audit -r /tmp/apipilot-prod-req.txt
+          npm --prefix frontend audit --omit=dev --audit-level=high
+
+  release-security-and-smoke:
+    name: Pre-Release PG16+Redis7 Integration, Trivy & Container Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [verify-before-release]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: apipilot_test
+          POSTGRES_USER: apipilot
+          POSTGRES_PASSWORD: apipilot_release_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Install PostgreSQL client tools (pg_dump / pg_restore)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+      - name: Install dependencies & run PG16 + Redis7 integration gate
+        env:
+          DATABASE_URL: postgresql+psycopg://apipilot:apipilot_release_ci_password@127.0.0.1:5432/apipilot_test
+          APIPILOT_TEST_PG_URL: postgresql+psycopg://apipilot:apipilot_release_ci_password@127.0.0.1:5432/apipilot_test
+          APIPILOT_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          LLM_MODE: mock
+        run: |
+          uv sync --frozen
+          uv run alembic upgrade head
+          uv run pytest tests/test_pg_redis_integration.py -v
+      - name: Build single-arch release candidate image
+        run: docker build -t apipilot:release-rc .
+      - name: Trivy image vulnerability scan (CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: apipilot:release-rc
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+      - name: Container runtime smoke (read-only rootfs + auth guards)
+        run: |
+          docker run -d --name apipilot-release-smoke --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid \
+            --tmpfs /data/db:rw,noexec,nosuid,uid=1000,gid=1000 \
+            --tmpfs /data/runs:rw,noexec,nosuid,uid=1000,gid=1000 \
+            --tmpfs /data/cases:rw,noexec,nosuid,uid=1000,gid=1000 \
+            --tmpfs /data/backups:rw,noexec,nosuid,uid=1000,gid=1000 \
+            -p 18000:8000 \
+            -e DATABASE_URL=sqlite:////data/db/apipilot_smoke.db \
+            -e APP_ENV=prod \
+            -e AUTH_ENABLED=true \
+            -e APIPILOT_SECRET_KEY=ci-random-secret-key-at-least-32-bytes-long \
+            -e APIPILOT_ENCRYPTION_KEY=ci-random-encryption-key-at-least-32-bytes \
+            -e INITIAL_ADMIN_PASSWORD=CiStrongAdminPass!2026 \
+            -e METRICS_AUTH_TOKEN=ci-metrics-token-secret \
+            -e ALLOW_PRIVATE_NETWORK_URLS=false \
+            apipilot:release-rc
+          trap "docker rm -f apipilot-release-smoke || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18000/health/ready; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18000/health/ready
+          test "$(docker exec apipilot-release-smoke id -u)" = "1000"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/api/v1/projects)" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/docs)" = "404"
 
   build-and-push:
     name: Multi-Arch Image Build & Push (GHCR)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    needs: [verify-before-release]
+    needs: [verify-before-release, release-security-and-smoke]
+    permissions:
+      contents: write
+      packages: write
     steps:
       - uses: actions/checkout@v7
       - name: Set up QEMU

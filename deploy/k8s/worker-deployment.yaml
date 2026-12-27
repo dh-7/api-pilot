@@ -60,6 +60,7 @@ spec:
               command:
                 - /app/.venv/bin/api-pilot
                 - worker-health
+                - --heartbeat-only
                 - --max-age-seconds
                 - "60"
             initialDelaySeconds: 20

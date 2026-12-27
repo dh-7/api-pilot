@@ -1,4 +1,6 @@
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$env:LLM_MODE = "mock"
 
 Write-Host "==> [1/4] Running ruff lint check..." -ForegroundColor Cyan
 uv run ruff check src tests alembic

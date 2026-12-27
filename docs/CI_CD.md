@@ -148,7 +148,7 @@ api_regression:
 - 在 `.env` 中配置 `WEBHOOK_SECRET=<your-secret>` 后，请求需携带 `X-Webhook-Token: <your-secret>` 或 `Authorization: Bearer <your-secret>`。
 - `callback_url` 会受服务端 SSRF 防护校验（受 `ALLOW_PRIVATE_NETWORK_URLS` 控制）。
 - 支持 `wait: false`（立即返回 `202` 与 `run_id`，执行结束后向 `callback_url` 推送汇总 JSON，含 `skipped` 与 `pass_rate`）或 `wait: true`（阻塞等待执行完成并返回 `200` 及报告下载路径）。
-- 自动化门禁默认仅执行已审核通过用例（`allow_draft=False`），AI 生成的未审核草稿（`draft`）与已驳回用例（`rejected`）会被自动跳过并记录 `pre_skip_reason`；如需对 `run` 显式放行草稿可传 `--allow-draft`。
+- 自动化门禁默认仅执行已审核通过用例（`allow_draft=False`），AI 生成的未审核草稿（`draft`）与已驳回用例（`rejected`）会被自动跳过并记录 `pre_skip_reason`；如需对 `run` 显式放行草稿可传 `--include-draft`。
 
 ---
 
