@@ -419,8 +419,42 @@ assertions:
   - 声明式卫生管线 `HYGIENE_RULES` 扩至 20 条（原 `H1~H19` 不变），新增 **`H20_graphql_errors_guard`**（`post`, `order=95`）：正向 GraphQL 用例自动补齐 `jsonpath_exists($.errors, false)`，负向/边界/安全允许 200 用例缺失 `$.errors` 校验时告警；`sanitizer.py` 放行 `jsonpath_exists(..., false)` 与 GraphQL 标准 `$.errors` 路径防误删，`mock_llm.py` 支持离线生成 4 策略 GraphQL 用例；内置 `target_app` 新增 `include_in_schema=False` 的 `/graphql` 演示端点。
   - 前端同步提供资产导入「GraphQL 契约」Tab（URL / 文本 / 文件 + Diff 预览）、用例编辑器与快速调试台 GraphQL Query/Variables 编辑与 SSE 配置、`SseTimelineViewer` 事件时间线与一键加断言（接入调试台与运行报告抽屉），以及 `sessionStorage` GraphQL 敏感变量脱敏。
 
+### 4.25 Phase 31 核心千行巨石文件二次绞杀者拆包（零迁移，ADR-045）
+- **零数据库迁移、零新增依赖、零外部符号破坏**：保持纯 Alembic 单轨既有基线不变；所有拆分子模块采用扁平绝对导入，原入口保留薄 Facade 重导出全部既有公开/私有符号。
+- **三大巨石拆包边界**：
+  - `services/ai_job_service.py` → `services/ai_jobs/{__init__,exceptions,locks,lifecycle,submitters,executors}.py`；
+  - `engine/case_runner.py` → 抽离 `engine/case_helpers.py` 与 `engine/case_loops.py`；
+  - `services/pytest_exporter.py` → `services/pytest_export/{__init__,templates,sanitizer,packager}.py`。
+- **契约回归与防回潮门禁**：`tests/test_phase31_strangler_contracts.py` 校验门面符号对象身份、引擎模块零相对导入、内嵌导出模板 `ast.parse` 合法，并强制行数预算：`ai_job_service.py < 250`、`case_runner.py < 800`、`pytest_exporter.py < 120`。
+
+### 4.26 Phase 32 原生 WebSocket 全链路与可选 gRPC Unary 适配器（零迁移，ADR-046）
+- **零数据库迁移**：复用既有 `TestCase.request_data` / `ApiEndpoint.request_schema` / `CaseResult.actual_response` JSON 列，不引入新迁移（当前基线 `V017`）。
+- **原生 WebSocket 契约与执行**：
+  - `RequestSpec` 新增 `websocket: WebSocketSpec`，强制 `method="GET"`，与 4 种请求体、`stream_mode`、`poll_until`、`repeat > 1` 严格互斥；步骤模型 `WebSocketStepSpec` 支持 `send_text`、`send_json`、`recv`、`wait_ms`，并约束步骤数 `<= 50`、`max_messages <= 200`、`max_message_bytes <= 1 MiB`、子协议 token 白名单、连接/接收超时（`connect_timeout_ms` 200~60000ms）。
+  - `engine/ws_transport.py` 基于 `websockets 17.4` 同步客户端，100% 复用 `core/sec/ssrf.py` 逐跳 SSRF 校验与建连期 IP Pinning，强制 `proxy=None`、禁止跟随 3xx 重定向（作为握手失败结果记录并脱敏）。
+  - 新增 4 类 WebSocket 断言：`ws_message_count_gte`、`ws_any_message_contains`、`ws_last_jsonpath_eq`、`ws_close_code_eq`，断言总数由 38 扩展至 **42 类**；同步打通调试（脱敏配置与 cURL）、`pytest_exporter`、`ai_repairer` 高敏字段锁定、`H3`/`H8` 自动跳过与前端时间线查看器。
+- **可选依赖组 `api-pilot[grpc]`**：`pyproject.toml` 新增可选依赖组 `grpc = ["grpcio>=1.68.0", "grpcio-reflection>=1.68.0", "protobuf>=5.28.0"]`；`specs/grpc_reflection.py` 支持 Proto Descriptor JSON 解析与可选 Server Reflection 拉取，明确仅映射 Unary 方法并忽略流式 RPC；`engine/grpc_transport.py` 提供 Unary 调用适配、目标地址 SSRF 校验、metadata 脱敏与结构化错误返回（未安装可选依赖时返回 `GRPC_OPTIONAL_DEPENDENCY_MISSING` 提示）。
+
+### 4.27 Phase 33 无侵入流量录制增强与 MCP 协同闭环（零迁移，ADR-047）
+- **零数据库迁移、零新增依赖**：录制代理、串联合成与 ASGI 中间件均复用 `starlette` + `uvicorn` + `httpx`；数据库保持 `V017`。
+- **正向多目标代理与安全边界**：`api-pilot record --mode forward` 强制仅监听本机回环地址，仅接受明文 HTTP 绝对请求 URI；目标主机默认仅允许回环，其他主机须通过 `--allow-host`（host / `host:port` / 通配域名 / CIDR）显式放行，永久封禁云元数据主机与转发自环；`CONNECT` 方法统一返回 `501 Not Implemented`，不生成/劫持自签 CA 证书。
+- **跨请求自动串联与 ASGI 中间件**：`recorder/flow_synthesizer.py` 从前序 `2xx JSON` 响应识别动态令牌/主键并生成带 `ExtractRule` 与 `depends_on` 的依赖链用例，CLI 支持 `--synthesize-flow [output.json]`；`recorder/asgi_middleware.py` 提供 `ApiPilotRecorderMiddleware`（`sample_rate`、`exclude_paths`、`max_body_bytes`、`har_out` 原子导出与共享 `TrafficRecorderStore`）。
+- **HAR 一键转 Mock API 契约**：新增 `POST /api/v1/projects/{pid}/import/har-to-mocks`（`201 Created`、`maintainer+`，支持 `multipart/form-data file` 或 `application/json` 的 `har_text`；缺必要字段返回 `422`、非法 Content-Type 返回 `415`、非法 HAR 返回 `400`）。最多处理 500 条记录，仅保留 `2xx` 响应，动态路径段归一化为 `{id}`/`{uuid}`，响应头按安全白名单过滤，按 `(method, path_pattern)` 幂等 upsert 并写入审计日志；响应体 `{created, updated, skipped, stubs}`。`api-pilot record --as-mock` 直接推送该接口；MCP 第 9 个工具 `import_recorded_har` 支持 `target="cases"|"mocks"` 并强制 `preserve_existing_metadata=True`。
+
+### 4.28 Phase 34 响应后置管道 `post_vars`（`V017`）、`init-helper` 与只读仓库上下文同步（`V017`，ADR-048）
+- **数据库增量迁移（`V017`）**：新增 `0011_v017_case_post_vars.py`（`down_revision="V016"`，前向不可假回滚），向 `test_cases` 新增 `post_vars`（PostgreSQL `JSONB` / SQLite `JSON`，`NOT NULL`，`server_default='[]'`）；`0001_v007_baseline.py` 同步裁剪后置列，保证双库离线 `alembic upgrade head --sql` 零错误且无 `VALUES (NULL`。
+- **响应后置声明式管道（`post_vars`）**：
+  - 复用 `PreVarStep` 三态联合（`expr` / `preset` / `helper`）与 `when` 条件（`left` + 白名单操作符 `eq|ne|empty|not_empty|contains|not_contains`），在响应返回后按序求值并写入当次/后续上下文；注入只读元变量 `_resp_status`、`_resp_text`、`_resp_headers_json`，禁止步骤名占用保留前缀 `_resp_`；不自动注入环境 `auto_apply` 预设；单用例与有效展开步数上限 `30 / 40`，单用例 Helper 调用 `<= 5`。
+  - 敏感值（`sensitive=True` 或敏感键名/密文键）全链路脱敏，`post_vars` 纳入 AI 自愈三阶段锁定字段；完整透传 REST API、YAML/Bundle 导出、CLI、调试与独立 `pytest` 导出。
+- **断言与纯函数扩展**：新增 3 类变量断言 `var_eq`、`var_contains`、`var_jsonpath_eq`（`target` 格式 `var_name:$.a.b`），断言总数扩展至 **45 类**；`engine/functions.py` 补齐 `$b64_decode`、`$json_dumps`、`$regex_extract`、`$aes_cbc_decrypt`、`$aes_gcm_decrypt`、`$sm4_cbc_decrypt`、`$hmac_sha256_b64` 共 7 项，白名单纯函数总计 **44 项**（零 `eval`/`exec`）。
+- **CLI 扩展**：
+  - `api-pilot init-helper [--out ./apipilot_helper] [--name custom_signer] [--port 8099] [--force]`：生成 `helper_app.py`、`test_helper_app.py`、`helper_hook_config.json` 与 `README.md`，模板零硬编码密钥、Bearer 恒定时间校验并执行 `ast.parse` 语法门禁。
+  - `api-pilot sync-context --repo <dir> [--dry-run] [--out <json>] [--server <url>] [--project-id <id>] [--api-token <token>]`：纯静态只读扫描（Python AST + TS/JS/Java/Go 线性正则，单文件 `<= 512 KiB`、默认最多 500 文件、跳过依赖与测试目录，绝不 import/exec/eval 目标代码），输出脱敏后的项目级/端点级 `DomainContextSpec`，并通过 `PUT /api/v1/projects/{pid}/domain-context` 与 `PUT /api/v1/endpoints/{eid}/domain-context` 幂等同步。
+  - `api-pilot record --mode forward --synthesize-flow [out.json] --as-mock`：组合正向多目标代理录制、跨请求串联与 HAR 转 Mock 推送。
+- **MCP 10 Tools 边界**：工具集收敛为 10 个核心工具（`list_project_resources`、`list_project_endpoints`、`import_or_diff_openapi`、`import_recorded_har`、`sync_domain_context`、`debug_case`、`run_suite`、`get_run_summary`、`diagnose_case_result`、`propose_and_verify_repair`）；严格 Thin HTTP Wrapper（禁止导入 DB/ORM/Service 模块）、项目级 `ap_live_` Token/可选本地匿名豁免、复用服务端 RBAC/审计/限流/SSRF/隔离执行；仍严禁暴露删除操作、服务端文件路径与自动 `apply` 修复。
+
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。
 - 不包含前端 UI 自动化（Playwright / Selenium / Appium）。
-- 明确不覆盖异构非 HTTP 协议与重量级场景：**gRPC / Dubbo / Kafka / WebSocket / GraphQL Subscriptions / 分布式压测** 保持为 Non-Goal。
+- 明确不覆盖重量级与异构非目标场景：**GraphQL Subscriptions / Dubbo / Kafka / 分布式压测** 保持为 Non-Goal；原生 SSE、轻量 GraphQL、原生 WebSocket 与可选 gRPC Unary 已按 4.24 / 4.26 的受限边界纳入协议范围。
 - SAML / 企业 AD-LDAP 若无 OIDC 网关暂不直接原生内置，推荐通过 Keycloak / Dex / Auth0 暴露标准 OIDC Discovery 接入。

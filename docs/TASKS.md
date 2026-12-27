@@ -641,3 +641,10 @@
   - **Scope**: `src/api_pilot/context_sync/*`、`src/api_pilot/cli/{helper_cmd,context_cmd,__init__}.py`、`src/api_pilot/mcp_server/*`
 - [x] **T34-3: 前端 `post_vars`/45 类断言同步、`V017` 对比基准刷新与全栈门禁验收**
   - **Scope**: `frontend/src/{api/types/*,utils/*,components/cases/*,views/*,__tests__/*}`、`tests/test_phase34_post_vars_and_context_sync.py`、`docs/{DOGFOODING_REPORT,TASKS,PROGRESS}.md`
+
+## Phase 35 开源门面终极收口——高清 UI 截图、文档全量对齐与 Playwright E2E 验收
+
+- [x] **T35-1: 编写 Playwright 自动化高清截图脚本并生成 5 张 `1440×900 @2x` UI 截图资产**
+  - **Scope**: `scripts/capture_readme_screenshots.mjs`、`docs/assets/01~05*.png`
+- [x] **T35-2: 双语 README、架构图、ADR-045~048、SPEC、CHANGELOG 全量同步对齐与 Playwright E2E 终验**
+  - **Scope**: `README.md`、`README_EN.md`、`CHANGELOG.md`、`docs/{ARCHITECTURE,DECISIONS,SPEC,TASKS,PROGRESS}.md`

@@ -4,13 +4,43 @@
 
 ## [Unreleased]
 
-### Added
+### 最新演进里程碑（Phase 27 ~ Phase 35，2026-12-28）
+
+> 数据库基线演进：`V014` → `V015`（领域上下文与任务级模型路由）→ `V016`（`pre_vars` / `pre_var_presets` / `helper_hooks`）→ **`V017`**（`post_vars`），全程纯 Alembic 单轨、前向不可假回滚。
+
+#### Added
+- **Phase 27 — 原生 MCP Server 与无侵入回环录制代理**：基于官方 `mcp` SDK 构建严格 Thin HTTP Wrapper 的 MCP Server（首批 8 工具，`stdio` / 可选 `streamable-http`）；新增纯用户态 `api-pilot record` 回环反向代理与 Nginx/JSON 访问日志转 HAR 1.2，零新增依赖且不覆盖权威 OpenAPI 元数据。
+- **Phase 28 — 持久化领域上下文、5 槽位模型分层路由、异步自愈与安全草稿试跑分流（`V015`）**：项目级/端点级 `domain_context` 与 Token 预算裁剪注入；`llm_task_routes` 支持 `generate_fast` / `generate_standard` / `generate_flow` / `diagnose` / `repair` 5 槽位模型路由；异步修复提案任务；`cases/triage-trial` 安全试跑分流（R1~R3 高危写操作零发包隔离）；`eval-llm --domain-context-mode` 消融对比。
+- **Phase 29 — 声明式 `pre_vars` 管道、受控外部 HTTP Helper Hook 与代码逃生舱（`V016`）**：新增 `pre_vars` / `pre_var_presets` / `helper_hooks` 数据列与三态步骤（`expr` / `preset` / `helper`）；模板防 DoS 护栏、敏感值全链路脱敏与 Helper 连通性自检 API；白名单纯函数扩展至 37 项；独立 `pytest + httpx` 导出预留 `hooks.py` 本地扩展逃生舱。
+- **Phase 30 — 原生 SSE 流式 HTTP 与轻量 GraphQL（零迁移）**：新增 `stream_mode="sse"` 流式消费与 5 类 SSE 断言、`specs/graphql_parser.py`（Introspection JSON / SDL）、5 个 GraphQL 契约入口与声明式 GraphQL 请求；断言扩展至 38 类，卫生管线扩展至 20 条（新增 `H20_graphql_errors_guard`）。
+- **Phase 31 — 核心千行巨石文件二次绞杀者拆包（零迁移）**：`ai_job_service.py` → `services/ai_jobs/`、`case_runner.py` → `case_helpers.py` + `case_loops.py`、`pytest_exporter.py` → `services/pytest_export/`；保留薄 Facade 与对象身份一致，新增防回潮行数门禁测试。
+- **Phase 32 — 原生 WebSocket 全链路与可选 gRPC Unary 适配器（零迁移）**：`WebSocketSpec` 多步会话、`websockets 17.4` 传输层（SSRF IP Pinning / `proxy=None` / 禁重定向）、4 类 WebSocket 断言使总数达 **42 类**；新增可选依赖组 `api-pilot[grpc]`、`specs/grpc_reflection.py` 与 `engine/grpc_transport.py`（仅 Unary，流式明确忽略）。
+- **Phase 33 — 无侵入流量录制增强与 MCP 协同闭环（零迁移）**：`record --mode forward` 正向多目标代理（`CONNECT 501`、回环白名单与元数据封禁）、`flow_synthesizer` 跨请求自动串联（`--synthesize-flow`）、`ApiPilotRecorderMiddleware` 零依赖 ASGI 录制中间件；新增 `POST /api/v1/projects/{pid}/import/har-to-mocks`、`record --as-mock` 与 MCP 第 9 工具 `import_recorded_har`。
+- **Phase 34 — 响应后置管道 `post_vars`（`V017`）、Helper 脚手架与只读仓库上下文同步**：
+  - 纯 Alembic 单轨 `V017` 为 `test_cases` 新增 `post_vars` 列；支持 `when` 条件、`_resp_*` 只读元变量与敏感脱敏；新增 `var_eq` / `var_contains` / `var_jsonpath_eq` 3 类断言，断言总数达 **45 类**；
+  - 白名单纯函数补齐 7 项（`$b64_decode`、`$json_dumps`、`$regex_extract`、`$aes_cbc_decrypt`、`$aes_gcm_decrypt`、`$sm4_cbc_decrypt`、`$hmac_sha256_b64`），总计 **44 项**，全程零 `eval`/`exec`；
+  - 新增 `api-pilot init-helper` 一键生成可运行本地 Helper 微服务脚手架；
+  - 新增纯静态只读 `context_sync/`（Python AST + TS/Java/Go 线性正则，零代码执行）、`api-pilot sync-context` CLI 与 MCP 第 10 工具 `sync_domain_context`，MCP 工具边界收敛为 **10 个核心工具**。
+- **Phase 35 — 开源门面与工程文档全量同步对齐至 `V017`**：README 中英双语同步最新能力数字与真实截图内嵌预览，补齐 `ARCHITECTURE.md` 三张架构图、`DECISIONS.md` ADR-045~048、`SPEC.md` 4.25~4.28 与 CHANGELOG 里程碑。
+
+#### Changed
+- 数据库迁移连续演进 `V015 → V016 → V017`，SQLite 与 PostgreSQL 双库离线 `alembic upgrade head --sql` 保持零报错、零 `VALUES (NULL`。
+- 卫生护栏由 19 条扩展至 **20 条（`H1~H20`）**；断言由 33 类扩展至 **45 类**；白名单纯函数扩展至 **44 项**；MCP 工具由 8 个扩展至 **10 个**。
+- `api-pilot record` 由单一反向代理扩展为反向代理 / 正向多目标代理 / 访问日志导入 / 自动串联 / HAR 转 Mock 全链路入口。
+
+#### Fixed
+- 领域上下文注入后 `eval-llm` `ticketing` 场景缺陷召回率由 `0.50` 提升至 `1.00`（`+50%`）、F3 终态越权 2xx 精确归因为 `real_bug` 禁修，全场景 `overall_score=1.00`、健康版误报率 `0.0%`。
+- 修复录制代理开放代理与 HTTPS 隧道风险（强制回环监听、`CONNECT 501`）；修复 `post_vars` 敏感值、`_resp_*` 元变量与自愈补丁的越权/明文回显风险。
+
+### Phase 26（2026-12-27）历史条目
+
+#### Added
 - **全站前端设计系统升级与全局命令面板**：引入 `tokens.css` 浅/深双主题精密工程令牌、`PageHeader` / `HttpMethodBadge` / `EmptyState` 高复用基础组件及 `Ctrl+K` / `Cmd+K` 全局命令面板（支持跨页面、项目、环境与快捷操作检索及 IME 防误触）。
 - **声明式用例卫生规则管线（`services/hygiene/`）**：显式注册全部 19 条卫生规则（`H1`~`H19`）的 `id`、`stage: pre|post`、`order`、`scope: batch|case` 与适用条件，并补齐规则顺序与不变量契约单测。
 - **全栈审计回归安全网**：新增后端全栈审计回归套件 `tests/test_audit_remediation_regressions.py` 与浏览器 E2E 回归 `frontend/e2e/audit_remediation.spec.ts`，纳入 CI PostgreSQL 16 回归流水线。
 - **开源发布最小完备包**：补齐 `LICENSE`（Apache-2.0）、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`docs/ARCHITECTURE.md`（含 Mermaid 总体部署、AI 自愈管线与安全纵深图）及中英双语 `README.md` / `README_EN.md`。
 
-### Changed
+#### Changed
 - **核心巨石文件绞杀者拆包（100% 保持外部符号与测试兼容）**：
   - `src/api_pilot/services/case_hygiene.py`（原 2274 行）拆包为 `src/api_pilot/services/hygiene/{helpers,auth_rules,assertion_rules,payload_rules,structure_rules,pipeline}.py`，原文件保留薄 Facade 重导出。
   - `src/api_pilot/engine/test_executor.py`（原 2283 行）抽离 `case_runner.py`（单用例与 DDT/`for_each`/`repeat`/`poll_until` 迭代编排）与 `suite_runner.py`（套件依赖调度与无状态并发循环），主入口瘦身至 266 行并保持 `monkeypatch` 穿透与只读 `-B` 双入口兼容。
@@ -18,7 +48,7 @@
   - `frontend/src/components/layout/AppShell.vue`（原 1181 行）抽离 `AppEnvSwitcher.vue`、`AppUserMenu.vue`、`AppSidebar.vue` 三个高内聚子组件。
 - **全站 16 个前端视图与信息架构重构**：统一 4 大测试生命周期侧边栏分组、重构 `LoginView` 与 `DiagnosisCard`、增补项目广场实时检索与响应式吸右列守卫。
 
-### Fixed
+#### Fixed
 - **全栈安全、并发状态机与 CI/运维加固**：
   - 拦截 PostgreSQL 嵌套块注释词法脱同步攻击并强制 `prepare_threshold=0` Extended Query；修复深层 YAML/JSON 递归、有界嵌套量词 ReDoS 与 SIIT/NAT64 IPv6 嵌入地址 SSRF；
   - 修复嵌入式调度器线程池派发竞态、完善 `TestRun` / `AiGenerationJob` 终态 CAS 防复活与孤儿 Worker 写回护栏；

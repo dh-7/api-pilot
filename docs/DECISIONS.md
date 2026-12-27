@@ -346,6 +346,44 @@
      - 新增 `POST /api/v1/projects/{pid}/graphql/{import,import-text,import-url,diff,diff-text}` 五个契约入口（`import-url` 走逐跳 SSRF IP Pinning 与体积上限）；`RequestSpec` 新增声明式 `graphql: {query, variables, operation_name}`（强制 `POST` 且与其它 4 种请求体互斥），运行期支持模板变量渲染并复用 `POST` + JSON 执行底座（`_build_target_url` 自动剥离 `#fragment` 防误填），`portable_yaml` 与 `pytest_exporter` 对敏感 `graphql.variables` 强制脱敏。
      - 卫生管线 `HYGIENE_RULES` 正式扩展至 **20 条**（原有 `H1~H19` 顺序与行为严格不变），在 `post` 阶段末尾（`order=95`）登记 **`H20_graphql_errors_guard`**（GraphQL 正向用例自动补齐 `jsonpath_exists($.errors, false)`，负向/边界/安全允许 HTTP 200 用例缺失 `$.errors` 校验时发出告警）；`sanitizer.py` 同步放行 `jsonpath_exists(..., false)` 与 GraphQL 标准 `$.errors` 路径防误清洗，`mock_llm.py` 支持离线生成 4 策略 GraphQL 用例；在 `target_app` 新增 `include_in_schema=False` 的 `/graphql` 演示端点，并同步完成前端 GraphQL 导入/Diff Tab、请求编辑、`SseTimelineViewer`（调试台 + 运行报告抽屉）与 `sessionStorage` 脱敏。
 
+## ADR-045: Phase 31 核心千行巨石文件二次绞杀者拆包（零迁移 / 零新依赖）
+- **状态**: Accepted（2026-12-28）
+- **背景**: 经过多轮功能演进，`services/ai_job_service.py`、`engine/case_runner.py` 与 `services/pytest_exporter.py` 再次膨胀为千行级巨石，测试补丁、局部维护与静态审查成本持续上升；需要在零契约破坏前提下完成第三批低风险绞杀者拆包并建立防回潮门禁。
+- **决策**:
+  1. **零 DB 迁移、零新增第三方依赖、零外部符号破坏**: 数据库维持纯 Alembic 单轨既有版本不引入本轮变更；所有拆分模块采用扁平绝对导入（严禁相对导入），保留原文件为薄 Facade 并重导出全部既有公开/私有符号。
+  2. **三大巨石按职责边界拆包**:
+     - `services/ai_job_service.py` 拆为 `services/ai_jobs/{__init__,exceptions,locks,lifecycle,submitters,executors}.py`（原门面瘦身至约 111 行）；
+     - `engine/case_runner.py` 抽离 `engine/case_helpers.py`（响应/断言/脱敏辅助）与 `engine/case_loops.py`（DDT/`for_each`/`repeat`/`poll_until` 循环编排，主文件约 736 行）；
+     - `services/pytest_exporter.py` 拆为 `services/pytest_export/{__init__,templates,sanitizer,packager}.py`（原文件保持薄门面，内嵌模板经 `ast.parse` 静态校验）。
+  3. **契约回归与防回潮行数门禁**: 新增 `tests/test_phase31_strangler_contracts.py`，校验门面导出对象身份（`is`）、引擎模块零相对导入、内嵌模板源码合法，并设置行数预算硬门禁：`ai_job_service.py < 250`、`case_runner.py < 800`、`pytest_exporter.py < 120`，防止巨石回潮。
+
+## ADR-046: Phase 32 协议边界扩展——原生 WebSocket 与可选依赖组 `api-pilot[grpc]` Unary 适配器（零迁移）
+- **状态**: Accepted（2026-12-28）
+- **背景**: REST/SSE/GraphQL 之外，实时协作与内部 RPC 场景需要原生 WebSocket 会话测试能力与轻量 gRPC Unary 适配；同时必须延续「零 `eval/exec`、IP Pinning SSRF、无重型默认依赖」的边界，避免为低频协议绑架全部部署体积。
+- **决策**:
+  1. **原生 WebSocket 全链路（零 DB 迁移）**: `RequestSpec` 新增 `websocket: WebSocketSpec`（强制 `GET`，与 4 种请求体、`stream_mode`、`poll_until`、`repeat > 1` 严格互斥），支持多步 `send_text`/`send_json`/`recv`/`wait_ms`、子协议、连接/接收超时、`max_messages <= 200`、`max_message_bytes <= 1 MiB`、步骤数 `<= 50` 与消息长度上限。
+  2. **WebSocket 传输安全与断言扩展**: `engine/ws_transport.py` 基于 `websockets 17.4` 同步客户端，复用 `core/sec/ssrf.py` 逐跳 SSRF 校验与建连期 IP Pinning，强制 `proxy=None`、禁止跟随重定向（3xx 握手直接作为拒绝结果返回，不泄露凭据）；新增 4 类 WebSocket 断言（`ws_message_count_gte`、`ws_any_message_contains`、`ws_last_jsonpath_eq`、`ws_close_code_eq`），断言总数由 38 扩展至 **42 类**；同步打通调试、独立导出、自愈高敏字段锁定、`H3`/`H8` 卫生跳过与前端时间线查看器。
+  3. **可选依赖组与 Unary 适配器**: 在 `pyproject.toml` 新增可选依赖组 `grpc = ["grpcio>=1.68.0", "grpcio-reflection>=1.68.0", "protobuf>=5.28.0"]`（默认安装不引入）；新增 `specs/grpc_reflection.py` 支持 Proto Descriptor JSON 静态解析与可选 Server Reflection 拉取，明确仅映射 Unary 方法并忽略客户端/服务端/双向流；`engine/grpc_transport.py` 提供 Unary 调用适配器、目标地址 SSRF 校验、元数据脱敏、结构化错误返回与可选依赖缺失时的清晰安装提示（`GRPC_OPTIONAL_DEPENDENCY_MISSING`），不更改 `RequestSpec` 主协议与数据库 Schema。
+
+## ADR-047: Phase 33 无侵入流量录制增强与 MCP 协同闭环（零迁移 / 零新依赖）
+- **状态**: Accepted（2026-12-28）
+- **背景**: 阶段 27 的回环反向代理仅支持单一 `--target` 且只能产出 HAR，缺少多目标正向代理、录制流量自动串联成用例、进程内 ASGI 旁路录制与一键转 Mock 能力，MCP 也尚不能直接消费录制产物。
+- **决策**:
+  1. **正向多目标 HTTP 代理与安全边界**: `recorder/proxy.py` 新增 `--mode forward`，监听地址仍强制本机回环，只接受明文 HTTP 绝对请求 URI；目标主机默认仅放行回环，其他主机须显式 `--allow-host`（支持 host / `host:port` / 通配域名 / CIDR），永久封禁云元数据与转发自环；`CONNECT` 方法统一返回 `501`（不生成也不劫持自签 CA 证书，HTTPS 场景引导使用 ASGI 中间件或 TLS 终止反代）；反向代理模式保持原行为。
+  2. **跨请求流自动串联**: 新增 `recorder/flow_synthesizer.py`，基于前序 `2xx JSON` 响应识别动态令牌/主键并生成带 `ExtractRule` 与 `depends_on` 的依赖链 `TestCaseSpec` 列表，CLI 通过 `--synthesize-flow [output.json]` 输出；敏感字段复用统一脱敏。
+  3. **零依赖轻量 ASGI 录制中间件**: 新增 `recorder/asgi_middleware.py` 的 `ApiPilotRecorderMiddleware`，支持 `sample_rate`、`exclude_paths`、`max_body_bytes`、`har_out` 原子导出与共享 `TrafficRecorderStore`，可直接挂载到 FastAPI/Starlette 应用旁路录制，不依赖内核态或特权容器。
+  4. **HAR 一键转契约 Mock 与 MCP 第 9 工具**: 新增 `POST /api/v1/projects/{pid}/import/har-to-mocks`（`201 Created`、`maintainer+`，支持 `multipart/form-data file` 或 JSON `har_text`，非法格式返回 `400`、缺字段 `422`、非法 Content-Type `415`；最多处理 500 条，仅保留 `2xx` 响应，动态路径段归一化为 `{id}`/`{uuid}`，响应头按安全白名单过滤，按 `(method, path_pattern)` 幂等 upsert 并审计）；`api-pilot record` 新增 `--as-mock` 直推该接口；MCP 新增第 9 个工具 `import_recorded_har`（支持 `target="cases"|"mocks"`，统一携带 `preserve_existing_metadata=True` 保护权威 OpenAPI 契约）。
+
+## ADR-048: Phase 34 响应后置管道 `post_vars`（`V017`）、`init-helper` 脚手架与只读代码仓库上下文同步（`V017` / MCP 第 10 工具）
+- **状态**: Accepted（2026-12-28）
+- **背景**: 企业响应常需在断言前后做解密、二次加工与跨步骤变量传递，仅靠 `pre_vars` 与 `extract` 无法覆盖响应后置加工与基于响应值的条件分支；同时私有签名算法接入门槛高、业务领域上下文手工录入成本高，需要零代码执行风险的一键脚手架与只读仓库扫描同步能力。
+- **决策**:
+  1. **纯 Alembic 单轨 `V017`（零新增依赖）**: 新增 `0011_v017_case_post_vars.py`（`down_revision="V016"`，前向不可假回滚），向 `test_cases` 新增 `post_vars`（PostgreSQL `JSONB` / SQLite `JSON`，`NOT NULL`，`server_default='[]'`），同步在 `0001_v007_baseline.py` 裁剪后置列，保证双库离线 `alembic upgrade head --sql` 零报错且无 `VALUES (NULL`。
+  2. **响应后置声明式管道 `post_vars` 与 45 类断言**: `post_vars` 复用 `PreVarStep` 三态步骤（`expr` / `preset` / `helper`）与 `when` 条件白名单（`eq`/`ne`/`empty`/`not_empty`/`contains`/`not_contains`），在响应返回后按序求值；注入只读元变量 `_resp_status`、`_resp_text`、`_resp_headers_json`（禁止步骤名占用保留前缀 `_resp_`），不自动注入环境 `auto_apply` 预设，最多 30 步/40 有效步/5 次 Helper 调用；敏感值全链路脱敏并纳入自愈三阶段锁定字段。新增 3 类变量断言 `var_eq`、`var_contains`、`var_jsonpath_eq`（`target` 采用 `var_name:$.a.b` 格式），断言总数扩展至 **45 类**。
+  3. **白名单纯函数扩展至 44 项**: `engine/functions.py` 补齐 `$b64_decode`、`$json_dumps`、`$regex_extract`（ReDoS 安全边界）、`$aes_cbc_decrypt`、`$aes_gcm_decrypt`、`$sm4_cbc_decrypt`、`$hmac_sha256_b64` 共 7 项，白名单总计 **44 项**，全程零 `eval`/`exec`。
+  4. **`api-pilot init-helper` 本地 Helper 脚手架**: 新增 CLI 子命令，一键生成 `helper_app.py`（`/health`、`/sign`、`/decrypt`，Bearer Token 恒定时间校验、零硬编码密钥）、`test_helper_app.py`、`helper_hook_config.json` 与 `README.md`，生成后执行 `ast.parse` 语法门禁，支持 `--out`/`--name`/`--port`/`--force`。
+  5. **纯静态只读代码仓库同步器与 MCP 第 10 工具**: 新建 `src/api_pilot/context_sync/`（`python_ast_scanner.py` 仅用 `ast.parse`，`generic_scanner.py` 以线性无回溯正则扫描 TS/JS、Java/Spring Boot、Go/Gin；跳过依赖/测试目录，单文件上限 512 KiB、默认最多 500 文件，绝不 `import`/`exec`/`eval` 目标仓库代码），汇总为脱敏且预算裁剪的 `DomainContextSpec`；新增 `api-pilot sync-context`（`--repo`、`--dry-run`、`--out`、`--server`、`--project-id`、`--api-token`，禁用系统代理与重定向并脱敏输出）与 MCP 第 10 个工具 `sync_domain_context`（项目级/端点级幂等同步）。MCP 工具边界收敛为 10 个核心工具，仍严禁暴露删除、服务端文件路径与自动 `apply` 修复。
+
 
 
 
