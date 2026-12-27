@@ -22,27 +22,40 @@ export const useAuthStore = defineStore('auth', () => {
 
   const isSuperadmin = computed(() => Boolean(user.value?.is_superadmin));
 
+  let inFlightBootstrap: Promise<void> | null = null;
+
   async function bootstrap(force = false): Promise<void> {
     if (initialized.value && !force) {
       return;
     }
-    try {
-      const status = await fetchAuthStatus();
-      bootstrapError.value = '';
-      authEnabled.value = status.auth_enabled;
-      authenticated.value = status.authenticated;
-      oidcEnabled.value = Boolean(status.oidc_enabled);
-      oidcProviderName.value = status.oidc_provider_name || 'Enterprise SSO';
-      user.value = status.user;
-      initialized.value = true;
-    } catch (err) {
-      // Fail-Closed：认证服务不可达时禁止默认放行，允许用户重试探测
-      authEnabled.value = true;
-      authenticated.value = false;
-      user.value = null;
-      initialized.value = false;
-      bootstrapError.value = extractApiErrorMessage(err);
+    if (!force && inFlightBootstrap) {
+      return inFlightBootstrap;
     }
+    const task: Promise<void> = (async () => {
+      try {
+        const status = await fetchAuthStatus();
+        bootstrapError.value = '';
+        authEnabled.value = status.auth_enabled;
+        authenticated.value = status.authenticated;
+        oidcEnabled.value = Boolean(status.oidc_enabled);
+        oidcProviderName.value = status.oidc_provider_name || 'Enterprise SSO';
+        user.value = status.user;
+        initialized.value = true;
+      } catch (err) {
+        // Fail-Closed：认证服务不可达时禁止默认放行，允许用户重试探测
+        authEnabled.value = true;
+        authenticated.value = false;
+        user.value = null;
+        initialized.value = false;
+        bootstrapError.value = extractApiErrorMessage(err);
+      }
+    })().finally(() => {
+      if (inFlightBootstrap === task) {
+        inFlightBootstrap = null;
+      }
+    });
+    inFlightBootstrap = task;
+    return task;
   }
 
   async function login(username: string, password: string): Promise<UserRead> {

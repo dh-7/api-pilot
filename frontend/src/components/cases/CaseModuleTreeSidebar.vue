@@ -29,7 +29,7 @@ function renderLabel({ option }: { option: TreeOption }) {
         node.draftCount > 0
           ? h(NTag, { size: 'tiny', type: 'warning', bordered: false }, () => `${node.draftCount} 草稿`)
           : null,
-        h(NTag, { size: 'tiny', bordered: false }, () => node.count),
+        h(NTag, { size: 'tiny', bordered: false, class: 'mono-text' }, () => node.count),
       ],
     ),
   ]);
@@ -50,7 +50,7 @@ function handleTreeSelect(keys: Array<string | number>, options: Array<TreeOptio
   <aside class="module-tree-panel">
     <div class="module-tree-head">
       <NSpace :size="6" align="center">
-        <FolderTree :size="14" />
+        <FolderTree :size="14" class="tree-head-icon" />
         <span>模块目录</span>
       </NSpace>
     </div>
@@ -69,7 +69,7 @@ function handleTreeSelect(keys: Array<string | number>, options: Array<TreeOptio
         @click="emit('select', null, false)"
       >
         <span class="module-name">全部用例</span>
-        <NTag size="tiny" :bordered="false">{{ totalProjectCasesCount }}</NTag>
+        <NTag size="tiny" :bordered="false" class="mono-text">{{ totalProjectCasesCount }}</NTag>
       </div>
       <NTree
         v-if="nodes.length > 0"
@@ -88,15 +88,21 @@ function handleTreeSelect(keys: Array<string | number>, options: Array<TreeOptio
 
 <style scoped>
 .module-tree-panel {
-  border: 1px solid var(--ap-border-subtle);
-  border-radius: 8px;
+  border: 1px solid var(--ap-border);
+  border-radius: var(--ap-radius-md);
+  background: var(--ap-bg-subtle);
   padding: 10px;
 }
 
 .module-tree-head {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
+  color: var(--ap-text-1);
   margin-bottom: 8px;
+}
+
+.tree-head-icon {
+  color: var(--ap-accent);
 }
 
 .module-tree-list {
@@ -108,19 +114,39 @@ function handleTreeSelect(keys: Array<string | number>, options: Array<TreeOptio
 }
 
 .module-node {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 5px 8px;
-  border-radius: 6px;
+  padding: 6px 8px 6px 10px;
+  border-radius: var(--ap-radius-md);
   cursor: pointer;
   font-size: 13px;
+  color: var(--ap-text-2);
+  transition: background-color var(--ap-duration-fast) var(--ap-ease);
+}
+
+.module-node:hover {
+  background: var(--ap-bg-hover);
+  color: var(--ap-text-1);
 }
 
 .module-node.active {
-  background: rgba(24, 160, 88, 0.12);
+  background: var(--ap-accent-soft);
+  color: var(--ap-accent);
   font-weight: 600;
+}
+
+.module-node.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--ap-accent);
 }
 
 :deep(.module-tree-row) {

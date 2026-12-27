@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref, watch } from 'vue';
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NButton,
-  NCard,
   NDataTable,
   NDrawer,
   NDrawerContent,
+  NDropdown,
   NInput,
   NSelect,
   NSpace,
@@ -14,12 +14,22 @@ import {
   NUpload,
   useMessage,
   type DataTableColumns,
+  type DropdownOption,
   type SelectOption,
   type UploadCustomRequestOptions,
 } from 'naive-ui';
-import { GitBranch, Layers, Link2, RefreshCw, Server, ShieldCheck, Upload } from 'lucide-vue-next';
-import { useAsyncAction } from '@/composables/useAsyncAction';
-import { useTablePage } from '@/composables/useTablePage';
+import {
+  Boxes,
+  ChevronDown,
+  GitBranch,
+  Layers,
+  Link2,
+  RefreshCw,
+  RotateCcw,
+  Server,
+  ShieldCheck,
+  Upload,
+} from 'lucide-vue-next';
 import { extractApiErrorMessage } from '@/api/client';
 import {
   getEndpointCoveragePreview,
@@ -40,19 +50,20 @@ import type {
 } from '@/api/types';
 import CaseFormDrawer from '@/components/cases/CaseFormDrawer.vue';
 import CodeEditor from '@/components/common/CodeEditor.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
+import HttpMethodBadge from '@/components/common/HttpMethodBadge.vue';
+import PageHeader from '@/components/common/PageHeader.vue';
 import EndpointDiffModal from '@/components/endpoints/EndpointDiffModal.vue';
 import EndpointGenerateModal from '@/components/endpoints/EndpointGenerateModal.vue';
 import EndpointImportModal from '@/components/endpoints/EndpointImportModal.vue';
 import EndpointMockDrawer from '@/components/endpoints/EndpointMockDrawer.vue';
 import GenerateFlowWizard from '@/components/endpoints/GenerateFlowWizard.vue';
+import { useAsyncAction } from '@/composables/useAsyncAction';
+import { useTablePage } from '@/composables/useTablePage';
+import { useWindowWidth } from '@/composables/useWindowWidth';
 import { useProjectStore } from '@/stores/project';
+import { formatEndpointSummary, formatJsonPretty, formatTagLabel } from '@/utils/format';
 import { buildDraftFromEndpoint } from '@/utils/responsePicker';
-import {
-  formatEndpointSummary,
-  formatJsonPretty,
-  formatTagLabel,
-  getHttpMethodTagType,
-} from '@/utils/format';
 
 const route = useRoute();
 const router = useRouter();
@@ -67,12 +78,19 @@ const checkedRowKeys = ref<number[]>([]);
 const llmConfigs = ref<LLMConfigRead[]>([]);
 const environments = ref<EnvironmentRead[]>([]);
 
-const { pagination, loading, offset, bindHandlers } = useTablePage();
+const { pagination, loading, offset, clampPageIfOutOfRange, bindHandlers } = useTablePage();
 const { runAction } = useAsyncAction(message);
+const loadError = ref(false);
+const windowWidth = useWindowWidth();
+const isActionsFixed = computed(() => windowWidth.value >= 768);
 
 const filterMethod = ref<string | null>(null);
 const filterTag = ref('');
 const filterKeyword = ref('');
+
+const hasActiveFilter = computed(() =>
+  Boolean(filterMethod.value || filterTag.value.trim() || filterKeyword.value.trim()),
+);
 
 const detailDrawerVisible = ref(false);
 const selectedEndpoint = ref<EndpointRead | null>(null);
@@ -117,29 +135,95 @@ const envOptions = computed<SelectOption[]>(() =>
   })),
 );
 
-async function loadEndpointsData(): Promise<void> {
+const toolDropdownOptions = computed<DropdownOption[]>(() => [
+  {
+    label: '契约 Mock 桩',
+    key: 'mock',
+    icon: () => h(Server, { size: 14 }),
+  },
+  {
+    label: '多维度覆盖率评估',
+    key: 'coverage',
+    disabled: pagination.itemCount === 0 && endpoints.value.length === 0,
+    icon: () => h(ShieldCheck, { size: 14 }),
+  },
+]);
+
+function handleToolSelect(key: string): void {
+  if (key === 'mock') {
+    mockDrawerVisible.value = true;
+  } else if (key === 'coverage') {
+    void openProjectCoverageModal();
+  }
+}
+
+let searchTimer: ReturnType<typeof setTimeout> | null = null;
+let endpointsLoadSeq = 0;
+let suppressSearchWatch = false;
+
+function clearSearchDebounce(): void {
+  if (searchTimer) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+}
+
+async function _fetchEndpointsData(allowFallback: boolean): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) return;
-  await runAction(
+  const seq = ++endpointsLoadSeq;
+  const targetPid = pid.value;
+  let needRefetch = false;
+  const ok = await runAction(
     async () => {
-      const res = await listEndpointsPaged(pid.value, {
+      const res = await listEndpointsPaged(targetPid, {
         method: filterMethod.value ?? undefined,
         tag: filterTag.value || undefined,
         keyword: filterKeyword.value || undefined,
         limit: pagination.pageSize,
         offset: offset(),
       });
+      if (seq !== endpointsLoadSeq || pid.value !== targetPid) {
+        return true;
+      }
+      if (allowFallback && clampPageIfOutOfRange(res.total, res.items.length)) {
+        needRefetch = true;
+        return true;
+      }
       endpoints.value = res.items;
       pagination.itemCount = res.total;
       const validIds = new Set(endpoints.value.map((e) => e.id));
       checkedRowKeys.value = checkedRowKeys.value.filter((id) => validIds.has(id));
+      return true;
     },
     { loadingRef: loading },
   );
+  if (seq !== endpointsLoadSeq || pid.value !== targetPid) {
+    return;
+  }
+  loadError.value = ok === undefined;
+  if (needRefetch) {
+    await _fetchEndpointsData(false);
+  }
+}
+
+async function loadEndpointsData(): Promise<void> {
+  await _fetchEndpointsData(true);
 }
 
 function handleFilterSearch(): void {
+  clearSearchDebounce();
   pagination.page = 1;
   void loadEndpointsData();
+}
+
+function resetFilters(): void {
+  clearSearchDebounce();
+  suppressSearchWatch = true;
+  filterMethod.value = null;
+  filterTag.value = '';
+  filterKeyword.value = '';
+  suppressSearchWatch = false;
+  handleFilterSearch();
 }
 
 const { handlePageChange, handlePageSizeChange } = bindHandlers(loadEndpointsData);
@@ -185,7 +269,9 @@ async function handleOpenApiUpload(options: UploadCustomRequestOptions): Promise
   importing.value = true;
   try {
     const res = await importOpenApi(pid.value, file);
-    message.success(`OpenAPI 导入成功：共 ${res.total} 个接口（新增 ${res.created}，更新 ${res.updated}）`);
+    message.success(
+      `OpenAPI 导入成功：共 ${res.total} 个接口（新增 ${res.created}，更新 ${res.updated}）`,
+    );
     await loadEndpointsData();
     options.onFinish();
   } catch (error) {
@@ -236,12 +322,17 @@ async function openProjectCoverageModal(): Promise<void> {
 
 const columns = computed<DataTableColumns<EndpointRead>>(() => [
   { type: 'selection' },
-  { title: '编号', key: 'id', width: 64 },
   {
-    title: '请求方法',
+    title: '编号',
+    key: 'id',
+    width: 64,
+    render: (row) => h('span', { class: 'mono-text', style: { opacity: '0.7' } }, `#${row.id}`),
+  },
+  {
+    title: '方法',
     key: 'method',
-    width: 96,
-    render: (row) => h(NTag, { type: getHttpMethodTagType(row.method), size: 'small' }, () => row.method),
+    width: 84,
+    render: (row) => h(HttpMethodBadge, { method: row.method, size: 'sm' }),
   },
   {
     title: '路径',
@@ -268,21 +359,37 @@ const columns = computed<DataTableColumns<EndpointRead>>(() => [
       h(
         NSpace,
         { size: 4, wrap: true },
-        () => row.tags.map((tag) => h(NTag, { size: 'tiny', bordered: false }, () => formatTagLabel(tag))),
+        () =>
+          row.tags.map((tag) =>
+            h(NTag, { size: 'tiny', bordered: false }, () => formatTagLabel(tag)),
+          ),
       ),
   },
   {
     title: '操作',
     key: 'actions',
-    width: 280,
-    fixed: 'right',
+    width: 268,
+    fixed: isActionsFixed.value ? 'right' : undefined,
     render: (row) =>
       h(NSpace, { size: 6 }, () => [
-        h(NButton, { size: 'tiny', type: 'success', secondary: true, onClick: () => openQuickDebug(row) }, () => '调试'),
-        h(NButton, { size: 'tiny', secondary: true, onClick: () => openDetailDrawer(row) }, () => '契约'),
         h(
           NButton,
-          { size: 'tiny', type: 'primary', secondary: true, onClick: () => openGenerateModal(row) },
+          { size: 'tiny', type: 'success', secondary: true, onClick: () => openQuickDebug(row) },
+          () => '调试',
+        ),
+        h(
+          NButton,
+          { size: 'tiny', secondary: true, onClick: () => openDetailDrawer(row) },
+          () => '契约',
+        ),
+        h(
+          NButton,
+          {
+            size: 'tiny',
+            type: 'primary',
+            secondary: true,
+            onClick: () => openGenerateModal(row),
+          },
           () => 'AI 生成',
         ),
         h(
@@ -298,9 +405,28 @@ const columns = computed<DataTableColumns<EndpointRead>>(() => [
   },
 ]);
 
+watch(
+  [filterKeyword, filterTag],
+  ([nextKw, nextTag], [prevKw, prevTag]) => {
+    if (suppressSearchWatch || (nextKw === prevKw && nextTag === prevTag)) return;
+    clearSearchDebounce();
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      handleFilterSearch();
+    }, 250);
+  },
+  { flush: 'sync' },
+);
+
 watch(pid, () => {
+  clearSearchDebounce();
   checkedRowKeys.value = [];
   mockDrawerVisible.value = false;
+  suppressSearchWatch = true;
+  filterMethod.value = null;
+  filterTag.value = '';
+  filterKeyword.value = '';
+  suppressSearchWatch = false;
   pagination.page = 1;
   void loadEndpointsData();
   void loadEnvironmentsData();
@@ -311,13 +437,123 @@ onMounted(() => {
   void loadEnvironmentsData();
   void loadLlmList();
 });
+
+onBeforeUnmount(() => {
+  clearSearchDebounce();
+});
 </script>
 
 <template>
-  <NSpace vertical :size="16">
-    <NCard title="接口资产 & AI 用例生成" :header-style="{ flexWrap: 'wrap', gap: '8px' }">
-      <template #header-extra>
-        <NSpace :size="8" wrap>
+  <div class="ap-page">
+    <PageHeader
+      title="接口资产 & AI 用例生成"
+      subtitle="管理 OpenAPI / Swagger / HAR / cURL 接口契约，支持单接口或串联流异步 AI 用例生成。"
+    >
+      <template #title-extra>
+        <NTag size="small" :bordered="false" class="mono-text">
+          共 {{ pagination.itemCount }} 个接口
+        </NTag>
+      </template>
+      <template #actions>
+        <NUpload
+          accept=".json,.yaml,.yml,.zip"
+          :show-file-list="false"
+          :custom-request="handleOpenApiUpload"
+          :disabled="importing"
+        >
+          <NButton size="small" type="primary" :loading="importing">
+            <template #icon><Upload :size="14" /></template>
+            导入 OpenAPI
+          </NButton>
+        </NUpload>
+        <NButton size="small" secondary @click="importCenterVisible = true">
+          <template #icon><Link2 :size="14" /></template>
+          URL / cURL / HAR
+        </NButton>
+        <NButton
+          size="small"
+          type="info"
+          secondary
+          :disabled="pagination.itemCount === 0 && endpoints.length === 0"
+          @click="openFlowWizard"
+        >
+          <template #icon><GitBranch :size="14" /></template>
+          AI 串联向导
+        </NButton>
+        <NDropdown :options="toolDropdownOptions" trigger="click" @select="handleToolSelect">
+          <NButton size="small" secondary>
+            更多工具
+            <template #icon><ChevronDown :size="14" /></template>
+          </NButton>
+        </NDropdown>
+        <NButton
+          size="small"
+          quaternary
+          :loading="loading"
+          aria-label="刷新接口列表"
+          title="刷新"
+          @click="loadEndpointsData"
+        >
+          <template #icon><RefreshCw :size="14" /></template>
+        </NButton>
+      </template>
+    </PageHeader>
+
+    <div class="ap-surface">
+      <div class="ap-toolbar">
+        <div class="ap-toolbar-filters">
+          <NSelect
+            v-model:value="filterMethod"
+            :options="methodOptions"
+            placeholder="请求方法"
+            clearable
+            size="small"
+            style="width: 128px"
+            @update:value="handleFilterSearch"
+          />
+          <NInput
+            v-model:value="filterTag"
+            placeholder="按标签过滤"
+            clearable
+            size="small"
+            style="width: 150px"
+            @keyup.enter="handleFilterSearch"
+          />
+          <NInput
+            v-model:value="filterKeyword"
+            placeholder="搜索路径或摘要关键词"
+            clearable
+            size="small"
+            style="width: 240px"
+            @keyup.enter="handleFilterSearch"
+          />
+          <NButton v-if="hasActiveFilter" size="small" quaternary @click="resetFilters">
+            <template #icon><RotateCcw :size="13" /></template>
+            重置
+          </NButton>
+        </div>
+      </div>
+
+      <div v-if="checkedRowKeys.length > 0" class="ap-context-bar" style="margin-bottom: 12px">
+        <NSpace align="center" :size="8">
+          <NTag size="small" type="primary" :bordered="false" class="mono-text">
+            已选 {{ checkedRowKeys.length }} 个接口
+          </NTag>
+          <NButton size="tiny" type="primary" @click="openBatchModal">
+            <template #icon><Layers :size="12" /></template>
+            批量异步 AI 生成
+          </NButton>
+        </NSpace>
+        <NButton size="tiny" quaternary @click="checkedRowKeys = []">取消选择</NButton>
+      </div>
+
+      <EmptyState
+        v-if="!loading && !loadError && endpoints.length === 0 && pagination.itemCount === 0 && !hasActiveFilter"
+        :icon="Boxes"
+        title="当前项目尚未导入接口资产"
+        description="上传 OpenAPI / Swagger 文件（含多文件 ZIP），或通过 URL、Postman、HAR、cURL 快速导入接口契约。"
+      >
+        <template #actions>
           <NUpload
             accept=".json,.yaml,.yml,.zip"
             :show-file-list="false"
@@ -326,85 +562,18 @@ onMounted(() => {
           >
             <NButton size="small" type="primary" :loading="importing">
               <template #icon><Upload :size="14" /></template>
-              导入 OpenAPI (JSON/YAML/ZIP)
+              导入 OpenAPI
             </NButton>
           </NUpload>
-          <NButton
-            size="small"
-            secondary
-            @click="importCenterVisible = true"
-          >
+          <NButton size="small" secondary @click="importCenterVisible = true">
             <template #icon><Link2 :size="14" /></template>
             URL / cURL / Postman / HAR
           </NButton>
-          <NButton size="small" secondary @click="mockDrawerVisible = true">
-            <template #icon><Server :size="14" /></template>
-            契约 Mock 桩
-          </NButton>
-          <NButton
-            size="small"
-            type="primary"
-            secondary
-            :disabled="checkedRowKeys.length === 0"
-            @click="openBatchModal"
-          >
-            <template #icon><Layers :size="14" /></template>
-            批量异步生成 ({{ checkedRowKeys.length }})
-          </NButton>
-          <NButton
-            size="small"
-            type="info"
-            secondary
-            :disabled="pagination.itemCount === 0 && endpoints.length === 0"
-            @click="openFlowWizard"
-          >
-            <template #icon><GitBranch :size="14" /></template>
-            AI 串联生成向导
-          </NButton>
-          <NButton
-            size="small"
-            type="success"
-            secondary
-            :disabled="pagination.itemCount === 0 && endpoints.length === 0"
-            @click="openProjectCoverageModal"
-          >
-            <template #icon><ShieldCheck :size="14" /></template>
-            覆盖率评估
-          </NButton>
-          <NButton size="small" :loading="loading" @click="loadEndpointsData">
-            <template #icon><RefreshCw :size="14" /></template>
-            刷新
-          </NButton>
-        </NSpace>
-      </template>
-
-      <NSpace :size="12" style="margin-bottom: 16px" wrap>
-        <NSelect
-          v-model:value="filterMethod"
-          :options="methodOptions"
-          placeholder="请求方法"
-          clearable
-          style="width: 140px"
-          @update:value="handleFilterSearch"
-        />
-        <NInput
-          v-model:value="filterTag"
-          placeholder="按标签过滤"
-          clearable
-          style="width: 160px"
-          @keyup.enter="handleFilterSearch"
-        />
-        <NInput
-          v-model:value="filterKeyword"
-          placeholder="搜索路径或摘要关键词"
-          clearable
-          style="width: 240px"
-          @keyup.enter="handleFilterSearch"
-        />
-        <NButton size="medium" @click="handleFilterSearch">查询</NButton>
-      </NSpace>
+        </template>
+      </EmptyState>
 
       <NDataTable
+        v-else
         v-model:checked-row-keys="checkedRowKeys"
         remote
         :columns="columns"
@@ -413,10 +582,11 @@ onMounted(() => {
         :pagination="pagination"
         :row-key="(row: EndpointRead) => row.id"
         :scroll-x="1000"
+        size="small"
         @update:page="handlePageChange"
         @update:page-size="handlePageSizeChange"
       />
-    </NCard>
+    </div>
 
     <NDrawer v-model:show="detailDrawerVisible" width="680" style="max-width: 95vw">
       <NDrawerContent
@@ -426,7 +596,7 @@ onMounted(() => {
           <div><strong>摘要：</strong>{{ formatEndpointSummary(selectedEndpoint.summary) }}</div>
           <div v-if="selectedEndpoint.description">
             <strong>接口说明：</strong>
-            <div style="margin-top: 4px; white-space: pre-wrap; opacity: 0.9">
+            <div style="margin-top: 4px; white-space: pre-wrap; color: var(--ap-text-2)">
               {{ selectedEndpoint.description }}
             </div>
           </div>
@@ -506,5 +676,5 @@ onMounted(() => {
       :auto-run-debug="false"
       @saved="loadEndpointsData"
     />
-  </NSpace>
+  </div>
 </template>

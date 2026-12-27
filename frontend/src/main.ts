@@ -5,6 +5,16 @@ import { router } from './router';
 import { captureGlobalError } from './composables/useGlobalErrorBoundary';
 import './styles/main.css';
 
+// 在首次渲染前同步写入主题属性，遵守严格 CSP（零内联脚本）同时减轻切暗色闪烁
+if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+  try {
+    document.documentElement.dataset.theme =
+      window.localStorage.getItem('apipilot_theme_dark') === 'true' ? 'dark' : 'light';
+  } catch {
+    // 隐私模式或存储受限时维持默认浅色
+  }
+}
+
 const app = createApp(App);
 
 app.config.errorHandler = (err, _instance, info) => {
@@ -36,4 +46,7 @@ if (typeof window !== 'undefined') {
 app.use(createPinia());
 app.use(router);
 
-app.mount('#app');
+// 等待首次路由守卫与 /auth/status 探测就绪后再挂载，避免未登录首屏误挂 AppShell 与打断 OIDC 回调
+void router.isReady().finally(() => {
+  app.mount('#app');
+});

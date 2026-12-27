@@ -34,6 +34,7 @@ const theme = computed(() => (appStore.isDark ? darkTheme : null));
 const themeOverrides = computed(() =>
   appStore.isDark ? darkThemeOverrides : lightThemeOverrides,
 );
+const isRouteReady = computed(() => route.matched.length > 0);
 const isStandalonePage = computed(() => Boolean(route.meta.public));
 
 function handleUnauthorized(): void {
@@ -41,7 +42,8 @@ function handleUnauthorized(): void {
   projectStore.resetAll();
   clearAllQuickDebugStorage();
   authStore.clearLocalSession();
-  if (route.name !== 'login') {
+  // 路由尚未就绪（START_LOCATION）或已在登录页时不覆盖当前路径，防抹除 OIDC 回调 oidc_code 与深链
+  if (route.matched.length > 0 && route.name !== 'login') {
     void router.replace({ name: 'login', query: { redirect: route.fullPath } });
   }
 }
@@ -100,9 +102,9 @@ onBeforeUnmount(() => {
       <NDialogProvider>
         <div
           v-if="fatalError"
-          style="min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px"
+          class="ap-fatal-screen"
         >
-          <NCard style="max-width: 560px; width: 100%">
+          <NCard class="ap-fatal-card">
             <NResult
               status="error"
               title="页面发生意外错误"
@@ -117,7 +119,7 @@ onBeforeUnmount(() => {
             </NResult>
           </NCard>
         </div>
-        <template v-else>
+        <template v-else-if="isRouteReady">
           <RouterView v-if="isStandalonePage" />
           <AppShell v-else>
             <RouterView />
@@ -127,3 +129,19 @@ onBeforeUnmount(() => {
     </NMessageProvider>
   </NConfigProvider>
 </template>
+
+<style scoped>
+.ap-fatal-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--ap-bg-canvas);
+}
+
+.ap-fatal-card {
+  max-width: 520px;
+  width: 100%;
+}
+</style>

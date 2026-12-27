@@ -3,7 +3,6 @@ import { computed, h, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import {
   NButton,
-  NCard,
   NCheckbox,
   NDataTable,
   NForm,
@@ -19,8 +18,9 @@ import {
   type DataTableColumns,
   type UploadCustomRequestOptions,
 } from 'naive-ui';
-import { Download, Plus, RefreshCw, Upload } from 'lucide-vue-next';
+import { Download, Globe, Plus, RefreshCw, Upload } from 'lucide-vue-next';
 import { useAsyncAction } from '@/composables/useAsyncAction';
+import { useWindowWidth } from '@/composables/useWindowWidth';
 import {
   createEnvironment,
   deleteEnvironment,
@@ -32,7 +32,9 @@ import {
 import type { DataSourceConfig, EnvironmentAuthConfig, EnvironmentRead } from '@/api/types';
 import AuthConfigEditor from '@/components/environments/AuthConfigEditor.vue';
 import DataSourcesEditor from '@/components/environments/DataSourcesEditor.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
 import KeyValueEditor from '@/components/common/KeyValueEditor.vue';
+import PageHeader from '@/components/common/PageHeader.vue';
 import { useProjectStore } from '@/stores/project';
 import { downloadTextFile, formatDateTime } from '@/utils/format';
 
@@ -44,6 +46,8 @@ const message = useMessage();
 const loading = ref(false);
 const { runAction } = useAsyncAction(message);
 const projectStore = useProjectStore();
+const windowWidth = useWindowWidth();
+const isActionsFixed = computed(() => windowWidth.value >= 768);
 
 const pid = computed(() => Number(route.params.pid));
 const environments = ref<EnvironmentRead[]>([]);
@@ -342,7 +346,7 @@ const columns = computed<DataTableColumns<EnvironmentRead>>(() => [
     title: '操作',
     key: 'actions',
     width: 140,
-    fixed: 'right',
+    fixed: isActionsFixed.value ? 'right' : undefined,
     render: (row) =>
       h(NSpace, { size: 6 }, () => [
         h(NButton, { size: 'tiny', onClick: () => openEditModal(row) }, () => '编辑'),
@@ -368,38 +372,70 @@ onMounted(() => {
 </script>
 
 <template>
-  <NCard title="测试环境配置">
-    <template #header-extra>
-      <NSpace align="center" :size="8">
+  <div class="ap-page">
+    <PageHeader
+      title="测试环境配置"
+      subtitle="配置目标服务 Base URL、加密密钥变量、多角色自动登录鉴权与只读数据源。"
+    >
+      <template #title-extra>
+        <NTag size="small" :bordered="false" class="mono-text">
+          {{ environments.length }} 个环境
+        </NTag>
+      </template>
+      <template #actions>
         <NCheckbox v-model:checked="maskSecrets">导出脱敏</NCheckbox>
-        <NButton size="small" @click="handleExportYaml">
+        <NButton size="small" secondary @click="handleExportYaml">
           <template #icon><Download :size="14" /></template>
           导出 YAML
         </NButton>
         <NUpload accept=".yaml,.yml" :show-file-list="false" :custom-request="handleImportYaml">
-          <NButton size="small">
+          <NButton size="small" secondary>
             <template #icon><Upload :size="14" /></template>
             导入 YAML
           </NButton>
         </NUpload>
-        <NButton size="small" :loading="loading" @click="loadEnvironments">
+        <NButton
+          size="small"
+          quaternary
+          :loading="loading"
+          aria-label="刷新环境列表"
+          title="刷新"
+          @click="loadEnvironments"
+        >
           <template #icon><RefreshCw :size="14" /></template>
-          刷新
         </NButton>
         <NButton size="small" type="primary" @click="openCreateModal">
           <template #icon><Plus :size="14" /></template>
           新建环境
         </NButton>
-      </NSpace>
-    </template>
+      </template>
+    </PageHeader>
 
-    <NDataTable
-      :columns="columns"
-      :data="environments"
-      :loading="loading"
-      :row-key="(row: EnvironmentRead) => row.id"
-      :scroll-x="860"
-    />
+    <div class="ap-surface">
+      <EmptyState
+        v-if="!loading && environments.length === 0"
+        :icon="Globe"
+        title="尚未配置测试环境"
+        description="添加测试环境（如本地靶场、测试服、预发环境）后，即可开展快速调试与测试集回归。"
+      >
+        <template #actions>
+          <NButton size="small" type="primary" @click="openCreateModal">
+            <template #icon><Plus :size="14" /></template>
+            新建首个环境
+          </NButton>
+        </template>
+      </EmptyState>
+
+      <NDataTable
+        v-else
+        :columns="columns"
+        :data="environments"
+        :loading="loading"
+        :row-key="(row: EnvironmentRead) => row.id"
+        :scroll-x="860"
+        size="small"
+      />
+    </div>
 
     <NModal
       v-model:show="modalVisible"
@@ -510,5 +546,5 @@ onMounted(() => {
         </NSpace>
       </template>
     </NModal>
-  </NCard>
+  </div>
 </template>

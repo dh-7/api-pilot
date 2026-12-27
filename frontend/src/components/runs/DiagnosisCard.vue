@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, toRef } from 'vue';
 import { NAlert, NButton, NCard, NSpace, NTag } from 'naive-ui';
-import { Sparkles } from 'lucide-vue-next';
+import { AlertCircle, FileSearch, Lightbulb, Sparkles } from 'lucide-vue-next';
 import {
   formatDiagnosisCategoryLabel,
   getDiagnosisCategoryTagType,
@@ -36,11 +36,17 @@ const canDiagnose = computed(() => props.status === 'failed' || props.status ===
         <NTag
           v-if="activeCategory"
           size="tiny"
+          :bordered="false"
           :type="getDiagnosisCategoryTagType(activeCategory)"
         >
           {{ formatDiagnosisCategoryLabel(activeCategory) }}
         </NTag>
-        <NTag v-if="parsed?.confidence !== null && parsed?.confidence !== undefined" size="tiny" :bordered="false">
+        <NTag
+          v-if="parsed?.confidence !== null && parsed?.confidence !== undefined"
+          size="tiny"
+          :bordered="false"
+          class="mono-text"
+        >
           置信度 {{ Math.round(parsed.confidence * 100) }}%
         </NTag>
         <NButton
@@ -56,7 +62,7 @@ const canDiagnose = computed(() => props.status === 'failed' || props.status ===
       </NSpace>
     </template>
 
-    <div v-if="!parsed" style="opacity: 0.68">
+    <div v-if="!parsed" class="diag-empty">
       {{
         !canDiagnose
           ? '仅失败或异常用例支持 AI 根因诊断。'
@@ -64,50 +70,109 @@ const canDiagnose = computed(() => props.status === 'failed' || props.status ===
       }}
     </div>
 
-    <NSpace v-else-if="parsed.isStructured" vertical :size="10">
+    <div v-else-if="parsed.isStructured" class="diag-sections">
       <NAlert v-if="activeCategory === 'real_bug'" type="error" title="安全护栏：疑似服务端真实缺陷">
         已锁定禁止自动修改用例或放宽断言，请优先定位并修复后端接口代码。
       </NAlert>
 
-      <NAlert type="error" :show-icon="false">
-        <template #header>
-          <NTag size="tiny" type="error" :bordered="false">根因分析</NTag>
-        </template>
-        <div class="diagnosis-text">{{ parsed.rootCause || '-' }}</div>
-      </NAlert>
+      <section class="diag-block is-cause">
+        <div class="diag-block-head">
+          <AlertCircle :size="14" />
+          <span>根因分析</span>
+        </div>
+        <div class="diag-block-text">{{ parsed.rootCause || '-' }}</div>
+      </section>
 
-      <NAlert type="warning" :show-icon="false">
-        <template #header>
-          <NTag size="tiny" type="warning" :bordered="false">关键证据</NTag>
-        </template>
-        <div class="diagnosis-text">{{ parsed.evidence || '-' }}</div>
-      </NAlert>
+      <section class="diag-block is-evidence">
+        <div class="diag-block-head">
+          <FileSearch :size="14" />
+          <span>关键证据</span>
+        </div>
+        <div class="diag-block-text mono-text">{{ parsed.evidence || '-' }}</div>
+      </section>
 
-      <NAlert type="info" :show-icon="false">
-        <template #header>
-          <NTag size="tiny" type="info" :bordered="false">修复建议</NTag>
-        </template>
-        <div class="diagnosis-text">{{ parsed.suggestion || '-' }}</div>
-      </NAlert>
-    </NSpace>
+      <section class="diag-block is-suggestion">
+        <div class="diag-block-head">
+          <Lightbulb :size="14" />
+          <span>修复建议</span>
+        </div>
+        <div class="diag-block-text">{{ parsed.suggestion || '-' }}</div>
+      </section>
+    </div>
 
-    <pre v-else class="raw-diagnosis">{{ parsed.rawText }}</pre>
+    <pre v-else class="raw-diagnosis mono-text">{{ parsed.rawText }}</pre>
   </NCard>
 </template>
 
 <style scoped>
-.diagnosis-text {
+.diag-empty {
+  font-size: 13px;
+  color: var(--ap-text-3);
+}
+
+.diag-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.diag-block {
+  padding: 10px 12px;
+  border-radius: var(--ap-radius-md);
+  background: var(--ap-bg-subtle);
+  border: 1px solid var(--ap-border);
+  border-left-width: 3px;
+}
+
+.diag-block.is-cause {
+  border-left-color: var(--ap-error);
+}
+
+.diag-block.is-evidence {
+  border-left-color: var(--ap-warning);
+}
+
+.diag-block.is-suggestion {
+  border-left-color: var(--ap-accent);
+}
+
+.diag-block-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.diag-block.is-cause .diag-block-head {
+  color: var(--ap-error);
+}
+
+.diag-block.is-evidence .diag-block-head {
+  color: var(--ap-warning);
+}
+
+.diag-block.is-suggestion .diag-block-head {
+  color: var(--ap-accent);
+}
+
+.diag-block-text {
   white-space: pre-wrap;
+  font-size: 13px;
   line-height: 1.6;
+  color: var(--ap-text-1);
 }
 
 .raw-diagnosis {
   margin: 0;
   padding: 12px;
-  border-radius: 6px;
-  background: rgba(128, 128, 128, 0.1);
+  border-radius: var(--ap-radius-md);
+  background: var(--ap-bg-subtle);
+  border: 1px solid var(--ap-border);
   white-space: pre-wrap;
   font-size: 12px;
   line-height: 1.6;
+  color: var(--ap-text-1);
 }
 </style>

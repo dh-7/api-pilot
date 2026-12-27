@@ -19,7 +19,7 @@ import {
   type DropdownOption,
   type UploadCustomRequestOptions,
 } from 'naive-ui';
-import { Download, Plus, RefreshCw, Save, Trash2, Upload } from 'lucide-vue-next';
+import { Download, Plus, RefreshCw, Save, Table2, Trash2, Upload } from 'lucide-vue-next';
 import { useAsyncAction } from '@/composables/useAsyncAction';
 import {
   deleteDataFile,
@@ -31,6 +31,8 @@ import {
 } from '@/api/dataFiles';
 import type { DataFileRead, DataFileSummary } from '@/api/types';
 import DdtGridEditor from '@/components/common/DdtGridEditor.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
+import PageHeader from '@/components/common/PageHeader.vue';
 import { downloadBlobFile } from '@/utils/format';
 
 const route = useRoute();
@@ -173,102 +175,123 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="split-layout">
-    <NCard title="DDT 数据文件" size="small">
-      <template #header-extra>
-        <NSpace :size="6">
-          <NButton size="tiny" :loading="listLoading" @click="loadFiles">
-            <template #icon><RefreshCw :size="12" /></template>
-          </NButton>
-          <NUpload
-            accept=".csv,.xlsx,.yaml,.yml"
-            :show-file-list="false"
-            :custom-request="handleImportTabular"
-          >
-            <NButton size="tiny">
-              <template #icon><Upload :size="12" /></template>
-              导入
-            </NButton>
-          </NUpload>
-          <NButton size="tiny" type="primary" @click="createModalVisible = true">
-            <template #icon><Plus :size="12" /></template>
-            新建
-          </NButton>
-        </NSpace>
-      </template>
-
-      <NSpin :show="listLoading">
-        <NEmpty v-if="files.length === 0" description="暂无 data/*.yaml 文件" />
-        <NList v-else bordered hoverable clickable>
-          <NListItem
-            v-for="item in files"
-            :key="item.filename"
-            :class="{ 'selected-item': item.filename === selectedFilename }"
-            @click="selectFile(item.filename)"
-          >
-            <div class="file-row">
-              <div>
-                <div class="mono-text" style="font-weight: 600">{{ item.filename }}</div>
-                <div style="font-size: 12px; opacity: 0.65">{{ item.row_count }} 行数据</div>
-              </div>
-              <NPopconfirm @positive-click="handleDeleteFile(item.filename)">
-                <template #trigger>
-                  <NButton size="tiny" type="error" quaternary @click.stop>
-                    <template #icon><Trash2 :size="12" /></template>
-                  </NButton>
-                </template>
-                确定删除 data/{{ item.filename }} 吗？
-              </NPopconfirm>
-            </div>
-          </NListItem>
-        </NList>
-      </NSpin>
-    </NCard>
-
-    <NCard :title="currentFile ? `编辑 ${currentFile.data_file}` : '数据内容'">
-      <template #header-extra>
-        <NSpace v-if="currentFile" align="center" :size="8">
-          <NTag size="small">{{ rowsData.length }} 行</NTag>
-          <NDropdown :options="exportFormatOptions" @select="handleExportFormat">
-            <NButton size="small">
-              <template #icon><Download :size="14" /></template>
-              导出
-            </NButton>
-          </NDropdown>
-          <NButton size="small" type="primary" :loading="saving" @click="handleSaveRows">
-            <template #icon><Save :size="14" /></template>
-            保存数据文件
-          </NButton>
-        </NSpace>
-      </template>
-
-      <NSpin :show="detailLoading">
-        <NEmpty v-if="!currentFile" description="请在左侧选择或新建一个 DDT 数据文件" />
-        <DdtGridEditor v-else v-model="rowsData" :allow-empty="false" />
-      </NSpin>
-    </NCard>
-
-    <NModal
-      v-model:show="createModalVisible"
-      preset="card"
-      title="新建 DDT 数据文件"
-      style="width: 420px; max-width: 95vw"
+  <div class="ap-page">
+    <PageHeader
+      title="DDT 数据文件"
+      subtitle="维护参数化测试数据表（YAML / CSV / Excel），供用例运行期按行展开执行。"
     >
-      <NInput v-model:value="newFilename" placeholder="例如：orders_ddt.yaml" class="mono-text" />
-      <template #footer>
-        <NSpace justify="end">
-          <NButton @click="createModalVisible = false">取消</NButton>
-          <NButton type="primary" @click="handleCreateFile">创建</NButton>
-        </NSpace>
+      <template #title-extra>
+        <NTag size="small" :bordered="false" class="mono-text">{{ files.length }} 个文件</NTag>
       </template>
-    </NModal>
+      <template #actions>
+        <NUpload
+          accept=".csv,.xlsx,.yaml,.yml"
+          :show-file-list="false"
+          :custom-request="handleImportTabular"
+        >
+          <NButton size="small" secondary>
+            <template #icon><Upload :size="14" /></template>
+            导入表格
+          </NButton>
+        </NUpload>
+        <NButton
+          size="small"
+          quaternary
+          :loading="listLoading"
+          aria-label="刷新数据文件"
+          title="刷新"
+          @click="loadFiles"
+        >
+          <template #icon><RefreshCw :size="14" /></template>
+        </NButton>
+        <NButton size="small" type="primary" @click="createModalVisible = true">
+          <template #icon><Plus :size="14" /></template>
+          新建数据文件
+        </NButton>
+      </template>
+    </PageHeader>
+
+    <div class="split-layout">
+      <NCard title="文件列表" size="small">
+        <NSpin :show="listLoading">
+          <EmptyState
+            v-if="files.length === 0"
+            compact
+            :icon="Table2"
+            title="暂无数据文件"
+            description="新建或导入 CSV / Excel / YAML 文件以驱动参数化测试。"
+          />
+          <NList v-else bordered hoverable clickable>
+            <NListItem
+              v-for="item in files"
+              :key="item.filename"
+              :class="{ 'selected-item': item.filename === selectedFilename }"
+              @click="selectFile(item.filename)"
+            >
+              <div class="file-row">
+                <div>
+                  <div class="mono-text" style="font-weight: 600">{{ item.filename }}</div>
+                  <div style="font-size: 12px; color: var(--ap-text-3)">{{ item.row_count }} 行数据</div>
+                </div>
+                <NPopconfirm @positive-click="handleDeleteFile(item.filename)">
+                  <template #trigger>
+                    <NButton size="tiny" type="error" quaternary @click.stop>
+                      <template #icon><Trash2 :size="12" /></template>
+                    </NButton>
+                  </template>
+                  确定删除 data/{{ item.filename }} 吗？
+                </NPopconfirm>
+              </div>
+            </NListItem>
+          </NList>
+        </NSpin>
+      </NCard>
+
+      <NCard :title="currentFile ? `编辑 ${currentFile.data_file}` : '数据内容'" size="small">
+        <template #header-extra>
+          <NSpace v-if="currentFile" align="center" :size="8">
+            <NTag size="small" :bordered="false" class="mono-text">{{ rowsData.length }} 行</NTag>
+            <NDropdown :options="exportFormatOptions" @select="handleExportFormat">
+              <NButton size="small" secondary>
+                <template #icon><Download :size="14" /></template>
+                导出
+              </NButton>
+            </NDropdown>
+            <NButton size="small" type="primary" :loading="saving" @click="handleSaveRows">
+              <template #icon><Save :size="14" /></template>
+              保存数据文件
+            </NButton>
+          </NSpace>
+        </template>
+
+        <NSpin :show="detailLoading">
+          <NEmpty v-if="!currentFile" description="请在左侧选择或新建一个 DDT 数据文件" />
+          <DdtGridEditor v-else v-model="rowsData" :allow-empty="false" />
+        </NSpin>
+      </NCard>
+
+      <NModal
+        v-model:show="createModalVisible"
+        preset="card"
+        title="新建 DDT 数据文件"
+        style="width: 420px; max-width: 95vw"
+      >
+        <NInput v-model:value="newFilename" placeholder="例如：orders_ddt.yaml" class="mono-text" />
+        <template #footer>
+          <NSpace justify="end">
+            <NButton @click="createModalVisible = false">取消</NButton>
+            <NButton type="primary" @click="handleCreateFile">创建</NButton>
+          </NSpace>
+        </template>
+      </NModal>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .split-layout {
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr);
+  grid-template-columns: 290px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
 }
@@ -285,7 +308,7 @@ onMounted(() => {
 }
 
 .selected-item {
-  background: rgba(24, 160, 88, 0.08);
+  background: var(--ap-accent-soft);
 }
 
 @media (max-width: 900px) {

@@ -2,7 +2,6 @@
 import { computed, h, onMounted, reactive, ref } from 'vue';
 import {
   NButton,
-  NCard,
   NCollapse,
   NCollapseItem,
   NDataTable,
@@ -20,7 +19,9 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui';
-import { Plus, RefreshCw } from 'lucide-vue-next';
+import { Bot, Plus, RefreshCw } from 'lucide-vue-next';
+import EmptyState from '@/components/common/EmptyState.vue';
+import PageHeader from '@/components/common/PageHeader.vue';
 import {
   createLlmConfig,
   deleteLlmConfig,
@@ -29,14 +30,25 @@ import {
   updateLlmConfig,
 } from '@/api/llmConfigs';
 import { useAsyncAction } from '@/composables/useAsyncAction';
+import { useWindowWidth } from '@/composables/useWindowWidth';
 import type { LLMConfigRead, ReasoningEffort } from '@/api/types';
 import { useAppStore } from '@/stores/app';
+import { useAuthStore } from '@/stores/auth';
 import { formatDateTime } from '@/utils/format';
 
 const message = useMessage();
 const loading = ref(false);
 const { runAction } = useAsyncAction(message);
 const appStore = useAppStore();
+const authStore = useAuthStore();
+const windowWidth = useWindowWidth();
+const isActionsFixed = computed(() => windowWidth.value >= 768);
+const canManageLlm = computed(
+  () =>
+    authStore.initialized &&
+    !authStore.bootstrapError &&
+    (authStore.isSuperadmin || !authStore.authEnabled),
+);
 
 const configs = ref<LLMConfigRead[]>([]);
 const testingId = ref<number | null>(null);
@@ -235,53 +247,58 @@ const columns = computed<DataTableColumns<LLMConfigRead>>(() => [
     width: 170,
     render: (row) => formatDateTime(row.created_at),
   },
-  {
-    title: '操作',
-    key: 'actions',
-    width: 280,
-    fixed: 'right',
-    render: (row) =>
-      h(NSpace, { size: 6 }, () => [
-        h(
-          NButton,
-          {
-            size: 'tiny',
-            type: 'info',
-            secondary: true,
-            loading: testingId.value === row.id,
-            onClick: () => handleTest(row),
-          },
-          () => '测试连通',
-        ),
-        !row.is_default
-          ? h(
-              NButton,
-              {
-                size: 'tiny',
-                secondary: true,
-                onClick: () => handleSetDefault(row),
-              },
-              () => '设为默认',
-            )
-          : null,
-        h(
-          NButton,
-          {
-            size: 'tiny',
-            onClick: () => openEditModal(row),
-          },
-          () => '编辑',
-        ),
-        h(
-          NPopconfirm,
-          { onPositiveClick: () => handleDelete(row) },
-          {
-            trigger: () => h(NButton, { size: 'tiny', type: 'error', quaternary: true }, () => '删除'),
-            default: () => `确定删除 LLM 配置「${row.name}」吗？`,
-          },
-        ),
-      ]),
-  },
+  ...(canManageLlm.value
+    ? [
+        {
+          title: '操作',
+          key: 'actions',
+          width: 280,
+          fixed: isActionsFixed.value ? ('right' as const) : undefined,
+          render: (row: LLMConfigRead) =>
+            h(NSpace, { size: 6 }, () => [
+              h(
+                NButton,
+                {
+                  size: 'tiny',
+                  type: 'info',
+                  secondary: true,
+                  loading: testingId.value === row.id,
+                  onClick: () => handleTest(row),
+                },
+                () => '测试连通',
+              ),
+              !row.is_default
+                ? h(
+                    NButton,
+                    {
+                      size: 'tiny',
+                      secondary: true,
+                      onClick: () => handleSetDefault(row),
+                    },
+                    () => '设为默认',
+                  )
+                : null,
+              h(
+                NButton,
+                {
+                  size: 'tiny',
+                  onClick: () => openEditModal(row),
+                },
+                () => '编辑',
+              ),
+              h(
+                NPopconfirm,
+                { onPositiveClick: () => handleDelete(row) },
+                {
+                  trigger: () =>
+                    h(NButton, { size: 'tiny', type: 'error', quaternary: true }, () => '删除'),
+                  default: () => `确定删除 LLM 配置「${row.name}」吗？`,
+                },
+              ),
+            ]),
+        },
+      ]
+    : []),
 ]);
 
 onMounted(() => {
@@ -290,34 +307,63 @@ onMounted(() => {
 </script>
 
 <template>
-  <NCard title="全局 LLM 配置中心" :header-style="{ flexWrap: 'wrap', gap: '8px' }">
-    <template #header-extra>
-      <NSpace align="center" :size="8" wrap>
-        <NTag v-if="appStore.health" size="small" type="info" :bordered="false">
-          当前运行时模式: {{ appStore.health.llm_mode }}
+  <div class="ap-page">
+    <PageHeader
+      title="全局 LLM 配置中心"
+      subtitle="动态管理 DeepSeek / OpenAI 兼容模型、静态加密密钥与超时/推理强度调优参数。"
+    >
+      <template #title-extra>
+        <NTag v-if="appStore.health" size="small" type="info" :bordered="false" class="mono-text">
+          运行时模式: {{ appStore.health.llm_mode }}
         </NTag>
-        <NButton size="small" :loading="loading" @click="loadConfigs">
-          <template #icon>
-            <RefreshCw :size="14" />
-          </template>
-          刷新
+      </template>
+      <template #actions>
+        <NButton
+          size="small"
+          quaternary
+          :loading="loading"
+          aria-label="刷新 LLM 配置"
+          title="刷新"
+          @click="loadConfigs"
+        >
+          <template #icon><RefreshCw :size="14" /></template>
         </NButton>
-        <NButton size="small" type="primary" @click="openCreateModal">
-          <template #icon>
-            <Plus :size="14" />
-          </template>
+        <NButton v-if="canManageLlm" size="small" type="primary" @click="openCreateModal">
+          <template #icon><Plus :size="14" /></template>
           新建 LLM 配置
         </NButton>
-      </NSpace>
-    </template>
+      </template>
+    </PageHeader>
 
-    <NDataTable
-      :columns="columns"
-      :data="configs"
-      :loading="loading"
-      :row-key="(row: LLMConfigRead) => row.id"
-      :scroll-x="1050"
-    />
+    <div class="ap-surface">
+      <EmptyState
+        v-if="!loading && configs.length === 0"
+        :icon="Bot"
+        title="暂无云端 LLM 配置"
+        :description="
+          canManageLlm
+            ? '新增 OpenAI 协议兼容的大模型配置并设为默认后，AI 用例生成、根因诊断与受控自愈将自动启用。'
+            : '当前尚未配置全局 LLM 模型，请联系超级管理员在配置中心新增。'
+        "
+      >
+        <template v-if="canManageLlm" #actions>
+          <NButton size="small" type="primary" @click="openCreateModal">
+            <template #icon><Plus :size="14" /></template>
+            新建 LLM 配置
+          </NButton>
+        </template>
+      </EmptyState>
+
+      <NDataTable
+        v-else
+        :columns="columns"
+        :data="configs"
+        :loading="loading"
+        :row-key="(row: LLMConfigRead) => row.id"
+        :scroll-x="1050"
+        size="small"
+      />
+    </div>
 
     <NModal
       v-model:show="modalVisible"
@@ -400,5 +446,5 @@ onMounted(() => {
         </NSpace>
       </template>
     </NModal>
-  </NCard>
+  </div>
 </template>

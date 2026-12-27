@@ -4,19 +4,16 @@ import { useRouter } from 'vue-router';
 import {
   NAlert,
   NButton,
-  NCard,
   NCheckbox,
-  NEmpty,
   NForm,
   NFormItem,
-  NGi,
-  NGrid,
   NInput,
   NModal,
   NPopconfirm,
   NSpace,
   NSpin,
   NTag,
+  NTooltip,
   NUpload,
   useMessage,
   type UploadCustomRequestOptions,
@@ -28,6 +25,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   Trash2,
   Upload,
 } from 'lucide-vue-next';
@@ -38,8 +36,10 @@ import {
   importProjectBundle,
   updateProject,
 } from '@/api/projects';
-import { useAsyncAction } from '@/composables/useAsyncAction';
 import type { ProjectBundleImportResult, ProjectRead } from '@/api/types';
+import EmptyState from '@/components/common/EmptyState.vue';
+import PageHeader from '@/components/common/PageHeader.vue';
+import { useAsyncAction } from '@/composables/useAsyncAction';
 import { useProjectStore } from '@/stores/project';
 import { downloadTextFile, formatDateTime } from '@/utils/format';
 
@@ -48,6 +48,7 @@ const message = useMessage();
 const { runAction } = useAsyncAction(message);
 const projectStore = useProjectStore();
 
+const searchKeyword = ref('');
 const formModalVisible = ref(false);
 const saving = ref(false);
 const editingProjectId = ref<number | null>(null);
@@ -66,6 +67,15 @@ const importingBundle = ref(false);
 const importSummary = ref<ProjectBundleImportResult | null>(null);
 
 const isEditMode = computed(() => editingProjectId.value !== null);
+
+const filteredProjects = computed(() => {
+  const kw = searchKeyword.value.trim().toLowerCase();
+  if (!kw) return projectStore.projects;
+  return projectStore.projects.filter((proj) => {
+    const text = `${proj.name} ${proj.description ?? ''} #${proj.id}`.toLowerCase();
+    return text.includes(kw);
+  });
+});
 
 function enterProject(pid: number): void {
   projectStore.setActiveProjectId(pid);
@@ -115,13 +125,16 @@ async function handleSaveProject(): Promise<void> {
 }
 
 async function handleDeleteProject(proj: ProjectRead): Promise<void> {
-  await runAction(async () => {
-    await deleteProject(proj.id);
-    if (projectStore.activeProjectId === proj.id) {
-      projectStore.setActiveProjectId(null);
-    }
-    await projectStore.loadProjects();
-  }, { successMessage: `已删除项目「${proj.name}」` });
+  await runAction(
+    async () => {
+      await deleteProject(proj.id);
+      if (projectStore.activeProjectId === proj.id) {
+        projectStore.setActiveProjectId(null);
+      }
+      await projectStore.loadProjects();
+    },
+    { successMessage: `已删除项目「${proj.name}」` },
+  );
 }
 
 function openExportModal(proj: ProjectRead): void {
@@ -172,91 +185,171 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
 </script>
 
 <template>
-  <NSpace vertical :size="16">
-    <NCard title="项目广场">
-      <template #header-extra>
-        <NSpace :size="8">
-          <NButton size="small" :loading="projectStore.loading" @click="projectStore.loadProjects()">
-            <template #icon>
-              <RefreshCw :size="14" />
-            </template>
-            刷新
-          </NButton>
-          <NButton size="small" @click="openImportModal">
-            <template #icon>
-              <Upload :size="14" />
-            </template>
-            导入 Bundle
-          </NButton>
-          <NButton size="small" type="primary" @click="openCreateModal">
-            <template #icon>
-              <Plus :size="14" />
-            </template>
-            新建项目
-          </NButton>
-        </NSpace>
+  <div class="ap-page">
+    <PageHeader
+      title="项目广场"
+      subtitle="按业务服务隔离接口契约、测试环境、用例库与回归记录，支持整项目 YAML Bundle 迁移。"
+    >
+      <template #title-extra>
+        <NTag size="small" :bordered="false" class="mono-text">
+          {{ projectStore.projects.length }} 个项目
+        </NTag>
       </template>
+      <template #actions>
+        <NButton size="small" :loading="projectStore.loading" @click="projectStore.loadProjects()">
+          <template #icon><RefreshCw :size="14" /></template>
+          刷新
+        </NButton>
+        <NButton size="small" secondary @click="openImportModal">
+          <template #icon><Upload :size="14" /></template>
+          导入 Bundle
+        </NButton>
+        <NButton size="small" type="primary" @click="openCreateModal">
+          <template #icon><Plus :size="14" /></template>
+          新建项目
+        </NButton>
+      </template>
+    </PageHeader>
 
-      <NAlert v-if="projectStore.loadError" type="error" style="margin-bottom: 16px">
-        加载项目失败：{{ projectStore.loadError }}
-      </NAlert>
+    <NAlert v-if="projectStore.loadError" type="error">
+      加载项目失败：{{ projectStore.loadError }}
+    </NAlert>
 
-      <NSpin :show="projectStore.loading">
-        <NEmpty
-          v-if="!projectStore.loading && projectStore.projects.length === 0"
-          description="暂无项目，点击右上角「新建项目」或「导入 Bundle」开始使用。"
-          style="padding: 36px 0"
-        />
+    <div v-if="projectStore.projects.length > 0" class="projects-filter-bar">
+      <NInput
+        v-model:value="searchKeyword"
+        clearable
+        placeholder="按项目名称、描述或 #ID 搜索..."
+        style="max-width: 320px"
+      >
+        <template #prefix>
+          <Search :size="14" style="color: var(--ap-text-3)" />
+        </template>
+      </NInput>
+      <span v-if="searchKeyword.trim()" class="projects-filter-count mono-text">
+        匹配 {{ filteredProjects.length }} / {{ projectStore.projects.length }}
+      </span>
+    </div>
 
-        <NGrid v-else cols="1 s:2 l:3" :x-gap="16" :y-gap="16" responsive="screen">
-          <NGi v-for="proj in projectStore.projects" :key="proj.id">
-            <NCard hoverable size="small" class="project-card">
-              <template #header>
-                <NSpace align="center" :size="8" style="cursor: pointer" @click="enterProject(proj.id)">
-                  <FolderKanban :size="16" />
-                  <span>{{ proj.name }}</span>
-                </NSpace>
-              </template>
-              <template #header-extra>
-                <NTag size="tiny" class="mono-text">#{{ proj.id }}</NTag>
-              </template>
+    <NSpin :show="projectStore.loading">
+      <div v-if="!projectStore.loading && projectStore.projects.length === 0" class="ap-surface">
+        <EmptyState
+          :icon="FolderKanban"
+          title="还没有测试项目"
+          description="新建一个项目以导入 OpenAPI / HAR 契约并开始自动化测试，或直接导入团队分享的 YAML Bundle。"
+        >
+          <template #actions>
+            <NButton type="primary" size="small" @click="openCreateModal">
+              <template #icon><Plus :size="14" /></template>
+              新建项目
+            </NButton>
+            <NButton size="small" secondary @click="openImportModal">
+              <template #icon><Upload :size="14" /></template>
+              导入 Bundle
+            </NButton>
+          </template>
+        </EmptyState>
+      </div>
 
-              <p class="project-desc" @click="enterProject(proj.id)">
-                {{ proj.description || '暂无项目描述' }}
-              </p>
+      <div v-else-if="!projectStore.loading && filteredProjects.length === 0" class="ap-surface">
+        <EmptyState
+          compact
+          :icon="Search"
+          :title="`未找到匹配「${searchKeyword}」的项目`"
+          description="请尝试更简短的关键词，或清空搜索条件查看全部项目。"
+        >
+          <template #actions>
+            <NButton size="small" secondary @click="searchKeyword = ''">清空搜索</NButton>
+          </template>
+        </EmptyState>
+      </div>
 
-              <template #footer>
-                <div class="project-footer">
-                  <span class="created-at mono-text">{{ formatDateTime(proj.created_at) }}</span>
-                  <NSpace :size="4" align="center">
-                    <NButton size="tiny" quaternary @click="openEditModal(proj)">
-                      <template #icon><Pencil :size="12" /></template>
-                    </NButton>
-                    <NButton size="tiny" quaternary @click="openExportModal(proj)">
-                      <template #icon><Download :size="12" /></template>
-                    </NButton>
-                    <NPopconfirm @positive-click="handleDeleteProject(proj)">
-                      <template #trigger>
-                        <NButton size="tiny" type="error" quaternary>
-                          <template #icon><Trash2 :size="12" /></template>
-                        </NButton>
-                      </template>
-                      确定删除项目「{{ proj.name }}」及其全部环境、接口、用例、测试集和磁盘 YAML 吗？
-                    </NPopconfirm>
-                    <NButton text type="primary" size="small" @click="enterProject(proj.id)">
-                      进入
-                      <template #icon>
-                        <ArrowRight :size="14" />
-                      </template>
-                    </NButton>
-                  </NSpace>
-                </div>
-              </template>
-            </NCard>
-          </NGi>
-        </NGrid>
-      </NSpin>
-    </NCard>
+      <div v-else class="projects-grid">
+        <article
+          v-for="proj in filteredProjects"
+          :key="proj.id"
+          class="project-card"
+          tabindex="0"
+          role="button"
+          :aria-label="`进入项目 ${proj.name}`"
+          @click="enterProject(proj.id)"
+          @keyup.enter.self="enterProject(proj.id)"
+        >
+          <div class="project-card-head">
+            <div class="project-card-title-wrap">
+              <span class="project-icon">
+                <FolderKanban :size="15" />
+              </span>
+              <h2 class="project-name">{{ proj.name }}</h2>
+            </div>
+            <span class="project-id mono-text">#{{ proj.id }}</span>
+          </div>
+
+          <p class="project-desc">
+            {{ proj.description || '暂无项目描述，可点击编辑补充目标服务范围。' }}
+          </p>
+
+          <div class="project-footer" @click.stop>
+            <span class="created-at mono-text">{{ formatDateTime(proj.created_at) }}</span>
+            <NSpace :size="2" align="center">
+              <NTooltip trigger="hover">
+                <template #trigger>
+                  <NButton
+                    size="tiny"
+                    quaternary
+                    aria-label="编辑项目"
+                    @click="openEditModal(proj)"
+                  >
+                    <template #icon><Pencil :size="13" /></template>
+                  </NButton>
+                </template>
+                编辑项目信息
+              </NTooltip>
+
+              <NTooltip trigger="hover">
+                <template #trigger>
+                  <NButton
+                    size="tiny"
+                    quaternary
+                    aria-label="导出 Bundle"
+                    @click="openExportModal(proj)"
+                  >
+                    <template #icon><Download :size="13" /></template>
+                  </NButton>
+                </template>
+                导出整项目 YAML Bundle
+              </NTooltip>
+
+              <NPopconfirm @positive-click="handleDeleteProject(proj)">
+                <template #trigger>
+                  <NButton
+                    size="tiny"
+                    type="error"
+                    quaternary
+                    aria-label="删除项目"
+                    title="删除项目"
+                  >
+                    <template #icon><Trash2 :size="13" /></template>
+                  </NButton>
+                </template>
+                确定删除项目「{{ proj.name }}」及其全部环境、接口、用例、测试集和磁盘 YAML 吗？
+              </NPopconfirm>
+
+              <NButton
+                text
+                type="primary"
+                size="small"
+                class="project-enter-btn"
+                @click="enterProject(proj.id)"
+              >
+                进入
+                <template #icon><ArrowRight :size="14" /></template>
+              </NButton>
+            </NSpace>
+          </div>
+        </article>
+      </div>
+    </NSpin>
 
     <NModal
       v-model:show="formModalVisible"
@@ -341,28 +434,109 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
         </NAlert>
       </NSpace>
     </NModal>
-  </NSpace>
+  </div>
 </template>
 
 <style scoped>
+.projects-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.projects-filter-count {
+  font-size: 12px;
+  color: var(--ap-text-3);
+}
+
+.projects-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 14px;
+}
+
 .project-card {
-  transition: transform 0.16s ease, box-shadow 0.16s ease;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 18px 14px;
+  border-radius: var(--ap-radius-lg);
+  background: var(--ap-bg-surface);
+  border: 1px solid var(--ap-border);
+  box-shadow: var(--ap-shadow-sm);
+  cursor: pointer;
+  transition:
+    border-color var(--ap-duration-fast) var(--ap-ease),
+    box-shadow var(--ap-duration-fast) var(--ap-ease);
 }
 
 .project-card:hover {
-  transform: translateY(-2px);
+  border-color: var(--ap-accent);
   box-shadow: var(--ap-shadow-hover);
 }
 
-.project-desc {
+.project-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.project-card-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.project-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--ap-radius-md);
+  background: var(--ap-accent-soft);
+  color: var(--ap-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.project-name {
   margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ap-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-id {
+  font-size: 11.5px;
+  padding: 2px 6px;
+  border-radius: var(--ap-radius-sm);
+  background: var(--ap-bg-subtle);
+  color: var(--ap-text-3);
+  flex-shrink: 0;
+}
+
+.project-desc {
+  margin: 0 0 14px;
   min-height: 40px;
   font-size: 13px;
-  opacity: 0.78;
-  cursor: pointer;
+  line-height: 1.55;
+  color: var(--ap-text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .project-footer {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--ap-border);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -370,7 +544,12 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
 }
 
 .created-at {
-  font-size: 12px;
-  opacity: 0.65;
+  font-size: 11.5px;
+  color: var(--ap-text-3);
+}
+
+.project-enter-btn {
+  margin-left: 4px;
+  font-weight: 500;
 }
 </style>

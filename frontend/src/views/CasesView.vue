@@ -6,7 +6,6 @@ import { useWindowWidth } from '@/composables/useWindowWidth';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NButton,
-  NCard,
   NDataTable,
   NDropdown,
   NInput,
@@ -24,11 +23,13 @@ import {
 } from 'naive-ui';
 import {
   Download,
+  FileCode2,
   MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
   RefreshCw,
+  RotateCcw,
   Upload,
 } from 'lucide-vue-next';
 import {
@@ -64,6 +65,9 @@ import type {
   TestSuiteRead,
 } from '@/api/types';
 import CaseFormDrawer from '@/components/cases/CaseFormDrawer.vue';
+import EmptyState from '@/components/common/EmptyState.vue';
+import HttpMethodBadge from '@/components/common/HttpMethodBadge.vue';
+import PageHeader from '@/components/common/PageHeader.vue';
 import { useAiJobsStore } from '@/stores/aiJobs';
 import {
   buildModuleTree,
@@ -78,7 +82,6 @@ import {
   formatModuleLabel,
   formatReviewStatusLabel,
   getCaseTypeTagType,
-  getHttpMethodTagType,
   getPriorityTagType,
   getReviewStatusTagType,
 } from '@/utils/format';
@@ -107,6 +110,40 @@ const filterModulePrefix = ref(false);
 const filterCaseType = ref<string | null>(null);
 const filterReviewStatus = ref<CaseReviewStatus | null>(null);
 const filterKeyword = ref('');
+const hasActiveFilters = computed(() =>
+  Boolean(
+    filterEndpointId.value ||
+      filterModule.value ||
+      filterCaseType.value ||
+      filterReviewStatus.value ||
+      filterKeyword.value.trim(),
+  ),
+);
+
+let keywordTimer: ReturnType<typeof setTimeout> | null = null;
+let casesLoadSeq = 0;
+let suppressKeywordWatch = false;
+
+function clearKeywordDebounce(): void {
+  if (keywordTimer) {
+    clearTimeout(keywordTimer);
+    keywordTimer = null;
+  }
+}
+
+function resetCaseFilters(): void {
+  clearKeywordDebounce();
+  suppressKeywordWatch = true;
+  filterEndpointId.value = null;
+  filterModule.value = null;
+  filterModulePrefix.value = false;
+  filterCaseType.value = null;
+  filterReviewStatus.value = null;
+  filterKeyword.value = '';
+  suppressKeywordWatch = false;
+  pagination.page = 1;
+  void loadCasesPage();
+}
 const checkedRowKeys = ref<number[]>([]);
 const reviewing = ref(false);
 const batchDeleting = ref(false);
@@ -195,8 +232,9 @@ const reviewStatusOptions: SelectOption[] = [
   { label: '已驳回', value: 'rejected' },
 ];
 
-const { pagination, loading, offset, bindHandlers } = useTablePage();
+const { pagination, loading, offset, clampPageIfOutOfRange, bindHandlers } = useTablePage();
 const { runAction } = useAsyncAction(message);
+const loadError = ref(false);
 
 async function loadSupportData(): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) {
@@ -225,11 +263,14 @@ async function loadModulesOnly(): Promise<void> {
   }
 }
 
-async function loadCasesPage(): Promise<void> {
+async function _fetchCasesPage(allowFallback: boolean): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) return;
-  await runAction(
+  const seq = ++casesLoadSeq;
+  const targetPid = pid.value;
+  let needRefetch = false;
+  const ok = await runAction(
     async () => {
-      const res = await listCasesPaged(pid.value, {
+      const res = await listCasesPaged(targetPid, {
         endpointId: filterEndpointId.value,
         module: filterModule.value,
         modulePrefix: filterModulePrefix.value,
@@ -239,12 +280,31 @@ async function loadCasesPage(): Promise<void> {
         limit: pagination.pageSize,
         offset: offset(),
       });
+      if (seq !== casesLoadSeq || pid.value !== targetPid) {
+        return true;
+      }
+      if (allowFallback && clampPageIfOutOfRange(res.total, res.items.length)) {
+        needRefetch = true;
+        return true;
+      }
       cases.value = res.items;
       pagination.itemCount = res.total;
       checkedRowKeys.value = [];
+      return true;
     },
     { loadingRef: loading },
   );
+  if (seq !== casesLoadSeq || pid.value !== targetPid) {
+    return;
+  }
+  loadError.value = ok === undefined;
+  if (needRefetch) {
+    await _fetchCasesPage(false);
+  }
+}
+
+async function loadCasesPage(): Promise<void> {
+  await _fetchCasesPage(true);
 }
 
 async function loadAll(): Promise<void> {
@@ -252,6 +312,7 @@ async function loadAll(): Promise<void> {
 }
 
 function handleFilterChange(): void {
+  clearKeywordDebounce();
   pagination.page = 1;
   void loadCasesPage();
 }
@@ -575,15 +636,11 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
   {
     title: '请求',
     key: 'request',
-    width: 210,
+    width: 225,
     ellipsis: { tooltip: true },
     render: (row) =>
       h(NSpace, { size: 6, align: 'center', wrap: false }, () => [
-        h(
-          NTag,
-          { type: getHttpMethodTagType(row.request.method), size: 'tiny' },
-          () => row.request.method,
-        ),
+        h(HttpMethodBadge, { method: row.request.method, size: 'xs' }),
         h('span', { class: 'mono-text' }, row.request.path),
       ]),
   },
@@ -691,21 +748,32 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
 ]);
 
 watch(pid, () => {
+  clearKeywordDebounce();
   pagination.page = 1;
+  suppressKeywordWatch = true;
+  filterEndpointId.value = null;
   filterModule.value = null;
   filterModulePrefix.value = false;
+  filterCaseType.value = null;
+  filterReviewStatus.value = null;
+  filterKeyword.value = '';
+  suppressKeywordWatch = false;
+  checkedRowKeys.value = [];
   void loadAll();
 });
 
-let keywordTimer: ReturnType<typeof setTimeout> | null = null;
-watch(filterKeyword, () => {
-  if (keywordTimer) {
-    clearTimeout(keywordTimer);
-  }
-  keywordTimer = setTimeout(() => {
-    handleFilterChange();
-  }, 250);
-});
+watch(
+  filterKeyword,
+  (val, oldVal) => {
+    if (suppressKeywordWatch || val === oldVal) return;
+    clearKeywordDebounce();
+    keywordTimer = setTimeout(() => {
+      keywordTimer = null;
+      handleFilterChange();
+    }, 250);
+  },
+  { flush: 'sync' },
+);
 
 watch(
   () => aiJobsStore.lastCompletedStamp,
@@ -731,47 +799,57 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <NSpace vertical :size="16" style="width: 100%; min-width: 0">
-    <NCard
-      title="测试用例库（八大要素 & YAML）"
-      style="width: 100%; min-width: 0"
-      :header-style="{ flexWrap: 'wrap', gap: '8px' }"
+  <div class="ap-page">
+    <PageHeader
+      title="测试用例库"
+      subtitle="维护八大要素标准化接口用例，支持模块树分层、批量审核与 YAML 双向同步。"
     >
-      <template #header-extra>
-        <NSpace :size="8" wrap>
-          <NButton
-            v-if="windowWidth >= 1200"
-            size="small"
-            quaternary
-            @click="moduleTreeCollapsed = !moduleTreeCollapsed"
-          >
-            <template #icon>
-              <PanelLeftOpen v-if="moduleTreeCollapsed" :size="14" />
-              <PanelLeftClose v-else :size="14" />
-            </template>
-            {{ moduleTreeCollapsed ? '展开模块树' : '收起模块树' }}
-          </NButton>
-          <NButton size="small" @click="handleExportProjectCases">
-            <template #icon><Download :size="14" /></template>
-            导出 YAML
-          </NButton>
-          <NUpload accept=".yaml,.yml" :show-file-list="false" :custom-request="handleImportCasesYaml">
-            <NButton size="small">
-              <template #icon><Upload :size="14" /></template>
-              导入 YAML
-            </NButton>
-          </NUpload>
-          <NButton size="small" :loading="loading" @click="loadAll">
-            <template #icon><RefreshCw :size="14" /></template>
-            刷新
-          </NButton>
-          <NButton size="small" type="primary" @click="openCreateForm">
-            <template #icon><Plus :size="14" /></template>
-            新建用例
-          </NButton>
-        </NSpace>
+      <template #title-extra>
+        <NTag size="small" :bordered="false" class="mono-text">
+          共 {{ totalProjectCasesCount }} 条
+        </NTag>
       </template>
+      <template #actions>
+        <NButton
+          v-if="windowWidth >= 1200"
+          size="small"
+          quaternary
+          @click="moduleTreeCollapsed = !moduleTreeCollapsed"
+        >
+          <template #icon>
+            <PanelLeftOpen v-if="moduleTreeCollapsed" :size="14" />
+            <PanelLeftClose v-else :size="14" />
+          </template>
+          {{ moduleTreeCollapsed ? '展开模块树' : '收起模块树' }}
+        </NButton>
+        <NButton size="small" secondary @click="handleExportProjectCases">
+          <template #icon><Download :size="14" /></template>
+          导出 YAML
+        </NButton>
+        <NUpload accept=".yaml,.yml" :show-file-list="false" :custom-request="handleImportCasesYaml">
+          <NButton size="small" secondary>
+            <template #icon><Upload :size="14" /></template>
+            导入 YAML
+          </NButton>
+        </NUpload>
+        <NButton
+          size="small"
+          quaternary
+          :loading="loading"
+          aria-label="刷新用例列表"
+          title="刷新"
+          @click="loadAll"
+        >
+          <template #icon><RefreshCw :size="14" /></template>
+        </NButton>
+        <NButton size="small" type="primary" @click="openCreateForm">
+          <template #icon><Plus :size="14" /></template>
+          新建用例
+        </NButton>
+      </template>
+    </PageHeader>
 
+    <div class="ap-surface">
       <div class="cases-workbench" :class="{ 'has-tree': showSideTree }">
         <CaseModuleTreeSidebar
           v-if="showSideTree"
@@ -783,64 +861,94 @@ onBeforeUnmount(() => {
         />
 
         <div class="cases-main-pane">
-          <NSpace :size="10" style="margin-bottom: 14px" wrap>
-            <NSelect
-              v-if="!showSideTree"
-              v-model:value="filterModule"
-              :options="moduleFilterOptions"
-              placeholder="按模块过滤"
-              clearable
-              filterable
-              style="width: 170px"
-              @update:value="handleSelectModuleDropdown"
-            />
-            <NSelect
-              v-model:value="filterEndpointId"
-              :options="endpointFilterOptions"
-              placeholder="按关联接口过滤"
-              clearable
-              filterable
-              style="width: 220px"
-              @update:value="handleFilterChange"
-            />
-            <NSelect
-              v-model:value="filterCaseType"
-              :options="caseTypeOptions"
-              placeholder="按用例类型过滤"
-              clearable
-              style="width: 140px"
-              @update:value="handleFilterChange"
-            />
-            <NSelect
-              v-model:value="filterReviewStatus"
-              :options="reviewStatusOptions"
-              placeholder="按审核状态过滤"
-              clearable
-              style="width: 140px"
-              @update:value="handleFilterChange"
-            />
-            <NInput
-              v-model:value="filterKeyword"
-              placeholder="搜索编号 / 模块 / 标题"
-              clearable
-              style="width: 220px"
-              @keyup.enter="handleFilterChange"
-            />
-            <CaseBatchActionBar
-              :selected-count="checkedRowKeys.length"
-              :reviewing="reviewing"
-              :deleting="batchDeleting"
-              :exporting="batchExporting"
-              @add-to-suite="openAddToSuiteModal"
-              @batch-edit="batchUpdateModalVisible = true"
-              @batch-delete="handleBatchDelete"
-              @export-pytest="handleExportSelectedPytest"
-              @approve-selected="handleBatchReview('approved')"
-              @reject-selected="handleBatchReview('rejected')"
-            />
-          </NSpace>
+          <div class="ap-toolbar">
+            <div class="ap-toolbar-filters">
+              <NSelect
+                v-if="!showSideTree"
+                v-model:value="filterModule"
+                :options="moduleFilterOptions"
+                placeholder="按模块过滤"
+                clearable
+                filterable
+                size="small"
+                style="width: 165px"
+                @update:value="handleSelectModuleDropdown"
+              />
+              <NSelect
+                v-model:value="filterEndpointId"
+                :options="endpointFilterOptions"
+                placeholder="按关联接口过滤"
+                clearable
+                filterable
+                size="small"
+                style="width: 210px"
+                @update:value="handleFilterChange"
+              />
+              <NSelect
+                v-model:value="filterCaseType"
+                :options="caseTypeOptions"
+                placeholder="用例类型"
+                clearable
+                size="small"
+                style="width: 120px"
+                @update:value="handleFilterChange"
+              />
+              <NSelect
+                v-model:value="filterReviewStatus"
+                :options="reviewStatusOptions"
+                placeholder="审核状态"
+                clearable
+                size="small"
+                style="width: 132px"
+                @update:value="handleFilterChange"
+              />
+              <NInput
+                v-model:value="filterKeyword"
+                placeholder="搜索编号 / 模块 / 标题"
+                clearable
+                size="small"
+                style="width: 210px"
+                @keyup.enter="handleFilterChange"
+              />
+              <NButton v-if="hasActiveFilters" size="small" quaternary @click="resetCaseFilters">
+                <template #icon><RotateCcw :size="13" /></template>
+                重置
+              </NButton>
+            </div>
+          </div>
+
+          <CaseBatchActionBar
+            :selected-count="checkedRowKeys.length"
+            :reviewing="reviewing"
+            :deleting="batchDeleting"
+            :exporting="batchExporting"
+            @add-to-suite="openAddToSuiteModal"
+            @batch-edit="batchUpdateModalVisible = true"
+            @batch-delete="handleBatchDelete"
+            @export-pytest="handleExportSelectedPytest"
+            @approve-selected="handleBatchReview('approved')"
+            @reject-selected="handleBatchReview('rejected')"
+          />
+
+          <EmptyState
+            v-if="!loading && !loadError && cases.length === 0 && pagination.itemCount === 0 && !hasActiveFilters"
+            :icon="FileCode2"
+            title="当前项目暂无测试用例"
+            description="可以手工新建标准化用例、导入 YAML，或前往接口资产页通过 AI 批量生成。"
+          >
+            <template #actions>
+              <NButton size="small" type="primary" @click="openCreateForm">
+                <template #icon><Plus :size="14" /></template>
+                新建用例
+              </NButton>
+              <NButton size="small" secondary @click="router.push(`/projects/${pid}/endpoints`)">
+                前往接口资产 AI 生成
+              </NButton>
+            </template>
+          </EmptyState>
 
           <NDataTable
+            v-else
             v-model:checked-row-keys="checkedRowKeys"
             remote
             :columns="columns"
@@ -849,12 +957,13 @@ onBeforeUnmount(() => {
             :pagination="pagination"
             :row-key="(row: TestCaseRead) => row.id"
             :scroll-x="1370"
+            size="small"
             @update:page="handlePageChange"
             @update:page-size="handlePageSizeChange"
           />
         </div>
       </div>
-    </NCard>
+    </div>
 
     <CaseBatchUpdateModal
       v-model:show="batchUpdateModalVisible"
@@ -890,7 +999,7 @@ onBeforeUnmount(() => {
       @confirm-add-to-suite="handleConfirmAddToSuite"
       @go-suites="router.push(`/projects/${pid}/suites`)"
     />
-  </NSpace>
+  </div>
 </template>
 
 <style scoped>

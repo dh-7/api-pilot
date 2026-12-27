@@ -8,26 +8,33 @@ import {
   NDataTable,
   NDrawer,
   NDrawerContent,
-  NGi,
-  NGrid,
+  NDropdown,
   NProgress,
   NRadioButton,
   NRadioGroup,
   NSelect,
   NSpace,
   NSpin,
-  NStatistic,
   NSwitch,
   NTag,
   useMessage,
   type DataTableColumns,
+  type DropdownOption,
   type SelectOption,
 } from 'naive-ui';
-import { ArrowLeft, Download, RefreshCw, RotateCcw, Sparkles, Square } from 'lucide-vue-next';
+import {
+  ChevronDown,
+  Download,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  Square,
+} from 'lucide-vue-next';
 import { extractApiErrorMessage } from '@/api/client';
 import { useAsyncAction } from '@/composables/useAsyncAction';
 import { useRunPolling } from '@/composables/useRunPolling';
 import { useTablePage } from '@/composables/useTablePage';
+import { useWindowWidth } from '@/composables/useWindowWidth';
 import { listEnvironments } from '@/api/environments';
 import { listLlmConfigs } from '@/api/llmConfigs';
 import {
@@ -60,6 +67,7 @@ import type {
   RunComparisonRead,
 } from '@/api/types';
 import CodeEditor from '@/components/common/CodeEditor.vue';
+import PageHeader from '@/components/common/PageHeader.vue';
 import DiagnosisCard from '@/components/runs/DiagnosisCard.vue';
 import { useAiJobsStore } from '@/stores/aiJobs';
 import { appendSsrfGuidance } from '@/utils/ssrfHint';
@@ -76,6 +84,8 @@ const router = useRouter();
 const message = useMessage();
 const { runAction } = useAsyncAction(message);
 const aiJobsStore = useAiJobsStore();
+const windowWidth = useWindowWidth();
+const isActionsFixed = computed(() => windowWidth.value >= 768);
 
 const pid = computed(() => Number(route.params.pid));
 const rid = computed(() => Number(route.params.rid));
@@ -362,6 +372,19 @@ async function exportReport(kind: 'junit' | 'html'): Promise<void> {
 const handleExportJunit = () => exportReport('junit');
 const handleExportHtml = () => exportReport('html');
 
+const exportReportOptions: DropdownOption[] = [
+  { label: '导出 HTML 交互报告', key: 'html' },
+  { label: '导出 JUnit XML (CI/CD)', key: 'junit' },
+];
+
+function handleExportDropdown(key: string): void {
+  if (key === 'html') {
+    void handleExportHtml();
+  } else if (key === 'junit') {
+    void handleExportJunit();
+  }
+}
+
 async function handleDiagnose(cr: CaseResultRead): Promise<void> {
   diagnosingId.value = cr.id;
   await runAction(
@@ -435,7 +458,7 @@ const resultColumns = computed<DataTableColumns<CaseResultRead>>(() => [
     title: '操作',
     key: 'actions',
     width: 175,
-    fixed: 'right',
+    fixed: isActionsFixed.value ? 'right' : undefined,
     render: (row) =>
       h(NSpace, { size: 6 }, () => [
         h(NButton, { size: 'tiny', secondary: true, onClick: () => openResultDrawer(row) }, () => '快照'),
@@ -540,124 +563,127 @@ onMounted(async () => {
 
 <template>
   <NSpin :show="isLoading && !runDetail">
-    <NSpace vertical :size="16">
+    <div class="ap-page">
+      <PageHeader
+        :title="`执行报告 · Run #${rid}`"
+        :back-to="`/projects/${pid}/runs`"
+        back-label="返回运行历史"
+      >
+        <template #title-extra>
+          <NTag v-if="runDetail" :type="getRunStatusTagType(runDetail.status)" size="small" :bordered="false">
+            {{ formatRunStatusLabel(runDetail.status) }}
+          </NTag>
+        </template>
+        <template #actions>
+          <NButton
+            v-if="isPolling"
+            size="small"
+            type="error"
+            secondary
+            :loading="cancelling"
+            @click="handleCancelRun"
+          >
+            <template #icon><Square :size="14" /></template>
+            中止运行
+          </NButton>
+          <NButton
+            v-if="canRerunIncomplete"
+            size="small"
+            type="warning"
+            secondary
+            :loading="rerunning"
+            @click="handleRerunIncomplete"
+          >
+            <template #icon><RotateCcw :size="14" /></template>
+            重跑失败/未完成
+          </NButton>
+          <NDropdown
+            v-if="!isPolling && runDetail"
+            :options="exportReportOptions"
+            trigger="click"
+            @select="handleExportDropdown"
+          >
+            <NButton size="small" secondary :loading="exportingReport !== null">
+              <template #icon><Download :size="14" /></template>
+              导出报告
+              <ChevronDown :size="13" style="margin-left: 4px" />
+            </NButton>
+          </NDropdown>
+          <NButton
+            size="small"
+            quaternary
+            :loading="isFetching || caseResultsLoading"
+            aria-label="刷新报告"
+            title="刷新"
+            @click="
+              () => {
+                void refetch();
+                void loadCaseResultsPage();
+              }
+            "
+          >
+            <template #icon><RefreshCw :size="14" /></template>
+          </NButton>
+        </template>
+      </PageHeader>
+
       <NAlert v-if="error" type="error">
         {{ extractApiErrorMessage(error) }}
       </NAlert>
 
-      <NCard :title="`执行报告 · Run #${rid}`">
-        <template #header-extra>
-          <NSpace align="center" :size="8">
-            <NTag v-if="runDetail" :type="getRunStatusTagType(runDetail.status)" size="small">
-              {{ formatRunStatusLabel(runDetail.status) }}
-            </NTag>
-            <NButton
-              v-if="isPolling"
-              size="small"
-              type="error"
-              secondary
-              :loading="cancelling"
-              @click="handleCancelRun"
-            >
-              <template #icon><Square :size="14" /></template>
-              中止运行
-            </NButton>
-            <NButton
-              v-if="canRerunIncomplete"
-              size="small"
-              type="warning"
-              secondary
-              :loading="rerunning"
-              @click="handleRerunIncomplete"
-            >
-              <template #icon><RotateCcw :size="14" /></template>
-              仅重跑未完成/失败用例
-            </NButton>
-            <NButton
-              v-if="!isPolling && runDetail"
-              size="small"
-              secondary
-              :loading="exportingReport === 'junit'"
-              @click="handleExportJunit"
-            >
-              <template #icon><Download :size="14" /></template>
-              JUnit XML
-            </NButton>
-            <NButton
-              v-if="!isPolling && runDetail"
-              size="small"
-              secondary
-              :loading="exportingReport === 'html'"
-              @click="handleExportHtml"
-            >
-              <template #icon><Download :size="14" /></template>
-              HTML 报告
-            </NButton>
-            <NButton size="small" @click="router.push(`/projects/${pid}/runs`)">
-              <template #icon><ArrowLeft :size="14" /></template>
-              返回列表
-            </NButton>
-            <NButton
-              size="small"
-              :loading="isFetching || caseResultsLoading"
-              @click="
-                () => {
-                  void refetch();
-                  void loadCaseResultsPage();
-                }
-              "
-            >
-              <template #icon><RefreshCw :size="14" /></template>
-              刷新
-            </NButton>
-          </NSpace>
-        </template>
+      <NAlert v-if="isPolling" type="info">
+        测试集正在后台 Pytest 子进程流式执行中，页面每 1.5 秒自动同步最新用例结果...
+      </NAlert>
+      <NAlert
+        v-else-if="runDetail?.status === 'timed_out' || runDetail?.status === 'interrupted'"
+        type="warning"
+      >
+        当前运行已{{ formatRunStatusLabel(runDetail.status) }}，中断前已完成用例结果均已实时保存，可点击上方「重跑失败/未完成」继续增量验证。
+      </NAlert>
 
-        <NAlert v-if="isPolling" type="info" style="margin-bottom: 16px">
-          测试集正在后台 Pytest 子进程流式执行中，页面每 1.5 秒自动同步最新用例结果...
-        </NAlert>
-        <NAlert
-          v-else-if="runDetail?.status === 'timed_out' || runDetail?.status === 'interrupted'"
-          type="warning"
-          style="margin-bottom: 16px"
-        >
-          当前运行已{{ formatRunStatusLabel(runDetail.status) }}，中断前已完成用例结果均已实时保存，可点击上方「仅重跑未完成/失败用例」继续增量验证。
-        </NAlert>
+      <div v-if="runDetail" class="ap-surface">
+        <div class="run-kpi-grid">
+          <div class="ap-kpi-card">
+            <div class="ap-kpi-head"><span>总用例数</span></div>
+            <div class="ap-kpi-value">{{ runDetail.total }}</div>
+          </div>
+          <div class="ap-kpi-card">
+            <div class="ap-kpi-head"><span>通过</span></div>
+            <div class="ap-kpi-value" style="color: var(--ap-success)">{{ runDetail.passed }}</div>
+          </div>
+          <div class="ap-kpi-card">
+            <div class="ap-kpi-head"><span>失败 / 异常</span></div>
+            <div
+              class="ap-kpi-value"
+              :style="{ color: runDetail.failed > 0 ? 'var(--ap-error)' : 'var(--ap-text-1)' }"
+            >
+              {{ runDetail.failed }}
+            </div>
+          </div>
+          <div class="ap-kpi-card">
+            <div class="ap-kpi-head"><span>通过率</span></div>
+            <div class="ap-kpi-value">{{ passRateText }}</div>
+          </div>
+          <div class="ap-kpi-card">
+            <div class="ap-kpi-head"><span>总耗时</span></div>
+            <div class="ap-kpi-value">{{ runDetail.duration_ms }}<span class="kpi-unit">ms</span></div>
+          </div>
+        </div>
 
-        <NGrid v-if="runDetail" cols="2 m:5" :x-gap="12" :y-gap="12" responsive="screen">
-          <NGi>
-            <NCard size="small" embedded><NStatistic label="总用例数" :value="runDetail.total" /></NCard>
-          </NGi>
-          <NGi>
-            <NCard size="small" embedded><NStatistic label="通过" :value="runDetail.passed" /></NCard>
-          </NGi>
-          <NGi>
-            <NCard size="small" embedded><NStatistic label="失败 / 异常" :value="runDetail.failed" /></NCard>
-          </NGi>
-          <NGi>
-            <NCard size="small" embedded><NStatistic label="通过率" :value="passRateText" /></NCard>
-          </NGi>
-          <NGi>
-            <NCard size="small" embedded>
-              <NStatistic label="总耗时" :value="`${runDetail.duration_ms} ms`" />
-            </NCard>
-          </NGi>
-        </NGrid>
-
-        <div v-if="runDetail" style="margin-top: 14px">
+        <div style="margin-top: 14px">
           <NProgress
             type="line"
             :percentage="passRatePercent"
             :status="runDetail.failed > 0 ? 'error' : 'success'"
-            :height="8"
+            :height="7"
             :show-indicator="false"
           />
-          <div class="run-meta">
+          <div class="run-meta mono-text">
             <span>Suite #{{ runDetail.suite_id }}</span>
             <span>Env {{ runDetail.env_id ? `#${runDetail.env_id}` : '-' }}</span>
-            <span v-if="runDetail.worker_id">Worker: {{ runDetail.worker_id }}</span>
-            <span>开始: {{ formatDateTime(runDetail.started_at) }}</span>
-            <span>结束: {{ formatDateTime(runDetail.finished_at) }}</span>
+            <span v-if="runDetail.worker_id">Worker {{ runDetail.worker_id }}</span>
+            <span>开始 {{ formatDateTime(runDetail.started_at) }}</span>
+            <span>结束 {{ formatDateTime(runDetail.finished_at) }}</span>
           </div>
           <NAlert
             v-if="comparison && comparison.base_run_id"
@@ -666,33 +692,33 @@ onMounted(async () => {
             style="margin-top: 12px"
           >
             <NSpace :size="16" wrap>
-              <span>历史对比基准: <strong>Run #{{ comparison.base_run_id }}</strong></span>
+              <span>历史对比基准: <strong class="mono-text">Run #{{ comparison.base_run_id }}</strong></span>
               <span>
                 新增回归失败:
-                <NTag size="tiny" :type="comparison.regressed_count > 0 ? 'error' : 'default'">
+                <NTag size="tiny" :type="comparison.regressed_count > 0 ? 'error' : 'default'" :bordered="false">
                   {{ comparison.regressed_count }}
                 </NTag>
               </span>
               <span>
                 已修复通过:
-                <NTag size="tiny" :type="comparison.fixed_count > 0 ? 'success' : 'default'">
+                <NTag size="tiny" :type="comparison.fixed_count > 0 ? 'success' : 'default'" :bordered="false">
                   {{ comparison.fixed_count }}
                 </NTag>
               </span>
-              <span>持续失败: <strong>{{ comparison.persistent_failure_count }}</strong></span>
-              <span>新增用例: <strong>{{ comparison.new_case_count }}</strong></span>
+              <span>持续失败: <strong class="mono-text">{{ comparison.persistent_failure_count }}</strong></span>
+              <span>新增用例: <strong class="mono-text">{{ comparison.new_case_count }}</strong></span>
               <span>
                 耗时变化:
-                <strong>{{ comparison.duration_delta_ms > 0 ? '+' : '' }}{{ comparison.duration_delta_ms }} ms</strong>
+                <strong class="mono-text">{{ comparison.duration_delta_ms > 0 ? '+' : '' }}{{ comparison.duration_delta_ms }} ms</strong>
               </span>
             </NSpace>
           </NAlert>
         </div>
-      </NCard>
+      </div>
 
-      <NCard title="逐条用例执行结果">
+      <NCard title="逐条用例执行结果" size="small">
         <template #header-extra>
-          <NSpace align="center" :size="10">
+          <NSpace align="center" :size="10" wrap>
             <NRadioGroup v-model:value="statusFilter" size="small">
               <NRadioButton value="all">全部 ({{ totalCaseCount }})</NRadioButton>
               <NRadioButton value="failed">
@@ -708,7 +734,7 @@ onMounted(async () => {
               clearable
               size="small"
               placeholder="诊断默认 LLM"
-              style="width: 220px"
+              style="width: 210px"
             />
             <NButton
               v-if="!isPolling && failedCaseCount > 0"
@@ -731,9 +757,10 @@ onMounted(async () => {
           :pagination="paginationConfig"
           :row-key="(row: CaseResultRead) => row.id"
           :scroll-x="960"
+          size="small"
         />
       </NCard>
-    </NSpace>
+    </div>
 
     <NDrawer v-model:show="drawerVisible" width="960" style="max-width: 96vw">
       <NDrawerContent :title="selectedResult ? `${selectedResult.case_name} · 快照与诊断` : '执行快照'">
@@ -910,13 +937,26 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.run-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.kpi-unit {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ap-text-3);
+  margin-left: 3px;
+}
+
 .run-meta {
   margin-top: 10px;
   display: flex;
   flex-wrap: wrap;
-  gap: 16px;
+  gap: 14px;
   font-size: 12px;
-  opacity: 0.72;
+  color: var(--ap-text-3);
 }
 
 .snapshot-grid {
@@ -928,15 +968,20 @@ onMounted(async () => {
 .diff-block {
   margin: 0;
   padding: 10px;
-  border-radius: 6px;
-  background: rgba(128, 128, 128, 0.1);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  border-radius: var(--ap-radius-md);
+  background: var(--ap-bg-subtle);
+  border: 1px solid var(--ap-border);
+  font-family: var(--ap-font-mono);
   font-size: 12px;
   overflow-x: auto;
   white-space: pre;
 }
 
 @media (max-width: 960px) {
+  .run-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .snapshot-grid {
     grid-template-columns: 1fr;
   }

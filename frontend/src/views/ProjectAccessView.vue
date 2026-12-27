@@ -4,19 +4,15 @@ import { useRoute } from 'vue-router';
 import {
   NAlert,
   NButton,
-  NCard,
   NDataTable,
   NForm,
   NFormItem,
-  NGi,
-  NGrid,
   NInput,
   NInputNumber,
   NModal,
   NPopconfirm,
   NSelect,
   NSpace,
-  NStatistic,
   NTabPane,
   NTabs,
   NTag,
@@ -24,7 +20,8 @@ import {
   useMessage,
   type DataTableColumns,
 } from 'naive-ui';
-import { Copy, KeyRound, Plus, RefreshCw, Shield, Trash2 } from 'lucide-vue-next';
+import { Copy, KeyRound, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
+import PageHeader from '@/components/common/PageHeader.vue';
 import {
   createProjectToken,
   fetchProjectLlmUsage,
@@ -293,36 +290,35 @@ watch(pid, () => {
 </script>
 
 <template>
-  <NSpace vertical :size="16">
-    <NCard :bordered="true">
-      <template #header>
-        <NSpace align="center" :size="8">
-          <Shield :size="18" />
-          <span>项目协作、CI Token 与安全审计</span>
-        </NSpace>
-      </template>
-      <template #header-extra>
+  <div class="ap-page">
+    <PageHeader
+      title="协作与安全审计"
+      subtitle="管理项目成员 RBAC 角色、签发项目级 CI API Token，并追踪操作审计日志与 LLM Token 用量。"
+    >
+      <template #actions>
         <NButton size="small" :loading="loading" @click="loadAll">
           <template #icon><RefreshCw :size="14" /></template>
           刷新
         </NButton>
       </template>
+    </PageHeader>
 
-      <NAlert v-if="newlyIssuedToken" type="warning" closable style="margin-bottom: 16px" @close="newlyIssuedToken = ''">
-        <template #header>新签发的 CI API Token（仅展示一次，请立即保存）</template>
-        <NSpace align="center">
-          <code>{{ newlyIssuedToken }}</code>
-          <NButton size="tiny" type="primary" @click="copyToken">
-            <template #icon><Copy :size="12" /></template>
-            复制
-          </NButton>
-        </NSpace>
-      </NAlert>
+    <NAlert v-if="newlyIssuedToken" type="warning" closable @close="newlyIssuedToken = ''">
+      <template #header>新签发的 CI API Token（仅展示一次，请立即保存）</template>
+      <NSpace align="center">
+        <code class="mono-text">{{ newlyIssuedToken }}</code>
+        <NButton size="tiny" type="primary" @click="copyToken">
+          <template #icon><Copy :size="12" /></template>
+          复制
+        </NButton>
+      </NSpace>
+    </NAlert>
 
+    <div class="ap-surface">
       <NTabs v-model:value="activeTab" type="line" animated>
         <NTabPane name="members" tab="项目成员 (RBAC)">
           <NSpace vertical :size="12">
-            <NSpace justify="space-between" align="center">
+            <NSpace justify="space-between" align="center" wrap>
               <NText depth="3">支持 admin（完全管理）、maintainer（用例与运行）、viewer（只读查看）三级角色隔离。</NText>
               <NButton type="primary" size="small" @click="memberModalOpen = true">
                 <template #icon><Plus :size="14" /></template>
@@ -335,7 +331,7 @@ watch(pid, () => {
 
         <NTabPane name="tokens" tab="CI API Token">
           <NSpace vertical :size="12">
-            <NSpace justify="space-between" align="center">
+            <NSpace justify="space-between" align="center" wrap>
               <NText depth="3">仅作用于本项目的长期 CI 凭据，数据库仅存 SHA-256 摘要，可用于 api-pilot trigger --api-token。</NText>
               <NButton type="primary" size="small" @click="tokenModalOpen = true">
                 <template #icon><KeyRound :size="14" /></template>
@@ -352,30 +348,31 @@ watch(pid, () => {
 
         <NTabPane name="llm-usage" tab="LLM Token 用量">
           <NSpace v-if="llmUsage" vertical :size="16">
-            <NGrid :cols="4" :x-gap="12" :y-gap="12" responsive="screen">
-              <NGi>
-                <NCard size="small"><NStatistic label="近 30 天调用次数" :value="llmUsage.total_calls" /></NCard>
-              </NGi>
-              <NGi>
-                <NCard size="small"><NStatistic label="近 30 天总 Token" :value="llmUsage.total_tokens" /></NCard>
-              </NGi>
-              <NGi>
-                <NCard size="small"><NStatistic label="今日已用 Token" :value="llmUsage.today_tokens" /></NCard>
-              </NGi>
-              <NGi>
-                <NCard size="small">
-                  <NStatistic
-                    label="每日配额剩余"
-                    :value="llmUsage.daily_token_quota > 0 ? (llmUsage.quota_remaining ?? 0) : '不限'"
-                  />
-                </NCard>
-              </NGi>
-            </NGrid>
+            <div class="usage-kpi-grid">
+              <div class="ap-kpi-card">
+                <div class="ap-kpi-head"><span>近 30 天调用次数</span></div>
+                <div class="ap-kpi-value">{{ llmUsage.total_calls }}</div>
+              </div>
+              <div class="ap-kpi-card">
+                <div class="ap-kpi-head"><span>近 30 天总 Token</span></div>
+                <div class="ap-kpi-value">{{ llmUsage.total_tokens }}</div>
+              </div>
+              <div class="ap-kpi-card">
+                <div class="ap-kpi-head"><span>今日已用 Token</span></div>
+                <div class="ap-kpi-value">{{ llmUsage.today_tokens }}</div>
+              </div>
+              <div class="ap-kpi-card">
+                <div class="ap-kpi-head"><span>每日配额剩余</span></div>
+                <div class="ap-kpi-value">
+                  {{ llmUsage.daily_token_quota > 0 ? (llmUsage.quota_remaining ?? 0) : '不限' }}
+                </div>
+              </div>
+            </div>
             <NDataTable :columns="usageLogColumns" :data="llmUsage.recent_logs" :bordered="false" size="small" :pagination="{ pageSize: 10 }" />
           </NSpace>
         </NTabPane>
       </NTabs>
-    </NCard>
+    </div>
 
     <NModal v-model:show="memberModalOpen" preset="card" title="添加 / 更新项目成员" style="width: 440px">
       <NForm>
@@ -412,5 +409,19 @@ watch(pid, () => {
         </NSpace>
       </NForm>
     </NModal>
-  </NSpace>
+  </div>
 </template>
+
+<style scoped>
+.usage-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 960px) {
+  .usage-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+</style>

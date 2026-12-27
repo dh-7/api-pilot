@@ -26,8 +26,10 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <NSpace v-if="selectedCount > 0" :size="6" align="center" wrap class="batch-action-bar">
-    <NTag size="small" type="info" :bordered="false">已选 {{ selectedCount }} 条</NTag>
+  <NSpace v-if="selectedCount > 0" :size="6" align="center" wrap class="ap-context-bar batch-action-bar">
+    <NTag size="small" type="primary" :bordered="false" class="mono-text">
+      已选 {{ selectedCount }} 条
+    </NTag>
     <NButton size="tiny" type="primary" secondary @click="emit('add-to-suite')">
       <template #icon><FolderPlus :size="12" /></template>
       加入测试集
@@ -60,9 +62,8 @@ const emit = defineEmits<{
 
 <style scoped>
 .batch-action-bar {
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: rgba(32, 128, 240, 0.06);
-  border: 1px solid var(--ap-border-subtle);
+  width: 100%;
+  margin-bottom: 12px;
+  justify-content: flex-start;
 }
 </style>

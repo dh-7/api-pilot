@@ -3,7 +3,6 @@ import { computed, h, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NButton,
-  NCard,
   NDataTable,
   NForm,
   NFormItem,
@@ -15,16 +14,18 @@ import {
   NSpace,
   NSwitch,
   NTag,
+  NTooltip,
   NUpload,
   useMessage,
   type DataTableColumns,
   type SelectOption,
   type UploadCustomRequestOptions,
 } from 'naive-ui';
-import { Download, Play, Plus, RefreshCw, Upload } from 'lucide-vue-next';
+import { Download, ListChecks, Play, Plus, RefreshCw, Upload } from 'lucide-vue-next';
 import { listCasesByIds } from '@/api/cases';
 import { useAsyncAction } from '@/composables/useAsyncAction';
 import { useTablePage } from '@/composables/useTablePage';
+import { useWindowWidth } from '@/composables/useWindowWidth';
 import { extractApiErrorMessage } from '@/api/client';
 import { listEnvironments } from '@/api/environments';
 import {
@@ -39,6 +40,8 @@ import {
   updateSuite,
 } from '@/api/suites';
 import type { EnvironmentRead, SetupFailurePolicy, TestCaseRead, TestSuiteRead } from '@/api/types';
+import EmptyState from '@/components/common/EmptyState.vue';
+import PageHeader from '@/components/common/PageHeader.vue';
 import SuiteCaseSorter from '@/components/suites/SuiteCaseSorter.vue';
 import { useProjectStore } from '@/stores/project';
 import { downloadBlobFile, downloadTextFile, formatDateTime } from '@/utils/format';
@@ -57,8 +60,12 @@ const referencedCasesMap = ref<Record<number, TestCaseRead>>({});
 const hydratingCaseIds = ref(false);
 const environments = ref<EnvironmentRead[]>([]);
 
-const { pagination, loading, offset, bindHandlers } = useTablePage();
+const { pagination, loading, offset, clampPageIfOutOfRange, bindHandlers } = useTablePage();
 const { runAction } = useAsyncAction(message);
+const loadError = ref(false);
+let suitesLoadSeq = 0;
+const windowWidth = useWindowWidth();
+const isActionsFixed = computed(() => windowWidth.value >= 768);
 
 const modalVisible = ref(false);
 const saving = ref(false);
@@ -180,34 +187,78 @@ function invalidateSetupSuitesCache(): void {
   setupSuitesLoadedPid.value = null;
 }
 
-async function loadSuitesPageOnly(): Promise<void> {
+async function _fetchSuitesPageOnly(allowFallback: boolean): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) return;
-  await runAction(
+  const seq = ++suitesLoadSeq;
+  const targetPid = pid.value;
+  let needRefetch = false;
+  const ok = await runAction(
     async () => {
-      const suiteRes = await listSuitesPaged(pid.value, { limit: pagination.pageSize, offset: offset() });
+      const suiteRes = await listSuitesPaged(targetPid, { limit: pagination.pageSize, offset: offset() });
+      if (seq !== suitesLoadSeq || pid.value !== targetPid) {
+        return true;
+      }
+      if (allowFallback && clampPageIfOutOfRange(suiteRes.total, suiteRes.items.length)) {
+        needRefetch = true;
+        return true;
+      }
       suites.value = suiteRes.items;
       pagination.itemCount = suiteRes.total;
       await hydrateCaseIds(suiteRes.items.flatMap((s) => s.case_ids));
+      return true;
     },
     { loadingRef: loading },
   );
+  if (seq !== suitesLoadSeq || pid.value !== targetPid) {
+    return;
+  }
+  loadError.value = ok === undefined;
+  if (needRefetch) {
+    await _fetchSuitesPageOnly(false);
+  }
 }
 
-async function loadAll(): Promise<void> {
+async function loadSuitesPageOnly(): Promise<void> {
+  await _fetchSuitesPageOnly(true);
+}
+
+async function _fetchAllSuites(allowFallback: boolean): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) return;
-  await runAction(
+  const seq = ++suitesLoadSeq;
+  const targetPid = pid.value;
+  let needRefetch = false;
+  const ok = await runAction(
     async () => {
       const [suiteRes, envRes] = await Promise.all([
-        listSuitesPaged(pid.value, { limit: pagination.pageSize, offset: offset() }),
-        listEnvironments(pid.value),
+        listSuitesPaged(targetPid, { limit: pagination.pageSize, offset: offset() }),
+        listEnvironments(targetPid),
       ]);
+      if (seq !== suitesLoadSeq || pid.value !== targetPid) {
+        return true;
+      }
+      if (allowFallback && clampPageIfOutOfRange(suiteRes.total, suiteRes.items.length)) {
+        needRefetch = true;
+        return true;
+      }
       suites.value = suiteRes.items;
       pagination.itemCount = suiteRes.total;
       environments.value = envRes;
       await hydrateCaseIds(suiteRes.items.flatMap((s) => s.case_ids));
+      return true;
     },
     { loadingRef: loading },
   );
+  if (seq !== suitesLoadSeq || pid.value !== targetPid) {
+    return;
+  }
+  loadError.value = ok === undefined;
+  if (needRefetch) {
+    await _fetchAllSuites(false);
+  }
+}
+
+async function loadAll(): Promise<void> {
+  await _fetchAllSuites(true);
 }
 
 const { handlePageChange, handlePageSizeChange } = bindHandlers(loadSuitesPageOnly);
@@ -367,18 +418,42 @@ const columns = computed<DataTableColumns<TestSuiteRead>>(() => [
     minWidth: 260,
     render: (row) => {
       if (row.case_ids.length === 0) {
-        return h('span', { style: { opacity: '0.5' } }, '空测试集');
+        return h('span', { style: { color: 'var(--ap-text-3)' } }, '空测试集');
       }
-      return h(
-        NSpace,
-        { size: 4, wrap: true },
-        () =>
-          row.case_ids.map((cid, idx) => {
-            const c = referencedCasesMap.value[cid];
-            const label = c ? `${idx + 1}. ${c.case_code || c.name}` : `${idx + 1}. #${cid}`;
-            return h(NTag, { size: 'tiny', class: 'mono-text' }, () => label);
-          }),
-      );
+      const previewCount = 4;
+      const visibleIds = row.case_ids.slice(0, previewCount);
+      const hiddenCount = row.case_ids.length - visibleIds.length;
+      const allLabels = row.case_ids.map((cid, idx) => {
+        const c = referencedCasesMap.value[cid];
+        return c ? `${idx + 1}. ${c.case_code || c.name}` : `${idx + 1}. #${cid}`;
+      });
+      return h(NSpace, { size: 4, wrap: true }, () => [
+        ...visibleIds.map((cid, idx) => {
+          const c = referencedCasesMap.value[cid];
+          const label = c ? `${idx + 1}. ${c.case_code || c.name}` : `${idx + 1}. #${cid}`;
+          return h(NTag, { size: 'tiny', bordered: false, class: 'mono-text' }, () => label);
+        }),
+        hiddenCount > 0
+          ? h(
+              NTooltip,
+              null,
+              {
+                trigger: () =>
+                  h(
+                    NTag,
+                    { size: 'tiny', type: 'info', bordered: false, class: 'mono-text' },
+                    () => `+${hiddenCount} 更多`,
+                  ),
+                default: () =>
+                  h(
+                    'div',
+                    { class: 'mono-text', style: { maxWidth: '320px', whiteSpace: 'pre-line', fontSize: '12px' } },
+                    allLabels.join('\n'),
+                  ),
+              },
+            )
+          : null,
+      ]);
     },
   },
   {
@@ -391,7 +466,7 @@ const columns = computed<DataTableColumns<TestSuiteRead>>(() => [
     title: '操作',
     key: 'actions',
     width: 280,
-    fixed: 'right',
+    fixed: isActionsFixed.value ? 'right' : undefined,
     render: (row) =>
       h(NSpace, { size: 6 }, () => [
         h(
@@ -435,32 +510,61 @@ onMounted(() => {
 </script>
 
 <template>
-  <NSpace vertical :size="16">
-    <NCard title="测试集编排与运行" :header-style="{ flexWrap: 'wrap', gap: '8px' }">
-      <template #header-extra>
-        <NSpace :size="8" wrap>
-          <NButton size="small" @click="handleExportSuitesYaml">
-            <template #icon><Download :size="14" /></template>
-            导出 YAML
+  <div class="ap-page">
+    <PageHeader
+      title="测试集编排与运行"
+      subtitle="按依赖顺序组织回归链路、配置无状态并发度与前置初始化套件，支持导出独立 Pytest 代码包。"
+    >
+      <template #title-extra>
+        <NTag size="small" :bordered="false" class="mono-text">
+          共 {{ pagination.itemCount }} 个套件
+        </NTag>
+      </template>
+      <template #actions>
+        <NButton size="small" secondary @click="handleExportSuitesYaml">
+          <template #icon><Download :size="14" /></template>
+          导出 YAML
+        </NButton>
+        <NUpload accept=".yaml,.yml" :show-file-list="false" :custom-request="handleImportSuitesYaml">
+          <NButton size="small" secondary>
+            <template #icon><Upload :size="14" /></template>
+            导入 YAML
           </NButton>
-          <NUpload accept=".yaml,.yml" :show-file-list="false" :custom-request="handleImportSuitesYaml">
-            <NButton size="small">
-              <template #icon><Upload :size="14" /></template>
-              导入 YAML
-            </NButton>
-          </NUpload>
-          <NButton size="small" :loading="loading" @click="loadAll">
-            <template #icon><RefreshCw :size="14" /></template>
-            刷新
-          </NButton>
+        </NUpload>
+        <NButton
+          size="small"
+          quaternary
+          :loading="loading"
+          aria-label="刷新测试集列表"
+          title="刷新"
+          @click="loadAll"
+        >
+          <template #icon><RefreshCw :size="14" /></template>
+        </NButton>
+        <NButton size="small" type="primary" @click="openCreateModal">
+          <template #icon><Plus :size="14" /></template>
+          新建测试集
+        </NButton>
+      </template>
+    </PageHeader>
+
+    <div class="ap-surface">
+      <EmptyState
+        v-if="!loading && !loadError && suites.length === 0 && pagination.itemCount === 0"
+        :icon="ListChecks"
+        title="暂无测试集"
+        description="将相关测试用例按执行顺序编排为测试集，即可一键在隔离子进程中运行并生成诊断报告。"
+      >
+        <template #actions>
           <NButton size="small" type="primary" @click="openCreateModal">
             <template #icon><Plus :size="14" /></template>
             新建测试集
           </NButton>
-        </NSpace>
-      </template>
+        </template>
+      </EmptyState>
 
       <NDataTable
+        v-else
         remote
         :columns="columns"
         :data="suites"
@@ -468,10 +572,11 @@ onMounted(() => {
         :pagination="pagination"
         :row-key="(row: TestSuiteRead) => row.id"
         :scroll-x="960"
+        size="small"
         @update:page="handlePageChange"
         @update:page-size="handlePageSizeChange"
       />
-    </NCard>
+    </div>
 
     <NModal
       v-model:show="modalVisible"
@@ -565,5 +670,5 @@ onMounted(() => {
         </NSpace>
       </template>
     </NModal>
-  </NSpace>
+  </div>
 </template>

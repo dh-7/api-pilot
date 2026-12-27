@@ -4,19 +4,15 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   NAlert,
   NButton,
-  NCard,
   NDataTable,
   NForm,
   NFormItem,
-  NGi,
-  NGrid,
   NInput,
   NModal,
   NPopconfirm,
   NSelect,
   NSpace,
   NSpin,
-  NStatistic,
   NSwitch,
   NTabPane,
   NTabs,
@@ -25,9 +21,10 @@ import {
   type DataTableColumns,
   type SelectOption,
 } from 'naive-ui';
-import { BellRing, Pencil, Play, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
+import { Activity, AlertTriangle, BellRing, Clock, Pencil, Play, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
 import { getProjectFlakyCases, getProjectTrends } from '@/api/analytics';
 import { useAsyncAction } from '@/composables/useAsyncAction';
+import { useWindowWidth } from '@/composables/useWindowWidth';
 import { listEnvironments } from '@/api/environments';
 import {
   createProjectSchedule,
@@ -47,6 +44,7 @@ import type {
   ScheduleRead,
   TestSuiteRead,
 } from '@/api/types';
+import PageHeader from '@/components/common/PageHeader.vue';
 import { useProjectStore } from '@/stores/project';
 import { formatDateTime } from '@/utils/format';
 
@@ -56,6 +54,8 @@ const message = useMessage();
 const loading = ref(false);
 const { runAction } = useAsyncAction(message);
 const projectStore = useProjectStore();
+const windowWidth = useWindowWidth();
+const isActionsFixed = computed(() => windowWidth.value >= 768);
 
 const pid = computed(() => Number(route.params.pid));
 const schedules = ref<ScheduleRead[]>([]);
@@ -331,7 +331,7 @@ const scheduleColumns = computed<DataTableColumns<ScheduleRead>>(() => [
     title: '操作',
     key: 'actions',
     width: 210,
-    fixed: 'right',
+    fixed: isActionsFixed.value ? 'right' : undefined,
     render: (row) =>
       h(NSpace, { size: 6 }, () => [
         h(
@@ -435,46 +435,63 @@ onMounted(() => {
 
 <template>
   <NSpin :show="loading">
-    <NSpace vertical :size="16">
-      <NCard title="质量运营与定时回归中心">
-        <template #header-extra>
-          <NSpace :size="8">
-            <NButton size="small" type="primary" @click="openCreateModal">
-              <template #icon><Plus :size="14" /></template>
-              新建定时回归
-            </NButton>
-            <NButton size="small" @click="loadAll">
-              <template #icon><RefreshCw :size="14" /></template>
-              刷新
-            </NButton>
-          </NSpace>
+    <div class="ap-page">
+      <PageHeader
+        title="质量运营与定时回归"
+        subtitle="编排 Cron 定时回归与飞书 / 钉钉 / 企业微信通知，追踪近 30 天通过率趋势与 Flaky 不稳定用例。"
+      >
+        <template #actions>
+          <NButton
+            size="small"
+            quaternary
+            :loading="loading"
+            aria-label="刷新质量运营数据"
+            title="刷新"
+            @click="loadAll"
+          >
+            <template #icon><RefreshCw :size="14" /></template>
+          </NButton>
+          <NButton size="small" type="primary" @click="openCreateModal">
+            <template #icon><Plus :size="14" /></template>
+            新建定时回归
+          </NButton>
         </template>
+      </PageHeader>
 
-        <NGrid cols="2 m:4" :x-gap="12" :y-gap="12" responsive="screen">
-          <NGi>
-            <NCard size="small" embedded>
-              <NStatistic label="近 30 天运行批次" :value="trends?.total_runs ?? 0" />
-            </NCard>
-          </NGi>
-          <NGi>
-            <NCard size="small" embedded>
-              <NStatistic label="整体通过率" :value="`${trends?.overall_pass_rate ?? 0}%`" />
-            </NCard>
-          </NGi>
-          <NGi>
-            <NCard size="small" embedded>
-              <NStatistic label="Flaky 不稳定用例" :value="flaky?.flaky_count ?? 0" />
-            </NCard>
-          </NGi>
-          <NGi>
-            <NCard size="small" embedded>
-              <NStatistic label="活跃定时任务" :value="schedules.filter((s) => s.enabled).length" />
-            </NCard>
-          </NGi>
-        </NGrid>
-      </NCard>
+      <div class="ops-kpi-grid">
+        <div class="ap-kpi-card">
+          <div class="ap-kpi-head">
+            <span>近 30 天运行批次</span>
+            <span class="ap-kpi-icon is-accent"><Activity :size="15" /></span>
+          </div>
+          <div class="ap-kpi-value">{{ trends?.total_runs ?? 0 }}</div>
+        </div>
+        <div class="ap-kpi-card">
+          <div class="ap-kpi-head">
+            <span>整体通过率</span>
+            <span class="ap-kpi-icon is-success"><Activity :size="15" /></span>
+          </div>
+          <div class="ap-kpi-value">{{ trends?.overall_pass_rate ?? 0 }}%</div>
+        </div>
+        <div class="ap-kpi-card">
+          <div class="ap-kpi-head">
+            <span>Flaky 不稳定用例</span>
+            <span class="ap-kpi-icon" :class="(flaky?.flaky_count ?? 0) > 0 ? 'is-warning' : ''">
+              <AlertTriangle :size="15" />
+            </span>
+          </div>
+          <div class="ap-kpi-value">{{ flaky?.flaky_count ?? 0 }}</div>
+        </div>
+        <div class="ap-kpi-card">
+          <div class="ap-kpi-head">
+            <span>活跃定时任务</span>
+            <span class="ap-kpi-icon is-accent"><Clock :size="15" /></span>
+          </div>
+          <div class="ap-kpi-value">{{ schedules.filter((s) => s.enabled).length }}</div>
+        </div>
+      </div>
 
-      <NCard>
+      <div class="ap-surface">
         <NTabs type="line">
           <NTabPane name="schedules" tab="定时回归调度">
             <NAlert type="info" style="margin-bottom: 12px">
@@ -509,8 +526,8 @@ onMounted(() => {
             />
           </NTabPane>
         </NTabs>
-      </NCard>
-    </NSpace>
+      </div>
+    </div>
 
     <NModal
       v-model:show="modalVisible"
@@ -588,3 +605,23 @@ onMounted(() => {
     </NModal>
   </NSpin>
 </template>
+
+<style scoped>
+.ops-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 960px) {
+  .ops-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .ops-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

@@ -4,24 +4,24 @@ import { useRoute, useRouter } from 'vue-router';
 import {
   NAlert,
   NButton,
-  NCard,
   NDivider,
   NForm,
   NFormItem,
   NInput,
   NSpace,
-  NText,
   useMessage,
 } from 'naive-ui';
-import { Lock, Rocket } from 'lucide-vue-next';
+import { CheckCircle2, Compass, Lock, Moon, ShieldAlert, Sun } from 'lucide-vue-next';
 import { exchangeOidcCode, getOidcAuthorizeUrl } from '@/api/auth';
 import { extractApiErrorMessage } from '@/api/client';
+import { useAppStore } from '@/stores/app';
 import { useAuthStore } from '@/stores/auth';
 import { useProjectStore } from '@/stores/project';
 
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
+const appStore = useAppStore();
 const authStore = useAuthStore();
 const projectStore = useProjectStore();
 
@@ -32,6 +32,36 @@ const form = reactive({
 const submitting = ref(false);
 const retryingStatus = ref(false);
 const errorText = ref('');
+
+const telemetryRows = [
+  {
+    method: 'POST',
+    variant: 'post',
+    path: '/api/v1/orders',
+    status: '200 OK',
+    latency: '38 ms',
+    note: '4/4 断言通过 · 提取 order_id',
+    ok: true,
+  },
+  {
+    method: 'GET',
+    variant: 'get',
+    path: '/api/v1/orders/{{order_id}}',
+    status: '403',
+    latency: '19 ms',
+    note: '越权隔离校验通过',
+    ok: true,
+  },
+  {
+    method: 'POST',
+    variant: 'put',
+    path: '/api/v1/orders (quantity=-1)',
+    status: '200 ERR',
+    latency: '44 ms',
+    note: 'AI 归因 real_bug · 已锁定禁自修护栏',
+    ok: false,
+  },
+];
 
 async function handleRetryBootstrap(): Promise<void> {
   retryingStatus.value = true;
@@ -46,6 +76,9 @@ async function handleRetryBootstrap(): Promise<void> {
 }
 
 async function handleSubmit(): Promise<void> {
+  if (submitting.value) {
+    return;
+  }
   if (!form.username.trim() || !form.password) {
     errorText.value = '请输入用户名和密码';
     return;
@@ -55,7 +88,9 @@ async function handleSubmit(): Promise<void> {
   try {
     const user = await authStore.login(form.username.trim(), form.password);
     message.success(`欢迎回来，${user.username}`);
-    void projectStore.loadProjects();
+    if (!user.must_change_password) {
+      void projectStore.loadProjects();
+    }
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/projects';
     const safeRedirect = redirect.startsWith('/') && !redirect.startsWith('//') ? redirect : '/projects';
     await router.replace(safeRedirect);
@@ -86,7 +121,9 @@ onMounted(async () => {
     const loginRes = await exchangeOidcCode(rawOidcCode);
     await authStore.loginWithToken(loginRes.access_token);
     message.success(`SSO 登录成功，欢迎 ${loginRes.user.username}`);
-    void projectStore.loadProjects();
+    if (!loginRes.user.must_change_password) {
+      void projectStore.loadProjects();
+    }
     await router.replace('/projects');
   } catch (err) {
     errorText.value = extractApiErrorMessage(err);
@@ -97,114 +134,459 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="login-page">
-    <NCard class="login-card" :bordered="true">
-      <div class="login-header">
-        <div class="brand-badge">
-          <Rocket :size="24" />
+  <div class="login-shell">
+    <section class="login-showcase" aria-label="平台能力概览">
+      <div class="showcase-top">
+        <div class="showcase-brand">
+          <span class="showcase-mark">
+            <Compass :size="18" />
+          </span>
+          <span class="showcase-brand-text">ApiPilot</span>
         </div>
-        <h1 class="login-title">ApiPilot</h1>
-        <NText depth="3">AI 驱动的接口自动化测试与质量治理平台</NText>
+        <span class="showcase-badge mono-text">v1.0.0</span>
       </div>
 
-      <NAlert
-        v-if="authStore.bootstrapError"
-        type="warning"
-        :bordered="false"
-        style="margin-bottom: 16px"
-      >
-        <div>服务鉴权状态探测失败（已安全阻断未认证访问）：{{ authStore.bootstrapError }}</div>
+      <div class="showcase-body">
+        <h1 class="showcase-heading">契约驱动的接口自动化测试驾驶舱</h1>
+        <p class="showcase-copy">
+          将 OpenAPI 契约解析、隔离 Pytest 串联执行、33 类响应断言、AI 根因诊断与受控自愈收拢在同一工作台，让每次接口变更都可验证、可追溯。
+        </p>
+
+        <div class="telemetry-panel">
+          <div class="telemetry-head">
+            <div class="telemetry-head-left">
+              <span class="ap-status-dot is-ok" />
+              <span class="mono-text">suite / orders-regression</span>
+            </div>
+            <span class="telemetry-head-right mono-text">isolated pytest worker</span>
+          </div>
+
+          <div class="telemetry-list">
+            <div
+              v-for="row in telemetryRows"
+              :key="row.path"
+              class="telemetry-row"
+              :class="{ 'is-alert': !row.ok }"
+            >
+              <div class="telemetry-row-top">
+                <span class="telemetry-method mono-text" :class="`is-${row.variant}`">
+                  {{ row.method }}
+                </span>
+                <span class="telemetry-path mono-text">{{ row.path }}</span>
+                <span class="telemetry-status mono-text" :class="row.ok ? 'is-ok' : 'is-err'">
+                  {{ row.status }}
+                </span>
+                <span class="telemetry-latency mono-text">{{ row.latency }}</span>
+              </div>
+              <div class="telemetry-row-note">
+                <CheckCircle2 v-if="row.ok" :size="12" class="note-icon-ok" />
+                <ShieldAlert v-else :size="12" class="note-icon-err" />
+                <span>{{ row.note }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="showcase-foot mono-text">
+        <span>OpenAPI 3.x / Swagger 2.0 / HAR / cURL</span>
+        <span>Pytest Isolated Engine · RBAC · Audit</span>
+      </div>
+    </section>
+
+    <section class="login-form-pane">
+      <div class="login-pane-top">
+        <div class="mobile-brand">
+          <span class="showcase-mark">
+            <Compass :size="16" />
+          </span>
+          <span class="mobile-brand-name">ApiPilot</span>
+        </div>
         <NButton
-          size="tiny"
-          type="warning"
-          secondary
-          :loading="retryingStatus"
-          style="margin-top: 8px"
-          @click="handleRetryBootstrap"
+          size="small"
+          quaternary
+          circle
+          aria-label="切换浅色或深色主题"
+          :title="appStore.isDark ? '切换为浅色主题' : '切换为深色主题'"
+          @click="appStore.toggleTheme()"
         >
-          重新检测服务
-        </NButton>
-      </NAlert>
-
-      <NAlert v-if="errorText" type="error" :bordered="false" style="margin-bottom: 16px">
-        {{ errorText }}
-      </NAlert>
-
-      <NForm @submit.prevent="handleSubmit">
-        <NFormItem label="用户名">
-          <NInput
-            v-model:value="form.username"
-            placeholder="请输入用户名（默认初始超管 admin）"
-            autocomplete="username"
-            @keyup.enter="handleSubmit"
-          />
-        </NFormItem>
-        <NFormItem label="密码">
-          <NInput
-            v-model:value="form.password"
-            type="password"
-            show-password-on="click"
-            placeholder="请输入密码"
-            autocomplete="current-password"
-            @keyup.enter="handleSubmit"
-          />
-        </NFormItem>
-        <NSpace vertical :size="12" style="margin-top: 8px">
-          <NButton type="primary" block size="large" :loading="submitting" @click="handleSubmit">
-            <template #icon><Lock :size="16" /></template>
-            登录工作台
-          </NButton>
-          <template v-if="authStore.oidcEnabled">
-            <NDivider style="margin: 6px 0">或使用企业单点登录</NDivider>
-            <NButton secondary block size="large" :disabled="submitting" @click="handleSsoLogin">
-              使用 {{ authStore.oidcProviderName }} 登录 (OIDC)
-            </NButton>
+          <template #icon>
+            <Sun v-if="appStore.isDark" :size="16" />
+            <Moon v-else :size="16" />
           </template>
-        </NSpace>
-      </NForm>
-    </NCard>
+        </NButton>
+      </div>
+
+      <div class="login-form-box">
+        <div class="form-intro">
+          <h2 class="form-title">登录工作台</h2>
+          <p class="form-subtitle">输入平台账号密码或通过企业单点登录继续。</p>
+        </div>
+
+        <NAlert
+          v-if="authStore.bootstrapError"
+          type="warning"
+          :bordered="true"
+          style="margin-bottom: 16px"
+        >
+          <div>服务鉴权状态探测失败（已安全阻断未认证访问）：{{ authStore.bootstrapError }}</div>
+          <NButton
+            size="tiny"
+            type="warning"
+            secondary
+            :loading="retryingStatus"
+            style="margin-top: 8px"
+            @click="handleRetryBootstrap"
+          >
+            重新检测服务
+          </NButton>
+        </NAlert>
+
+        <NAlert v-if="errorText" type="error" :bordered="true" style="margin-bottom: 16px">
+          {{ errorText }}
+        </NAlert>
+
+        <NForm label-placement="top" @submit.prevent="handleSubmit">
+          <NFormItem label="用户名">
+            <NInput
+              v-model:value="form.username"
+              size="large"
+              autofocus
+              placeholder="请输入用户名（默认初始超管 admin）"
+              autocomplete="username"
+              @keyup.enter="handleSubmit"
+            />
+          </NFormItem>
+          <NFormItem label="密码">
+            <NInput
+              v-model:value="form.password"
+              size="large"
+              type="password"
+              show-password-on="click"
+              placeholder="请输入密码"
+              autocomplete="current-password"
+              @keyup.enter="handleSubmit"
+            />
+          </NFormItem>
+          <NSpace vertical :size="12" style="margin-top: 6px">
+            <NButton type="primary" block size="large" :loading="submitting" @click="handleSubmit">
+              <template #icon><Lock :size="15" /></template>
+              登录工作台
+            </NButton>
+            <template v-if="authStore.oidcEnabled">
+              <NDivider style="margin: 6px 0">或使用企业单点登录</NDivider>
+              <NButton secondary block size="large" :disabled="submitting" @click="handleSsoLogin">
+                使用 {{ authStore.oidcProviderName }} 登录 (OIDC)
+              </NButton>
+            </template>
+          </NSpace>
+        </NForm>
+      </div>
+
+      <div class="login-pane-foot">
+        仅限授权成员访问 · 登录会话受 JWT 版本吊销与审计日志保护
+      </div>
+    </section>
   </div>
 </template>
 
 <style scoped>
-.login-page {
+.login-shell {
   min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: radial-gradient(circle at top, rgba(16, 185, 129, 0.14), transparent 55%);
+  display: grid;
+  grid-template-columns: minmax(0, 1.18fr) minmax(360px, 0.82fr);
+  background: var(--ap-bg-surface);
 }
 
-.login-card {
-  width: 100%;
-  max-width: 420px;
-  border-radius: 14px;
-}
-
-.login-header {
+.login-showcase {
+  position: relative;
   display: flex;
   flex-direction: column;
+  justify-content: space-between;
+  padding: 36px 48px;
+  background-color: #0d1522;
+  background-image: radial-gradient(rgba(148, 163, 184, 0.16) 1px, transparent 1px);
+  background-size: 22px 22px;
+  color: #eef2f6;
+  border-right: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.showcase-top {
+  display: flex;
   align-items: center;
+  justify-content: space-between;
+}
+
+.showcase-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.showcase-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  background: #0d9488;
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.showcase-brand-text {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: #f8fafc;
+}
+
+.showcase-badge {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: rgba(20, 184, 166, 0.16);
+  color: #5eead4;
+  border: 1px solid rgba(94, 234, 212, 0.22);
+}
+
+.showcase-body {
+  max-width: 560px;
+  margin: auto 0;
+  padding: 28px 0;
+}
+
+.showcase-heading {
+  margin: 0 0 14px;
+  font-size: 30px;
+  font-weight: 650;
+  line-height: 1.24;
+  letter-spacing: -0.025em;
+  color: #f8fafc;
+}
+
+.showcase-copy {
+  margin: 0 0 28px;
+  font-size: 14px;
+  line-height: 1.7;
+  color: #94a3b8;
+  max-width: 52ch;
+}
+
+.telemetry-panel {
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.86);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  overflow: hidden;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.35);
+}
+
+.telemetry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: rgba(30, 41, 59, 0.55);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  font-size: 12px;
+  color: #cbd5e1;
+}
+
+.telemetry-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.telemetry-head-right {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.telemetry-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.telemetry-row {
+  padding: 11px 14px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.telemetry-row:last-child {
+  border-bottom: none;
+}
+
+.telemetry-row.is-alert {
+  background: rgba(248, 113, 113, 0.06);
+}
+
+.telemetry-row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.telemetry-method {
+  min-width: 46px;
   text-align: center;
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.telemetry-method.is-get {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+}
+
+.telemetry-method.is-post {
+  background: rgba(52, 211, 153, 0.16);
+  color: #34d399;
+}
+
+.telemetry-method.is-put {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fbbf24;
+}
+
+.telemetry-path {
+  flex: 1;
+  min-width: 0;
+  color: #e2e8f0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.telemetry-status {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.telemetry-status.is-ok {
+  color: #34d399;
+}
+
+.telemetry-status.is-err {
+  color: #f87171;
+}
+
+.telemetry-latency {
+  font-size: 11px;
+  color: #64748b;
+  min-width: 42px;
+  text-align: right;
+}
+
+.telemetry-row-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #94a3b8;
+  padding-left: 54px;
+}
+
+.note-icon-ok {
+  color: #34d399;
+  flex-shrink: 0;
+}
+
+.note-icon-err {
+  color: #f87171;
+  flex-shrink: 0;
+}
+
+.showcase-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: #64748b;
+}
+
+.login-form-pane {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 24px 36px;
+  background: var(--ap-bg-surface);
+}
+
+.login-pane-top {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.mobile-brand {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+}
+
+.mobile-brand-name {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ap-text-1);
+}
+
+.login-form-box {
+  width: 100%;
+  max-width: 368px;
+  margin: auto;
+  padding: 24px 0;
+}
+
+.form-intro {
   margin-bottom: 24px;
 }
 
-.brand-badge {
-  width: 48px;
-  height: 48px;
-  border-radius: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(16, 185, 129, 0.14);
-  color: #10b981;
-  margin-bottom: 12px;
+.form-title {
+  margin: 0 0 6px;
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--ap-text-1);
 }
 
-.login-title {
-  margin: 0 0 4px;
-  font-size: 24px;
-  font-weight: 700;
+.form-subtitle {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ap-text-2);
+}
+
+.login-pane-foot {
+  text-align: center;
+  font-size: 12px;
+  color: var(--ap-text-3);
+}
+
+@media (max-width: 959px) {
+  .login-shell {
+    grid-template-columns: 1fr;
+  }
+
+  .login-showcase {
+    display: none;
+  }
+
+  .mobile-brand {
+    display: inline-flex;
+  }
+
+  .login-form-pane {
+    padding: 20px 20px 24px;
+  }
 }
 </style>

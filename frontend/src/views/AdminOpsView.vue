@@ -14,7 +14,6 @@ import {
   NModal,
   NPopconfirm,
   NSpace,
-  NStatistic,
   NSwitch,
   NTabPane,
   NTabs,
@@ -23,7 +22,8 @@ import {
   useMessage,
   type DataTableColumns,
 } from 'naive-ui';
-import { DatabaseBackup, Download, Plus, RefreshCw, ShieldAlert, Trash2, Wrench } from 'lucide-vue-next';
+import { DatabaseBackup, Download, Plus, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next';
+import PageHeader from '@/components/common/PageHeader.vue';
 import {
   createBackup,
   createUser,
@@ -236,43 +236,42 @@ onMounted(() => void loadAll());
 </script>
 
 <template>
-  <NSpace vertical :size="16">
-    <NCard :bordered="true">
-      <template #header>
-        <NSpace align="center" :size="8">
-          <Wrench :size="18" />
-          <span>系统运维与超级管理员控制台</span>
-        </NSpace>
-      </template>
-      <template #header-extra>
+  <div class="ap-page">
+    <PageHeader
+      title="系统运维控制台"
+      subtitle="超级管理员专属面板：用户管理、数据库迁移状态、在线热备份、运行产物清理与全站审计。"
+    >
+      <template #actions>
         <NButton size="small" :loading="loading" @click="loadAll">
           <template #icon><RefreshCw :size="14" /></template>
           刷新
         </NButton>
       </template>
+    </PageHeader>
 
+    <div class="ap-surface">
       <NTabs v-model:value="activeTab" type="line" animated>
         <NTabPane name="users" tab="用户管理">
           <NSpace vertical :size="12">
-            <NSpace justify="space-between" align="center">
+            <NSpace justify="space-between" align="center" wrap>
               <NText depth="3">管理平台用户账号、停用离职账号或授予超级管理员权限。</NText>
               <NButton type="primary" size="small" @click="userModalOpen = true">
                 <template #icon><Plus :size="14" /></template>
                 新建用户
               </NButton>
             </NSpace>
-            <NDataTable :columns="userColumns" :data="users" :bordered="false" size="small" />
+            <NDataTable :columns="userColumns" :data="users" :bordered="false" :scroll-x="720" size="small" />
           </NSpace>
         </NTabPane>
 
         <NTabPane name="ops" tab="在线热备份 & 产物清理">
           <NSpace vertical :size="16">
-            <NGrid :cols="3" :x-gap="12" :y-gap="12" responsive="screen">
+            <NGrid cols="1 m:3" :x-gap="12" :y-gap="12" responsive="screen">
               <NGi>
                 <NCard size="small" title="数据库 Schema 版本">
                   <NSpace align="center" justify="space-between">
-                    <NTag :type="migrations?.up_to_date ? 'success' : 'warning'">
-                      {{ migrations?.current_version ?? 'N/A' }} / {{ migrations?.head_version ?? 'V007' }}
+                    <NTag :type="migrations?.up_to_date ? 'success' : 'warning'" :bordered="false" class="mono-text">
+                      {{ migrations?.current_version ?? 'N/A' }} / {{ migrations?.head_version ?? 'V014' }}
                     </NTag>
                     <NText depth="3">已应用 {{ migrations?.applied_count ?? 0 }} 项迁移</NText>
                   </NSpace>
@@ -311,23 +310,35 @@ onMounted(() => void loadAll());
               恢复命令：<code>uv run api-pilot restore-backup &lt;archive.tar.gz&gt; --dry-run</code>（校验通过后去掉 <code>--dry-run</code> 执行还原）。恢复加密凭据需同时保管好 <code>APIPILOT_ENCRYPTION_KEY</code>（或 <code>APIPILOT_SECRET_KEY</code>）。
             </NAlert>
 
-            <NDataTable :columns="backupColumns" :data="backups" :bordered="false" size="small" />
+            <NDataTable :columns="backupColumns" :data="backups" :bordered="false" :scroll-x="720" size="small" />
           </NSpace>
         </NTabPane>
 
         <NTabPane name="platform-audit" tab="全局审计 & LLM 账单">
           <NSpace vertical :size="16">
-            <NGrid v-if="platformUsage" :cols="4" :x-gap="12" :y-gap="12" responsive="screen">
-              <NGi><NCard size="small"><NStatistic label="全站 30 天 LLM 调用" :value="platformUsage.total_calls" /></NCard></NGi>
-              <NGi><NCard size="small"><NStatistic label="全站 30 天总 Token" :value="platformUsage.total_tokens" /></NCard></NGi>
-              <NGi><NCard size="small"><NStatistic label="今日消耗 Token" :value="platformUsage.today_tokens" /></NCard></NGi>
-              <NGi><NCard size="small"><NStatistic label="平均响应耗时 (ms)" :value="platformUsage.avg_latency_ms" /></NCard></NGi>
-            </NGrid>
-            <NDataTable :columns="auditColumns" :data="auditLogs" :bordered="false" size="small" :pagination="{ pageSize: 15 }" />
+            <div v-if="platformUsage" class="admin-kpi-grid">
+              <div class="ap-kpi-card">
+                <div class="ap-kpi-head"><span>全站 30 天 LLM 调用</span></div>
+                <div class="ap-kpi-value">{{ platformUsage.total_calls }}</div>
+              </div>
+              <div class="ap-kpi-card">
+                <div class="ap-kpi-head"><span>全站 30 天总 Token</span></div>
+                <div class="ap-kpi-value">{{ platformUsage.total_tokens }}</div>
+              </div>
+              <div class="ap-kpi-card">
+                <div class="ap-kpi-head"><span>今日消耗 Token</span></div>
+                <div class="ap-kpi-value">{{ platformUsage.today_tokens }}</div>
+              </div>
+              <div class="ap-kpi-card">
+                <div class="ap-kpi-head"><span>平均响应耗时</span></div>
+                <div class="ap-kpi-value">{{ platformUsage.avg_latency_ms }}<span class="kpi-unit">ms</span></div>
+              </div>
+            </div>
+            <NDataTable :columns="auditColumns" :data="auditLogs" :bordered="false" :scroll-x="860" size="small" :pagination="{ pageSize: 15 }" />
           </NSpace>
         </NTabPane>
       </NTabs>
-    </NCard>
+    </div>
 
     <NModal v-model:show="userModalOpen" preset="card" title="新建平台用户" style="width: 440px">
       <NForm>
@@ -349,5 +360,26 @@ onMounted(() => void loadAll());
         </NSpace>
       </NForm>
     </NModal>
-  </NSpace>
+  </div>
 </template>
+
+<style scoped>
+.admin-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.kpi-unit {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ap-text-3);
+  margin-left: 3px;
+}
+
+@media (max-width: 960px) {
+  .admin-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+</style>
