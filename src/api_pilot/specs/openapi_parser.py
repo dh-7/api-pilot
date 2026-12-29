@@ -644,6 +644,10 @@ def parse_openapi_json(raw_json: str, *, max_depth: int = 64) -> list[ParsedEndp
     """Parse an OpenAPI 3.x JSON string into normalized endpoints."""
     if not raw_json.strip():
         raise OpenAPIParseError("OpenAPI document is empty")
+    _assert_bounded_json_nesting(
+        raw_json,
+        max_depth=max(_MAX_JSON_NESTING_DEPTH, max_depth * 2),
+    )
     try:
         parsed = json.loads(raw_json)
     except (json.JSONDecodeError, RecursionError) as exc:
