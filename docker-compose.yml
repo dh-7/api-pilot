@@ -48,6 +48,13 @@ services:
     env_file:
       - .env.production
     command: ["alembic", "upgrade", "head"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -76,6 +83,13 @@ services:
     command: ["uvicorn", "api_pilot.main:app", "--app-dir", "src", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
     mem_limit: 2g
     cpus: "2.0"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - apipilot_cases:/data/cases
       - apipilot_runs:/data/runs
@@ -112,6 +126,13 @@ services:
     command: ["api-pilot", "worker", "--concurrency", "4", "--enable-scheduler"]
     mem_limit: 2g
     cpus: "2.0"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - apipilot_cases:/data/cases
       - apipilot_runs:/data/runs

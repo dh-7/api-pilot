@@ -1,6 +1,6 @@
 # ApiPilot 生产部署与运维手册（PRODUCTION_RUNBOOK）
 
-> 适用范围：企业内网 Docker Compose 单机全栈 / Kubernetes 多副本集群（基线数据库版本 `V014`，应用版本 `1.0.0`）。
+> 适用范围：企业内网 Docker Compose 单机全栈 / Kubernetes 多副本集群（基线数据库版本 `V017`，应用版本 `1.0.0`）。
 > 相关模板：[.env.production.example](../.env.production.example)、[docker-compose.yml](../docker-compose.yml)、[deploy/k8s/](../deploy/k8s/)、[deploy/Caddyfile.example](../deploy/Caddyfile.example)、[deploy/nginx.conf.example](../deploy/nginx.conf.example)。
 
 ---

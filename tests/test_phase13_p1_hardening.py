@@ -822,6 +822,12 @@ def test_p1_e1_e2_worker_health_cli_and_manifests_static_checks(tmp_path: Path) 
     redis_hc = " ".join(compose_doc["services"]["redis"]["healthcheck"]["test"])
     assert "REDISCLI_AUTH" in redis_hc
     assert " -a " not in f" {redis_hc} "
+    for app_svc in ("migrate", "api", "worker"):
+        svc_cfg = compose_doc["services"][app_svc]
+        assert svc_cfg.get("read_only") is True
+        assert "ALL" in (svc_cfg.get("cap_drop") or [])
+        assert "no-new-privileges:true" in (svc_cfg.get("security_opt") or [])
+        assert any(str(t).startswith("/tmp") for t in (svc_cfg.get("tmpfs") or []))
 
     dockerfile_text = (repo_root / "Dockerfile").read_text(encoding="utf-8")
     assert "HOME=/tmp" in dockerfile_text
