@@ -7,7 +7,7 @@ COPY frontend/ ./
 RUN npm run build
 
 # Stage 2: 构建纯净 Python 虚拟环境（构建完成后不带入 uv 及构建缓存）
-FROM python:3.12-slim-bookworm AS backend-builder
+FROM python:3.15-slim-bookworm AS backend-builder
 ARG INSTALL_GRPC=false
 ENV UV_NO_DEV=1 \
     UV_LINK_MODE=copy \
@@ -25,7 +25,7 @@ RUN if [ "$INSTALL_GRPC" = "true" ]; then \
     fi
 
 # Stage 3: 企业级 Python 3.12 通用运行镜像（同时支持 API 与独立 Worker 进程）
-FROM python:3.12-slim-bookworm AS runtime
+FROM python:3.15-slim-bookworm AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
