@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onErrorCaptured, onMounted, watchEffect } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NButton,
@@ -10,12 +11,15 @@ import {
   NResult,
   NSpace,
   darkTheme,
+  dateEnUS,
   dateZhCN,
+  enUS,
   zhCN,
 } from 'naive-ui';
 import { AUTH_TOKEN_STORAGE_KEY } from '@/api/client';
 import AppShell from '@/components/layout/AppShell.vue';
 import { useGlobalErrorBoundary } from '@/composables/useGlobalErrorBoundary';
+import { applyDocumentLang } from '@/locales';
 import { useAiJobsStore } from '@/stores/aiJobs';
 import { useAppStore } from '@/stores/app';
 import { useAuthStore } from '@/stores/auth';
@@ -25,6 +29,7 @@ import { darkThemeOverrides, lightThemeOverrides } from '@/styles/theme';
 
 const route = useRoute();
 const router = useRouter();
+const { t } = useI18n();
 const appStore = useAppStore();
 const authStore = useAuthStore();
 const aiJobsStore = useAiJobsStore();
@@ -34,6 +39,8 @@ const theme = computed(() => (appStore.isDark ? darkTheme : null));
 const themeOverrides = computed(() =>
   appStore.isDark ? darkThemeOverrides : lightThemeOverrides,
 );
+const naiveLocale = computed(() => (appStore.locale === 'en-US' ? enUS : zhCN));
+const naiveDateLocale = computed(() => (appStore.locale === 'en-US' ? dateEnUS : dateZhCN));
 const isRouteReady = computed(() => route.matched.length > 0);
 const isStandalonePage = computed(() => Boolean(route.meta.public));
 
@@ -75,8 +82,14 @@ onErrorCaptured((err, _instance, info) => {
 });
 
 watchEffect(() => {
-  if (typeof document !== 'undefined') {
+  if (typeof document !== 'undefined' && document.documentElement) {
     document.documentElement.dataset.theme = appStore.isDark ? 'dark' : 'light';
+  }
+  applyDocumentLang(appStore.locale);
+  if (typeof document !== 'undefined' && route.matched.length > 0) {
+    const titleKey = typeof route.meta.titleKey === 'string' ? route.meta.titleKey : '';
+    const resolvedTitle = titleKey ? t(titleKey) : route.meta.title;
+    document.title = resolvedTitle ? `${resolvedTitle} · ApiPilot` : 'ApiPilot';
   }
 });
 
@@ -95,8 +108,8 @@ onBeforeUnmount(() => {
   <NConfigProvider
     :theme="theme"
     :theme-overrides="themeOverrides"
-    :locale="zhCN"
-    :date-locale="dateZhCN"
+    :locale="naiveLocale"
+    :date-locale="naiveDateLocale"
   >
     <NMessageProvider>
       <NDialogProvider>
@@ -107,13 +120,13 @@ onBeforeUnmount(() => {
           <NCard class="ap-fatal-card">
             <NResult
               status="error"
-              title="页面发生意外错误"
+              :title="t('fatal.title')"
               :description="fatalError.message"
             >
               <template #footer>
                 <NSpace justify="center">
-                  <NButton type="primary" @click="handleRetryRecovery">重试恢复</NButton>
-                  <NButton @click="handleGoProjects">返回项目广场</NButton>
+                  <NButton type="primary" @click="handleRetryRecovery">{{ t('fatal.retry') }}</NButton>
+                  <NButton @click="handleGoProjects">{{ t('fatal.goProjects') }}</NButton>
                 </NSpace>
               </template>
             </NResult>

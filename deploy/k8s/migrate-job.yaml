@@ -9,6 +9,7 @@ metadata:
     app.kubernetes.io/component: migrate
 spec:
   backoffLimit: 3
+  activeDeadlineSeconds: 600
   ttlSecondsAfterFinished: 3600
   template:
     metadata:
@@ -25,7 +26,7 @@ spec:
         fsGroup: 1000
       containers:
         - name: migrate
-          image: ghcr.io/your-org/api-pilot:1.0.0
+          image: ghcr.io/dh-7/api-pilot:1.1.0
           imagePullPolicy: IfNotPresent
           command: ["/app/.venv/bin/alembic", "upgrade", "head"]
           securityContext:
@@ -52,4 +53,5 @@ spec:
               mountPath: /tmp
       volumes:
         - name: tmp-dir
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 256Mi

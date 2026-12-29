@@ -1129,6 +1129,8 @@ async def diagnose_case_result(
             project_id_val = run_row.suite.project_id
 
     active_client = llm_client or LLMClient()
+    if db.in_transaction():
+        db.commit()
     diagnosis_text, category = await _complete_and_normalize_diagnosis(
         db,
         active_client=active_client,

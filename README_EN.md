@@ -5,7 +5,9 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-0D9488.svg" /></a>
+  <a href="https://github.com/dh-7/api-pilot/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/dh-7/api-pilot/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/dh-7/api-pilot/releases"><img alt="Release" src="https://img.shields.io/github/v/release/dh-7/api-pilot?color=0D9488" /></a>
+  <a href="https://github.com/dh-7/api-pilot/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-0D9488.svg" /></a>
   <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-3776AB.svg" />
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-0.115%2B-009688.svg" />
   <img alt="Vue 3 + Naive UI" src="https://img.shields.io/badge/Frontend-Vue%203%20%2B%20Naive%20UI-42B883.svg" />
@@ -14,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">简体中文</a> | <strong>English</strong>
+  <a href="https://github.com/dh-7/api-pilot/blob/main/README.md">简体中文</a> | <strong>English</strong>
 </p>
 
 ---
@@ -95,33 +97,35 @@ uv run api-pilot eval-llm --scenario ecommerce --llm-mode mock --min-score 0.90 
 ```
 
 > **Quick Walkthrough**: Open `http://127.0.0.1:8000` → Create a project → Add environment `http://127.0.0.1:8001` → Import `http://127.0.0.1:8001/openapi.json` → Generate AI cases with live response probing → Execute the suite to catch the planted defects and inspect 7-class AI diagnosis & controlled self-healing.
+>
+> **Packaging Note**: Installing via Python Wheel (`pip install api-pilot` / `uv tool install api-pilot`) ships the **headless CLI (`api-pilot`), MCP Server, and FastAPI backend API** (with bundled Alembic migrations). For the complete **Vue 3 Web UI**, use the multi-arch Docker image (`ghcr.io/dh-7/api-pilot:1.1.0`) or build `frontend/` from source as shown above.
 
 ---
 
 ## UI Screenshots
 
 ### 1. Precision Engineering Workbench & `Ctrl+K` Command Palette
-![Workbench and global command palette](docs/assets/01-workbench-command-palette.png)
+![Workbench and global command palette](https://raw.githubusercontent.com/dh-7/api-pilot/main/docs/assets/01-workbench-command-palette.png)
 
 4-group lifecycle sidebar, light/dark dual theme tokens, global command palette, and 7-state contract coverage dashboard.
 
 ### 2. Split Case Debugger & JSON Tree Picker
-![Split case debugger and JSON response tree picker](docs/assets/02-case-debug-json-picker.png)
+![Split case debugger and JSON response tree picker](https://raw.githubusercontent.com/dh-7/api-pilot/main/docs/assets/02-case-debug-json-picker.png)
 
 `Ctrl+Enter` isolated live run, hover-to-pick JSONPath extractors, 45 assertion types and 44 dynamic functions, with SSE / WebSocket timelines.
 
 ### 3. 7-Class AI Diagnosis & Controlled Diff Repair
-![AI diagnosis and controlled repair diff](docs/assets/03-ai-diagnosis-repair-diff.png)
+![AI diagnosis and controlled repair diff](https://raw.githubusercontent.com/dh-7/api-pilot/main/docs/assets/03-ai-diagnosis-repair-diff.png)
 
 Structured diagnosis panel, `real_bug` repair lock, Unified Diff review, and isolated prerequisite replay verification.
 
 ### 4. Streaming Run Report, Trends & Flaky Radar
-![Run report, trends and Flaky radar](docs/assets/04-run-report-flaky-radar.png)
+![Run report, trends and Flaky radar](https://raw.githubusercontent.com/dh-7/api-pilot/main/docs/assets/04-run-report-flaky-radar.png)
 
 Real-time NDJSON progress, regression diffing, standalone `pytest` export, and Feishu/DingTalk/WeCom alerts.
 
 ### 5. Streaming Protocols, WebSocket Debugging & Domain Context Sync
-![SSE/WebSocket debugging and domain context view](docs/assets/05-streaming-ws-domain-context.png)
+![SSE/WebSocket debugging and domain context view](https://raw.githubusercontent.com/dh-7/api-pilot/main/docs/assets/05-streaming-ws-domain-context.png)
 
 Native SSE event timeline and multi-step WebSocket session debugging, extended assertions, and persisted `domain_context` with read-only repository sync visibility.
 
@@ -148,7 +152,7 @@ docker compose --env-file .env.production up -d --build
 - `migrate` runs `alembic upgrade head` once before startup;
 - `api` runs stateless FastAPI nodes with `RUN_DISPATCH_MODE=worker` (horizontally scalable);
 - `worker` runs `api-pilot worker --concurrency 4 --enable-scheduler` for distributed execution, cron regression, and scheduled maintenance;
-- Production Kubernetes manifests (`Deployment`, `HPA`, `PDB`, `NetworkPolicy`, `Ingress`, `ServiceMonitor`) live in `deploy/k8s/`, and full operational procedures are documented in [docs/PRODUCTION_RUNBOOK.md](docs/PRODUCTION_RUNBOOK.md).
+- Production Kubernetes manifests (`Deployment`, `HPA`, `PDB`, `NetworkPolicy`, `Ingress`, `ServiceMonitor`) live in `deploy/k8s/`, and full operational procedures are documented in [docs/PRODUCTION_RUNBOOK.md](https://github.com/dh-7/api-pilot/blob/main/docs/PRODUCTION_RUNBOOK.md).
 
 ---
 
@@ -201,18 +205,24 @@ uv run api-pilot sync-context --repo ./my-service --server http://127.0.0.1:8000
 powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 ```
 
+```bash
+# Linux / macOS (supports --fast for quick local checks)
+bash scripts/verify.sh
+```
+
 ## Documentation
 
-- System Architecture & Defense-in-Depth: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- Specification & REST Contracts: [docs/SPEC.md](docs/SPEC.md)
-- Architecture Decision Records (ADR): [docs/DECISIONS.md](docs/DECISIONS.md)
-- Production Deployment Runbook: [docs/PRODUCTION_RUNBOOK.md](docs/PRODUCTION_RUNBOOK.md)
-- CI/CD & Headless CLI Guide: [docs/CI_CD.md](docs/CI_CD.md)
-- AI Coding MCP & Traffic Recorder Guide: [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md)
-- Security Policy: [SECURITY.md](SECURITY.md)
-- Contributing Guide: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Changelog: [CHANGELOG.md](CHANGELOG.md)
+- System Architecture & Defense-in-Depth: [docs/ARCHITECTURE.md](https://github.com/dh-7/api-pilot/blob/main/docs/ARCHITECTURE.md)
+- Specification & REST Contracts: [docs/SPEC.md](https://github.com/dh-7/api-pilot/blob/main/docs/SPEC.md)
+- Architecture Decision Records (ADR): [docs/DECISIONS.md](https://github.com/dh-7/api-pilot/blob/main/docs/DECISIONS.md)
+- Production Deployment Runbook: [docs/PRODUCTION_RUNBOOK.md](https://github.com/dh-7/api-pilot/blob/main/docs/PRODUCTION_RUNBOOK.md)
+- CI/CD & Headless CLI Guide: [docs/CI_CD.md](https://github.com/dh-7/api-pilot/blob/main/docs/CI_CD.md)
+- AI Coding MCP & Traffic Recorder Guide: [docs/MCP_INTEGRATION.md](https://github.com/dh-7/api-pilot/blob/main/docs/MCP_INTEGRATION.md)
+- Security Policy: [SECURITY.md](https://github.com/dh-7/api-pilot/blob/main/SECURITY.md)
+- Contributing Guide: [CONTRIBUTING.md](https://github.com/dh-7/api-pilot/blob/main/CONTRIBUTING.md)
+- Code of Conduct: [CODE_OF_CONDUCT.md](https://github.com/dh-7/api-pilot/blob/main/CODE_OF_CONDUCT.md)
+- Changelog: [CHANGELOG.md](https://github.com/dh-7/api-pilot/blob/main/CHANGELOG.md)
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE).
+Licensed under the [Apache License 2.0](https://github.com/dh-7/api-pilot/blob/main/LICENSE).

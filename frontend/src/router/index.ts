@@ -6,12 +6,14 @@ import {
   type Router,
   type RouterHistory,
 } from 'vue-router';
+import { translate } from '@/locales';
 import { useAuthStore } from '@/stores/auth';
 import { useProjectStore } from '@/stores/project';
 
 declare module 'vue-router' {
   interface RouteMeta {
     title?: string;
+    titleKey?: string;
     requiresProject?: boolean;
     navKey?: string;
     public?: boolean;
@@ -30,6 +32,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/LoginView.vue'),
     meta: {
       title: '登录',
+      titleKey: 'routes.login',
       requiresProject: false,
       public: true,
     },
@@ -40,6 +43,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/ProjectsView.vue'),
     meta: {
       title: '项目广场',
+      titleKey: 'routes.projects',
       requiresProject: false,
       navKey: 'projects',
     },
@@ -54,6 +58,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/ProjectOverviewView.vue'),
     meta: {
       title: '项目概览',
+      titleKey: 'routes.overview',
       requiresProject: true,
       navKey: 'overview',
     },
@@ -64,6 +69,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/EndpointsView.vue'),
     meta: {
       title: '接口资产 & AI 生成',
+      titleKey: 'routes.endpoints',
       requiresProject: true,
       navKey: 'endpoints',
     },
@@ -74,6 +80,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/CasesView.vue'),
     meta: {
       title: '测试用例库',
+      titleKey: 'routes.cases',
       requiresProject: true,
       navKey: 'cases',
     },
@@ -84,6 +91,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/QuickDebugView.vue'),
     meta: {
       title: '快速调试工作台',
+      titleKey: 'routes.debug',
       requiresProject: true,
       navKey: 'debug',
     },
@@ -94,6 +102,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/DataFilesView.vue'),
     meta: {
       title: 'DDT 数据文件',
+      titleKey: 'routes.dataFiles',
       requiresProject: true,
       navKey: 'data-files',
     },
@@ -104,6 +113,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/SuitesView.vue'),
     meta: {
       title: '测试集编排',
+      titleKey: 'routes.suites',
       requiresProject: true,
       navKey: 'suites',
     },
@@ -114,6 +124,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/RunsView.vue'),
     meta: {
       title: '运行历史',
+      titleKey: 'routes.runs',
       requiresProject: true,
       navKey: 'runs',
     },
@@ -124,6 +135,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/RunDetailView.vue'),
     meta: {
       title: '执行报告与诊断',
+      titleKey: 'routes.runDetail',
       requiresProject: true,
       navKey: 'runs',
     },
@@ -134,6 +146,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/EnvironmentsView.vue'),
     meta: {
       title: '环境配置',
+      titleKey: 'routes.environments',
       requiresProject: true,
       navKey: 'environments',
     },
@@ -144,6 +157,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/QualityOpsView.vue'),
     meta: {
       title: '质量运营 & 定时回归',
+      titleKey: 'routes.qualityOps',
       requiresProject: true,
       navKey: 'quality-ops',
     },
@@ -154,6 +168,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/ProjectAccessView.vue'),
     meta: {
       title: '协作 & 安全审计',
+      titleKey: 'routes.access',
       requiresProject: true,
       navKey: 'access',
     },
@@ -164,6 +179,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/LlmSettingsView.vue'),
     meta: {
       title: '全局 LLM 配置中心',
+      titleKey: 'routes.llmSettings',
       requiresProject: false,
       navKey: 'llm-settings',
     },
@@ -174,6 +190,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/AdminOpsView.vue'),
     meta: {
       title: '系统运维控制台',
+      titleKey: 'routes.adminOps',
       requiresProject: false,
       navKey: 'admin',
       requiresSuperadmin: true,
@@ -185,6 +202,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('@/views/NotFoundView.vue'),
     meta: {
       title: '页面不存在',
+      titleKey: 'routes.notFound',
       requiresProject: false,
     },
   },
@@ -228,7 +246,8 @@ export function createAppRouter(
   });
 
   instance.afterEach((to) => {
-    const pageTitle = to.meta.title ? `${to.meta.title} · ApiPilot` : 'ApiPilot';
+    const resolvedTitle = to.meta.titleKey ? translate(to.meta.titleKey) : to.meta.title;
+    const pageTitle = resolvedTitle ? `${resolvedTitle} · ApiPilot` : 'ApiPilot';
     if (typeof document !== 'undefined') {
       document.title = pageTitle;
     }

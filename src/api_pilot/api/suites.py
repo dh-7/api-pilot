@@ -1,6 +1,7 @@
 """REST API endpoints for managing test suites and triggering async Pytest runs."""
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated
 
@@ -20,12 +21,13 @@ from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
     get_current_principal,
+    get_current_principal_detached,
     get_or_404,
     map_domain_errors,
     require_project_access,
 )
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import get_db
+from api_pilot.core.db import get_db, run_in_db_thread
 from api_pilot.core.security import read_upload_bytes_limited
 from api_pilot.models import Environment, TestCase, TestSuite
 from api_pilot.schemas import (
@@ -40,7 +42,6 @@ from api_pilot.schemas import (
 from api_pilot.services import (
     PortableYamlError,
     SuiteRunValidationError,
-    create_and_schedule_suite_run_async,
     export_suites_yaml,
     import_suites_yaml,
     resolve_cases_dir,
@@ -293,47 +294,57 @@ async def run_suite(
     sid: int,
     payload: TestSuiteRunRequest,
     request: Request,
-    db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
-    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal_detached)],
 ) -> TestSuiteRunResponse:
     """Schedule asynchronous Pytest execution of a test suite against an env (maintainer+)."""
-    suite = _get_suite_or_404(db, sid)
-    require_project_access(db, principal, suite.project_id, min_role="maintainer")
-    env = _get_env_in_project_or_404(db, suite.project_id, payload.env_id)
+    from api_pilot.services.runner_service import prepare_suite_run_for_dispatch
 
-    runs_dir = _resolve_runs_dir(settings)
-    cases_dir = resolve_cases_dir(settings)
-    with map_domain_errors({SuiteRunValidationError: status.HTTP_400_BAD_REQUEST}):
-        test_run = await create_and_schedule_suite_run_async(
+    def _prepare(db: Session) -> tuple[TestSuiteRunResponse, Callable[[], None] | None]:
+        suite = _get_suite_or_404(db, sid)
+        require_project_access(db, principal, suite.project_id, min_role="maintainer")
+        env = _get_env_in_project_or_404(db, suite.project_id, payload.env_id)
+
+        runs_dir = _resolve_runs_dir(settings)
+        cases_dir = resolve_cases_dir(settings)
+        with map_domain_errors({SuiteRunValidationError: status.HTTP_400_BAD_REQUEST}):
+            test_run, schedule_fn = prepare_suite_run_for_dispatch(
+                db,
+                suite,
+                env,
+                runs_dir=runs_dir,
+                cases_dir=cases_dir,
+                max_concurrent_runs=settings.max_concurrent_runs,
+                mask_request_headers=settings.mask_request_headers,
+                allow_private_network_urls=settings.allow_private_network_urls,
+                allow_draft=payload.include_draft,
+                settings=settings,
+            )
+
+        record_audit_log(
             db,
-            suite,
-            env,
-            runs_dir=runs_dir,
-            cases_dir=cases_dir,
-            max_concurrent_runs=settings.max_concurrent_runs,
-            mask_request_headers=settings.mask_request_headers,
-            allow_private_network_urls=settings.allow_private_network_urls,
-            allow_draft=payload.include_draft,
-            settings=settings,
+            action="suite.run",
+            resource_type="test_run",
+            resource_id=test_run.id,
+            project_id=suite.project_id,
+            principal=principal,
+            detail={"suite_id": suite.id, "env_id": env.id},
+            request=request,
+        )
+        return (
+            TestSuiteRunResponse(
+                run_id=test_run.id,
+                suite_id=test_run.suite_id,
+                env_id=payload.env_id,
+                status="pending",
+            ),
+            schedule_fn,
         )
 
-    record_audit_log(
-        db,
-        action="suite.run",
-        resource_type="test_run",
-        resource_id=test_run.id,
-        project_id=suite.project_id,
-        principal=principal,
-        detail={"suite_id": suite.id, "env_id": env.id},
-        request=request,
-    )
-    return TestSuiteRunResponse(
-        run_id=test_run.id,
-        suite_id=test_run.suite_id,
-        env_id=payload.env_id,
-        status="pending",
-    )
+    resp, schedule_fn = await run_in_db_thread(request, _prepare)
+    if schedule_fn is not None:
+        schedule_fn()
+    return resp
 
 
 @router.get("/suites/{sid}/export-pytest")

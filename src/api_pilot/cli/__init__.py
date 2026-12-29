@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
+from api_pilot import __version__
 from api_pilot.cli.common import (
     EXIT_CONFIG_ERROR,
     EXIT_SUCCESS,
@@ -25,6 +26,7 @@ from api_pilot.cli.context_cmd import _cmd_sync_context, register_context_subpar
 from api_pilot.cli.helper_cmd import _cmd_init_helper, register_helper_subparser
 from api_pilot.cli.mcp_cmd import _cmd_mcp, register_mcp_subparser
 from api_pilot.cli.ops_cmd import (
+    _cmd_backup,
     _cmd_eval_llm,
     _cmd_export_pytest,
     _cmd_import_legacy_cases,
@@ -76,6 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="api-pilot",
         description="ApiPilot headless test runner and CI/CD integration CLI",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -147,6 +155,15 @@ def build_parser() -> argparse.ArgumentParser:
     trig_p.add_argument("--junit-out", type=str, default=None)
     trig_p.add_argument("--html-out", type=str, default=None)
     trig_p.add_argument("--json-out", type=str, default=None)
+
+    backup_p = sub.add_parser(
+        "backup",
+        help="Create a zero-downtime online DB (SQLite/PostgreSQL) and cases/ .tar.gz backup",
+    )
+    backup_p.add_argument("--database-url", type=str, default=None)
+    backup_p.add_argument("--backups-dir", type=str, default=None)
+    backup_p.add_argument("--cases-dir", type=str, default=None)
+    backup_p.add_argument("--keep-count", type=int, default=None)
 
     restore_p = sub.add_parser(
         "restore-backup",
@@ -273,6 +290,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run_bundle(args)
     if args.command == "trigger":
         return _cmd_trigger_remote(args)
+    if args.command == "backup":
+        return _cmd_backup(args)
     if args.command == "restore-backup":
         return _cmd_restore_backup(args)
     if args.command == "rotate-key":
@@ -309,6 +328,7 @@ __all__ = [
     "_NON_CASE_YAML_FILES",
     "_PATH_PARAM_RE",
     "_TEMPLATE_VAR_RE",
+    "_cmd_backup",
     "_cmd_eval_llm",
     "_cmd_export_pytest",
     "_cmd_import_legacy_cases",

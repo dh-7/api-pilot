@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
-from contextlib import contextmanager
+import inspect
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager, suppress
 from typing import Annotated, Any
 
 from fastapi import Depends, Header, HTTPException, Request, Response, status
@@ -12,7 +13,7 @@ from sqlalchemy import Select, func, select
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import get_db
+from api_pilot.core.db import get_db, run_in_db_thread
 from api_pilot.core.llm_client import LLMClient
 from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.core.security import parse_csv_list
@@ -156,6 +157,123 @@ def require_superadmin(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> AuthPrincipal:
     """Ensure the authenticated caller holds platform superadmin privileges."""
+    if not principal.is_superadmin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: superadmin privilege required",
+        )
+    return principal
+
+
+def _can_invoke_override_without_args(override: Any) -> bool:
+    """判断依赖覆写函数是否可在无必填位置参数下直接调用（兼容 0 参及纯默认参覆写）。"""
+    if not callable(override):
+        return False
+    try:
+        sig = inspect.signature(override)
+    except (TypeError, ValueError):
+        return False
+    return all(
+        p.default is not inspect.Parameter.empty
+        or p.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}
+        for p in sig.parameters.values()
+    )
+
+
+async def _call_principal_override(override: Any) -> AuthPrincipal:
+    res = override()
+    if isinstance(res, AsyncIterator):
+        try:
+            principal = await anext(res)
+            with suppress(StopAsyncIteration):
+                await anext(res)
+            return principal  # type: ignore[no-any-return]
+        finally:
+            aclose_fn = getattr(res, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
+    if isinstance(res, Iterator):
+        try:
+            principal = next(res)
+            with suppress(StopIteration):
+                next(res)
+            return principal  # type: ignore[no-any-return]
+        finally:
+            close_fn = getattr(res, "close", None)
+            if callable(close_fn):
+                close_fn()
+    if inspect.isawaitable(res):
+        res = await res
+    return res  # type: ignore[no-any-return]
+
+
+async def get_current_principal_detached(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> AuthPrincipal:
+    """短生命周期异步鉴权依赖：解析完成后立即释放 DB Session，兼容旧覆写。"""
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None)
+    if isinstance(overrides, dict):
+        override = overrides.get(get_current_principal)
+        if _can_invoke_override_without_args(override):
+            return await _call_principal_override(override)
+
+    if authorization is not None and authorization.strip():
+        parts = authorization.strip().split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authorization header must use Bearer scheme",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        raw_token = parts[1]
+        principal = await run_in_db_thread(
+            request,
+            lambda db: resolve_bearer_principal(db, raw_token, settings=settings),
+        )
+        if (
+            principal.auth_method == "jwt"
+            and principal.must_change_password
+            and request.url.path not in _MUST_CHANGE_PASSWORD_ALLOWLIST
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Password change required before accessing platform APIs",
+            )
+        return principal
+
+    if settings.auth_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication credentials required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return AuthPrincipal(
+        user_id=None,
+        username="system",
+        is_superadmin=True,
+        auth_method="anonymous_disabled",
+    )
+
+
+async def require_superadmin_detached(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> AuthPrincipal:
+    """短生命周期超管鉴权依赖（优先兼容旧 require_superadmin 覆写，再解析 Bearer 身份）。"""
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None)
+    if isinstance(overrides, dict):
+        override = overrides.get(require_superadmin)
+        if _can_invoke_override_without_args(override):
+            return await _call_principal_override(override)
+    principal = await get_current_principal_detached(
+        request=request,
+        settings=settings,
+        authorization=authorization,
+    )
     if not principal.is_superadmin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

@@ -1,6 +1,7 @@
 import { createApp } from 'vue';
 import { createPinia } from 'pinia';
 import App from './App.vue';
+import { i18n } from './locales';
 import { router } from './router';
 import { captureGlobalError } from './composables/useGlobalErrorBoundary';
 import './styles/main.css';
@@ -44,6 +45,7 @@ if (typeof window !== 'undefined') {
 }
 
 app.use(createPinia());
+app.use(i18n);
 app.use(router);
 
 // 等待首次路由守卫与 /auth/status 探测就绪后再挂载，避免未登录首屏误挂 AppShell 与打断 OIDC 回调

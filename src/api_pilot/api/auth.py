@@ -237,10 +237,13 @@ async def oidc_callback(
         json_resp.headers["Cache-Control"] = "no-store"
         return json_resp
 
+    user_id = user.id
+    if db.in_transaction():
+        db.rollback()
     exchange_code = await asyncio.to_thread(
         create_oidc_exchange_code,
         settings,
-        user_id=user.id,
+        user_id=user_id,
         access_token=token,
         expires_in_seconds=ttl_seconds,
         ttl_seconds=30,

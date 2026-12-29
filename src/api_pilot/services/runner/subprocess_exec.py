@@ -8,6 +8,7 @@ import math
 import os
 import signal
 import subprocess
+import tempfile
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,16 @@ from typing import Any, TypedDict
 
 SRC_ROOT = Path(__file__).resolve().parent.parent.parent
 PROJECT_ROOT = SRC_ROOT.parent
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+
+
+def resolve_subprocess_cwd(fallback_dir: Path | None = None) -> str:
+    """源码仓库模式返回 src/；发行 Wheel 安装至 site-packages 时回退至安全可读写目录。"""
+    if (_REPO_ROOT / "pyproject.toml").is_file() and PROJECT_ROOT.is_dir():
+        return str(PROJECT_ROOT)
+    if fallback_dir is not None and fallback_dir.is_dir():
+        return str(fallback_dir)
+    return tempfile.gettempdir()
 
 _SUBPROCESS_TIMEOUT_SECONDS = 120.0
 logger = logging.getLogger(__name__)
@@ -181,6 +192,8 @@ def _build_subprocess_env(
         proc_env["APIPILOT_RUN_INPUT"] = str(input_path.resolve())
     proc_env["APIPILOT_RUN_OUTPUT"] = str(output_path.resolve())
     proc_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    # 抑制 64 位多核 Linux glibc malloc arena 虚拟地址空间膨胀，防止子进程高并发压测误触内存上限
+    proc_env.setdefault("MALLOC_ARENA_MAX", "2")
     if stream_path is not None:
         proc_env["APIPILOT_RUN_STREAM"] = str(stream_path.resolve())
     if cpu_seconds is not None and cpu_seconds > 0:
@@ -191,15 +204,19 @@ def _build_subprocess_env(
         proc_env["APIPILOT_SUBPROCESS_MAX_NOFILE"] = str(int(max_nofile))
 
     existing_pythonpath = os.environ.get("PYTHONPATH", "")
-    src_str = str(SRC_ROOT)
-    if existing_pythonpath:
-        parts = existing_pythonpath.split(os.pathsep)
-        if src_str not in parts:
-            proc_env["PYTHONPATH"] = f"{src_str}{os.pathsep}{existing_pythonpath}"
+    # 仅源码模式注入 src/（PROJECT_ROOT）；Wheel 态禁止将 api_pilot/ 暴露为顶级模块
+    if (_REPO_ROOT / "pyproject.toml").is_file() and PROJECT_ROOT.is_dir():
+        src_str = str(PROJECT_ROOT)
+        if existing_pythonpath:
+            parts = existing_pythonpath.split(os.pathsep)
+            if src_str not in parts:
+                proc_env["PYTHONPATH"] = f"{src_str}{os.pathsep}{existing_pythonpath}"
+            else:
+                proc_env["PYTHONPATH"] = existing_pythonpath
         else:
-            proc_env["PYTHONPATH"] = existing_pythonpath
-    else:
-        proc_env["PYTHONPATH"] = src_str
+            proc_env["PYTHONPATH"] = src_str
+    elif existing_pythonpath:
+        proc_env["PYTHONPATH"] = existing_pythonpath
 
     return proc_env
 
@@ -229,7 +246,7 @@ def _run_pytest_subprocess_sync(
     """Run Pytest in an interruptible Popen subprocess (SelectorEventLoop fallback)."""
     proc = subprocess.Popen(
         cmd,
-        cwd=str(PROJECT_ROOT),
+        cwd=resolve_subprocess_cwd(),
         env=proc_env,
         stdin=subprocess.PIPE if stdin_text is not None else None,
         stdout=subprocess.PIPE,

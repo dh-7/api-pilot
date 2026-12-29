@@ -16,10 +16,15 @@ class Settings(BaseSettings):
     auto_migrate_on_startup: bool = True
     db_pool_size: int = 10
     db_max_overflow: int = 20
+    db_pool_timeout_seconds: int = Field(default=30, ge=1, le=300)
+    db_connect_timeout_seconds: int = Field(default=10, ge=1, le=120)
+    db_statement_timeout_ms: int = Field(default=30000, ge=0, le=600000)
+    db_idle_in_transaction_timeout_ms: int = Field(default=60000, ge=0, le=600000)
     runs_dir: str = "./runs"
     cases_dir: str = "./cases"
     yaml_mirror_enabled: bool = True
     backups_dir: str = "./backups"
+    backup_storage_shared: bool = True
     frontend_dist_dir: str = "./frontend/dist"
 
     llm_mode: Literal["mock", "openai_compatible"] = "mock"

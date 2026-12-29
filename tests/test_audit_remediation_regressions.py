@@ -352,12 +352,29 @@ def test_p0_6_7_8_and_devops_hygiene_contracts(tmp_path: Path) -> None:
     assert b"\r\n" not in (repo_root / ".env.production.example").read_bytes()
     assert (repo_root / ".gitattributes").is_file()
 
-    # P1-22 & P1-25: K8s worker liveness --heartbeat-only + ingress /metrics 限制 + netpol 限源
+    # P1-22 & P1-25: K8s worker liveness --heartbeat-only + 无 snippet /metrics 隔离 + netpol 限源
     worker_yaml = (repo_root / "deploy/k8s/worker-deployment.yaml").read_text("utf-8")
     assert "--heartbeat-only" in worker_yaml
     ingress_yaml = (repo_root / "deploy/k8s/ingress.yaml").read_text("utf-8")
-    assert "location = /metrics" in ingress_yaml
+    assert "configuration-snippet" not in ingress_yaml
     assert "apipilot.example.com" in ingress_yaml
+    ingress_docs = [d for d in yaml.safe_load_all(ingress_yaml) if isinstance(d, dict)]
+    metrics_ing = next(
+        (
+            d
+            for d in ingress_docs
+            if any(
+                p.get("path") == "/metrics"
+                for r in d.get("spec", {}).get("rules", [])
+                for p in r.get("http", {}).get("paths", [])
+            )
+        ),
+        None,
+    )
+    assert metrics_ing is not None
+    metrics_ann = metrics_ing.get("metadata", {}).get("annotations", {})
+    assert "nginx.ingress.kubernetes.io/whitelist-source-range" in metrics_ann
+    assert "cert-manager.io/cluster-issuer" not in metrics_ann
     netpol_docs = list(
         yaml.safe_load_all((repo_root / "deploy/k8s/networkpolicy.yaml").read_text("utf-8"))
     )

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import {
   NButton,
@@ -18,6 +19,7 @@ const props = defineProps<{
 }>();
 
 const router = useRouter();
+const { t } = useI18n();
 const projectStore = useProjectStore();
 const message = useMessage();
 
@@ -35,9 +37,9 @@ function handleEnvSwitch(envId: number | null): void {
 async function copyEnvSnippet(snippet: string): Promise<void> {
   try {
     await navigator.clipboard.writeText(snippet);
-    message.success(`已复制 ${snippet}`);
+    message.success(t('envSwitcher.copied', { snippet }));
   } catch {
-    message.error('复制失败，请检查浏览器剪贴板权限');
+    message.error(t('envSwitcher.copyFailed'));
   }
 }
 
@@ -63,7 +65,7 @@ const hasAnyEnvVars = computed(() => {
       :value="projectStore.activeEnvId"
       :options="envOptions"
       :loading="projectStore.envLoading"
-      placeholder="选择环境"
+      :placeholder="t('envSwitcher.placeholder')"
       filterable
       size="small"
       @update:value="handleEnvSwitch"
@@ -75,8 +77,8 @@ const hasAnyEnvVars = computed(() => {
           quaternary
           circle
           :disabled="!projectStore.activeEnvironment"
-          aria-label="查看当前环境变量与服务别名"
-          title="查看当前环境变量与服务别名"
+          :aria-label="t('envSwitcher.inspectAria')"
+          :title="t('envSwitcher.inspectAria')"
         >
           <template #icon><Eye :size="15" /></template>
         </NButton>
@@ -90,7 +92,7 @@ const hasAnyEnvVars = computed(() => {
             type="primary"
             @click="router.push(`/projects/${props.projectId}/environments`)"
           >
-            管理环境
+            {{ t('envSwitcher.manageEnv') }}
           </NButton>
         </div>
         <div class="ap-env-peek-url mono-text">
@@ -98,7 +100,7 @@ const hasAnyEnvVars = computed(() => {
         </div>
         <NDivider style="margin: 8px 0" />
         <div>
-          <div class="ap-env-peek-label">点击复制变量占位符</div>
+          <div class="ap-env-peek-label">{{ t('envSwitcher.copyHint') }}</div>
           <div class="ap-env-peek-tags">
             <NTag
               v-for="(_val, key) in projectStore.activeEnvironment.global_vars || {}"
@@ -144,11 +146,11 @@ const hasAnyEnvVars = computed(() => {
               "
             >
               <template #icon><Copy :size="10" /></template>
-              {{ String(projectStore.activeEnvironment.auth_config.export_var) }} (自动登录)
+              {{ String(projectStore.activeEnvironment.auth_config.export_var) }} ({{ t('envSwitcher.autoLoginTag') }})
             </NTag>
           </div>
           <div v-if="!hasAnyEnvVars" class="ap-env-peek-empty">
-            暂无环境变量，可前往环境配置页添加
+            {{ t('envSwitcher.empty') }}
           </div>
         </div>
       </div>

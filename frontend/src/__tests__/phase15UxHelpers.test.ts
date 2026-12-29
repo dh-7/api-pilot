@@ -121,7 +121,7 @@ describe('Phase 15 UX helpers (responsePicker, templateCatalog, typed assertions
     expect(draft.request?.json_body).toEqual({ sku: 'SKU-1', qty: 2 });
   });
 
-  it('aligns all 38 backend dynamic functions and collects available context variables', () => {
+  it('aligns all 44 backend dynamic functions and collects available context variables', () => {
     const expectedNames = [
       'calc',
       'canonical_query',
@@ -161,8 +161,14 @@ describe('Phase 15 UX helpers (responsePicker, templateCatalog, typed assertions
       'aes_gcm_decrypt',
       'sm4_cbc_decrypt',
       'hmac_sha256_b64',
+      'aes_cbc_encrypt',
+      'b64_encode',
+      'hmac_sha512_b64',
+      'rsa_oaep_encrypt',
+      'rsa_pkcs1_sign',
+      'sm4_cbc_encrypt',
     ];
-    expect(DYNAMIC_FUNCTION_CATALOG).toHaveLength(38);
+    expect(DYNAMIC_FUNCTION_CATALOG).toHaveLength(44);
     expect(DYNAMIC_FUNCTION_CATALOG.map((f) => f.name)).toEqual(expectedNames);
 
     const mockEnv: EnvironmentRead = {

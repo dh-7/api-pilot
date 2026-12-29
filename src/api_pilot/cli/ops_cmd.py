@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from api_pilot.cli.common import EXIT_CONFIG_ERROR, EXIT_SUCCESS, EXIT_TEST_FAILED
@@ -25,11 +27,55 @@ from api_pilot.services.llm_eval_service import (
 )
 from api_pilot.services.maintenance_service import (
     _resolve_sqlite_db_path,
+    _sha256_file,
     create_online_backup,
+    resolve_backup_file_path,
     restore_from_backup,
     rotate_encrypted_secrets,
 )
 from api_pilot.services.worker_service import resolve_worker_health_file, run_worker_loop
+
+
+def _cmd_backup(args: argparse.Namespace) -> int:
+    """执行一次零停机在线数据库与 cases/ 备份并输出归档信息与 SHA-256。"""
+    settings = get_settings()
+    db_url = (args.database_url or settings.database_url).strip()
+    backups_dir = Path(args.backups_dir) if args.backups_dir else None
+    cases_dir = Path(args.cases_dir) if args.cases_dir else None
+    keep_count = int(args.keep_count) if args.keep_count is not None else None
+    try:
+        record = create_online_backup(
+            database_url=db_url,
+            backups_dir=backups_dir,
+            cases_dir=cases_dir,
+            keep_count=keep_count,
+            settings=settings,
+        )
+        effective_settings = (
+            settings.model_copy(update={"backups_dir": str(backups_dir)})
+            if backups_dir is not None
+            else settings
+        )
+        archive_path = resolve_backup_file_path(record.filename, settings=effective_settings)
+        payload = {
+            "filename": record.filename,
+            "path": str(archive_path),
+            "size_bytes": record.size_bytes,
+            "created_at": record.created_at,
+            "archive_sha256": _sha256_file(archive_path),
+        }
+    except (
+        FileNotFoundError,
+        ValueError,
+        OSError,
+        RuntimeError,
+        subprocess.SubprocessError,
+        SQLAlchemyError,
+    ) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return EXIT_SUCCESS
 
 
 def _cmd_restore_backup(args: argparse.Namespace) -> int:
@@ -45,7 +91,14 @@ def _cmd_restore_backup(args: argparse.Namespace) -> int:
             dry_run=bool(args.dry_run),
             settings=settings,
         )
-    except (FileNotFoundError, ValueError, OSError) as exc:
+    except (
+        FileNotFoundError,
+        ValueError,
+        OSError,
+        RuntimeError,
+        subprocess.SubprocessError,
+        SQLAlchemyError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_CONFIG_ERROR
     print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -235,7 +288,7 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
     """检查或执行数据库版本化迁移（默认迁移前自动备份已有数据库）。"""
     settings = get_settings()
     db_url = (args.database_url or settings.database_url).strip()
-    engine = create_db_engine(db_url)
+    engine = create_db_engine(db_url, apply_statement_timeout=False)
     try:
         if args.status:
             status = get_migration_status(engine)

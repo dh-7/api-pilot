@@ -278,6 +278,48 @@ export const DYNAMIC_FUNCTION_CATALOG: readonly DynamicFunctionMeta[] = [
     snippet: '{{$hmac_sha256_b64({{api_secret}}, payload)}}',
     description: '计算 HMAC-SHA256 签名并输出 Base64 编码结果',
   },
+  {
+    name: 'aes_cbc_encrypt',
+    category: 'crypto',
+    signature: '$aes_cbc_encrypt(key_b64, plaintext, iv_b64?)',
+    snippet: '{{$aes_cbc_encrypt({{aes_key_b64}}, hello)}}',
+    description: 'AES-CBC 对称加密并输出 Base64（自动 PKCS7 填充，省略 IV 自动随机）',
+  },
+  {
+    name: 'b64_encode',
+    category: 'string',
+    signature: '$b64_encode(text)',
+    snippet: '{{$b64_encode(hello)}}',
+    description: 'Base64 编码（$base64_encode 短别名）',
+  },
+  {
+    name: 'hmac_sha512_b64',
+    category: 'crypto',
+    signature: '$hmac_sha512_b64(key, msg)',
+    snippet: '{{$hmac_sha512_b64({{api_secret}}, payload)}}',
+    description: '计算 HMAC-SHA512 签名并输出 Base64 编码结果',
+  },
+  {
+    name: 'rsa_oaep_encrypt',
+    category: 'crypto',
+    signature: '$rsa_oaep_encrypt(public_key_pem, plaintext)',
+    snippet: '{{$rsa_oaep_encrypt({{rsa_public_key}}, secret_payload)}}',
+    description: 'RSA-OAEP + SHA-256 公钥加密并输出 Base64',
+  },
+  {
+    name: 'rsa_pkcs1_sign',
+    category: 'crypto',
+    signature: '$rsa_pkcs1_sign(private_key_pem, message)',
+    snippet: '{{$rsa_pkcs1_sign({{rsa_private_key}}, {{sign_base}})}}',
+    description: 'RSA PKCS#1 v1.5 + SHA-256 私钥签名并输出 Base64',
+  },
+  {
+    name: 'sm4_cbc_encrypt',
+    category: 'crypto',
+    signature: '$sm4_cbc_encrypt(key, plaintext, iv?)',
+    snippet: '{{$sm4_cbc_encrypt({{sm4_key}}, hello)}}',
+    description: '国密 SM4-CBC 对称加密并输出 Base64（省略 IV 自动随机）',
+  },
 ];
 
 export type VariableOrigin = 'global' | 'secret' | 'auth' | 'service_url' | 'extracted' | 'pre_var';

@@ -1,5 +1,11 @@
 # 贡献指南（Contributing Guide）
 
+> **English Quick Reference**:
+> 1. Prerequisites: Python 3.12+ with [`uv`](https://docs.astral.sh/uv/), Node.js 20+, and Git.
+> 2. Setup: `cp .env.example .env && make install` (or `uv sync && (cd frontend && npm ci && npm run build) && uv run alembic upgrade head`).
+> 3. Quality Gate (must exit `0` before opening a PR): `bash scripts/verify.sh` on Linux/macOS (`make verify`), or `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` on Windows. Use `bash scripts/verify.sh --fast` for quick local iteration.
+> 4. Hard Rules: Zero `eval()`/`exec()`, isolated subprocess test execution only, offline `LLM_MODE=mock` green, forward-only Alembic migrations, and Conventional Commits (`type(scope): summary`).
+
 欢迎参与 **ApiPilot** 开源共建！无论是缺陷反馈、文档改进、新的卫生护栏规则、评测靶标场景还是前后端能力增强，我们都非常欢迎。
 
 ## 1. 开发环境准备
@@ -61,11 +67,11 @@ powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 
 **Linux / macOS**：
 ```bash
-export LLM_MODE=mock
-uv run ruff check src tests alembic
-uv run mypy src alembic
-uv run pytest tests -v
-(cd frontend && npm run lint && npm run test && npm run build)
+# 完整验收门禁（等价于 make verify，强制 LLM_MODE=mock）
+bash scripts/verify.sh
+
+# 本地快速迭代（跳过重型 E2E / 故障注入测试）
+bash scripts/verify.sh --fast
 ```
 
 如涉及前端核心交互流变更，建议额外运行 Playwright 黄金路径 E2E 冒烟：

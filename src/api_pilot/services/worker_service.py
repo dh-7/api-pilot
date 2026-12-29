@@ -28,6 +28,7 @@ from api_pilot.services.ai_job_service import (
     reap_expired_ai_job_leases,
 )
 from api_pilot.services.case_storage import resolve_cases_dir
+from api_pilot.services.maintenance_service import prune_local_orphan_run_dirs
 from api_pilot.services.runner_service import (
     SuiteRunValidationError,
     _active_runs,
@@ -329,6 +330,7 @@ async def run_worker_loop(
     heartbeat_task: asyncio.Task[None] | None = None
     reaper_task: asyncio.Task[None] | None = None
     schedule_task: asyncio.Task[None] | None = None
+    local_cleanup_task: asyncio.Task[None] | None = None
     poll_s = max(0.1, float(poll_interval))
     hb_interval = min(10.0, max(2.0, float(active_settings.worker_heartbeat_interval_seconds)))
     hb_ttl = max(20, int(active_settings.worker_lease_seconds))
@@ -397,6 +399,34 @@ async def run_worker_loop(
                 maintenance_task = asyncio.create_task(_run_maintenance())
             await asyncio.sleep(15.0)
 
+    async def _local_orphan_cleanup_loop() -> None:
+        # 每台 Worker 独立回收本机 /data/runs 孤儿目录（无 RWX 存储时防止 emptyDir 膨胀）
+        while True:
+            await asyncio.sleep(1800.0)
+            try:
+                skip_ids = set(claimed_run_ids)
+
+                def _prune_once(protected: set[int] = skip_ids) -> int:
+                    with session_factory() as cleanup_db:
+                        return prune_local_orphan_run_dirs(
+                            cleanup_db,
+                            runs_dir=Path(active_settings.runs_dir),
+                            skip_run_ids=protected,
+                            min_age_seconds=3600.0,
+                        )
+
+                removed = await asyncio.to_thread(_prune_once)
+                if removed > 0:
+                    logger.info(
+                        "Worker %s pruned %d local orphan run dir(s)",
+                        wid,
+                        removed,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Worker local orphan cleanup failed: %s", exc)
+
     logger.info(
         "ApiPilot worker %s started (concurrency=%d, ai_concurrency=%d, coord=%s)",
         wid,
@@ -410,6 +440,7 @@ async def run_worker_loop(
         await asyncio.to_thread(coord.heartbeat_worker, wid, ttl_seconds=hb_ttl)
         heartbeat_task = asyncio.create_task(_heartbeat_loop())
         reaper_task = asyncio.create_task(_reaper_loop())
+        local_cleanup_task = asyncio.create_task(_local_orphan_cleanup_loop())
         if active_settings.enable_scheduler:
             schedule_task = asyncio.create_task(_schedule_loop())
 
@@ -473,7 +504,9 @@ async def run_worker_loop(
             await asyncio.sleep(poll_s)
     finally:
         # 停机序：先停巡检与调度派发 → 保持心跳存活期间排干在途任务 → 最后收尾维护与心跳
-        bg_stop_tasks = [t for t in (reaper_task, schedule_task) if t is not None]
+        bg_stop_tasks = [
+            t for t in (reaper_task, schedule_task, local_cleanup_task) if t is not None
+        ]
         for t in bg_stop_tasks:
             t.cancel()
         if bg_stop_tasks:

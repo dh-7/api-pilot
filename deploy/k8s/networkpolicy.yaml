@@ -33,15 +33,22 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+        # 兼容非 root CoreDNS 集群（containerPort 5353）
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
-              - 169.254.169.254/32
+              - 169.254.0.0/16
               - 100.100.100.200/32
+        # 双栈集群防护 IPv6 链路本地与元数据地址；纯 IPv4 集群可按需移除此段
         - ipBlock:
             cidr: ::/0
             except:
+              - fe80::/10
               - fd00:ec2::254/128
       ports:
         - protocol: TCP
@@ -80,15 +87,22 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+        # 兼容非 root CoreDNS 集群（containerPort 5353）
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
-              - 169.254.169.254/32
+              - 169.254.0.0/16
               - 100.100.100.200/32
+        # 双栈集群防护 IPv6 链路本地与元数据地址；纯 IPv4 集群可按需移除此段
         - ipBlock:
             cidr: ::/0
             except:
+              - fe80::/10
               - fd00:ec2::254/128
       ports:
         - protocol: TCP
@@ -102,3 +116,96 @@ spec:
         # 如被测微服务监听非常规内网端口（如 8000 / 8080 / 9000），可按需取消注释并限定 namespaceSelector：
         # - protocol: TCP
         #   port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: apipilot-migrate-netpol
+  namespace: apipilot
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: apipilot
+      app.kubernetes.io/component: migrate
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        # 兼容非 root CoreDNS 集群（containerPort 5353）
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              - 100.100.100.200/32
+        # 双栈集群防护 IPv6 链路本地与元数据地址；纯 IPv4 集群可按需移除此段
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fe80::/10
+              - fd00:ec2::254/128
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: apipilot-backup-netpol
+  namespace: apipilot
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: apipilot
+      app.kubernetes.io/component: backup
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+        # 兼容非 root CoreDNS 集群（containerPort 5353）
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              - 100.100.100.200/32
+        # 双栈集群防护 IPv6 链路本地与元数据地址；纯 IPv4 集群可按需移除此段
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fe80::/10
+              - fd00:ec2::254/128
+      ports:
+        - protocol: TCP
+          port: 5432
+        # 若备份 CronJob 需同步归档至外部 S3/MinIO 对象存储，可按需取消注释放行 443：
+        # - protocol: TCP
+        #   port: 443

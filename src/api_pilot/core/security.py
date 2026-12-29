@@ -29,6 +29,7 @@ from api_pilot.core.sec.redact import (
     sanitize_headers_snapshot as sanitize_headers_snapshot,
     sanitize_request_snapshot as sanitize_request_snapshot,
     sanitize_response_headers_snapshot as sanitize_response_headers_snapshot,
+    strip_dsn_credentials as strip_dsn_credentials,
 )
 from api_pilot.core.sec.ssrf import (
     _REDIRECT_STATUSES as _REDIRECT_STATUSES,

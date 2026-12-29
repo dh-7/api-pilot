@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
@@ -11,6 +12,7 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import (
     enforce_llm_rate_limit_async,
     get_current_principal,
+    get_current_principal_detached,
     get_llm_client,
     get_or_404,
     map_domain_errors,
@@ -18,7 +20,7 @@ from api_pilot.api.deps import (
     require_project_access,
 )
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import get_db
+from api_pilot.core.db import get_db, run_in_db_thread
 from api_pilot.core.llm_client import LLMClient, LLMConfigNotFoundError, LLMQuotaExceededError
 from api_pilot.models import AiGenerationJob, ApiEndpoint
 from api_pilot.schemas.ai_job import (
@@ -35,11 +37,15 @@ from api_pilot.services.ai_job_service import (
     AiJobNotFoundError,
     AiJobResourceNotFoundError,
     AiJobValidationError,
-    cancel_ai_generation_job,
     submit_batch_endpoints_generation_job,
     submit_endpoint_generation_job,
     submit_flow_generation_job,
 )
+from api_pilot.services.ai_jobs.lifecycle import (
+    dispatch_ai_job_cancel_signal,
+    mark_ai_job_cancel_requested_db,
+)
+from api_pilot.services.ai_jobs.submitters import build_embedded_ai_job_scheduler
 from api_pilot.services.auth_service import (
     ROLE_LEVELS,
     AuthPrincipal,
@@ -108,26 +114,42 @@ def _audit_job(
 async def submit_endpoint_cases_async(
     eid: int,
     request: Request,
-    db: Annotated[Session, Depends(get_db)],
     llm_client: Annotated[LLMClient, Depends(get_llm_client)],
     settings: Annotated[Settings, Depends(get_settings)],
-    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal_detached)],
     payload: Annotated[GenerateCasesRequest | None, Body()] = None,
-) -> AiGenerationJob:
+) -> AiGenerationJobRead:
     """异步提交单接口 AI 用例生成任务，立即返回 202 与任务记录（maintainer+）。"""
-    endpoint = get_or_404(db, ApiEndpoint, eid, "Endpoint")
-    require_project_access(db, principal, endpoint.project_id, min_role="maintainer")
+    def _authorize(db: Session) -> None:
+        endpoint = get_or_404(db, ApiEndpoint, eid, "Endpoint")
+        require_project_access(db, principal, endpoint.project_id, min_role="maintainer")
+
+    await run_in_db_thread(request, _authorize)
     await enforce_llm_rate_limit_async(request, principal, settings)
     req = payload or GenerateCasesRequest()
-    with map_domain_errors(_BASE_SUBMIT_ERRORS):
-        job = submit_endpoint_generation_job(
-            db, endpoint, req, created_by=principal.user_id,
-            settings=settings, llm_client=llm_client,
+
+    def _submit(db: Session) -> tuple[AiGenerationJobRead, Callable[[], None] | None]:
+        endpoint = get_or_404(db, ApiEndpoint, eid, "Endpoint")
+        with map_domain_errors(_BASE_SUBMIT_ERRORS):
+            job = submit_endpoint_generation_job(
+                db, endpoint, req, created_by=principal.user_id,
+                settings=settings, llm_client=llm_client, auto_schedule=False,
+            )
+        _audit_job(
+            db, principal, request, job, "ai_job.submit",
+            {"job_type": job.job_type, "endpoint_id": eid, "coverage_level": req.coverage_level},
         )
-    return _audit_job(
-        db, principal, request, job, "ai_job.submit",
-        {"job_type": job.job_type, "endpoint_id": eid, "coverage_level": req.coverage_level},
-    )
+        return (
+            AiGenerationJobRead.model_validate(job),
+            build_embedded_ai_job_scheduler(
+                db, job.id, settings=settings, llm_client=llm_client
+            ),
+        )
+
+    job_read, schedule_fn = await run_in_db_thread(request, _submit)
+    if schedule_fn is not None:
+        schedule_fn()
+    return job_read
 
 
 @router.post(
@@ -139,27 +161,42 @@ async def submit_flow_async(
     pid: int,
     payload: GenerateFlowRequest,
     request: Request,
-    db: Annotated[Session, Depends(get_db)],
     llm_client: Annotated[LLMClient, Depends(get_llm_client)],
     settings: Annotated[Settings, Depends(get_settings)],
-    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
-) -> AiGenerationJob:
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal_detached)],
+) -> AiGenerationJobRead:
     """异步提交多接口串联场景流生成任务，立即返回 202（maintainer+）。"""
-    require_project_access(db, principal, pid, min_role="maintainer")
-    await enforce_llm_rate_limit_async(request, principal, settings)
-    with map_domain_errors(_BASE_SUBMIT_ERRORS):
-        job = submit_flow_generation_job(
-            db, pid, payload, created_by=principal.user_id,
-            settings=settings, llm_client=llm_client,
-        )
-    return _audit_job(
-        db, principal, request, job, "ai_job.submit",
-        {
-            "job_type": job.job_type,
-            "endpoint_ids": payload.endpoint_ids,
-            "flow_mode": payload.flow_mode,
-        },
+    await run_in_db_thread(
+        request,
+        lambda db: require_project_access(db, principal, pid, min_role="maintainer"),
     )
+    await enforce_llm_rate_limit_async(request, principal, settings)
+
+    def _submit(db: Session) -> tuple[AiGenerationJobRead, Callable[[], None] | None]:
+        with map_domain_errors(_BASE_SUBMIT_ERRORS):
+            job = submit_flow_generation_job(
+                db, pid, payload, created_by=principal.user_id,
+                settings=settings, llm_client=llm_client, auto_schedule=False,
+            )
+        _audit_job(
+            db, principal, request, job, "ai_job.submit",
+            {
+                "job_type": job.job_type,
+                "endpoint_ids": payload.endpoint_ids,
+                "flow_mode": payload.flow_mode,
+            },
+        )
+        return (
+            AiGenerationJobRead.model_validate(job),
+            build_embedded_ai_job_scheduler(
+                db, job.id, settings=settings, llm_client=llm_client
+            ),
+        )
+
+    job_read, schedule_fn = await run_in_db_thread(request, _submit)
+    if schedule_fn is not None:
+        schedule_fn()
+    return job_read
 
 
 @router.post(
@@ -171,27 +208,42 @@ async def submit_batch_generate_async(
     pid: int,
     payload: BatchGenerateEndpointsRequest,
     request: Request,
-    db: Annotated[Session, Depends(get_db)],
     llm_client: Annotated[LLMClient, Depends(get_llm_client)],
     settings: Annotated[Settings, Depends(get_settings)],
-    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
-) -> AiGenerationJob:
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal_detached)],
+) -> AiGenerationJobRead:
     """异步提交多选接口受控并发批量 AI 生成任务，立即返回 202（maintainer+）。"""
-    require_project_access(db, principal, pid, min_role="maintainer")
-    await enforce_llm_rate_limit_async(request, principal, settings)
-    with map_domain_errors(_BATCH_SUBMIT_ERRORS):
-        job = submit_batch_endpoints_generation_job(
-            db, pid, payload, created_by=principal.user_id,
-            settings=settings, llm_client=llm_client,
-        )
-    return _audit_job(
-        db, principal, request, job, "ai_job.submit",
-        {
-            "job_type": job.job_type,
-            "endpoint_count": len(dict.fromkeys(payload.endpoint_ids)),
-            "coverage_level": payload.coverage_level,
-        },
+    await run_in_db_thread(
+        request,
+        lambda db: require_project_access(db, principal, pid, min_role="maintainer"),
     )
+    await enforce_llm_rate_limit_async(request, principal, settings)
+
+    def _submit(db: Session) -> tuple[AiGenerationJobRead, Callable[[], None] | None]:
+        with map_domain_errors(_BATCH_SUBMIT_ERRORS):
+            job = submit_batch_endpoints_generation_job(
+                db, pid, payload, created_by=principal.user_id,
+                settings=settings, llm_client=llm_client, auto_schedule=False,
+            )
+        _audit_job(
+            db, principal, request, job, "ai_job.submit",
+            {
+                "job_type": job.job_type,
+                "endpoint_count": len(dict.fromkeys(payload.endpoint_ids)),
+                "coverage_level": payload.coverage_level,
+            },
+        )
+        return (
+            AiGenerationJobRead.model_validate(job),
+            build_embedded_ai_job_scheduler(
+                db, job.id, settings=settings, llm_client=llm_client
+            ),
+        )
+
+    job_read, schedule_fn = await run_in_db_thread(request, _submit)
+    if schedule_fn is not None:
+        schedule_fn()
+    return job_read
 
 
 @router.get("/projects/{pid}/ai-jobs", response_model=list[AiGenerationJobRead])
@@ -232,15 +284,25 @@ def get_ai_job_detail(
 async def cancel_ai_job(
     jid: int,
     request: Request,
-    db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
-    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
-) -> AiGenerationJob:
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal_detached)],
+) -> AiGenerationJobRead:
     """取消排队中或运行中的异步 AI 生成任务（maintainer+）。"""
-    job = get_or_404(db, AiGenerationJob, jid, "AI generation job")
-    _assert_ai_job_access(db, principal, job, min_role="maintainer")
-    with map_domain_errors(_CANCEL_ERRORS):
-        cancelled = await cancel_ai_generation_job(db, jid, settings=settings)
-    return _audit_job(
-        db, principal, request, cancelled, "ai_job.cancel", {"status": cancelled.status}
-    )
+    def _mark_cancel(db: Session) -> bool:
+        job = get_or_404(db, AiGenerationJob, jid, "AI generation job")
+        _assert_ai_job_access(db, principal, job, min_role="maintainer")
+        with map_domain_errors(_CANCEL_ERRORS):
+            wait_running, _marked = mark_ai_job_cancel_requested_db(db, jid)
+        return wait_running
+
+    wait_running = await run_in_db_thread(request, _mark_cancel)
+    await dispatch_ai_job_cancel_signal(jid, wait_running_task=wait_running, settings=settings)
+
+    def _reload_and_audit(db: Session) -> AiGenerationJobRead:
+        refreshed = get_or_404(db, AiGenerationJob, jid, "AI generation job")
+        _audit_job(
+            db, principal, request, refreshed, "ai_job.cancel", {"status": refreshed.status}
+        )
+        return AiGenerationJobRead.model_validate(refreshed)
+
+    return await run_in_db_thread(request, _reload_and_audit)

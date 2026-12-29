@@ -19,20 +19,48 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
+          enable-cache: true
       - name: Install dependencies
         run: uv sync --frozen
       - name: Ruff lint
         run: uv run ruff check src tests alembic
       - name: Mypy typecheck
         run: uv run mypy src alembic
-      - name: Pytest suite (offline mock mode)
+      - name: Pytest suite with coverage summary (offline mock mode)
         env:
           LLM_MODE: mock
           AUTH_ENABLED: "false"
-        run: uv run pytest -q
+        run: uv run pytest -q --cov=api_pilot --cov-report=term-missing:skip-covered
+      - name: Build PEP 517 dist and smoke-test wheel install
+        run: |
+          rm -rf dist /tmp/apipilot-wheel-smoke
+          uv build --no-sources
+          uv run python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          wheels = sorted(Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          assert any(n.endswith("api_pilot/_alembic_assets/alembic.ini") for n in names), "Missing alembic.ini in wheel"
+          assert any("api_pilot/_alembic_assets/alembic/versions/" in n for n in names), "Missing alembic versions in wheel"
+          assert not any(n.endswith(".pyc") or "/__pycache__/" in n for n in names), "Unexpected bytecode in wheel"
+          print(f"Verified wheel layout: {wheels[0].name} ({len(names)} entries)")
+          PY
+          uv venv /tmp/apipilot-wheel-smoke --python 3.12
+          uv pip install --python /tmp/apipilot-wheel-smoke/bin/python dist/*.whl
+          (
+            cd /tmp
+            /tmp/apipilot-wheel-smoke/bin/api-pilot --version
+            /tmp/apipilot-wheel-smoke/bin/api-pilot --help >/dev/null
+            /tmp/apipilot-wheel-smoke/bin/api-pilot migrate --no-backup --database-url sqlite:////tmp/apipilot-wheel-smoke/smoke.db >/tmp/apipilot-wheel-smoke/migrate.json
+            /tmp/apipilot-wheel-smoke/bin/python -c 'import json; d = json.load(open("/tmp/apipilot-wheel-smoke/migrate.json", encoding="utf-8")); assert d["migrated"] is True and d["up_to_date"] is True and d["alembic_version"] == "V017", d'
+            /tmp/apipilot-wheel-smoke/bin/api-pilot migrate --status --database-url sqlite:////tmp/apipilot-wheel-smoke/smoke.db >/dev/null
+          )
 
   postgres-redis-enterprise:
     name: Enterprise PG16 + Redis7 Integration
@@ -63,9 +91,10 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
+          enable-cache: true
       - name: Install PostgreSQL client tools (pg_dump / pg_restore)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
       - name: Install dependencies
@@ -80,7 +109,7 @@ jobs:
           APIPILOT_TEST_REDIS_URL: redis://127.0.0.1:6379/0
           LLM_MODE: mock
         run: uv run pytest tests/test_pg_redis_integration.py -v
-      - name: Run enterprise M1-M6 and Phase 17-25 regression tests
+      - name: Run enterprise M1-M6, Phase 17-34 and v1.1.0 regression tests
         env:
           DATABASE_URL: postgresql+psycopg://apipilot:apipilot_ci_password@127.0.0.1:5432/apipilot_test
           LLM_MODE: mock
@@ -99,6 +128,17 @@ jobs:
           tests/test_phase23_role_risk_and_resilience.py
           tests/test_phase24_prod_stability_and_security.py
           tests/test_phase25_gotify_field_hardening.py
+          tests/test_hygiene_pipeline_and_strangler.py
+          tests/test_mcp_server.py
+          tests/test_http_recorder.py
+          tests/test_phase28_domain_context_routing_triage.py
+          tests/test_phase29_pre_vars_and_helper_hooks.py
+          tests/test_phase30_sse_and_graphql.py
+          tests/test_phase31_strangler_contracts.py
+          tests/test_phase32_websocket_and_grpc.py
+          tests/test_phase33_recorder_pro.py
+          tests/test_phase34_post_vars_and_context_sync.py
+          tests/test_v110_prod_and_oss_readiness.py
           tests/test_audit_remediation_regressions.py
           -q
 
@@ -133,9 +173,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
+          enable-cache: true
       - uses: actions/setup-node@v7
         with:
           node-version: "20"
@@ -145,7 +186,7 @@ jobs:
         run: uv sync --frozen
       - name: Python dependency vulnerability audit
         run: |
-          uv export --frozen --no-dev --no-hashes -o /tmp/apipilot-prod-req.txt
+          uv export --frozen --no-dev --no-hashes --no-emit-project -o /tmp/apipilot-prod-req.txt
           uvx pip-audit -r /tmp/apipilot-prod-req.txt
       - name: Frontend production dependency audit
         working-directory: frontend
@@ -186,7 +227,7 @@ jobs:
       - name: Build production image
         run: docker build -t apipilot:ci .
       - name: Trivy image vulnerability scan (CRITICAL/HIGH)
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: apipilot:ci
           format: table
@@ -236,9 +277,10 @@ jobs:
     needs: [backend, frontend]
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
+          enable-cache: true
       - uses: actions/setup-node@v7
         with:
           node-version: "20"
@@ -254,7 +296,7 @@ jobs:
       - name: Install Chromium for Playwright
         working-directory: frontend
         run: npx playwright install --with-deps chromium
-      - name: Run 4 golden-path E2E smoke tests
+      - name: Run golden-path Playwright E2E smoke tests
         working-directory: frontend
         run: npm run test:e2e
       - name: Upload Playwright report on failure

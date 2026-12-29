@@ -1,5 +1,6 @@
 """REST API endpoints for controlled AI self-healing repair proposals and case revisions."""
 
+from collections.abc import Callable
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
@@ -9,13 +10,14 @@ from api_pilot.api.deps import (
     enforce_debug_rate_limit_async,
     enforce_llm_rate_limit_async,
     get_current_principal,
+    get_current_principal_detached,
     get_llm_client,
     get_or_404,
     map_domain_errors,
     require_project_access,
 )
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import get_db
+from api_pilot.core.db import get_db, run_in_db_thread
 from api_pilot.core.llm_client import (
     LLMClient,
     LLMClientError,
@@ -23,7 +25,6 @@ from api_pilot.core.llm_client import (
     LLMQuotaExceededError,
 )
 from api_pilot.models import (
-    AiGenerationJob,
     CaseRepairProposal,
     CaseResult,
     CaseRevision,
@@ -46,6 +47,7 @@ from api_pilot.services.ai_job_service import (
     AiJobConflictError,
     submit_repair_proposal_job,
 )
+from api_pilot.services.ai_jobs.submitters import build_embedded_ai_job_scheduler
 from api_pilot.services.ai_repairer import (
     RepairNotAllowedError,
     RepairNotFoundError,
@@ -133,54 +135,68 @@ async def create_repair_proposal(
 async def create_repair_proposal_async(
     crid: int,
     request: Request,
-    db: Annotated[Session, Depends(get_db)],
     llm_client: Annotated[LLMClient, Depends(get_llm_client)],
     settings: Annotated[Settings, Depends(get_settings)],
-    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal_detached)],
     payload: Annotated[CreateRepairProposalRequest | None, Body()] = None,
-) -> AiGenerationJob:
+) -> AiGenerationJobRead:
     """异步提交受控 AI 自愈提案任务（maintainer+，返回 202；同 crid 活跃任务去重返 409）。"""
-    cr = get_or_404(db, CaseResult, crid, "Case result")
-    project_id: int | None = None
-    if cr.case_id is not None:
-        project_id = _assert_case_access(db, principal, cr.case_id, min_role="maintainer")
-    else:
-        run_row = db.get(TestRun, cr.run_id)
-        if run_row is not None and run_row.suite is not None:
-            require_project_access(
-                db, principal, run_row.suite.project_id, min_role="maintainer"
+    def _authorize_and_get_project_id(db: Session) -> int:
+        cr = get_or_404(db, CaseResult, crid, "Case result")
+        project_id: int | None = None
+        if cr.case_id is not None:
+            project_id = _assert_case_access(db, principal, cr.case_id, min_role="maintainer")
+        else:
+            run_row = db.get(TestRun, cr.run_id)
+            if run_row is not None and run_row.suite is not None:
+                require_project_access(
+                    db, principal, run_row.suite.project_id, min_role="maintainer"
+                )
+                project_id = run_row.suite.project_id
+        if project_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Case result {crid} is not linked to a persisted TestCase",
             )
-            project_id = run_row.suite.project_id
-    if project_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Case result {crid} is not linked to a persisted TestCase",
-        )
-    if db.in_transaction():
-        db.rollback()
+        return project_id
+
+    project_id = await run_in_db_thread(request, _authorize_and_get_project_id)
     await enforce_llm_rate_limit_async(request, principal, settings)
     req = payload or CreateRepairProposalRequest()
-    with map_domain_errors(_REPAIR_ERRORS, dynamic_status_types=(LLMClientError,)):
-        job = submit_repair_proposal_job(
+
+    def _submit(db: Session) -> tuple[AiGenerationJobRead, Callable[[], None] | None]:
+        with map_domain_errors(_REPAIR_ERRORS, dynamic_status_types=(LLMClientError,)):
+            job = submit_repair_proposal_job(
+                db,
+                case_result_id=crid,
+                project_id=project_id,
+                llm_config_id=req.llm_config_id,
+                created_by=principal.user_id,
+                settings=settings,
+                llm_client=llm_client,
+                auto_schedule=False,
+            )
+        record_audit_log(
             db,
-            case_result_id=crid,
-            project_id=project_id,
-            llm_config_id=req.llm_config_id,
-            created_by=principal.user_id,
-            settings=settings,
-            llm_client=llm_client,
+            action="ai_job.submit",
+            resource_type="ai_generation_job",
+            resource_id=job.id,
+            project_id=job.project_id,
+            principal=principal,
+            detail={"job_type": job.job_type, "case_result_id": crid},
+            request=request,
         )
-    record_audit_log(
-        db,
-        action="ai_job.submit",
-        resource_type="ai_generation_job",
-        resource_id=job.id,
-        project_id=job.project_id,
-        principal=principal,
-        detail={"job_type": job.job_type, "case_result_id": crid},
-        request=request,
-    )
-    return job
+        return (
+            AiGenerationJobRead.model_validate(job),
+            build_embedded_ai_job_scheduler(
+                db, job.id, settings=settings, llm_client=llm_client
+            ),
+        )
+
+    job_read, schedule_fn = await run_in_db_thread(request, _submit)
+    if schedule_fn is not None:
+        schedule_fn()
+    return job_read
 
 
 @router.get("/cases/{cid}/repair-proposals", response_model=list[RepairProposalRead])

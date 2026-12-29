@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import tarfile
 import tempfile
+import time
 from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -155,6 +156,10 @@ def cleanup_expired_runs(
         deleted_runs += int(getattr(res_runs, "rowcount", 0) or 0)
         db.commit()
 
+    # 若无过期批次删除，先释放前面 SELECT 开启的只读事务再扫描本地磁盘，避免长持事务
+    if db.in_transaction():
+        db.rollback()
+
     if active_runs_dir.exists() and active_runs_dir.is_dir():
         for run_id in sorted_delete_ids:
             run_subdir = active_runs_dir / str(run_id)
@@ -162,49 +167,43 @@ def cleanup_expired_runs(
                 shutil.rmtree(run_subdir, ignore_errors=True)
                 deleted_dirs += 1
 
-        # 分批核对数字目录对应的运行记录是否存在，避免全表查询 ID 驻留内存
-        numeric_dirs = [
-            (int(child.name), child)
-            for child in active_runs_dir.iterdir()
-            if child.is_dir() and child.name.isdigit()
-        ]
-        for start in range(0, len(numeric_dirs), batch_size):
-            chunk = numeric_dirs[start : start + batch_size]
-            chunk_ids = [rid for rid, _path in chunk]
-            existing_chunk_ids = set(
-                db.scalars(select(TestRun.id).where(TestRun.id.in_(chunk_ids))).all()
-            )
-            for rid, child in chunk:
-                if rid not in existing_chunk_ids:
-                    shutil.rmtree(child, ignore_errors=True)
-                    deleted_dirs += 1
+        deleted_dirs += prune_local_orphan_run_dirs(
+            db,
+            runs_dir=active_runs_dir,
+            min_age_seconds=0.0,
+            batch_size=batch_size,
+        )
 
     deleted_audit_logs = 0
     if effective_audit_days > 0:
         audit_cutoff = db_utc_datetime(db, now_utc - timedelta(days=effective_audit_days))
-        res_audit = db.execute(delete(AuditLog).where(AuditLog.created_at < audit_cutoff))
-        deleted_audit_logs = int(getattr(res_audit, "rowcount", 0) or 0)
+        deleted_audit_logs = _delete_model_rows_in_batches(
+            db,
+            AuditLog,
+            (AuditLog.created_at < audit_cutoff,),
+        )
 
     deleted_llm_logs = 0
     if effective_llm_days > 0:
         llm_cutoff = db_utc_datetime(db, now_utc - timedelta(days=effective_llm_days))
-        res_llm = db.execute(delete(LLMUsageLog).where(LLMUsageLog.created_at < llm_cutoff))
-        deleted_llm_logs = int(getattr(res_llm, "rowcount", 0) or 0)
+        deleted_llm_logs = _delete_model_rows_in_batches(
+            db,
+            LLMUsageLog,
+            (LLMUsageLog.created_at < llm_cutoff,),
+        )
 
     deleted_ai_jobs = 0
     if cutoff_utc is not None:
         job_cutoff = db_utc_datetime(db, cutoff_utc)
-        res_jobs = db.execute(
-            delete(AiGenerationJob).where(
+        deleted_ai_jobs = _delete_model_rows_in_batches(
+            db,
+            AiGenerationJob,
+            (
                 AiGenerationJob.status.in_(_AI_JOB_TERMINAL_STATUSES),
                 AiGenerationJob.finished_at.is_not(None),
                 AiGenerationJob.finished_at < job_cutoff,
-            )
+            ),
         )
-        deleted_ai_jobs = int(getattr(res_jobs, "rowcount", 0) or 0)
-
-    if deleted_audit_logs > 0 or deleted_llm_logs > 0 or deleted_ai_jobs > 0:
-        db.commit()
 
     return RetentionCleanupResponse(
         deleted_runs=deleted_runs,
@@ -215,6 +214,78 @@ def cleanup_expired_runs(
         max_days=effective_max_days,
         max_runs_per_suite=effective_max_per_suite,
     )
+
+
+def _delete_model_rows_in_batches(
+    db: Session,
+    model_cls: Any,
+    where_clauses: tuple[Any, ...],
+    *,
+    batch_size: int = 500,
+) -> int:
+    """按主键分批删除过期日志/任务记录，避免大表全表 DELETE 触发语句超时与长行锁。"""
+    total_deleted = 0
+    while True:
+        id_batch = list(
+            db.scalars(
+                select(model_cls.id)
+                .where(*where_clauses)
+                .order_by(model_cls.id.asc())
+                .limit(batch_size)
+            ).all()
+        )
+        if not id_batch:
+            break
+        res = db.execute(delete(model_cls).where(model_cls.id.in_(id_batch)))
+        total_deleted += int(getattr(res, "rowcount", 0) or 0)
+        db.commit()
+    return total_deleted
+
+
+def prune_local_orphan_run_dirs(
+    db: Session,
+    *,
+    runs_dir: Path,
+    skip_run_ids: set[int] | None = None,
+    min_age_seconds: float = 3600.0,
+    batch_size: int = 200,
+) -> int:
+    """清理本机 runs_dir 下对应数据库记录已删除的孤儿运行目录（无需全局排他锁）。"""
+    active_runs_dir = runs_dir.resolve()
+    if not active_runs_dir.exists() or not active_runs_dir.is_dir():
+        return 0
+    protected_ids = set(skip_run_ids or ())
+    now_ts = time.time()
+    numeric_dirs: list[tuple[int, Path]] = []
+    for child in active_runs_dir.iterdir():
+        if not (child.is_dir() and child.name.isdigit()):
+            continue
+        rid = int(child.name)
+        if rid in protected_ids:
+            continue
+        if min_age_seconds > 0:
+            try:
+                if (now_ts - child.stat().st_mtime) < min_age_seconds:
+                    continue
+            except OSError:
+                continue
+        numeric_dirs.append((rid, child))
+
+    deleted_dirs = 0
+    for start in range(0, len(numeric_dirs), batch_size):
+        chunk = numeric_dirs[start : start + batch_size]
+        chunk_ids = [rid for rid, _path in chunk]
+        existing_chunk_ids = set(
+            db.scalars(select(TestRun.id).where(TestRun.id.in_(chunk_ids))).all()
+        )
+        # 释放只读事务再执行磁盘递归删除，防止慢盘/NFS 清理触发 PG idle_in_transaction 超时
+        if db.in_transaction():
+            db.rollback()
+        for rid, child in chunk:
+            if rid not in existing_chunk_ids:
+                shutil.rmtree(child, ignore_errors=True)
+                deleted_dirs += 1
+    return deleted_dirs
 
 
 def _rotate_backup_archives(target_backups_dir: Path, max_keep: int) -> None:
@@ -463,7 +534,7 @@ def create_online_backup(
                 keep_count=max_keep,
                 settings=active_settings,
             )
-        engine = create_db_engine(normalized_url)
+        engine = create_db_engine(normalized_url, apply_statement_timeout=False)
         try:
             with Session(engine, expire_on_commit=False) as temp_db:
                 return create_logical_snapshot_backup(
@@ -730,10 +801,14 @@ def create_logical_snapshot_backup(
     dialect_name = db.get_bind().dialect.name
     table_counts: dict[str, int] = {}
 
+    pg_tx_open = False
     if dialect_name == "postgresql":
         if db.in_transaction():
             db.commit()
         db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        db.execute(text("SET LOCAL statement_timeout = 0"))
+        db.execute(text("SET LOCAL idle_in_transaction_session_timeout = 0"))
+        pg_tx_open = True
 
     try:
         with tempfile.TemporaryDirectory(prefix="apipilot-logical-backup-") as tmp_str:
@@ -768,6 +843,11 @@ def create_logical_snapshot_backup(
                     table_counts[table.name] = row_count
                 fh.write("  }\n}\n")
 
+            # 全表流式读完后立刻释放只读事务，禁止在 tar.gz 压缩阶段长持数据库事务
+            if pg_tx_open:
+                db.rollback()
+                pg_tx_open = False
+
             snap_sha256 = _sha256_file(snapshot_path)
             cases_file_count = (
                 sum(1 for p in active_cases_dir.rglob("*") if p.is_file())
@@ -799,7 +879,7 @@ def create_logical_snapshot_backup(
                     tar.add(active_cases_dir, arcname="cases")
             tmp_archive.replace(archive_path)
     finally:
-        if dialect_name == "postgresql":
+        if pg_tx_open:
             db.rollback()
 
     _rotate_backup_archives(target_backups_dir, max_keep)
@@ -947,7 +1027,7 @@ def restore_from_backup(
     )
 
     if report.get("backup_format") == "logical_snapshot":
-        engine = create_db_engine(normalized_url)
+        engine = create_db_engine(normalized_url, apply_statement_timeout=False)
         try:
             with Session(engine, expire_on_commit=False) as restore_db:
                 return restore_logical_snapshot_backup(

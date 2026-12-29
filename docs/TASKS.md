@@ -353,7 +353,7 @@
   - **Scope**: `src/api_pilot/{schemas/test_case,api/cases}.py`、`frontend/src/api/cases.ts`、`frontend/src/components/suites/SuiteCaseSorter.vue`、`frontend/src/views/{Suites,ProjectOverview,QualityOps,Runs,Cases}View.vue`、`frontend/src/components/cases/CaseFormDrawer.vue`、`tests/test_phase15_ux_workbench.py`、`frontend/src/__tests__/phase15UxHelpers.test.ts`、`docs/SPEC.md`
   - **Acceptance Criteria**: 完成存量基线原子 Commit；后端支持 `ids`（去重上限 200、`INT4` 校验）、`module_prefix`（双库 `escape="\\"`）与 `module` 归一化（`<= 100`）；前端消除 `SuitesView`/`ProjectOverviewView` 无分页全量拉取，其余下拉补 `limit: 500` 安全上限；`scripts/verify.ps1` 与 Alembic 双库离线 SQL 校验全绿并推送 `main`。
 - [x] **P16-2: 阶段二 — 真实外部业务项目实战验证（Dogfooding，5 工作日）**
-  - **Scope**: `docs/DOGFOODING_REPORT.md`
+  - **Scope**: `docs/archive/DOGFOODING_REPORT.md`
   - **Acceptance Criteria**: 在 3 类靶标（标准 REST / 残缺文档 HAR / 故障注入变更）与真实 LLM 下完成端到端闭环，记录 7 项量化指标与 Top 5 摩擦点，阻断级 P0 Bug 清零。
 - [x] **P16-3: 阶段 3A — IM 通知卡片、多级模块树、新手引导、全通道 SSRF 提示与 Playwright 安全网**
   - **Scope**: `src/api_pilot/{core/security,core/config,services/notification_service,services/runner_service,services/worker_service,api/schedules,schemas/schedule}.py`、`frontend/src/{utils/moduleTree,utils/ssrfHint,api/client,api/schedules,views/CasesView,views/ProjectOverviewView,views/QualityOpsView,views/RunDetailView,components/cases/ResponseInspector,components/environments/AuthConfigEditor}.*`、`scripts/e2e_server_runner.py`、`frontend/e2e/smoke.spec.ts`、`.github/workflows/ci.yml`
@@ -495,9 +495,9 @@
   - **Scope**: `alembic/versions/0008_v014_suite_setup_failure_policy.py`、`src/api_pilot/core/migrations.py`、`src/api_pilot/models/test_case.py`、`src/api_pilot/schemas/test_suite.py`、`src/api_pilot/api/suites.py`、`src/api_pilot/engine/{env_auth,test_executor}.py`、`src/api_pilot/services/{isolated_executor,ai_repairer,portable_yaml,pytest_exporter}.py`、`src/api_pilot/services/runner/context_builder.py`、`src/api_pilot/cli.py`、`frontend/src/api/types/run.ts`、`frontend/src/views/SuitesView.vue`
   - **Acceptance Criteria**: 默认槽位失败不连坐公开与命名槽位，命名 DDT 首行失败后其余行 `skipped`，`dependents_only` 精准变量依赖传递闭包，SQLite/PG 双库离线 SQL 均含 `V014` 且零 `VALUES (NULL`，全入口与导出 Pytest 包真实支持。
 
-- [x] **T23-4: 前后端专项测试、`dh_blog` 离线实战回放、文档同步与全量验收门禁**
+- [x] **T23-4: 前后端专项测试、大型真实项目离线实战回放、文档同步与全量验收门禁**
   - **Scope**: `tests/test_phase23_role_risk_and_resilience.py`、`frontend/src/__tests__/phase23RoleRiskResilience.test.ts`、`docs/{DECISIONS,SPEC,TASKS,PROGRESS}.md`
-  - **Acceptance Criteria**: 新增测试与全量回归全绿；`dh_blog_exhaustive`（46 接口 / 1,035 用例）回放达成 `9/9` 绑定 `0` 误绑、`160` 条高危 `0` 漏检 `0` 误报、模拟 Suite D 零连坐；`scripts/verify.ps1` 退出码 `0`。
+  - **Acceptance Criteria**: 新增测试与全量回归全绿；真实业务基线（46 接口 / 1,035 用例）回放达成 `9/9` 绑定 `0` 误绑、`160` 条高危 `0` 漏检 `0` 误报、模拟 Suite D 零连坐；`scripts/verify.ps1` 退出码 `0`。
 
 ### 后续独立待办（不纳入 Phase 20/21/22）
 - [x] **Suite 级 `setup_failure_policy`**：已纳入 Phase 23（`V014`，ADR-037）完成。
@@ -640,7 +640,7 @@
 - [x] **T34-2: 本地 Helper 脚手架 `api-pilot init-helper`、纯静态只读 `context_sync/` 扫描器、`sync-context` CLI 与 MCP 第 10 工具 `sync_domain_context`**
   - **Scope**: `src/api_pilot/context_sync/*`、`src/api_pilot/cli/{helper_cmd,context_cmd,__init__}.py`、`src/api_pilot/mcp_server/*`
 - [x] **T34-3: 前端 `post_vars`/45 类断言同步、`V017` 对比基准刷新与全栈门禁验收**
-  - **Scope**: `frontend/src/{api/types/*,utils/*,components/cases/*,views/*,__tests__/*}`、`tests/test_phase34_post_vars_and_context_sync.py`、`docs/{DOGFOODING_REPORT,TASKS,PROGRESS}.md`
+  - **Scope**: `frontend/src/{api/types/*,utils/*,components/cases/*,views/*,__tests__/*}`、`tests/test_phase34_post_vars_and_context_sync.py`、`docs/{archive/DOGFOODING_REPORT,TASKS,PROGRESS}.md`
 
 ## Phase 35 开源门面终极收口——高清 UI 截图、文档全量对齐与 Playwright E2E 验收
 
@@ -648,3 +648,12 @@
   - **Scope**: `scripts/capture_readme_screenshots.mjs`、`docs/assets/01~05*.png`
 - [x] **T35-2: 双语 README、架构图、ADR-045~048、SPEC、CHANGELOG 全量同步对齐与 Playwright E2E 终验**
   - **Scope**: `README.md`、`README_EN.md`、`CHANGELOG.md`、`docs/{ARCHITECTURE,DECISIONS,SPEC,TASKS,PROGRESS}.md`
+
+## v1.1.0 生产高可用加固与开源项目标杆化（ADR-049）
+
+- [x] **T36-1: 后端子进程 DSN 脱敏、防自查归一化、PG 超时治理、API Token 写节流、异步短连接与无 RWX 备份 CLI**
+  - **Scope**: `src/api_pilot/{core,api,services,engine,cli}/**`、`alembic/env.py`、`scripts/soak_test.py`
+- [x] **T36-2: Kubernetes / Docker / 反向代理加固、PEP 517 打包分发、社区治理与 CI/Release 供应链升级**
+  - **Scope**: `deploy/k8s/*.yaml`、`deploy/{Caddyfile,nginx.conf}.example`、`Dockerfile`、`docker-compose.yml`、`pyproject.toml`、`.github/**`、`CODE_OF_CONDUCT.md`、`scripts/verify.sh`、`Makefile`
+- [x] **T36-3: 文档净化归档、前端 44 项动态函数对齐、`vue-i18n` 双语核心壳层与全栈专项回归测试**
+  - **Scope**: `docs/**`、`README*.md`、`SECURITY.md`、`CONTRIBUTING.md`、`frontend/src/{locales,components,views,utils,__tests__}/**`、`frontend/e2e/i18n.spec.ts`、`tests/test_v110_prod_and_oss_readiness.py`

@@ -8,9 +8,13 @@ from typing import Annotated, cast
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
-from api_pilot.api.deps import get_current_principal, require_project_access
+from api_pilot.api.deps import (
+    get_current_principal,
+    get_current_principal_detached,
+    require_project_access,
+)
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import get_db
+from api_pilot.core.db import get_db, run_in_db_thread
 from api_pilot.core.security import read_upload_bytes_limited
 from api_pilot.models import MockStub
 from api_pilot.schemas import (
@@ -136,36 +140,43 @@ async def _read_har_import_bytes(request: Request, *, max_bytes: int) -> bytes:
 async def import_har_to_mocks_route(
     pid: int,
     request: Request,
-    db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
-    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal_detached)],
 ) -> HarToMocksResponse:
     """将 HAR 1.2 录制流量转换为项目契约 Mock 桩（maintainer+，幂等 upsert）。"""
-    require_project_access(db, principal, pid, min_role="maintainer")
-    raw_bytes = await _read_har_import_bytes(request, max_bytes=settings.max_upload_bytes)
-    try:
-        result = import_har_to_mock_stubs(db, pid, raw_bytes)
-    except HarParseError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
-
-    record_audit_log(
-        db,
-        action="mock_stub.import_har",
-        resource_type="project",
-        resource_id=pid,
-        project_id=pid,
-        principal=principal,
-        detail={
-            "created": result["created"],
-            "updated": result["updated"],
-            "skipped": result["skipped"],
-        },
-        request=request,
+    # 三段式：先短连接校验项目权限并立即释放（防未认证大包 DoS）→ 无 DB 流式读体 → 短连接落库审计
+    await run_in_db_thread(
+        request,
+        lambda db: require_project_access(db, principal, pid, min_role="maintainer"),
     )
-    return HarToMocksResponse.model_validate(result)
+    raw_bytes = await _read_har_import_bytes(request, max_bytes=settings.max_upload_bytes)
+
+    def _persist_and_audit(db: Session) -> HarToMocksResponse:
+        try:
+            result = import_har_to_mock_stubs(db, pid, raw_bytes)
+        except HarParseError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+        record_audit_log(
+            db,
+            action="mock_stub.import_har",
+            resource_type="project",
+            resource_id=pid,
+            project_id=pid,
+            principal=principal,
+            detail={
+                "created": result["created"],
+                "updated": result["updated"],
+                "skipped": result["skipped"],
+            },
+            request=request,
+        )
+        return HarToMocksResponse.model_validate(result)
+
+    return await run_in_db_thread(request, _persist_and_audit)
 
 
 @router.get("", response_model=list[MockStubRead])

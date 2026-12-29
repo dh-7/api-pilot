@@ -26,9 +26,17 @@ spec:
         runAsGroup: 1000
         fsGroup: 1000
       terminationGracePeriodSeconds: 60
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: apipilot
+              app.kubernetes.io/component: worker
       containers:
         - name: worker
-          image: ghcr.io/your-org/api-pilot:1.0.0
+          image: ghcr.io/dh-7/api-pilot:1.1.0
           imagePullPolicy: IfNotPresent
           command:
             - /app/.venv/bin/api-pilot
@@ -86,4 +94,5 @@ spec:
           persistentVolumeClaim:
             claimName: apipilot-shared-pvc
         - name: tmp-dir
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 1Gi

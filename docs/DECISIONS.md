@@ -194,7 +194,7 @@
   3. **并入阶段二实战定位的两项高痛点修复**: ① `LLMClient.complete` 遇 SSRF 拦截或断路器熔断（未真正发出请求）时记 `prompt_tokens=0` 不虚耗每日配额；② `case_hygiene.py` 新增 **H5** 规则，对未携带凭据安全用例显式补 `headers[inject_header] = ""`，防止环境自动鉴权覆盖掩盖真实鉴权漏洞并降低健康版误报率。
 
 ## ADR-029: 阶段四 `eval-llm` 多场景扩容、实战驱动调优与后端巨型文件首批绞杀者拆包（L2）
-- **背景**: 阶段二真实多域实战报告（`docs/DOGFOODING_REPORT.md`）暴露了 `repair` 单次输出冗长（平均 120.2s / 9,360 tokens）、HAR 导入覆盖已有 OpenAPI 描述/标签/Schema、未约束路径 ID 猜测 `[200, 422]` 引发误报，以及既有 `eval-llm` 仅覆盖单一电商场景。同时 `test_executor.py`（3027 行）与 `coverage_planner.py`（3375 行）体量过大，需以低风险「绞杀者模式」增量拆包。
+- **背景**: 阶段二真实多域实战报告（`docs/archive/DOGFOODING_REPORT.md`）暴露了 `repair` 单次输出冗长（平均 120.2s / 9,360 tokens）、HAR 导入覆盖已有 OpenAPI 描述/标签/Schema、未约束路径 ID 猜测 `[200, 422]` 引发误报，以及既有 `eval-llm` 仅覆盖单一电商场景。同时 `test_executor.py`（3027 行）与 `coverage_planner.py`（3375 行）体量过大，需以低风险「绞杀者模式」增量拆包。
 - **决策**:
   1. **零迁移保持 `V011`**: 全程不触碰数据库 Schema。
   2. **实战驱动 Prompt、`repair` 控量与 HAR 元数据保护**: 在 `ai_generator._SYSTEM_PROMPT` 增补未授权用例显式置空注入头与无约束路径 ID 兼容状态码规则；`ai_repairer` 限制 `max_tokens=4096` 并要求简洁 JSON；`upsert_parsed_endpoints` 新增 `preserve_existing_metadata=False`，`import_har_to_project` 显式传 `True` 防止流量录制覆盖权威 OpenAPI 契约。
@@ -264,7 +264,7 @@
   4. **H15 字段冲突豁免（仅 2xx 用例）与 H16 白名单前缀修复**: H15 仅在预期允许 2xx 时移除/裁剪与 2xx Schema/探测合法属性名子串冲突的 `body_not_contains`（长度 ≥ 3，绝不削弱纯 4xx/5xx 负向防泄露断言）；H16 仅对带括号调用形态且命中 `KNOWN_DYNAMIC_FUNCTION_NAMES` 的占位符补齐 `$` 前缀，未知函数发非自动修复告警，无括号变量名（如 `{{uuid}}`）保持原样。
 
 ## ADR-037: Phase 23 多角色自动绑定、高危写操作防护（HTTP 409）与套件容错隔离（`V014`）（L3）
-- **背景**: 真实项目 `D:\dh_blog` 全量 `exhaustive` 实测（46 端点、1,035 用例）暴露 ApiPilot 自身 3 个短板：确定性 DDT/合成用例与探测未按角色绑定环境命名 `auth_profiles`（导致 `/api/admin/**` 被网关 `403` 拦截）；缺少高危破坏性写操作识别与审批防线（改密/删种子直接通过审批并污染测试库）；默认 `auth_config` 握手失败全局连坐跳过公开/命名槽位用例，且 `test_suites` 缺少 `setup_failure_policy`。
+- **背景**: 真实多模块业务系统全量 `exhaustive` 实测（46 端点、1,035 用例）暴露 ApiPilot 自身 3 个短板：确定性 DDT/合成用例与探测未按角色绑定环境命名 `auth_profiles`（导致 `/api/admin/**` 被网关 `403` 拦截）；缺少高危破坏性写操作识别与审批防线（改密/删种子直接通过审批并污染测试库）；默认 `auth_config` 握手失败全局连坐跳过公开/命名槽位用例，且 `test_suites` 缺少 `setup_failure_policy`。
 - **决策**:
   1. **L3 数据库迁移（`V014`）**: 通过纯 Alembic 单轨迁移 `0008_v014_suite_setup_failure_policy.py` 为 `test_suites` 新增一列 `setup_failure_policy VARCHAR(32) NOT NULL DEFAULT 'fail_fast'`（ORM 同时配置 `default` 与 `server_default` 兼容历史快照恢复），零新增第三方依赖。
   2. **多角色自动推断与全链路绑定**: 在 `services/ai_gen/auth_posture.py` 新增 `infer_endpoint_auth_profile`、`resolve_profile_inject_header`、`resolve_profile_managed_auth_headers` 与 `validate_explicit_auth_profile`；硬排除登录/注册/令牌生命周期端点及 `env.auth_config`/`env.auth_profiles` 自身 URL；L3 仅匹配排他语境（含中文 `仅`/`仅限`/`管理员`）且排除联合放行（`owner or admin`）与禁止/403 语境，绝不覆写 LLM 生成的 `security` 用例；`should_refresh_for_case` 改用渲染后 `status_code` 预期值与渲染后请求头判定 401 续期；`case_hygiene.py` H12 通过独立可选参数 `profile_managed_headers` 保持 Phase 21 向后兼容。
@@ -314,7 +314,7 @@
 
 ## ADR-042: 持久化领域业务上下文、任务级模型分层路由、异步受控自愈与安全草稿试跑分流（Phase 28，`V015`，L3）
 - **状态**: Accepted（2026-12-27）
-- **背景**: 实战复盘（`docs/DOGFOODING_REPORT.md`）集中暴露出三大工程短板：（1）纯黑盒 OpenAPI 契约缺失业务状态机、错误码与隐含权限约束，导致 AI 漏测终态流转并在根因诊断中产生 F3 类误判（把终态越权返 200 误判为 `invalid_test_data`）；（2）单模型一刀切且自愈提案接口同步卡等 1~2 分钟，造成前端体验阻塞与高延迟成本；（3）AI 批量生成草稿后缺乏安全的自动化试跑分流能力，人工逐条核查耗时高。
+- **背景**: 实战复盘（`docs/archive/DOGFOODING_REPORT.md`）集中暴露出三大工程短板：（1）纯黑盒 OpenAPI 契约缺失业务状态机、错误码与隐含权限约束，导致 AI 漏测终态流转并在根因诊断中产生 F3 类误判（把终态越权返 200 误判为 `invalid_test_data`）；（2）单模型一刀切且自愈提案接口同步卡等 1~2 分钟，造成前端体验阻塞与高延迟成本；（3）AI 批量生成草稿后缺乏安全的自动化试跑分流能力，人工逐条核查耗时高。
 - **决策**:
   1. **纯 Alembic 单轨增量迁移 `V015`（零新依赖，双库兼容）**: 新增迁移 `0009_v015_domain_context_and_llm_task_routes.py`（`down_revision="V014"`，前向不可假回滚），向 `projects` 与 `api_endpoints` 新增非空 `domain_context`（PG `JSONB` / SQLite `JSON`，`server_default='{}'`），新建 `llm_task_routes` 表（`task_type` 唯一、`llm_config_id` 外键 `ON DELETE SET NULL`）；同步在 `0001_v007_baseline.py` 剥离 V015 后置对象，确保 SQLite 与 PostgreSQL 全链离线 `alembic upgrade head --sql` 零报错且无 `VALUES (NULL`。
   2. **结构化领域上下文存储、Token 预算裁剪与三环节注入**: `DomainContextSpec` 严格限定字段边界与 16,000 字符硬上限（`code_summary <= 4,000`），保存与注入前经 `redact_text` 自动脱敏且永不修改 `api_endpoints.contract_hash`；`services/domain_context.py` 按「请求级临时参数 > 端点级 > 项目级」去重合并，按环节字符预算（生成 4,500 / 诊断 3,500 / 自愈 2,500）确定性优先级裁剪（`forbidden_transitions` / 状态机最高优先），统一注入 AI 用例生成（单接口/串联流，截断留痕 `D1_domain_context_truncated`）、AI 根因诊断（并内置确定性 F3 终态越权 2xx 护栏强制改判 `real_bug` 禁自修）与受控自愈；Portable YAML Bundle v2.0 与 `contracts.yaml` 全链路保真兼容。
@@ -383,6 +383,16 @@
   3. **白名单纯函数扩展至 44 项**: `engine/functions.py` 补齐 `$b64_decode`、`$json_dumps`、`$regex_extract`（ReDoS 安全边界）、`$aes_cbc_decrypt`、`$aes_gcm_decrypt`、`$sm4_cbc_decrypt`、`$hmac_sha256_b64` 共 7 项，白名单总计 **44 项**，全程零 `eval`/`exec`。
   4. **`api-pilot init-helper` 本地 Helper 脚手架**: 新增 CLI 子命令，一键生成 `helper_app.py`（`/health`、`/sign`、`/decrypt`，Bearer Token 恒定时间校验、零硬编码密钥）、`test_helper_app.py`、`helper_hook_config.json` 与 `README.md`，生成后执行 `ast.parse` 语法门禁，支持 `--out`/`--name`/`--port`/`--force`。
   5. **纯静态只读代码仓库同步器与 MCP 第 10 工具**: 新建 `src/api_pilot/context_sync/`（`python_ast_scanner.py` 仅用 `ast.parse`，`generic_scanner.py` 以线性无回溯正则扫描 TS/JS、Java/Spring Boot、Go/Gin；跳过依赖/测试目录，单文件上限 512 KiB、默认最多 500 文件，绝不 `import`/`exec`/`eval` 目标仓库代码），汇总为脱敏且预算裁剪的 `DomainContextSpec`；新增 `api-pilot sync-context`（`--repo`、`--dry-run`、`--out`、`--server`、`--project-id`、`--api-token`，禁用系统代理与重定向并脱敏输出）与 MCP 第 10 个工具 `sync_domain_context`（项目级/端点级幂等同步）。MCP 工具边界收敛为 10 个核心工具，仍严禁暴露删除、服务端文件路径与自动 `apply` 修复。
+
+## ADR-049: v1.1.0 生产可用性深度加固、PEP 517 发行打包与前端双语国际化架构（L2）
+- **状态**: Accepted（2026-12-29）
+- **背景**: 面向大规模多副本 Kubernetes 生产上线与标杆级开源发布，全面红队审计暴露 6 类核心缺口：① 隔离执行子进程 `stdin` 误传含密码的平台 PG/Redis DSN；② PostgreSQL 连接池缺少连接/语句/空闲事务超时保护，且大库日志清理未分批；③ 单进程 `--workers 1` API 中 27 条 `async def` 路由持有长 DB `Session` 或跨 `await` 未释放事务，API Token 每次鉴权无节流写 `last_used_at`；④ 多副本无 RWX 存储下本地备份 API 发生跨 Pod 404 分裂且仅单台 Worker 清理 `/data/runs`；⑤ K8s `ingress.yaml` 依赖默认禁用的 `configuration-snippet`、`migrate-job` 缺超时与 `NetworkPolicy`；⑥ `pyproject.toml` 缺少标准 PEP 517/621 元数据与显式 `websockets` 依赖，wheel 未内置 Alembic 迁移资产，前端缺少 6 项动态函数提示与国际化框架。
+- **决策**:
+  1. **零数据库 Schema 变更（保持 `V017`）与最小增量依赖（L2）**: 后端引入 PEP 517 构建后端 `hatchling>=1.27.0`、显式声明直接依赖 `websockets>=14.0`（原由 `uvicorn[standard]` 传递，运行集不变）及开发态 `pytest-cov>=6.0.0`；前端引入 `vue-i18n@^11.5.1`（默认 `zh-CN` 保证既有单测与 E2E 零回归），通过 Vite/Vitest `define.__APP_VERSION__` 注入版本号杜绝 `package.json` 整包信息泄露。
+  2. **子进程最小权限隔离与 PG 超时防雪崩**: 新增 `core/sec/redact.py:strip_dsn_credentials` 在传给执行子进程前彻底剥离 PG/Redis 用户名、密码与查询参数；`core/db.py:create_db_engine` 针对 PostgreSQL 注入 `pool_timeout`、`connect_timeout`、TCP Keepalive、`statement_timeout` 与 `idle_in_transaction_session_timeout`（支持 `apply_statement_timeout=False` 豁免 Alembic 迁移与大库备份/恢复；逻辑快照备份先 `SET TRANSACTION` 再 `SET LOCAL` 超时清零并在压缩前即刻释放事务；过期日志清理改为 500 条按主键分批删除）。
+  3. **27 条异步路由短连接化与 API Token 写节流**: 新增透明兼容 `app.dependency_overrides` 的 `run_in_db_thread` 与无长连接残留的 `get_current_principal_detached` / `require_superadmin_detached`；12 条高频/提交/取消/测试连通性路由彻底移除 `Depends(get_db)`（关闭 Session 前强制转 Pydantic 防 `DetachedInstanceError`，并严守先 RBAC 后限流与先鉴权后读体防 DoS），其余 15 条路由确保所有 `await` 前 100% 释放事务；API Token `last_used_at` 改为基于全局唯一 `token_hash` 的 60s 内存节流 + 条件原子更新。
+  4. **无 RWX 存储防分裂闭环与 `api-pilot backup` CLI**: 新增 `BACKUP_STORAGE_SHARED`（`worker + false` 时 `/api/v1/admin/backups*` 显式返 `503` 防分裂）、每 Worker 独立周期执行 `prune_local_orphan_run_dirs` 清理本机 `/data/runs`、新增第 17 个 CLI 子命令 `api-pilot backup` 与 K8s 独立 RWO PVC 备份模板 `deploy/k8s/backup-cronjob.example.yaml`。
+  5. **K8s 生产修补与可安装 Wheel 分发**: 移除 `ingress.yaml` `configuration-snippet` 拆为标准 `/metrics` 隔离 Ingress；补齐 `migrate-job` `activeDeadlineSeconds`、`emptyDir.sizeLimit`、Worker `topologySpreadConstraints`、`HPA` 缩容稳定窗与 `migrate`/`backup` `NetworkPolicy`；`pyproject.toml` 通过 `hatch.build.targets.wheel.force-include` 随包分发 `alembic.ini` 与 `alembic/` 至 `_alembic_assets/`（同时在源码环境保持 `T17-0` Fail-Fast 契约不变），并在 `Dockerfile` Stage 2 与 CI/Release 流水线补齐 Wheel 干净虚拟环境安装冒烟、PG16 全量回归与 SBOM/Provenance 供应链证明。
 
 
 

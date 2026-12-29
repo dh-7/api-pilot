@@ -4,7 +4,32 @@
 
 ## [Unreleased]
 
-### 最新演进里程碑（Phase 27 ~ Phase 35，2026-12-28）
+---
+
+## [1.1.0] - 2026-12-29
+
+生产环境高可用加固与开源项目标杆化正式版（Tag: `v1.1.0`，纯 Alembic 单轨数据库基线 **`V017`**）。
+
+### 生产级高可用加固与开源治理（2026-12-29，ADR-049）
+
+#### Added
+- **独立在线备份 CLI 与 K8s 备份 CronJob**：新增第 17 个 CLI 子命令 `api-pilot backup`（输出归档路径与 SHA-256，与 `restore-backup` 对称），配套 [backup-cronjob.example.yaml](deploy/k8s/backup-cronjob.example.yaml)（独立 RWO PVC + `apipilot-sa` 最小权限上下文）与 `apipilot-backup-netpol` / `apipilot-migrate-netpol` 网络隔离策略。
+- **生产长稳压测签收脚本与开源社区完备套件**：新增 [scripts/soak_test.py](scripts/soak_test.py)（零额外依赖异步压测 + `/health/ready` 与 `/metrics` 水位采集）、Linux/macOS 一键验收脚本 [scripts/verify.sh](scripts/verify.sh)、[Makefile](Makefile)、[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)、GitHub Issue/PR 表单模板及 `.github/dependabot.yml`。
+- **PEP 517/621 可独立运行发行包与供应链证明**：[pyproject.toml](pyproject.toml) 补齐 `hatchling` 构建系统、Apache-2.0 元数据、显式 `websockets>=14.0` 依赖，并随 Wheel 分发 `_alembic_assets/`（同时保持源码树 `T17-0` Fail-Fast 契约）；CI/Release 新增干净虚拟环境 Wheel 安装冒烟、PG16 全量 Phase 26~34 回归、Docker Buildx SBOM/Provenance 证明与可选 PyPI OIDC Trusted Publishing。
+- **前端 `vue-i18n` 中英双语底座与 44 项动态函数全量对齐**：补齐 `templateCatalog.ts` 缺失的 6 项加解密/签名函数对齐后端 44 项；引入 `vue-i18n`（默认 `zh-CN` 零破坏既有测试）联动 Naive UI 双语包与顶栏 `ZH / EN` 实时切换，首期完成主壳层、导航、命令面板、用户菜单、登录页、404 与通用组件双语化。
+
+#### Changed
+- **PostgreSQL 连接池超时与长耗时维护豁免**：为 PG 引擎注入 `pool_timeout`、`connect_timeout`、TCP Keepalive、`statement_timeout`（默认 30s）与 `idle_in_transaction_session_timeout`（默认 60s）；全量豁免 Alembic 迁移（含 `external_conn`）与大库备份/恢复；逻辑快照备份先 `SET TRANSACTION` 再 `SET LOCAL` 清零超时并在 `tar.gz` 压缩前即刻释放事务；过期日志清理改为 500 条按主键分批删除。
+- **27 条异步路由短连接化与 API Token 写节流**：新增透明兼容 `dependency_overrides` 的 `run_in_db_thread` 与 `get_current_principal_detached` / `require_superadmin_detached`，12 条高频异步路由彻底移除长 DB `Session`（关闭前强制转 Pydantic、严守先 RBAC 后限流与先鉴权后读体防 DoS），其余 15 条全量确保 `await` 前零事务滞留；API Token `last_used_at` 改为基于 `token_hash` 的 60s 节流 + 条件原子更新。
+- **K8s / 容器 / 反代生产基线对齐**：移除 `ingress.yaml` 中默认被禁用的 `configuration-snippet` 拆为独立 `/metrics` 隔离 Ingress；补齐 `/tmp` `emptyDir.sizeLimit`、`migrate-job` `activeDeadlineSeconds`、Worker `topologySpreadConstraints`、`HPA` 缩容稳定窗与反代 `300s` 超时对齐；`Dockerfile` 锁定 `uv==0.13.4` 并新增 `ARG INSTALL_GRPC=false` 按需构建参数。
+- **文档净化与历史过程文档归档**：清理全仓 16 处本机绝对路径与 1 处断链，同步更新 `MCP_INTEGRATION.md`（10 工具 + 正向代理/中间件）与 `CI_CD.md`（17 子命令 + Actions v7），将历史阶段计划归档至 `docs/archive/`。
+
+#### Fixed
+- **最小权限子进程隔离**：通过 `strip_dsn_credentials` 在向隔离执行子进程 `stdin` 传递防自查拓扑前彻底剥离平台 PG/Redis 明文密码。
+- **无 RWX 存储多副本状态分裂**：新增 `BACKUP_STORAGE_SHARED`（`worker + false` 时备份 API 显式返 `503` 防跨 Pod 404），并在每台 Worker 中周期独立运行 `prune_local_orphan_run_dirs` 回收本机 `/data/runs` 孤儿目录。
+- **生产启动门禁与前端指纹防护**：`validate_production_baseline` 阻断 `CHANGE_ME` DSN/Redis 与模板占位 `LLM_API_KEY`（保留纯 Web UI 加密模型配置合法路径）；前端改用构建期 `__APP_VERSION__` 常量渲染版本并修正登录页过时的 `33 类` 断言文案为 `45 类`。
+
+### Phase 27 ~ Phase 35 核心功能演进（纳入 v1.1.0）
 
 > 数据库基线演进：`V014` → `V015`（领域上下文与任务级模型路由）→ `V016`（`pre_vars` / `pre_var_presets` / `helper_hooks`）→ **`V017`**（`post_vars`），全程纯 Alembic 单轨、前向不可假回滚。
 
@@ -101,3 +126,8 @@
 
 ### Fixed
 - 修复 Windows `ProactorEventLoop` 子进程传输关闭告警并启用 `PytestUnraisableExceptionWarning` 报错门禁。
+
+[Unreleased]: https://github.com/dh-7/api-pilot/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/dh-7/api-pilot/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/dh-7/api-pilot/compare/v0.8.0-single-node...v1.0.0
+[0.8.0-single-node]: https://github.com/dh-7/api-pilot/releases/tag/v0.8.0-single-node

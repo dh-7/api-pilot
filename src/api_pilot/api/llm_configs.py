@@ -9,9 +9,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from api_pilot.api.deps import get_current_principal, require_superadmin
+from api_pilot.api.deps import (
+    get_current_principal,
+    require_superadmin,
+    require_superadmin_detached,
+)
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import get_db
+from api_pilot.core.db import get_db, run_in_db_thread
 from api_pilot.core.llm_client import (
     create_async_openai_client,
     list_resolved_task_routes,
@@ -304,20 +308,25 @@ def delete_llm_config(
 @router.post("/{cid}/test", response_model=LLMConfigTestResult)
 async def test_llm_config(
     cid: int,
-    db: Annotated[Session, Depends(get_db)],
+    request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
-    _principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
+    _principal: Annotated[AuthPrincipal, Depends(require_superadmin_detached)],
 ) -> LLMConfigTestResult:
     """Check connectivity for an LLM configuration (decrypting stored key in memory)."""
-    cfg = _get_llm_config_or_404(db, cid)
-    base_url = cfg.base_url
-    provider = cfg.provider
-    model = cfg.model
-    api_key = cfg.decrypted_api_key
-    timeout_seconds = cfg.timeout_seconds or settings.llm_timeout_seconds
-    # 读取标量配置后立即释放只读事务，避免远端探测期间占着连接池连接
-    if db.in_transaction():
-        db.rollback()
+    def _load_cfg_scalars(db: Session) -> tuple[str, str, str, str, int]:
+        cfg = _get_llm_config_or_404(db, cid)
+        return (
+            cfg.base_url,
+            cfg.provider,
+            cfg.model,
+            cfg.decrypted_api_key,
+            cfg.timeout_seconds or settings.llm_timeout_seconds,
+        )
+
+    base_url, provider, model, api_key, timeout_seconds = await run_in_db_thread(
+        request,
+        _load_cfg_scalars,
+    )
 
     allowed_hosts = parse_csv_list(settings.allowed_target_hosts)
     try:

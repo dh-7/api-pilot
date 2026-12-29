@@ -10,7 +10,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from api_pilot.core.config import Settings
+from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.llm_client import LLMClient
 from api_pilot.models import ApiEndpoint, Environment, Project, TestCase, TestSuite
 from api_pilot.schemas.test_case import (
@@ -319,6 +319,7 @@ async def generate_flow_for_endpoints(
     saved_cases: list[TestCase] = []
     suite_id: int | None = None
     if save:
+        mirror_enabled = (settings or get_settings()).yaml_mirror_enabled
         pending_disk_writes: list[tuple[Path, str, Path | None]] = []
         async with AsyncExitStack() as stack:
             if persist_lock is not None:
@@ -329,6 +330,7 @@ async def generate_flow_for_endpoints(
                 matched_ep_ids,
                 specs,
                 cases_dir=cases_dir,
+                write_yaml_mirror=mirror_enabled,
             )
             pending_disk_writes.extend(case_writes)
             if create_suite and saved_cases:
@@ -346,9 +348,10 @@ async def generate_flow_for_endpoints(
                 db.commit()
                 db.refresh(suite)
                 suite_id = suite.id
-                pending_disk_writes.append(
-                    build_project_suites_yaml_write(db, project_id, cases_dir=cases_dir)
-                )
+                if mirror_enabled:
+                    pending_disk_writes.append(
+                        build_project_suites_yaml_write(db, project_id, cases_dir=cases_dir)
+                    )
         if pending_disk_writes:
             await asyncio.to_thread(write_yaml_mirrors_sync, pending_disk_writes)
 

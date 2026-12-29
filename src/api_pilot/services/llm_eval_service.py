@@ -670,7 +670,13 @@ async def _run_single_scenario_eval(
         ]
         flow_scenario_desc = "多角色成员创建读取私有文档并由管理员清理审计日志"
     else:
-        from target_app.main import app as target_asgi, reset_state as reset_fn
+        try:
+            from target_app.main import app as target_asgi, reset_state as reset_fn
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "Built-in ecommerce benchmark target_app is only included in the source "
+                "repository; run `api-pilot eval-llm` from a source checkout."
+            ) from exc
 
         defect_catalog = SEEDED_DEFECT_CATALOG
         env_auth_config = {}
@@ -854,7 +860,13 @@ async def _execute_golden_eval_session(
     endpoint_domain_contexts: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if target_app is None or reset_fn is None:
-        from target_app.main import app as default_app, reset_state as default_reset
+        try:
+            from target_app.main import app as default_app, reset_state as default_reset
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "Built-in ecommerce benchmark target_app is only included in the source "
+                "repository; run `api-pilot eval-llm` from a source checkout."
+            ) from exc
 
         target_app = default_app
         reset_fn = default_reset

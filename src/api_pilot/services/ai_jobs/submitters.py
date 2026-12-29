@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import Any
 
@@ -113,6 +113,39 @@ def _validate_common_submit_preconditions(
     check_daily_token_quota(db, project_id=project_id, settings=settings)
 
 
+def build_embedded_ai_job_scheduler(
+    db: Session,
+    job_id: int,
+    *,
+    settings: Settings,
+    llm_client: LLMClient | None,
+) -> Callable[[], None] | None:
+    """构造待主事件循环执行的 embedded AI 任务派发回调（安全捕获独立 session_factory）。"""
+    if settings.run_dispatch_mode == "worker":
+        return None
+    session_factory = session_factory_from_db(db)
+
+    def _schedule() -> None:
+        handle = _ActiveAiJobHandle(job_id=job_id, cancel_event=asyncio.Event())
+        _active_ai_jobs[job_id] = handle
+        task = asyncio.create_task(
+            execute_ai_generation_job(
+                session_factory,
+                job_id,
+                worker_id="embedded",
+                settings=settings,
+                llm_client=llm_client,
+                cases_dir=resolve_cases_dir(settings),
+                handle=handle,
+            )
+        )
+        handle.outer_task = task
+        _background_ai_tasks.add(task)
+        task.add_done_callback(_background_ai_tasks.discard)
+
+    return _schedule
+
+
 def _schedule_embedded_job(
     db: Session,
     job: AiGenerationJob,
@@ -120,26 +153,14 @@ def _schedule_embedded_job(
     settings: Settings,
     llm_client: LLMClient | None,
 ) -> None:
-    if settings.run_dispatch_mode == "worker":
-        return
-
-    session_factory = session_factory_from_db(db)
-    handle = _ActiveAiJobHandle(job_id=job.id, cancel_event=asyncio.Event())
-    _active_ai_jobs[job.id] = handle
-    task = asyncio.create_task(
-        execute_ai_generation_job(
-            session_factory,
-            job.id,
-            worker_id="embedded",
-            settings=settings,
-            llm_client=llm_client,
-            cases_dir=resolve_cases_dir(settings),
-            handle=handle,
-        )
+    schedule_fn = build_embedded_ai_job_scheduler(
+        db,
+        job.id,
+        settings=settings,
+        llm_client=llm_client,
     )
-    handle.outer_task = task
-    _background_ai_tasks.add(task)
-    task.add_done_callback(_background_ai_tasks.discard)
+    if schedule_fn is not None:
+        schedule_fn()
 
 
 def _resolve_job_strategies(req: Any) -> list[Any]:
@@ -174,6 +195,7 @@ def _persist_and_schedule_job(
     stage_message: str = "排队等待执行",
     progress_total: int = 1,
     result_summary: dict[str, Any] | None = None,
+    auto_schedule: bool = True,
 ) -> AiGenerationJob:
     job = AiGenerationJob(
         project_id=project_id,
@@ -191,7 +213,8 @@ def _persist_and_schedule_job(
     db.add(job)
     db.commit()
     db.refresh(job)
-    _schedule_embedded_job(db, job, settings=settings, llm_client=llm_client)
+    if auto_schedule:
+        _schedule_embedded_job(db, job, settings=settings, llm_client=llm_client)
     return job
 
 
@@ -203,6 +226,7 @@ def submit_endpoint_generation_job(
     created_by: int | None = None,
     settings: Settings | None = None,
     llm_client: LLMClient | None = None,
+    auto_schedule: bool = True,
 ) -> AiGenerationJob:
     """提交单接口异步 AI 用例生成任务，立即持久化并返回 pending 状态记录。"""
     active_settings = settings or get_settings()
@@ -237,6 +261,7 @@ def submit_endpoint_generation_job(
         },
         settings=active_settings,
         llm_client=llm_client,
+        auto_schedule=auto_schedule,
     )
 
 
@@ -248,6 +273,7 @@ def submit_flow_generation_job(
     created_by: int | None = None,
     settings: Settings | None = None,
     llm_client: LLMClient | None = None,
+    auto_schedule: bool = True,
 ) -> AiGenerationJob:
     """提交多接口串联场景流异步 AI 生成任务。"""
     active_settings = settings or get_settings()
@@ -281,6 +307,7 @@ def submit_flow_generation_job(
         },
         settings=active_settings,
         llm_client=llm_client,
+        auto_schedule=auto_schedule,
     )
 
 
@@ -292,6 +319,7 @@ def submit_batch_endpoints_generation_job(
     created_by: int | None = None,
     settings: Settings | None = None,
     llm_client: LLMClient | None = None,
+    auto_schedule: bool = True,
 ) -> AiGenerationJob:
     """提交多选接口受控并发异步批量生成任务。"""
     active_settings = settings or get_settings()
@@ -344,6 +372,7 @@ def submit_batch_endpoints_generation_job(
         },
         settings=active_settings,
         llm_client=llm_client,
+        auto_schedule=auto_schedule,
     )
 
 
@@ -356,6 +385,7 @@ def submit_repair_proposal_job(
     created_by: int | None = None,
     settings: Settings | None = None,
     llm_client: LLMClient | None = None,
+    auto_schedule: bool = True,
 ) -> AiGenerationJob:
     """异步提交单条失败用例结果的受控自愈提案生成任务（前置拦截 real_bug 并按 crid 去重防并发）。"""
     active_settings = settings or get_settings()
@@ -448,6 +478,7 @@ def submit_repair_proposal_job(
             },
             settings=active_settings,
             llm_client=llm_client,
+            auto_schedule=auto_schedule,
         )
     finally:
         with suppress(Exception):
@@ -464,6 +495,7 @@ def submit_diagnose_run_job(
     created_by: int | None = None,
     settings: Settings | None = None,
     llm_client: LLMClient | None = None,
+    auto_schedule: bool = True,
 ) -> AiGenerationJob:
     """提交运行批次失败用例的异步批量 AI 根因诊断任务（同 run_id 活跃去重）。"""
     active_settings = settings or get_settings()
@@ -534,4 +566,5 @@ def submit_diagnose_run_job(
         },
         settings=active_settings,
         llm_client=llm_client,
+        auto_schedule=auto_schedule,
     )

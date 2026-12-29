@@ -1,5 +1,6 @@
 """REST API endpoints for lightweight Cron regression schedules."""
 
+from collections.abc import Callable
 from typing import Annotated
 
 import httpx
@@ -10,12 +11,13 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import (
     enforce_notify_test_rate_limit_async,
     get_current_principal,
+    get_current_principal_detached,
     get_or_404,
     map_domain_errors,
     require_project_access,
 )
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import get_db
+from api_pilot.core.db import get_db, run_in_db_thread
 from api_pilot.core.security import (
     SSRFBlockedError,
     mask_webhook_url,
@@ -47,7 +49,7 @@ from api_pilot.services.scheduler_service import (
     ScheduleNotFoundError,
     ScheduleValidationError,
     create_schedule,
-    trigger_schedule_now_async,
+    prepare_schedule_trigger_for_dispatch,
     update_schedule,
 )
 
@@ -87,31 +89,30 @@ async def test_project_schedule_notify(
     payload: ScheduleNotifyTestRequest,
     request: Request,
     response: Response,
-    db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
-    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal_detached)],
 ) -> ScheduleNotifyTestResponse:
     """发送硬编码脱敏测试通知卡片以验证 Webhook/机器人连通性（maintainer+，10 次/分）。"""
-    require_project_access(db, principal, pid, min_role="maintainer")
+    def _authorize_and_resolve_url(db: Session) -> str:
+        require_project_access(db, principal, pid, min_role="maintainer")
+        if payload.schedule_id is not None:
+            sched = db.get(RegressionSchedule, payload.schedule_id)
+            if sched is None or sched.project_id != pid:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Regression schedule {payload.schedule_id} not found in project {pid}",
+                )
+            if not sched.notify_webhook_url or not sched.notify_webhook_url.strip():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Schedule has no notify_webhook_url configured",
+                )
+            return sched.notify_webhook_url.strip()
+        return str(payload.webhook_url or "").strip()
+
+    raw_url = await run_in_db_thread(request, _authorize_and_resolve_url)
     response.headers["Cache-Control"] = "no-store"
     await enforce_notify_test_rate_limit_async(request, principal, settings)
-
-    raw_url: str
-    if payload.schedule_id is not None:
-        sched = db.get(RegressionSchedule, payload.schedule_id)
-        if sched is None or sched.project_id != pid:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Regression schedule {payload.schedule_id} not found in project {pid}",
-            )
-        if not sched.notify_webhook_url or not sched.notify_webhook_url.strip():
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Schedule has no notify_webhook_url configured",
-            )
-        raw_url = sched.notify_webhook_url.strip()
-    else:
-        raw_url = str(payload.webhook_url or "").strip()
 
     try:
         target = await parse_and_validate_webhook_url_async(
@@ -123,10 +124,6 @@ async def test_project_schedule_notify(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-
-    # 释放隐式只读事务后再发外部网络请求
-    if db.in_transaction():
-        db.commit()
 
     sample_summary = {
         "event": "apipilot.notify_test",
@@ -177,20 +174,23 @@ async def test_project_schedule_notify(
     except httpx.HTTPError:
         err_summary = "无法连接目标通知服务，请检查网络或 URL 是否正确"
 
-    record_audit_log(
-        db,
-        action="schedule.test_notify",
-        resource_type="regression_schedule",
-        resource_id=payload.schedule_id or "draft",
-        project_id=pid,
-        principal=principal,
-        detail={
-            "channel": target.channel,
-            "masked_url": target.masked_url,
-            "ok": ok,
-            "http_status": http_status,
-        },
-        request=request,
+    await run_in_db_thread(
+        request,
+        lambda db: record_audit_log(
+            db,
+            action="schedule.test_notify",
+            resource_type="regression_schedule",
+            resource_id=payload.schedule_id or "draft",
+            project_id=pid,
+            principal=principal,
+            detail={
+                "channel": target.channel,
+                "masked_url": target.masked_url,
+                "ok": ok,
+                "http_status": http_status,
+            },
+            request=request,
+        ),
     )
     return ScheduleNotifyTestResponse(
         ok=ok,
@@ -295,24 +295,32 @@ def delete_project_schedule(
 )
 async def trigger_schedule_immediately(
     sid: int,
-    db: Annotated[Session, Depends(get_db)],
+    request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
-    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal_detached)],
 ) -> TestSuiteRunResponse:
     """立即手工触发一次定时回归任务（maintainer+）。"""
-    sched = db.get(RegressionSchedule, sid)
-    if sched is not None:
-        require_project_access(db, principal, sched.project_id, min_role="maintainer")
-    with map_domain_errors({
-        ScheduleNotFoundError: status.HTTP_404_NOT_FOUND,
-        ScheduleValidationError: status.HTTP_400_BAD_REQUEST,
-        SuiteRunValidationError: status.HTTP_400_BAD_REQUEST,
-    }):
-        run = await trigger_schedule_now_async(db, sid, settings=settings)
+    def _prepare(db: Session) -> tuple[TestSuiteRunResponse, Callable[[], None] | None]:
+        sched = db.get(RegressionSchedule, sid)
+        if sched is not None:
+            require_project_access(db, principal, sched.project_id, min_role="maintainer")
+        with map_domain_errors({
+            ScheduleNotFoundError: status.HTTP_404_NOT_FOUND,
+            ScheduleValidationError: status.HTTP_400_BAD_REQUEST,
+            SuiteRunValidationError: status.HTTP_400_BAD_REQUEST,
+        }):
+            run, schedule_fn = prepare_schedule_trigger_for_dispatch(db, sid, settings=settings)
+        return (
+            TestSuiteRunResponse(
+                run_id=run.id,
+                suite_id=run.suite_id,
+                env_id=run.env_id or 0,
+                status="pending",
+            ),
+            schedule_fn,
+        )
 
-    return TestSuiteRunResponse(
-        run_id=run.id,
-        suite_id=run.suite_id,
-        env_id=run.env_id or 0,
-        status="pending",
-    )
+    resp, schedule_fn = await run_in_db_thread(request, _prepare)
+    if schedule_fn is not None:
+        schedule_fn()
+    return resp

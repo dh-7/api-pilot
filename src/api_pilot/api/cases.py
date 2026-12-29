@@ -749,6 +749,8 @@ async def triage_draft_cases_endpoint(
 ) -> DraftTriageResponse:
     """安全草稿批量试跑分流审核（maintainer+，复用隔离子进程并严格跳过 R1~R3 高危用例）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
+    if db.in_transaction():
+        db.rollback()
     await enforce_debug_rate_limit_async(request, principal, settings)
     response.headers["Cache-Control"] = "no-store"
     try:
@@ -783,6 +785,8 @@ async def debug_case_endpoint(
 ) -> CaseDebugResponse:
     """在受控隔离子进程中即时调试单条用例或未保存草稿（maintainer+）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
+    if db.in_transaction():
+        db.rollback()
     await enforce_debug_rate_limit_async(request, principal, settings)
     response.headers["Cache-Control"] = "no-store"
     try:

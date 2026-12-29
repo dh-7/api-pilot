@@ -35,6 +35,19 @@ from api_pilot.services.scheduler_service import run_with_renewed_lock
 router = APIRouter(prefix="/admin", tags=["admin"])
 
 
+def _ensure_shared_backup_storage(settings: Settings) -> None:
+    """多副本无共享存储时显式阻断本地备份 API，杜绝跨 Pod 404 状态分裂。"""
+    if settings.run_dispatch_mode == "worker" and not settings.backup_storage_shared:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Local backup API is disabled when RUN_DISPATCH_MODE=worker and "
+                "BACKUP_STORAGE_SHARED=false; mount a shared RWX volume or run the "
+                "standalone backup CronJob (`api-pilot backup`)."
+            ),
+        )
+
+
 @router.get("/migrations")
 def get_schema_migrations(
     db: Annotated[Session, Depends(get_db)],
@@ -50,6 +63,7 @@ def get_backups_list(
     _principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
 ) -> list[BackupRecordRead]:
     """List existing online hot-backup archives."""
+    _ensure_shared_backup_storage(settings)
     return list_backups(settings=settings)
 
 
@@ -61,6 +75,10 @@ def trigger_online_backup(
     principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
 ) -> BackupRecordRead:
     """Trigger a zero-downtime SQLite/PostgreSQL online hot backup + cases/ archive."""
+    _ensure_shared_backup_storage(settings)
+    # 释放鉴权开启的只读事务，避免 pg_dump 长耗时触发 PG 60s idle_in_transaction 超时
+    if db.in_transaction():
+        db.rollback()
     coord = get_coordinator(settings)
     holder: dict[str, BackupRecordRead] = {}
     err_holder: list[Exception] = []
@@ -111,6 +129,7 @@ def download_backup(
     _principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
 ) -> FileResponse:
     """Download an existing hot-backup archive file."""
+    _ensure_shared_backup_storage(settings)
     try:
         path = resolve_backup_file_path(filename, settings=settings)
     except ValueError as exc:

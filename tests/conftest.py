@@ -17,6 +17,7 @@ from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.core.llm_client import reset_llm_circuit_breakers
 from api_pilot.core.redis_coord import reset_coordinator
 from api_pilot.main import app
+from api_pilot.services.auth_service import reset_api_token_touch_cache
 from api_pilot.services.oidc_service import clear_oidc_caches
 from target_app.main import app as target_app, reset_state as reset_target_state
 
@@ -32,11 +33,13 @@ def _default_offline_test_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
     reset_coordinator()
     reset_llm_circuit_breakers()
     clear_oidc_caches()
+    reset_api_token_touch_cache()
     yield
     get_settings.cache_clear()
     reset_coordinator()
     reset_llm_circuit_breakers()
     clear_oidc_caches()
+    reset_api_token_touch_cache()
 
 
 @pytest.fixture

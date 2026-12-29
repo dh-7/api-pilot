@@ -5,8 +5,9 @@ from __future__ import annotations
 import copy
 import re
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
-from urllib.parse import quote, quote_plus, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit, urlunsplit
 
 from fastapi import HTTPException, UploadFile, status
 
@@ -50,6 +51,103 @@ class UploadSizeExceededError(ValueError):
 _WEBHOOK_SECRET_QUERY_KEYS = frozenset(
     {"access_token", "token", "key", "sign", "signature", "secret", "api_key", "apikey"}
 )
+
+
+def _parse_host_port_entry(entry: str) -> tuple[str, int | None] | None:
+    """解析单条 host[:port] 或 [ipv6][:port] 节点，端口非法时返回 None。"""
+    token = entry.strip()
+    if not token:
+        return None
+    if token.startswith("["):
+        end_bracket = token.find("]")
+        if end_bracket == -1:
+            return None
+        host = token[1:end_bracket].strip()
+        if not host:
+            return None
+        rest = token[end_bracket + 1 :]
+        if not rest:
+            return f"[{host}]", None
+        if not rest.startswith(":"):
+            return None
+        port_raw = rest[1:]
+        if not port_raw.isdigit() or not (1 <= int(port_raw) <= 65535):
+            return None
+        return f"[{host}]", int(port_raw)
+    if token.count(":") > 1:
+        # 裸 IPv6 地址（无方括号且无端口）
+        return f"[{token}]", None
+    if ":" in token:
+        host, port_raw = token.rsplit(":", 1)
+        host = host.strip()
+        if not host:
+            return None
+        if not port_raw:
+            return host, None
+        if not port_raw.isdigit() or not (1 <= int(port_raw) <= 65535):
+            return None
+        return host, int(port_raw)
+    return token, None
+
+
+def strip_dsn_credentials(
+    raw_url: str | None,
+    *,
+    resolve_sqlite_path: bool = False,
+) -> str | None:
+    """剥离 PG/Redis DSN 中的用户名、密码与敏感查询参数，兼容 libpq 多主机与 Redis ?db=N。"""
+    if not raw_url or not raw_url.strip():
+        return raw_url
+    cleaned = raw_url.strip()
+    if resolve_sqlite_path and ":///" in cleaned:
+        sqlite_scheme, sqlite_rest = cleaned.split(":///", 1)
+        sqlite_scheme_l = sqlite_scheme.lower()
+        if sqlite_scheme_l == "sqlite" or sqlite_scheme_l.startswith("sqlite+"):
+            raw_sqlite = unquote(sqlite_rest.split("#", 1)[0].split("?", 1)[0]).strip()
+            if raw_sqlite and not raw_sqlite.startswith(":memory:"):
+                return f"sqlite:///{Path(raw_sqlite).resolve().as_posix()}"
+            return f"sqlite:///{raw_sqlite}" if raw_sqlite else cleaned
+    if "://" not in cleaned:
+        return cleaned
+    scheme_raw, remainder = cleaned.split("://", 1)
+    scheme = scheme_raw.lower()
+    is_redis = scheme in {"redis", "rediss"}
+    is_pg = scheme == "postgres" or scheme.startswith("postgresql")
+    if not (is_redis or is_pg):
+        return cleaned
+
+    # 按路径/查询/片段起始分隔符拆分 authority，并按最后一个 @ 剥离 userinfo
+    sep_idx = len(remainder)
+    for sep in ("/", "?", "#"):
+        idx = remainder.find(sep)
+        if idx != -1 and idx < sep_idx:
+            sep_idx = idx
+    authority = remainder[:sep_idx]
+    suffix = remainder[sep_idx:]
+    host_spec = authority.rsplit("@", 1)[-1].strip()
+    if not host_spec:
+        return ""
+
+    raw_hosts = host_spec.split(",") if is_pg else [host_spec]
+    safe_hosts: list[str] = []
+    for item in raw_hosts:
+        parsed_hp = _parse_host_port_entry(item)
+        if parsed_hp is None:
+            return ""
+        host_part, port_val = parsed_hp
+        safe_hosts.append(f"{host_part}:{port_val}" if port_val is not None else host_part)
+
+    try:
+        parsed_suffix = urlsplit(f"http://placeholder{suffix}")
+    except ValueError:
+        return ""
+    path_part = parsed_suffix.path or ""
+    if is_redis and (not path_part or path_part == "/"):
+        for qk, qv in parse_qsl(parsed_suffix.query, keep_blank_values=False):
+            if qk.lower() == "db" and qv.isdigit():
+                path_part = f"/{int(qv)}"
+                break
+    return f"{scheme_raw}://{','.join(safe_hosts)}{path_part}"
 
 
 def mask_webhook_url(raw_url: str | None) -> str | None:

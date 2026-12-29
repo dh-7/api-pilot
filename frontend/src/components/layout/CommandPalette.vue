@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import { useMessage } from 'naive-ui';
 import {
@@ -38,6 +39,7 @@ const emit = defineEmits<{
 
 const route = useRoute();
 const router = useRouter();
+const { t } = useI18n();
 const message = useMessage();
 const appStore = useAppStore();
 const authStore = useAuthStore();
@@ -56,8 +58,9 @@ const canAccessAdmin = computed(
     (authStore.isSuperadmin || !authStore.authEnabled),
 );
 
-const allItems = computed<CommandItem[]>(() =>
-  buildCommandItems({
+const allItems = computed<CommandItem[]>(() => {
+  void appStore.locale;
+  return buildCommandItems({
     activeProjectId: props.currentPid,
     activeNavKey: typeof route.meta.navKey === 'string' ? route.meta.navKey : undefined,
     activeEnvId: projectStore.activeEnvId,
@@ -68,11 +71,14 @@ const allItems = computed<CommandItem[]>(() =>
     mustChangePassword: Boolean(authStore.user?.must_change_password),
     projects: projectStore.projects,
     environments: projectStore.projectEnvironments,
-  }),
-);
+  });
+});
 
 const filteredItems = computed(() => filterCommandItems(allItems.value, query.value));
-const grouped = computed(() => groupCommandItems(filteredItems.value));
+const grouped = computed(() => {
+  void appStore.locale;
+  return groupCommandItems(filteredItems.value);
+});
 const flatVisibleItems = computed(() => grouped.value.flatMap((g) => g.items));
 
 function close(): void {
@@ -97,7 +103,7 @@ function executeItem(item: CommandItem): void {
   }
   if (act.kind === 'switch-env') {
     projectStore.setActiveEnvId(act.projectId, act.envId);
-    message.success(`已切换调试环境为「${item.label}」`);
+    message.success(t('palette.switchedEnv', { name: item.label }));
     return;
   }
   if (act.kind === 'toggle-theme') {
@@ -110,7 +116,7 @@ function executeItem(item: CommandItem): void {
   }
   if (act.kind === 'refresh-health') {
     void appStore.refreshHealth();
-    message.info('已触发后端健康状态检查');
+    message.info(t('palette.healthTriggered'));
     return;
   }
   if (act.kind === 'toggle-sidebar') {
@@ -223,7 +229,7 @@ onBeforeUnmount(() => {
         class="ap-palette-backdrop"
         role="dialog"
         aria-modal="true"
-        aria-label="全局命令面板"
+        :aria-label="t('palette.dialogAria')"
         @mousedown.self="close"
       >
         <div class="ap-palette-shell" @keydown="handlePaletteKeydown">
@@ -234,7 +240,7 @@ onBeforeUnmount(() => {
               v-model="query"
               type="text"
               class="ap-palette-input"
-              placeholder="输入模块名、项目名、环境或操作关键词..."
+              :placeholder="t('palette.inputPlaceholder')"
               autocomplete="off"
               spellcheck="false"
             />
@@ -243,7 +249,7 @@ onBeforeUnmount(() => {
 
           <div ref="listRef" class="ap-palette-body">
             <div v-if="flatVisibleItems.length === 0" class="ap-palette-empty">
-              未找到匹配「{{ query }}」的页面、项目或操作
+              {{ t('palette.empty', { query }) }}
             </div>
 
             <template v-else>
@@ -269,7 +275,7 @@ onBeforeUnmount(() => {
                     </span>
                   </span>
                   <span v-if="item.badge || item.active" class="ap-palette-item-badge mono-text" :class="{ 'is-current': item.active }">
-                    {{ item.badge || '当前' }}
+                    {{ item.badge || t('common.current') }}
                   </span>
                   <CornerDownLeft
                     v-if="flatVisibleItems[activeIndex]?.id === item.id"
@@ -282,9 +288,9 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="ap-palette-footer">
-            <span><kbd class="ap-kbd">↑</kbd> <kbd class="ap-kbd">↓</kbd> 选择</span>
-            <span><kbd class="ap-kbd">Enter</kbd> 执行</span>
-            <span><kbd class="ap-kbd">Ctrl K</kbd> 随时唤起</span>
+            <span><kbd class="ap-kbd">↑</kbd> <kbd class="ap-kbd">↓</kbd> {{ t('palette.footerSelect') }}</span>
+            <span><kbd class="ap-kbd">Enter</kbd> {{ t('palette.footerExecute') }}</span>
+            <span><kbd class="ap-kbd">Ctrl K</kbd> {{ t('palette.footerShortcut') }}</span>
           </div>
         </div>
       </div>

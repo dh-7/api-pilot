@@ -19,15 +19,16 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
+          enable-cache: true
       - uses: actions/setup-node@v7
         with:
           node-version: "20"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Verify tag matches package versions
+      - name: Verify tag matches package versions, CHANGELOG & app manifests
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           uv run python - <<'PY'
@@ -46,6 +47,27 @@ jobs:
           if not (expected == pyproject_ver == init_ver == pkg_ver):
               print("ERROR: Release tag version does not match package versions!", file=sys.stderr)
               sys.exit(1)
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          if not re.search(rf"^## \[{re.escape(expected)}\]", changelog, re.MULTILINE):
+              print(f"ERROR: CHANGELOG.md is missing release section '## [{expected}]'!", file=sys.stderr)
+              sys.exit(1)
+
+          manifest_files = [Path("docker-compose.yml"), *sorted(Path("deploy/k8s").glob("*.yaml"))]
+          for mf in manifest_files:
+              text = mf.read_text(encoding="utf-8")
+              if "your-org" in text:
+                  print(f"ERROR: Placeholder 'your-org' found in {mf}!", file=sys.stderr)
+                  sys.exit(1)
+              for line in text.splitlines():
+                  if "image:" not in line:
+                      continue
+                  if "api-pilot" not in line and "apipilot" not in line:
+                      continue
+                  if f":{expected}" not in line:
+                      print(f"ERROR: App image tag mismatch in {mf}: {line.strip()} (expected :{expected})", file=sys.stderr)
+                      sys.exit(1)
+          print(f"Verified CHANGELOG and {len(manifest_files)} deployment manifests for v{expected}.")
           PY
       - name: Backend lint, typecheck & pytest
         env:
@@ -66,9 +88,29 @@ jobs:
           npm run build
       - name: Dependency security audit (Python & Frontend)
         run: |
-          uv export --frozen --no-dev --no-hashes -o /tmp/apipilot-prod-req.txt
+          uv export --frozen --no-dev --no-hashes --no-emit-project -o /tmp/apipilot-prod-req.txt
           uvx pip-audit -r /tmp/apipilot-prod-req.txt
           npm --prefix frontend audit --omit=dev --audit-level=high
+      - name: Build Python distribution & smoke-test wheel
+        run: |
+          rm -rf dist /tmp/apipilot-release-wheel-smoke
+          uv build --no-sources
+          uv venv /tmp/apipilot-release-wheel-smoke --python 3.12
+          uv pip install --python /tmp/apipilot-release-wheel-smoke/bin/python dist/*.whl
+          (
+            cd /tmp
+            /tmp/apipilot-release-wheel-smoke/bin/api-pilot --version
+            /tmp/apipilot-release-wheel-smoke/bin/api-pilot --help >/dev/null
+            /tmp/apipilot-release-wheel-smoke/bin/api-pilot migrate --no-backup --database-url sqlite:////tmp/apipilot-release-wheel-smoke/smoke.db >/tmp/apipilot-release-wheel-smoke/migrate.json
+            /tmp/apipilot-release-wheel-smoke/bin/python -c 'import json; d = json.load(open("/tmp/apipilot-release-wheel-smoke/migrate.json", encoding="utf-8")); assert d["migrated"] is True and d["up_to_date"] is True and d["alembic_version"] == "V017", d'
+            /tmp/apipilot-release-wheel-smoke/bin/api-pilot migrate --status --database-url sqlite:////tmp/apipilot-release-wheel-smoke/smoke.db >/dev/null
+          )
+      - name: Upload Python distribution artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-dist
+          path: dist/
+          retention-days: 7
 
   release-security-and-smoke:
     name: Pre-Release PG16+Redis7 Integration, Trivy & Container Smoke
@@ -100,9 +142,10 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
+          enable-cache: true
       - name: Install PostgreSQL client tools (pg_dump / pg_restore)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
       - name: Install dependencies & run PG16 + Redis7 integration gate
@@ -115,10 +158,18 @@ jobs:
           uv sync --frozen
           uv run alembic upgrade head
           uv run pytest tests/test_pg_redis_integration.py -v
+          uv run pytest \
+            tests/test_m1_db_ssot_and_alembic.py \
+            tests/test_m2_m3_distributed_worker_and_streaming.py \
+            tests/test_phase17_prod_perf_and_security.py \
+            tests/test_phase24_prod_stability_and_security.py \
+            tests/test_v110_prod_and_oss_readiness.py \
+            tests/test_audit_remediation_regressions.py \
+            -q
       - name: Build single-arch release candidate image
         run: docker build -t apipilot:release-rc .
       - name: Trivy image vulnerability scan (CRITICAL/HIGH)
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: apipilot:release-rc
           format: table
@@ -166,6 +217,11 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7
+      - name: Download Python distribution artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: python-dist
+          path: dist/
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
       - name: Set up Docker Buildx
@@ -193,20 +249,68 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: mode=max
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Create GitHub Release
+      - name: Create GitHub Release with Changelog & Wheel/Sdist Artifacts
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REPO: ghcr.io/${{ github.repository }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           VERSION="${VERSION%%-*}"
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          raw_tag = os.environ["GITHUB_REF_NAME"]
+          image_tag = raw_tag.removeprefix("v")
+          changelog_version = image_tag.split("-", 1)[0]
+          image_repo = os.environ["IMAGE_REPO"].lower()
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = rf"(?ms)^## \[{re.escape(changelog_version)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+          match = re.search(pattern, changelog)
+          section = match.group(1).strip() if match else ""
+          header = (
+              f"多架构容器镜像（`linux/amd64`, `linux/arm64`，含 SBOM 与 Provenance）："
+              f"`{image_repo}:{image_tag}`\n\n"
+          )
+          Path("/tmp/release_notes.md").write_text(header + section + "\n", encoding="utf-8")
+          PY
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            PRERELEASE_FLAG=()
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+              PRERELEASE_FLAG+=(--prerelease)
+            fi
             gh release create "$GITHUB_REF_NAME" \
-              --generate-notes \
+              dist/*.whl dist/*.tar.gz \
               --title "ApiPilot $GITHUB_REF_NAME" \
-              --notes "多架构容器镜像（linux/amd64, linux/arm64）：\`ghcr.io/${{ github.repository }}:${VERSION}\`"
+              --notes-file /tmp/release_notes.md \
+              "${PRERELEASE_FLAG[@]}"
           else
             echo "Release $GITHUB_REF_NAME already exists, skipping creation."
           fi
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: [verify-before-release, release-security-and-smoke]
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && vars.PUBLISH_PYPI == 'true'
+    environment:
+      name: pypi
+      url: https://pypi.org/p/api-pilot
+    permissions:
+      id-token: write
+    steps:
+      - name: Download Python distribution artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: python-dist
+          path: dist/
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

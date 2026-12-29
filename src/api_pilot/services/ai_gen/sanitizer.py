@@ -853,6 +853,7 @@ def _persist_generated_cases(
     specs: Sequence[TestCaseSpec],
     *,
     cases_dir: Path | None = None,
+    write_yaml_mirror: bool | None = None,
 ) -> tuple[list[TestCase], list[tuple[Path, str, Path | None]]]:
     """Persist validated TestCaseSpec items into DB (default draft) and pending YAML writes."""
     rows: list[TestCase] = []
@@ -862,5 +863,10 @@ def _persist_generated_cases(
         row.review_status = "draft"
         rows.append(row)
 
-    _paths, pending_writes = prepare_cases_yaml_batch(db, rows, cases_dir=cases_dir)
+    _paths, pending_writes = prepare_cases_yaml_batch(
+        db,
+        rows,
+        cases_dir=cases_dir,
+        write_yaml_mirror=write_yaml_mirror,
+    )
     return rows, pending_writes

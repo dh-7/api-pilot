@@ -454,14 +454,25 @@ def sync_schema_migrations_ledger(
             break
 
 
-def _sync_alembic_head(target_engine: Engine, *, existing_versions: set[str]) -> None:
-    """保持 alembic_version 与 schema_migrations 单轨一致，缺失迁移脚本时 Fail-Fast。"""
+def _resolve_alembic_assets() -> tuple[Path, Path]:
+    """定位 Alembic 配置与脚本目录；仅当从发行 Wheel 安装且包内资产真实存在时回退。"""
     alembic_ini = _PROJECT_ROOT / "alembic.ini"
     alembic_dir = _PROJECT_ROOT / "alembic"
-    if not alembic_ini.is_file() or not alembic_dir.is_dir():
-        raise FileNotFoundError(
-            f"Alembic migration assets missing: ini={alembic_ini}, dir={alembic_dir}"
-        )
+    if alembic_ini.is_file() and alembic_dir.is_dir():
+        return alembic_ini, alembic_dir
+    pkg_assets = Path(__file__).resolve().parents[1] / "_alembic_assets"
+    pkg_ini = pkg_assets / "alembic.ini"
+    pkg_dir = pkg_assets / "alembic"
+    if pkg_ini.is_file() and pkg_dir.is_dir():
+        return pkg_ini, pkg_dir
+    raise FileNotFoundError(
+        f"Alembic migration assets missing: ini={alembic_ini}, dir={alembic_dir}"
+    )
+
+
+def _sync_alembic_head(target_engine: Engine, *, existing_versions: set[str]) -> None:
+    """保持 alembic_version 与 schema_migrations 单轨一致，缺失迁移脚本时 Fail-Fast。"""
+    alembic_ini, alembic_dir = _resolve_alembic_assets()
 
     inspector = inspect(target_engine)
     current_rev: str | None = None
@@ -500,6 +511,7 @@ def _sync_alembic_head(target_engine: Engine, *, existing_versions: set[str]) ->
             cfg.attributes["connection"] = upg_conn
             if is_pg:
                 upg_conn.execute(text("SET lock_timeout = '5s'"))
+                upg_conn.execute(text("SET statement_timeout = 0"))
                 upg_conn.commit()
             try:
                 alembic_command.upgrade(cfg, "head")
@@ -509,6 +521,7 @@ def _sync_alembic_head(target_engine: Engine, *, existing_versions: set[str]) ->
                     with suppress(Exception):
                         upg_conn.rollback()
                     with suppress(Exception):
+                        upg_conn.execute(text("RESET statement_timeout"))
                         upg_conn.execute(text("RESET lock_timeout"))
                         upg_conn.commit()
 

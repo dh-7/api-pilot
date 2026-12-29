@@ -45,7 +45,7 @@
 ### 靶标 B（非标准导入与二进制）验证结果
 - **HAR 1.2 导入（`HTTP 201`）**：完美过滤 JS/PNG 静态资源、剥离 HTTP/2 `:method`/`:path`/`:authority` 伪头与 `Cookie`、将真实 `Authorization: Bearer eyJ...` 脱敏替换为 `{{access_token}}`，自动生成 2 条带 JSONPath 断言的用例（`TC_HAR_001` 等）并建测试集。
 - **cURL 导入（`HTTP 201`）**：传入 `{"command": "..."}` 一次性成功创建端点与用例（注：接口键名为 `command` 而非 `curl_command`）。
-- **Multipart 调试**：首次调用失败（`422`）源于调用侧误按嵌套 `{"files": {"file": ...}}` 传参；查阅 `_build_multipart_payload`（[test_executor.py](file:///d:/Projects/api-pilot/src/api_pilot/engine/test_executor.py#L188-L219)）确认协议为扁平键名 `{"file": {"filename": ..., "content_base64": ...}}`。
+- **Multipart 调试**：首次调用失败（`422`）源于调用侧误按嵌套 `{"files": {"file": ...}}` 传参；查阅 `_build_multipart_payload`（[test_executor.py](../../src/api_pilot/engine/test_executor.py)）确认协议为扁平键名 `{"file": {"filename": ..., "content_base64": ...}}`。
 
 ---
 
@@ -53,7 +53,7 @@
 
 | 归因类别 | 条数 | 占比（占全部 30 条） | 代表失败现象 | 真实根因 |
 |---|---:|---:|---|---|
-| **A. 自动鉴权头覆盖未授权安全用例** | **4** | **13.3%** | `创建/查询/详情/流转-未携带认证凭据被拦截` 预期 `[401, 403]`，实际返回 `201/200/200/409` | `_EnvAuthManager` 虽支持用例显式传 `Authorization: ""` 清除注入头（[test_executor.py](file:///d:/Projects/api-pilot/src/api_pilot/engine/test_executor.py#L310-L315)），但 **AI 生成未授权用例时常直接省略 `Authorization` 头**，导致执行器静默注入合法 `alice` Token，把 4 条正确安全用例跑成误报（甚至可能掩盖真实的未鉴权漏洞！） |
+| **A. 自动鉴权头覆盖未授权安全用例** | **4** | **13.3%** | `创建/查询/详情/流转-未携带认证凭据被拦截` 预期 `[401, 403]`，实际返回 `201/200/200/409` | `_EnvAuthManager` 虽支持用例显式传 `Authorization: ""` 清除注入头（[test_executor.py](../../src/api_pilot/engine/test_executor.py)），但 **AI 生成未授权用例时常直接省略 `Authorization` 头**，导致执行器静默注入合法 `alice` Token，把 4 条正确安全用例跑成误报（甚至可能掩盖真实的未鉴权漏洞！） |
 | **B. 单环境鉴权无法承载多角色 RBAC** | **3** | **10.0%** | `审批决策-管理员通过/缺字段/aid=0` 预期 `200/422/[200,422]`，实际全返回 `403` | 环境 `auth_config` 只能配置单个账号（本轮配 `alice` 普通成员），涉及管理员 `admin` 鉴权的接口全部撞上 403 |
 | **C. 契约未声明边界导致的合理猜测** | **1** | **3.3%** | `获取单条工单详情-tid为零值边界` 预期 `[200, 422]`，实际返回 `404` | OpenAPI 未声明 `tid >= 1`，模型在 `[200, 422]` 与 `404` 之间猜偏 |
 

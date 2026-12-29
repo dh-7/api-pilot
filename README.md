@@ -5,6 +5,8 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/dh-7/api-pilot/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/dh-7/api-pilot/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/dh-7/api-pilot/releases"><img alt="Release" src="https://img.shields.io/github/v/release/dh-7/api-pilot?color=0D9488" /></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-0D9488.svg" /></a>
   <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-3776AB.svg" />
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-0.115%2B-009688.svg" />
@@ -95,6 +97,8 @@ uv run api-pilot eval-llm --scenario ecommerce --llm-mode mock --min-score 0.90 
 ```
 
 > **快速上手路径**：打开 `http://127.0.0.1:8000` → 新建项目 → 在「环境配置」添加 `http://127.0.0.1:8001` → 在「接口资产 & AI」通过 URL 导入 `http://127.0.0.1:8001/openapi.json` → 一键 AI 生成用例并勾选实测探测 → 编排测试集执行，触发预埋缺陷并体验 7 类根因诊断与受控自愈！
+>
+> **分发形态说明**：Python Wheel 包（`pip install api-pilot` / `uv tool install api-pilot`）提供 **无头 CLI（`api-pilot`）、MCP Server 与 FastAPI 后端 API**（内置 Alembic 迁移脚本）；完整 **Vue 3 Web 工作台** 推荐使用官方多架构 Docker 镜像（`ghcr.io/dh-7/api-pilot:1.1.0`）或按上方步骤从源码构建 `frontend/`。
 
 ---
 
@@ -200,6 +204,11 @@ uv run api-pilot sync-context --repo ./my-service --server http://127.0.0.1:8000
 ```powershell
 # Windows 一键验收（ruff + mypy + pytest + 前端 eslint / vitest / vue-tsc / vite build）
 powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
+```
+
+```bash
+# Linux / macOS 一键验收（支持 --fast 快速开发模式）
+bash scripts/verify.sh
 ```
 
 ## 文档导航

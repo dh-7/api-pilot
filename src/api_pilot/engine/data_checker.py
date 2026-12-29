@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import sqlite3
@@ -206,12 +207,19 @@ def _resolve_platform_db_files(platform_db_path: str | None) -> set[Path]:
     if not platform_db_path or not platform_db_path.strip():
         return set()
     raw = platform_db_path.strip()
-    if raw.startswith("sqlite:///"):
-        raw = raw[len("sqlite:///") :]
-    elif raw.startswith("sqlite://"):
-        raw = raw[len("sqlite://") :]
+    if ":///" in raw:
+        scheme_part, rest_part = raw.split(":///", 1)
+        scheme_l = scheme_part.lower()
+        if scheme_l == "sqlite" or scheme_l.startswith("sqlite+"):
+            raw = unquote(rest_part.split("#", 1)[0].split("?", 1)[0]).strip()
+        else:
+            return set()
+    elif raw.lower().startswith("sqlite://"):
+        raw = unquote(raw[len("sqlite://") :].split("#", 1)[0].split("?", 1)[0]).strip()
     elif "://" in raw:
         return set()
+    else:
+        raw = unquote(raw.split("#", 1)[0].split("?", 1)[0]).strip()
     if not raw or raw == ":memory:":
         return set()
     base = Path(raw).resolve()
@@ -366,28 +374,129 @@ def _convert_named_params_for_psycopg(
     return "".join(out), dict(params)
 
 
+def _normalize_ip_or_loopback(raw: str) -> tuple[str | None, bool]:
+    """将 IP/IPv4-mapped IPv6 归一化为标准字符串，并标注是否属于回环地址段。"""
+    cleaned = raw.strip().lower().strip("[]")
+    if not cleaned:
+        return None, False
+    if cleaned == "localhost":
+        return "127.0.0.1", True
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None, False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return str(addr), bool(addr.is_loopback)
+
+
+def _extract_authority_host_ports(
+    raw_url: str,
+    *,
+    default_port: int,
+    allow_multi_host: bool = False,
+) -> list[tuple[str, int]]:
+    """提取 DSN 中所有 (host, port) 节点，兼容 libpq 逗号分隔多主机连接串。"""
+    if "://" not in raw_url:
+        return []
+    _scheme, remainder = raw_url.split("://", 1)
+    sep_idx = len(remainder)
+    for sep in ("/", "?", "#"):
+        idx = remainder.find(sep)
+        if idx != -1 and idx < sep_idx:
+            sep_idx = idx
+    authority = remainder[:sep_idx]
+    host_spec = authority.rsplit("@", 1)[-1].strip()
+    if not host_spec:
+        return []
+    entries = host_spec.split(",") if allow_multi_host else [host_spec]
+    out: list[tuple[str, int]] = []
+    for item in entries:
+        token = item.strip()
+        if not token:
+            continue
+        if token.startswith("["):
+            end_b = token.find("]")
+            if end_b == -1:
+                continue
+            h = token[1:end_b].strip()
+            rest = token[end_b + 1 :]
+            port = int(rest[1:]) if rest.startswith(":") and rest[1:].isdigit() else default_port
+            if h:
+                out.append((h, port))
+        elif token.count(":") > 1:
+            out.append((token, default_port))
+        elif ":" in token:
+            h, p_raw = token.rsplit(":", 1)
+            h = h.strip()
+            port = int(p_raw) if p_raw.isdigit() else default_port
+            if h:
+                out.append((h, port))
+        else:
+            out.append((token, default_port))
+    return out
+
+
 def _hosts_may_alias_same_endpoint(
     target_host: str,
     target_ips: Sequence[str],
     platform_host: str,
     port: int,
 ) -> bool:
-    """判定目标主机与平台自身基础设施主机是否同源（兼顾 localhost/127.0.0.1 与 IP 别名）。"""
-    t_host = target_host.strip().lower().strip("[]")
-    p_host = platform_host.strip().lower().strip("[]")
+    """判定目标主机与平台基础设施主机是否同源（归一化 IPv4-mapped IPv6 与完整回环段）。"""
+    t_host = target_host.strip().lower().strip("[]").rstrip(".")
+    p_host = platform_host.strip().lower().strip("[]").rstrip(".")
     if t_host == p_host:
         return True
-    loopback_aliases = {"localhost", "127.0.0.1", "::1"}
-    if t_host in loopback_aliases and p_host in loopback_aliases:
+
+    t_norm_ip, t_is_loop = _normalize_ip_or_loopback(t_host)
+    p_norm_ip, p_is_loop = _normalize_ip_or_loopback(p_host)
+
+    target_ip_set: set[str] = set()
+    target_has_loopback = t_is_loop
+    if t_norm_ip:
+        target_ip_set.add(t_norm_ip)
+    for raw_ip in target_ips:
+        norm_ip, is_loop = _normalize_ip_or_loopback(raw_ip)
+        if norm_ip:
+            target_ip_set.add(norm_ip)
+        if is_loop:
+            target_has_loopback = True
+
+    platform_ip_set: set[str] = set()
+    platform_has_loopback = p_is_loop
+    if p_norm_ip:
+        platform_ip_set.add(p_norm_ip)
+    else:
+        try:
+            p_ips = resolve_and_pin_host_ips(p_host, port, allow_private_networks=True)
+        except Exception:
+            p_ips = ()
+        for raw_ip in p_ips:
+            norm_ip, is_loop = _normalize_ip_or_loopback(raw_ip)
+            if norm_ip:
+                platform_ip_set.add(norm_ip)
+            if is_loop:
+                platform_has_loopback = True
+
+    if target_has_loopback and platform_has_loopback:
         return True
-    target_ip_set = {ip.strip().lower() for ip in target_ips if ip}
-    if p_host in target_ip_set:
-        return True
-    try:
-        p_ips = resolve_and_pin_host_ips(p_host, port, allow_private_networks=True)
-    except Exception:
-        p_ips = ()
-    return bool(target_ip_set & {ip.strip().lower() for ip in p_ips if ip})
+    return bool(target_ip_set & platform_ip_set)
+
+
+def _extract_dsn_path_and_query(raw_url: str) -> tuple[str, str]:
+    """从 DSN（兼容 libpq 逗号分隔多主机）中提取路径与查询字符串。"""
+    if "://" not in raw_url:
+        return "", ""
+    _scheme, remainder = raw_url.split("://", 1)
+    sep_idx = len(remainder)
+    for sep in ("/", "?", "#"):
+        idx = remainder.find(sep)
+        if idx != -1 and idx < sep_idx:
+            sep_idx = idx
+    suffix = remainder[sep_idx:]
+    parsed = urlparse(f"http://placeholder{suffix}")
+    return parsed.path or "", parsed.query or ""
 
 
 def _assert_not_platform_pg_target(
@@ -399,20 +508,21 @@ def _assert_not_platform_pg_target(
 ) -> None:
     if not platform_db_url or not platform_db_url.strip():
         return
-    parsed = urlparse(platform_db_url.strip())
-    if parsed.scheme not in {"postgresql", "postgres", "postgresql+psycopg"}:
+    cleaned = platform_db_url.strip()
+    scheme = cleaned.split("://", 1)[0].lower() if "://" in cleaned else ""
+    if scheme != "postgres" and not scheme.startswith("postgresql"):
         return
-    p_host = parsed.hostname
-    if not p_host:
+    path_part, _query = _extract_dsn_path_and_query(cleaned)
+    p_db = path_part.lstrip("/") or "postgres"
+    if dbname != p_db:
         return
-    p_port = int(parsed.port or 5432)
-    p_db = (parsed.path or "").lstrip("/") or "postgres"
-    if port == p_port and dbname == p_db and _hosts_may_alias_same_endpoint(
-        host, pinned_ips, p_host, port
+    for p_host, p_port in _extract_authority_host_ports(
+        cleaned, default_port=5432, allow_multi_host=True
     ):
-        raise DataCheckError(
-            "PostgreSQL data source is forbidden from querying the platform database"
-        )
+        if port == p_port and _hosts_may_alias_same_endpoint(host, pinned_ips, p_host, port):
+            raise DataCheckError(
+                "PostgreSQL data source is forbidden from querying the platform database"
+            )
 
 
 def _assert_not_platform_redis_target(
@@ -424,20 +534,29 @@ def _assert_not_platform_redis_target(
 ) -> None:
     if not platform_redis_url or not platform_redis_url.strip():
         return
-    parsed = urlparse(platform_redis_url.strip())
-    if parsed.scheme not in {"redis", "rediss"}:
+    cleaned = platform_redis_url.strip()
+    scheme = cleaned.split("://", 1)[0].lower() if "://" in cleaned else ""
+    if scheme not in {"redis", "rediss"}:
         return
-    p_host = parsed.hostname
-    if not p_host:
+    path_part, query_part = _extract_dsn_path_and_query(cleaned)
+    p_db = 0
+    path_db = path_part.lstrip("/")
+    if path_db.isdigit():
+        p_db = int(path_db)
+    else:
+        for qk, qv in parse_qsl(query_part, keep_blank_values=False):
+            if qk.lower() == "db" and qv.isdigit():
+                p_db = int(qv)
+                break
+    if db_index != p_db:
         return
-    p_port = int(parsed.port or 6379)
-    p_db = int((parsed.path or "/0").lstrip("/") or "0")
-    if port == p_port and db_index == p_db and _hosts_may_alias_same_endpoint(
-        host, pinned_ips, p_host, port
+    for p_host, p_port in _extract_authority_host_ports(
+        cleaned, default_port=6379, allow_multi_host=False
     ):
-        raise DataCheckError(
-            "Redis data source is forbidden from querying the platform Redis instance"
-        )
+        if port == p_port and _hosts_may_alias_same_endpoint(host, pinned_ips, p_host, port):
+            raise DataCheckError(
+                "Redis data source is forbidden from querying the platform Redis instance"
+            )
 
 
 def _execute_postgres_check(

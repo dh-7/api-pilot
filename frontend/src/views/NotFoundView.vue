@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import { NButton, NSpace } from 'naive-ui';
 import { ArrowLeft, Compass, FolderKanban } from 'lucide-vue-next';
 
 const router = useRouter();
+const { t } = useI18n();
 </script>
 
 <template>
@@ -13,18 +15,18 @@ const router = useRouter();
         <Compass :size="15" />
         <span>404</span>
       </div>
-      <h1 class="ap-not-found-title">页面不存在</h1>
+      <h1 class="ap-not-found-title">{{ t('notFound.title') }}</h1>
       <p class="ap-not-found-desc">
-        你访问的路由地址无效或对应资源已被移除，可返回上一页或回到项目广场继续操作。
+        {{ t('notFound.description') }}
       </p>
       <NSpace justify="center" :size="10">
         <NButton @click="router.back()">
           <template #icon><ArrowLeft :size="14" /></template>
-          返回上一页
+          {{ t('notFound.backPrev') }}
         </NButton>
         <NButton type="primary" @click="router.push('/projects')">
           <template #icon><FolderKanban :size="14" /></template>
-          返回项目广场
+          {{ t('notFound.goProjects') }}
         </NButton>
       </NSpace>
     </div>

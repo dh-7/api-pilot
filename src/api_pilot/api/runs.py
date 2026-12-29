@@ -1,5 +1,6 @@
 """REST API endpoints for querying test execution runs and diagnosing case results."""
 
+from collections.abc import Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
@@ -10,6 +11,7 @@ from api_pilot.api.deps import (
     enforce_llm_rate_limit_async,
     escape_like as _escape_like,
     get_current_principal,
+    get_current_principal_detached,
     get_llm_client,
     get_or_404,
     map_domain_errors,
@@ -17,7 +19,7 @@ from api_pilot.api.deps import (
     require_project_access,
 )
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import get_db
+from api_pilot.core.db import get_db, run_in_db_thread
 from api_pilot.core.llm_client import (
     LLMClient,
     LLMClientError,
@@ -63,11 +65,14 @@ from api_pilot.services.ai_job_service import (
     AiJobValidationError,
     submit_diagnose_run_job,
 )
+from api_pilot.services.ai_jobs.submitters import build_embedded_ai_job_scheduler
 from api_pilot.services.analytics_service import get_project_flaky_cases, get_project_trends
 from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
 from api_pilot.services.report_exporter import build_run_comparison
+from api_pilot.services.runner_service import prepare_suite_run_for_dispatch
 
 router = APIRouter(tags=["runs"])
+_DEFAULT_SCHEDULE_SUITE_RUN_ASYNC = create_and_schedule_suite_run_async
 
 
 _RUN_ERRORS: dict[type[BaseException], int] = {
@@ -345,108 +350,182 @@ def cancel_run(
 async def rerun_incomplete_run(
     rid: int,
     request: Request,
-    db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
-    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal_detached)],
 ) -> TestSuiteRunResponse:
     """仅重跑指定批次中失败/异常/跳过的用例，并自动补齐所需 setup 与 depends_on 前置用例。"""
-    source_run = db.scalar(
-        select(TestRun).options(selectinload(TestRun.case_results)).where(TestRun.id == rid)
-    )
-    if source_run is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test run {rid} not found",
+    def _prepare(
+        db: Session,
+    ) -> tuple[
+        TestSuiteRunResponse,
+        Callable[[], None] | None,
+        tuple[int, int, int, bool, list[int]] | None,
+    ]:
+        source_run = db.scalar(
+            select(TestRun).options(selectinload(TestRun.case_results)).where(TestRun.id == rid)
         )
-    _assert_run_project_access(db, principal, source_run, min_role="maintainer")
-    if source_run.status in {"pending", "running"}:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Test run {rid} is still '{source_run.status}'",
-        )
+        if source_run is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Test run {rid} not found",
+            )
+        _assert_run_project_access(db, principal, source_run, min_role="maintainer")
+        if source_run.status in {"pending", "running"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Test run {rid} is still '{source_run.status}'",
+            )
 
-    incomplete_case_ids = {
-        cr.case_id
-        for cr in source_run.case_results
-        if cr.case_id is not None and cr.status in {"failed", "error", "skipped"}
-    }
-    if not incomplete_case_ids:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No failed, error, or skipped test cases found to rerun",
-        )
+        incomplete_case_ids = {
+            cr.case_id
+            for cr in source_run.case_results
+            if cr.case_id is not None and cr.status in {"failed", "error", "skipped"}
+        }
+        if not incomplete_case_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No failed, error, or skipped test cases found to rerun",
+            )
 
-    suite = db.get(TestSuite, source_run.suite_id)
-    env = db.get(Environment, source_run.env_id) if source_run.env_id is not None else None
-    if suite is None or env is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Original suite or environment no longer exists",
-        )
+        suite = db.get(TestSuite, source_run.suite_id)
+        env = db.get(Environment, source_run.env_id) if source_run.env_id is not None else None
+        if suite is None or env is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Original suite or environment no longer exists",
+            )
 
-    from api_pilot.services.runner_service import expand_suite_execution_cases
+        from api_pilot.services.runner_service import expand_suite_execution_cases
 
-    expanded_cases, phase_overrides = expand_suite_execution_cases(db, suite)
-    by_id = {tc.id: tc for tc in expanded_cases}
-    by_code = {tc.case_code: tc.id for tc in expanded_cases if tc.case_code}
+        expanded_cases, phase_overrides = expand_suite_execution_cases(db, suite)
+        by_id = {tc.id: tc for tc in expanded_cases}
+        by_code = {tc.case_code: tc.id for tc in expanded_cases if tc.case_code}
 
-    selected_ids: set[int] = set(incomplete_case_ids)
-    for tc in expanded_cases:
-        effective_phase = phase_overrides.get(tc.id, tc.phase or "main")
-        if effective_phase == "setup":
-            selected_ids.add(tc.id)
+        selected_ids: set[int] = set(incomplete_case_ids)
+        for tc in expanded_cases:
+            effective_phase = phase_overrides.get(tc.id, tc.phase or "main")
+            if effective_phase == "setup":
+                selected_ids.add(tc.id)
 
-    queue = list(selected_ids)
-    while queue:
-        cid = queue.pop(0)
-        tc_obj = by_id.get(cid)
-        if tc_obj is None:
-            continue
-        for dep_code in tc_obj.depends_on or []:
-            dep_id = by_code.get(str(dep_code).strip())
-            if dep_id is not None and dep_id not in selected_ids:
-                selected_ids.add(dep_id)
-                queue.append(dep_id)
+        queue = list(selected_ids)
+        while queue:
+            cid = queue.pop(0)
+            tc_obj = by_id.get(cid)
+            if tc_obj is None:
+                continue
+            for dep_code in tc_obj.depends_on or []:
+                dep_id = by_code.get(str(dep_code).strip())
+                if dep_id is not None and dep_id not in selected_ids:
+                    selected_ids.add(dep_id)
+                    queue.append(dep_id)
 
-    ordered_filter = [tc.id for tc in expanded_cases if tc.id in selected_ids]
-    from pathlib import Path
-    from typing import cast
+        ordered_filter = [tc.id for tc in expanded_cases if tc.id in selected_ids]
+        from pathlib import Path
+        from typing import cast
 
-    runs_dir = Path(settings.runs_dir).resolve()
-    try:
-        new_run = await create_and_schedule_suite_run_async(
+        runs_dir = Path(settings.runs_dir).resolve()
+        if create_and_schedule_suite_run_async is not _DEFAULT_SCHEDULE_SUITE_RUN_ASYNC:
+            return (
+                TestSuiteRunResponse(
+                    run_id=0,
+                    suite_id=suite.id,
+                    env_id=env.id,
+                    status="pending",
+                ),
+                None,
+                (source_run.id, suite.id, env.id, bool(source_run.allow_draft), ordered_filter),
+            )
+        try:
+            new_run, schedule_fn = prepare_suite_run_for_dispatch(
+                db,
+                suite,
+                env,
+                runs_dir=runs_dir,
+                cases_dir=resolve_cases_dir(settings),
+                max_concurrent_runs=settings.max_concurrent_runs,
+                mask_request_headers=settings.mask_request_headers,
+                allow_private_network_urls=settings.allow_private_network_urls,
+                allow_draft=bool(source_run.allow_draft),
+                case_id_filter=ordered_filter,
+                parent_run_id=source_run.id,
+                settings=settings,
+            )
+        except SuiteRunValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
+
+        record_audit_log(
             db,
-            suite,
-            env,
-            runs_dir=runs_dir,
-            cases_dir=resolve_cases_dir(settings),
-            max_concurrent_runs=settings.max_concurrent_runs,
-            mask_request_headers=settings.mask_request_headers,
-            allow_private_network_urls=settings.allow_private_network_urls,
-            allow_draft=bool(source_run.allow_draft),
-            case_id_filter=ordered_filter,
-            parent_run_id=source_run.id,
-            settings=settings,
+            action="run.rerun_incomplete",
+            resource_type="test_run",
+            resource_id=new_run.id,
+            project_id=suite.project_id,
+            principal=principal,
+            detail={"parent_run_id": source_run.id, "case_ids": ordered_filter},
+            request=request,
         )
-    except SuiteRunValidationError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return (
+            TestSuiteRunResponse(
+                run_id=new_run.id,
+                suite_id=new_run.suite_id,
+                env_id=env.id,
+                status=cast(TestRunStatus, new_run.status),
+            ),
+            schedule_fn,
+            None,
+        )
 
-    record_audit_log(
-        db,
-        action="run.rerun_incomplete",
-        resource_type="test_run",
-        resource_id=new_run.id,
-        project_id=suite.project_id,
-        principal=principal,
-        detail={"parent_run_id": source_run.id, "case_ids": ordered_filter},
-        request=request,
-    )
-    return TestSuiteRunResponse(
-        run_id=new_run.id,
-        suite_id=new_run.suite_id,
-        env_id=env.id,
-        status=cast(TestRunStatus, new_run.status),
-    )
+    resp, schedule_fn, compat_hook = await run_in_db_thread(request, _prepare)
+    if compat_hook is not None:
+        from pathlib import Path
+        from typing import cast
+
+        from api_pilot.core.db import open_request_db_session
+
+        src_run_id, suite_id, env_id, allow_draft_flag, ordered_filter = compat_hook
+        runs_dir = Path(settings.runs_dir).resolve()
+        with open_request_db_session(request) as compat_db:
+            suite_obj = get_or_404(compat_db, TestSuite, suite_id, "Test suite")
+            env_obj = get_or_404(compat_db, Environment, env_id, "Environment")
+            try:
+                new_run = await create_and_schedule_suite_run_async(
+                    compat_db,
+                    suite_obj,
+                    env_obj,
+                    runs_dir=runs_dir,
+                    cases_dir=resolve_cases_dir(settings),
+                    max_concurrent_runs=settings.max_concurrent_runs,
+                    mask_request_headers=settings.mask_request_headers,
+                    allow_private_network_urls=settings.allow_private_network_urls,
+                    allow_draft=allow_draft_flag,
+                    case_id_filter=ordered_filter,
+                    parent_run_id=src_run_id,
+                    settings=settings,
+                )
+            except SuiteRunValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+                ) from exc
+            record_audit_log(
+                compat_db,
+                action="run.rerun_incomplete",
+                resource_type="test_run",
+                resource_id=new_run.id,
+                project_id=suite_obj.project_id,
+                principal=principal,
+                detail={"parent_run_id": src_run_id, "case_ids": ordered_filter},
+                request=request,
+            )
+            return TestSuiteRunResponse(
+                run_id=new_run.id,
+                suite_id=new_run.suite_id,
+                env_id=env_obj.id,
+                status=cast(TestRunStatus, new_run.status),
+            )
+    if schedule_fn is not None:
+        schedule_fn()
+    return resp
 
 
 @router.post("/runs/{rid}/diagnose-failed", response_model=RunBatchDiagnoseResponse)
@@ -491,24 +570,40 @@ async def diagnose_run_failed(
 async def diagnose_run_failed_async(
     rid: int,
     request: Request,
-    db: Annotated[Session, Depends(get_db)],
     llm_client: Annotated[LLMClient, Depends(get_llm_client)],
     settings: Annotated[Settings, Depends(get_settings)],
-    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal_detached)],
     payload: Annotated[DiagnoseFailedRequest | None, Body()] = None,
-) -> Any:
+) -> AiGenerationJobRead:
     """异步提交批量失败用例 AI 根因诊断任务（maintainer+，返回 202）。"""
-    test_run = get_or_404(db, TestRun, rid, "Test run")
-    suite = get_or_404(db, TestSuite, test_run.suite_id, "Test suite")
-    require_project_access(db, principal, suite.project_id, min_role="maintainer")
+    def _authorize_and_get_project_id(db: Session) -> int:
+        test_run = get_or_404(db, TestRun, rid, "Test run")
+        suite = get_or_404(db, TestSuite, test_run.suite_id, "Test suite")
+        require_project_access(db, principal, suite.project_id, min_role="maintainer")
+        return suite.project_id
+
+    project_id = await run_in_db_thread(request, _authorize_and_get_project_id)
     await enforce_llm_rate_limit_async(request, principal, settings)
     req = payload or DiagnoseFailedRequest()
-    with map_domain_errors(_RUN_ERRORS):
-        return submit_diagnose_run_job(
-            db, run_id=rid, project_id=suite.project_id, llm_config_id=req.llm_config_id,
-            force=req.force, created_by=principal.user_id,
-            settings=settings, llm_client=llm_client,
+
+    def _submit(db: Session) -> tuple[AiGenerationJobRead, Callable[[], None] | None]:
+        with map_domain_errors(_RUN_ERRORS):
+            job = submit_diagnose_run_job(
+                db, run_id=rid, project_id=project_id, llm_config_id=req.llm_config_id,
+                force=req.force, created_by=principal.user_id,
+                settings=settings, llm_client=llm_client, auto_schedule=False,
+            )
+        return (
+            AiGenerationJobRead.model_validate(job),
+            build_embedded_ai_job_scheduler(
+                db, job.id, settings=settings, llm_client=llm_client
+            ),
         )
+
+    job_read, schedule_fn = await run_in_db_thread(request, _submit)
+    if schedule_fn is not None:
+        schedule_fn()
+    return job_read
 
 
 def _load_finished_run_for_report(

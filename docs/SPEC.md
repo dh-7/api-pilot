@@ -5,7 +5,7 @@
 
 架构设计借鉴自以下 GitHub 开源实践：
 1. **Schemathesis (`specs/` 分层思想)**：将 OpenAPI 3.x / Swagger 2.0 解析、`$ref` 展开与深层 Schema 递归遍历隔离在 `src/api_pilot/specs/` 层，输出统一的内部契约模型与 `contract_hash`，解耦协议格式与执行引擎。
-2. **HttpRunner (步骤化 DSL 思想)**：使用声明式 YAML/JSON 用例模型描述 `request`、`extract`（5 源变量提取）、`assertions`（16 种断言）与执行控制原语（`phase`、`depends_on`、`retry`、`poll_until`），支持多接口串联时共享上下文变量 `{{var_name}}` 与安全白名单动态函数。
+2. **HttpRunner (步骤化 DSL 思想)**：使用声明式 YAML/JSON 用例模型描述 `request`、`extract`（6 源变量提取）、`assertions`（45 类断言）与执行控制原语（`phase`、`depends_on`、`retry`、`poll_until`、`pre_vars`、`post_vars`），支持多接口串联时共享上下文变量 `{{var_name}}` 与 44 项安全白名单动态函数。
 3. **TestPilotAI (生成-运行-诊断-受控自愈闭环)**：结合“Pydantic 结构化校验自动重试修复（生成期）”、“7 类多维证据 AI 根因诊断 + `real_bug` 硬护栏（诊断期）”与“Unified Diff + 隔离前置回放验证 + 版本快照一键回滚（自愈期）”，提升用例可用率与维护效率。
 
 ## 2. 标准化测试用例中间协议（`TestCaseSpec`）与 YAML 存储
@@ -65,13 +65,14 @@ assertions:
 * `coverage_points`: 可选显式覆盖点标识列表（`list[str]`），贯穿用例、YAML 与执行结果，用于精准计算 7 态覆盖率与双指标（`design_coverage_rate` / `coverage_rate` 与 `verified_pass_rate`）。
 * `load_profile`: 可选并发压测配置 `{ concurrency: 1~200, total_requests: 1~5000, timeout_seconds: 1.0~300.0 }`；配置后执行引擎在隔离 Pytest 子进程内以异步协程并发施压并输出 `load_metrics`。
 * `request`: 除 `method`、`path`、`headers`、`cookies`（显式请求 Cookie，保持跨用例零 Cookie 污染）、`query`、`json_body` 外，支持互斥可选体 `form_body`（表单键值）、`multipart_body`（声明式表单与内联文件 `{filename, content|content_base64, content_type}`）、`raw_body`（原始文本/畸形 JSON 协议探测报文）与 `graphql`（声明式 GraphQL `{query, variables, operation_name}`，强制 `POST`）、流式配置 `stream_mode: "sse"`（配 `max_events`、`stream_timeout_ms`、`stop_on_data`，与 `load_profile`/`for_each`/`poll_until`/`repeat > 1` 互斥）、单用例 `timeout_ms`（100~300000ms）、重放次数 `repeat`（1~50，默认 1）与 `repeat_rerender`、前置等待 `delay_before_ms`（0~60000ms）、非幂等保护指数退避重试 `retry`（`RetryPolicy`，默认拦截 `POST`/`PATCH` 自动重试并记录 `attempts`）以及异步状态轮询 `poll_until`（`PollConfig`，与 `repeat > 1` 互斥）。
-* `extract`: 支持 5 源变量提取 `source`（`"json" | "header" | "cookie" | "regex" | "text" | "binary"`，默认 `"json"`，兼容 `jsonpath`/`expression` 别名；SSE 场景支持 `source="text", expression="sse_concat"` 提取聚合文本及 `source="json"` 提取末帧 JSON）与 `required`、`default`、`sensitive` 选项。
-* `assertions[].type`: 支持 38 类标准断言，涵盖状态码与响应结构、数值/数组/类型/正则、Header/Body/Binary、压测与重放一致性，以及 Phase 30 新增的 5 类 SSE 流式断言（`"ttfb_lt" | "sse_event_count_gte" | "sse_any_data_contains" | "sse_concat_contains" | "sse_last_jsonpath_eq"`）；其中 `json_schema` 缺省 `expected` 时自动复用关联 `api_endpoints.response_schema` 且支持按 `error_responses` 匹配非 2xx 错误体，`body_not_contains` 防敏感/堆栈泄露。
-* 动态占位符与安全白名单函数（零 `eval`/`exec`，平衡大括号扫描器支持嵌套变量）：`{{var_name}}`（上下文/环境变量/DDT 行参数）、`{{$random_phone}}`、`{{$random_email}}`、`{{$random_str(length?)}}`、`{{$random_int(min?, max?)}}`、`{{$timestamp}}`、`{{$timestamp_ms}}`、`{{$uuid}}`、`{{$random_date(fmt?)}}`、`{{$date_offset(days?, hours?, fmt?)}}`、`{{$md5(...)}}`、`{{$sha256(...)}}`、`{{$hmac_sha256(key, msg)}}`、`{{$base64_encode(...)}}`、`{{$base64_decode(...)}}`。
+* `extract`: 支持 6 源变量提取 `source`（`"json" | "header" | "cookie" | "regex" | "text" | "binary"`，默认 `"json"`，兼容 `jsonpath`/`expression` 别名；SSE 场景支持 `source="text", expression="sse_concat"` 提取聚合文本及 `source="json"` 提取末帧 JSON）与 `required`、`default`、`sensitive` 选项。
+* `assertions[].type`: 支持 **45 类**标准断言，涵盖状态码与响应结构、数值/数组/类型/正则、Header/Body/Binary、压测与重放一致性、5 类 SSE 流式断言、4 类 WebSocket 断言与 3 类变量断言（`var_eq`、`var_contains`、`var_jsonpath_eq`）；其中 `json_schema` 缺省 `expected` 时自动复用关联 `api_endpoints.response_schema` 且支持按 `error_responses` 匹配非 2xx 错误体，`body_not_contains` 防敏感/堆栈泄露。
+* 动态占位符与安全白名单函数（零 `eval`/`exec`，平衡大括号扫描器支持嵌套变量，共 **44 项**）：涵盖随机/时间/UUID、编码与哈希、AES-CBC/GCM、SM3/SM4-CBC、RSA-OAEP/PSS/PKCS1、JWT、`$canonical_json`、`$calc` 纯 AST 四则表达式与 ReDoS 安全正则提取 `$regex_extract`（完整注册表见 `src/api_pilot/engine/functions.py` 与 `frontend/src/utils/templateCatalog.ts`）。
 * **参数化 / 数据驱动（DDT）**：用例支持可选 `parameters`（内联参数行列表 `list[dict]`）与 `data_file`（相对 `{CASES_DIR}/project_{project_id}/` 的 YAML 数据集路径，如 `data/orders.yaml`）；运行期按行展开执行（变量优先级：`行参数 row_vars` > `提取上下文 context_vars` > `环境 global_vars`），支持 `assertions[].expected` / `target` 使用 `{{var}}` 动态渲染；`exhaustive` 模式可基于深层 Schema 遍历与 IPOG Pairwise 算法自动合成涵盖 Header/Cookie/Query/Body/Form/Multipart 与嵌套字段变异的 DDT 矩阵。
 * **YAML 持久化路径与原子写入**：单条用例以独立 `.yaml` 文件存储于 `{CASES_DIR}/project_{project_id}/{case_code}_{id}.yaml`（默认 `CASES_DIR=./cases`，同项目 `case_code` 冲突自动递增后缀消歧）；项目数据文件位于 `{CASES_DIR}/project_{project_id}/data/*.yaml`；环境、测试集与展开契约快照同步至 `environments.yaml`、`suites.yaml` 与 `contracts.yaml`。所有 YAML/DDT 文件采用同目录临时文件 + `os.replace` 原子写入。
 
-## 3. 数据库表设计（SQLite / SQLAlchemy 2.0）
+## 3. 数据库表设计（SQLite / PostgreSQL 16 + SQLAlchemy 2.0，当前 Alembic 单轨基线 `V017`）
+> 以下为核心业务基础 11 表；生产认证/RBAC/审计/用量/DDT/异步 AI 任务/契约 Mock/任务级 LLM 路由等企业扩展表见第 4 节与 `alembic/versions/`（总计 V001~V017）。
 1. `projects`: `id`, `name`, `description`, `created_at`
 2. `environments`: `id`, `project_id`(FK), `name`, `base_url`, `global_vars`(JSON), `created_at`
 3. `llm_configs`: `id`, `name`, `provider`, `base_url`, `api_key`, `model`, `is_default`, `created_at`（支持动态配置 DeepSeek/通义/OpenAI 等云端 API；查询接口返回脱敏后的 `api_key_masked`）
@@ -248,7 +249,7 @@ assertions:
 
 ### 4.11 Phase 15 极致测试 UX 工作台（零 Schema 变更，ADR-027）
 - **交互式单用例调试与环境鉴权自检底座（100% 隔离子进程）**：
-  - 保持数据库 `V011` 表结构与依赖零变更，[isolated_executor.py](file:///d:/Projects/api-pilot/src/api_pilot/services/isolated_executor.py) 新增纯字典 `build_raw_env_execution_payload`（在 `db.rollback()` 归还连接池前提取 ORM 属性），[debug_service.py](file:///d:/Projects/api-pilot/src/api_pilot/services/debug_service.py) 使用 `WeakKeyDictionary[AbstractEventLoop, ...]` 按事件循环隔离并发信号量并复用 `enforce_debug_rate_limit_async`（`RATE_LIMIT_DEBUG_PER_MINUTE=60`）。
+  - 保持数据库 `V011` 表结构与依赖零变更，[isolated_executor.py](../src/api_pilot/services/isolated_executor.py) 新增纯字典 `build_raw_env_execution_payload`（在 `db.rollback()` 归还连接池前提取 ORM 属性），[debug_service.py](../src/api_pilot/services/debug_service.py) 使用 `WeakKeyDictionary[AbstractEventLoop, ...]` 按事件循环隔离并发信号量并复用 `enforce_debug_rate_limit_async`（`RATE_LIMIT_DEBUG_PER_MINUTE=60`）。
   - 新增 `POST /api/v1/projects/{pid}/cases/debug`（`maintainer+`，`Cache-Control: no-store`）：支持已存用例或未保存草稿、0~5 条前置链路串跑（强行归置 `setup -> main` + 哨兵 `case_id=-1` 防 `phase` 乱序）、`persist_cookies`、单行 `dataset_row_index` DDT 调试；前置与目标全量拦截 `load_profile`（`422`）并封顶 `repeat <= 5`、`retry <= 2`、`delay_before_ms <= 5000`、`timeout_ms <= 30000`、`poll_until <= 30000`、`for_each <= 10`；`test_executor.py` 通过可选 `include_extracted_vars` 回传 4 重强制脱敏提取变量预览（含 `<4` 字符敏感提取与 `for_each` 全迭代合并），并返回基于脱敏快照生成的 POSIX cURL。
   - 新增 `POST /api/v1/projects/{pid}/environments/test-auth`（`maintainer+`，`Cache-Control: no-store`）：支持未入库草稿或已存环境合并测试，保留 `secret_vars_masked` 对应的库内密文、按运行时 `ALLOW_PRIVATE_NETWORK_URLS` / `ALLOWED_TARGET_HOSTS` 执行 `base_url`/`service_urls`/`@alias` SSRF 静态预检，走 `test_executor.py` `mode="test_auth"`（20s 客户端 / 30s 子进程超时）仅返回 `status_code`、`duration_ms` 与 `token_preview: "*** (len=N)"`（绝不泄露明文 Token）。
 - **模块目录树与一键克隆**：
@@ -256,11 +257,11 @@ assertions:
   - 新增 `POST /api/v1/cases/{cid}/clone`（`maintainer+`，`201`）：深拷贝全量字段并将 `yaml_path` 置 `None`（防覆盖原用例磁盘 YAML）、`version=1`、`contract_fingerprint=None`、`review_status="draft"`，自动生成唯一 `case_code` 与独立 YAML 并写入 `case.clone` 审计日志。
 - **前端一体化调试与可视化工作台**：
   - 全局上下文：`project.ts` 按项目维度记忆 `activeEnvId`（登出/401 自动清理），`AppShell.vue` 顶栏内置环境切换器与环境变量速览 Popover（点击一键复制 `{{var}}` / `@alias/`）。
-  - 双栏即时试跑与点选：[CaseFormDrawer.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/CaseFormDrawer.vue) 与 [EndpointsView.vue](file:///d:/Projects/api-pilot/frontend/src/views/EndpointsView.vue) 集成 [ResponseInspector.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/ResponseInspector.vue) 与 [JsonTreePicker.vue](file:///d:/Projects/api-pilot/frontend/src/components/common/JsonTreePicker.vue)，支持 `Ctrl+Enter` 试跑、悬停响应 JSON/Header 一键 `+ 提取` / `+ 断言`（对 `jsonpath_*` 混合断言中的纯数字字符串通过双引号字面量保持类型无损，同时零污染纯字符串断言）、YAML 模式同步调试与回写；新增 [AuthConfigEditor.vue](file:///d:/Projects/api-pilot/frontend/src/components/environments/AuthConfigEditor.vue)、[MultipartBodyEditor.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/MultipartBodyEditor.vue)、[CaseAdvancedPanel.vue](file:///d:/Projects/api-pilot/frontend/src/components/cases/CaseAdvancedPanel.vue)、21 动态函数助手 [TemplateInsertPopover.vue](file:///d:/Projects/api-pilot/frontend/src/components/common/TemplateInsertPopover.vue) 及 [CasesView.vue](file:///d:/Projects/api-pilot/frontend/src/views/CasesView.vue) 左树右表/一键克隆/批量加入测试集。
+  - 双栏即时试跑与点选：[CaseFormDrawer.vue](../frontend/src/components/cases/CaseFormDrawer.vue) 与 [EndpointsView.vue](../frontend/src/views/EndpointsView.vue) 集成 [ResponseInspector.vue](../frontend/src/components/cases/ResponseInspector.vue) 与 [JsonTreePicker.vue](../frontend/src/components/common/JsonTreePicker.vue)，支持 `Ctrl+Enter` 试跑、悬停响应 JSON/Header 一键 `+ 提取` / `+ 断言`（对 `jsonpath_*` 混合断言中的纯数字字符串通过双引号字面量保持类型无损，同时零污染纯字符串断言）、YAML 模式同步调试与回写；新增 [AuthConfigEditor.vue](../frontend/src/components/environments/AuthConfigEditor.vue)、[MultipartBodyEditor.vue](../frontend/src/components/cases/MultipartBodyEditor.vue)、[CaseAdvancedPanel.vue](../frontend/src/components/cases/CaseAdvancedPanel.vue)、动态函数助手 [TemplateInsertPopover.vue](../frontend/src/components/common/TemplateInsertPopover.vue) 及 [CasesView.vue](../frontend/src/views/CasesView.vue) 左树右表/一键克隆/批量加入测试集。
 
 ### 4.12 Phase 16 生产收口、通知与工作台升级、多场景评测与后端首批拆包（零 Schema 变更，ADR-028/029）
 - **阶段一（分页止血）**：`GET /api/v1/projects/{pid}/cases` 增补 `ids`（去重上限 200、`INT4` 校验、跨项目静默过滤）与 `module_prefix`（双库 `escape="\\"`），`module` 归一化限制 `<= 100` 字符；`SuitesView`/`SuiteCaseSorter`/`ProjectOverviewView` 消除全量无分页拉取。
-- **阶段二（真实实战验证）**：修复 Linux `strftime` 非法指令跨平台校验并产出 [DOGFOODING_REPORT.md](file:///d:/Projects/api-pilot/docs/DOGFOODING_REPORT.md)。
+- **阶段二（真实实战验证）**：修复 Linux `strftime` 非法指令跨平台校验并产出 [DOGFOODING_REPORT.md](archive/DOGFOODING_REPORT.md)。
 - **阶段三（3A 留存安全网 + 3B 抽屉拆包）**：零迁移支持飞书/钉钉/企微卡片（流式 `64 KiB` 截断、`max_redirects=0`、识别 HTTP 200 业务码、`PUBLIC_BASE_URL` 校验）、`POST /api/v1/projects/{pid}/schedules/test-notify`（`maintainer+`、`10 次/分` 限流、`no-store`、跨项目 IDOR 404、`viewer` 脱敏）；新增 `NTree` 多级目录树、空项目 3 步引导、全通道幂等 SSRF 中文排障提示与跨平台 Playwright 4 条黄金路径 CI；并入修复 SSRF/断路器拦截零虚耗配额与 H5 未授权头保护；`CaseFormDrawer.vue` 受控拆包精简至 `539` 行。
 - **阶段四（`eval-llm` 扩容、AI/HAR 调优与后端首批绞杀者拆包）**：
   - `upsert_parsed_endpoints` 新增 `preserve_existing_metadata: bool = False`，`import_har_to_project` 显式传 `True`，仅填空缺字段绝不覆写既有 OpenAPI 权威 `summary`/`description`/`tags`/`request_schema`/`response_schema`/`contract_hash`。
@@ -358,7 +359,7 @@ assertions:
 - **轻量无侵入 HTTP 录制代理与访问日志导入（`api-pilot record`，`src/api_pilot/recorder/`）**：
   - 纯用户态零新增依赖（`starlette` + `uvicorn` + `httpx`），绝不引入 eBPF 或特权容器依赖；`--listen` 强制仅允许本机回环地址（`127.0.0.1`/`localhost`/`::1`），`--target` 封禁云元数据与转发自环；透传时不破坏业务请求，录制环节复用 `har_parser.py` 与 `redact.py` 过滤静态资源、剥离危险头（`Cookie`/`Set-Cookie`/`X-CSRF-Token`/`Proxy-Authorization`）、双端脱敏请求与响应敏感凭据，并按 `(method, normalized_path)`（自动归一化整数 ID/UUID/长十六进制 ID）择优保留 `2xx JSON` 代表样本。
   - 支持原子 `0o600` 导出标准 HAR 1.2（`--har-out`）、通过 API Token 安全推送至 `POST /api/v1/projects/{pid}/import/har`（自动受服务端 `preserve_existing_metadata=True` 保护，绝不覆盖权威 OpenAPI 契约），以及可选 `--from-access-log` 线性无回溯解析 Nginx Combined 与 JSON Lines 访问日志。
-  - 配套集成文档见 [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md)。
+  - 配套集成文档见 [docs/MCP_INTEGRATION.md](MCP_INTEGRATION.md)。
 
 ### 4.22 Phase 28 持久化领域业务上下文、任务级模型分层路由与安全草稿试跑分流（`V015`，ADR-042）
 - **数据库增量迁移（`V015`）**：
@@ -452,6 +453,12 @@ assertions:
   - `api-pilot sync-context --repo <dir> [--dry-run] [--out <json>] [--server <url>] [--project-id <id>] [--api-token <token>]`：纯静态只读扫描（Python AST + TS/JS/Java/Go 线性正则，单文件 `<= 512 KiB`、默认最多 500 文件、跳过依赖与测试目录，绝不 import/exec/eval 目标代码），输出脱敏后的项目级/端点级 `DomainContextSpec`，并通过 `PUT /api/v1/projects/{pid}/domain-context` 与 `PUT /api/v1/endpoints/{eid}/domain-context` 幂等同步。
   - `api-pilot record --mode forward --synthesize-flow [out.json] --as-mock`：组合正向多目标代理录制、跨请求串联与 HAR 转 Mock 推送。
 - **MCP 10 Tools 边界**：工具集收敛为 10 个核心工具（`list_project_resources`、`list_project_endpoints`、`import_or_diff_openapi`、`import_recorded_har`、`sync_domain_context`、`debug_case`、`run_suite`、`get_run_summary`、`diagnose_case_result`、`propose_and_verify_repair`）；严格 Thin HTTP Wrapper（禁止导入 DB/ORM/Service 模块）、项目级 `ap_live_` Token/可选本地匿名豁免、复用服务端 RBAC/审计/限流/SSRF/隔离执行；仍严禁暴露删除操作、服务端文件路径与自动 `apply` 修复。
+
+### 4.29 `v1.1.0` 生产高可用加固与开源分发契约（零迁移，ADR-049）
+- **子进程凭据隔离与防自查增强**：`strip_dsn_credentials` 在构建执行器载荷时剥离平台 PG/Redis 明文凭据（兼容 libpq 多主机与 Redis `?db=N`，并预先解析相对 SQLite 路径）；`engine/data_checker.py` 对 IPv4-mapped IPv6 与完整 `127.0.0.0/8` 回环段做归一化并按整实例 `(host, port)` 禁止自查平台库与平台 Redis。
+- **PostgreSQL 连接池与超时治理**：新增 `DB_POOL_TIMEOUT_SECONDS`（默认 30）、`DB_CONNECT_TIMEOUT_SECONDS`（默认 10）、`DB_STATEMENT_TIMEOUT_MS`（默认 30000）、`DB_IDLE_IN_TRANSACTION_TIMEOUT_MS`（默认 60000）；Alembic 迁移、在线热备/恢复及 500 行分批清理豁免语句超时并在 `tar.gz` 压缩或扫盘前释放事务；API Token `last_used_at` 采用 60 秒内存节流与标量提取防回滚懒加载。
+- **无 RWX 多副本防分裂与第 17 个 CLI 子命令**：新增 `BACKUP_STORAGE_SHARED`（默认 `true`）；在 `RUN_DISPATCH_MODE=worker` 且 `BACKUP_STORAGE_SHARED=false` 时，Web 备份接口统一返回 HTTP `503`、`MaintenanceTicker` 跳过本机定时备份、改由独立 K8s `CronJob`（`deploy/k8s/backup-cronjob.example.yaml`）运行 `api-pilot backup` 写向专属 RWO PVC；每个 Worker 节点独立周期清理本机 `/data/runs` 孤儿目录；`YAML_MIRROR_ENABLED=false` 时 `portable_yaml.py` 零本地写盘且 `/health/ready` 豁免 `cases_dir`。
+- **PEP 517 发行与前端双语底座**：`pyproject.toml` 使用 `hatchling>=1.27.0` + PEP 639 元数据，Wheel 内嵌 `api_pilot/_alembic_assets/` 实现脱离源码树运行 CLI 与迁移（前端完整 Web UI 随 Docker 镜像或源码构建交付）；CLI 顶层支持 `-V`/`--version`；前端补齐 44 项动态函数并接入 `vue-i18n` 实现登录页、核心导航壳层、环境切换器、AI 任务抽屉与项目广场中英双语实时切换。
 
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。

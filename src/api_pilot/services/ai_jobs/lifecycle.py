@@ -241,14 +241,11 @@ def _finalize_ai_job(
         return won
 
 
-async def cancel_ai_generation_job(
+def mark_ai_job_cancel_requested_db(
     db: Session,
     job_id: int,
-    *,
-    settings: Settings | None = None,
-) -> AiGenerationJob:
-    """取消排队中或运行中的异步 AI 生成任务并触发即时中断信号。"""
-    active_settings = settings or get_settings()
+) -> tuple[bool, AiGenerationJob]:
+    """同步写入 AI 任务取消状态（pending 直终态、running 标记中止），返回 (wait_running, job)。"""
     job = db.get(AiGenerationJob, job_id)
     if job is None:
         raise AiJobNotFoundError(f"AI generation job {job_id} not found")
@@ -257,7 +254,6 @@ async def cancel_ai_generation_job(
             f"AI generation job {job_id} is already in terminal state '{job.status}'"
         )
 
-    coord = get_coordinator(active_settings)
     now = utc_now()
     db_now = _db_time(db, now)
 
@@ -281,14 +277,10 @@ async def cancel_ai_generation_job(
         )
         db.commit()
         if int(getattr(res, "rowcount", 0) or 0) == 1:
-            await asyncio.to_thread(coord.publish_ai_job_cancel, job_id)
-            handle = _active_ai_jobs.get(job_id)
-            if handle is not None:
-                handle.request_cancel()
             db.expire_all()
             refreshed = db.get(AiGenerationJob, job_id)
             assert refreshed is not None
-            return refreshed
+            return False, refreshed
 
     running_upd = db.execute(
         update(AiGenerationJob)
@@ -313,15 +305,44 @@ async def cancel_ai_generation_job(
             raise AiJobCancelConflictError(
                 f"AI generation job {job_id} is already in terminal state '{latest.status}'"
             )
-    await asyncio.to_thread(coord.publish_ai_job_cancel, job_id)
+    db.expire_all()
+    refreshed = db.get(AiGenerationJob, job_id)
+    assert refreshed is not None
+    return True, refreshed
 
+
+async def dispatch_ai_job_cancel_signal(
+    job_id: int,
+    *,
+    wait_running_task: bool,
+    settings: Settings | None = None,
+) -> None:
+    """在主事件循环中广播分布式取消信号并中断本地在途 embedded 任务句柄。"""
+    active_settings = settings or get_settings()
+    coord = get_coordinator(active_settings)
+    await asyncio.to_thread(coord.publish_ai_job_cancel, job_id)
     handle = _active_ai_jobs.get(job_id)
     if handle is not None:
         handle.request_cancel()
-        if handle.outer_task is not None and not handle.outer_task.done():
+        if wait_running_task and handle.outer_task is not None and not handle.outer_task.done():
             with suppress(Exception):
                 await asyncio.wait({handle.outer_task}, timeout=0.35)
 
+
+async def cancel_ai_generation_job(
+    db: Session,
+    job_id: int,
+    *,
+    settings: Settings | None = None,
+) -> AiGenerationJob:
+    """取消排队中或运行中的异步 AI 生成任务并触发即时中断信号。"""
+    active_settings = settings or get_settings()
+    wait_running_task, _marked = mark_ai_job_cancel_requested_db(db, job_id)
+    await dispatch_ai_job_cancel_signal(
+        job_id,
+        wait_running_task=wait_running_task,
+        settings=active_settings,
+    )
     db.expire_all()
     refreshed = db.get(AiGenerationJob, job_id)
     assert refreshed is not None

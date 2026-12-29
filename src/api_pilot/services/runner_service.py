@@ -478,18 +478,22 @@ async def create_and_schedule_suite_run_async(
     if runtime_settings.run_dispatch_mode == "worker":
         return test_run
 
-    input_path = runs_dir / str(test_run.id) / "input.json"
+    run_id = int(test_run.id)
+    input_path = runs_dir / str(run_id) / "input.json"
     session_factory = session_factory_from_db(db)
+    # 仅释放无脏改动的只读事务（不调用 rollback 以免过期 ORM 实例引发事件循环二次 SELECT）
+    if db.in_transaction() and not db.new and not db.dirty and not db.deleted:
+        db.commit()
     try:
         await asyncio.to_thread(_write_sanitized_input_sync, input_path, sanitized_payload)
     except Exception:
         await asyncio.to_thread(
-            _mark_run_failed, session_factory, test_run.id, worker_id="embedded"
+            _mark_run_failed, session_factory, run_id, worker_id="embedded"
         )
         raise
     _schedule_embedded_run_task(
         db,
-        test_run_id=test_run.id,
+        test_run_id=run_id,
         runs_dir=runs_dir,
         input_payload=input_payload,
         planned_items=planned_items,

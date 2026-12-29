@@ -17,6 +17,7 @@ from api_pilot.services.report_exporter import (
 )
 from api_pilot.services.runner.subprocess_exec import (
     _build_subprocess_env,
+    resolve_subprocess_cwd,
     resolve_subprocess_rlimit_kwargs,
 )
 
@@ -76,6 +77,7 @@ def _execute_run_with_timeout(
                     "-",
                     str(out_path),
                 ],
+                cwd=resolve_subprocess_cwd(Path(tmp_dir)),
                 input=stdin_payload,
                 env=proc_env,
                 capture_output=True,

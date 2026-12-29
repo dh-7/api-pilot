@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NAlert,
@@ -20,10 +21,12 @@ import { useProjectStore } from '@/stores/project';
 
 const route = useRoute();
 const router = useRouter();
+const { t } = useI18n();
 const message = useMessage();
 const appStore = useAppStore();
 const authStore = useAuthStore();
 const projectStore = useProjectStore();
+const appVersion = __APP_VERSION__;
 
 const form = reactive({
   username: '',
@@ -33,14 +36,14 @@ const submitting = ref(false);
 const retryingStatus = ref(false);
 const errorText = ref('');
 
-const telemetryRows = [
+const telemetryRows = computed(() => [
   {
     method: 'POST',
     variant: 'post',
     path: '/api/v1/orders',
     status: '200 OK',
     latency: '38 ms',
-    note: '4/4 断言通过 · 提取 order_id',
+    note: t('login.telemetryOk1'),
     ok: true,
   },
   {
@@ -49,7 +52,7 @@ const telemetryRows = [
     path: '/api/v1/orders/{{order_id}}',
     status: '403',
     latency: '19 ms',
-    note: '越权隔离校验通过',
+    note: t('login.telemetryOk2'),
     ok: true,
   },
   {
@@ -58,10 +61,10 @@ const telemetryRows = [
     path: '/api/v1/orders (quantity=-1)',
     status: '200 ERR',
     latency: '44 ms',
-    note: 'AI 归因 real_bug · 已锁定禁自修护栏',
+    note: t('login.telemetryErr'),
     ok: false,
   },
-];
+]);
 
 async function handleRetryBootstrap(): Promise<void> {
   retryingStatus.value = true;
@@ -80,14 +83,14 @@ async function handleSubmit(): Promise<void> {
     return;
   }
   if (!form.username.trim() || !form.password) {
-    errorText.value = '请输入用户名和密码';
+    errorText.value = t('login.emptyCredentials');
     return;
   }
   submitting.value = true;
   errorText.value = '';
   try {
     const user = await authStore.login(form.username.trim(), form.password);
-    message.success(`欢迎回来，${user.username}`);
+    message.success(t('login.welcomeBack', { username: user.username }));
     if (!user.must_change_password) {
       void projectStore.loadProjects();
     }
@@ -120,7 +123,7 @@ onMounted(async () => {
   try {
     const loginRes = await exchangeOidcCode(rawOidcCode);
     await authStore.loginWithToken(loginRes.access_token);
-    message.success(`SSO 登录成功，欢迎 ${loginRes.user.username}`);
+    message.success(t('login.ssoSuccess', { username: loginRes.user.username }));
     if (!loginRes.user.must_change_password) {
       void projectStore.loadProjects();
     }
@@ -135,7 +138,7 @@ onMounted(async () => {
 
 <template>
   <div class="login-shell">
-    <section class="login-showcase" aria-label="平台能力概览">
+    <section class="login-showcase" :aria-label="t('login.showcaseAria')">
       <div class="showcase-top">
         <div class="showcase-brand">
           <span class="showcase-mark">
@@ -143,13 +146,13 @@ onMounted(async () => {
           </span>
           <span class="showcase-brand-text">ApiPilot</span>
         </div>
-        <span class="showcase-badge mono-text">v1.0.0</span>
+        <span class="showcase-badge mono-text">v{{ appVersion }}</span>
       </div>
 
       <div class="showcase-body">
-        <h1 class="showcase-heading">契约驱动的接口自动化测试驾驶舱</h1>
+        <h1 class="showcase-heading">{{ t('login.heading') }}</h1>
         <p class="showcase-copy">
-          将 OpenAPI 契约解析、隔离 Pytest 串联执行、33 类响应断言、AI 根因诊断与受控自愈收拢在同一工作台，让每次接口变更都可验证、可追溯。
+          {{ t('login.copy') }}
         </p>
 
         <div class="telemetry-panel">
@@ -202,25 +205,38 @@ onMounted(async () => {
           </span>
           <span class="mobile-brand-name">ApiPilot</span>
         </div>
-        <NButton
-          size="small"
-          quaternary
-          circle
-          aria-label="切换浅色或深色主题"
-          :title="appStore.isDark ? '切换为浅色主题' : '切换为深色主题'"
-          @click="appStore.toggleTheme()"
-        >
-          <template #icon>
-            <Sun v-if="appStore.isDark" :size="16" />
-            <Moon v-else :size="16" />
-          </template>
-        </NButton>
+        <NSpace align="center" :size="6">
+          <NButton
+            size="small"
+            quaternary
+            class="mono-text"
+            data-testid="login-locale-toggle"
+            :aria-label="t('common.switchLocaleAria')"
+            :title="t('common.switchLocaleTitle')"
+            @click="appStore.toggleLocale()"
+          >
+            {{ appStore.locale === 'zh-CN' ? 'EN' : '中文' }}
+          </NButton>
+          <NButton
+            size="small"
+            quaternary
+            circle
+            :aria-label="t('common.toggleThemeAria')"
+            :title="appStore.isDark ? t('common.switchToLight') : t('common.switchToDark')"
+            @click="appStore.toggleTheme()"
+          >
+            <template #icon>
+              <Sun v-if="appStore.isDark" :size="16" />
+              <Moon v-else :size="16" />
+            </template>
+          </NButton>
+        </NSpace>
       </div>
 
       <div class="login-form-box">
         <div class="form-intro">
-          <h2 class="form-title">登录工作台</h2>
-          <p class="form-subtitle">输入平台账号密码或通过企业单点登录继续。</p>
+          <h2 class="form-title">{{ t('login.formTitle') }}</h2>
+          <p class="form-subtitle">{{ t('login.formSubtitle') }}</p>
         </div>
 
         <NAlert
@@ -229,7 +245,7 @@ onMounted(async () => {
           :bordered="true"
           style="margin-bottom: 16px"
         >
-          <div>服务鉴权状态探测失败（已安全阻断未认证访问）：{{ authStore.bootstrapError }}</div>
+          <div>{{ t('login.bootstrapFailed', { error: authStore.bootstrapError }) }}</div>
           <NButton
             size="tiny"
             type="warning"
@@ -238,7 +254,7 @@ onMounted(async () => {
             style="margin-top: 8px"
             @click="handleRetryBootstrap"
           >
-            重新检测服务
+            {{ t('login.retryDetect') }}
           </NButton>
         </NAlert>
 
@@ -247,23 +263,23 @@ onMounted(async () => {
         </NAlert>
 
         <NForm label-placement="top" @submit.prevent="handleSubmit">
-          <NFormItem label="用户名">
+          <NFormItem :label="t('login.usernameLabel')">
             <NInput
               v-model:value="form.username"
               size="large"
               autofocus
-              placeholder="请输入用户名（默认初始超管 admin）"
+              :placeholder="t('login.usernamePlaceholder')"
               autocomplete="username"
               @keyup.enter="handleSubmit"
             />
           </NFormItem>
-          <NFormItem label="密码">
+          <NFormItem :label="t('login.passwordLabel')">
             <NInput
               v-model:value="form.password"
               size="large"
               type="password"
               show-password-on="click"
-              placeholder="请输入密码"
+              :placeholder="t('login.passwordPlaceholder')"
               autocomplete="current-password"
               @keyup.enter="handleSubmit"
             />
@@ -271,12 +287,12 @@ onMounted(async () => {
           <NSpace vertical :size="12" style="margin-top: 6px">
             <NButton type="primary" block size="large" :loading="submitting" @click="handleSubmit">
               <template #icon><Lock :size="15" /></template>
-              登录工作台
+              {{ t('login.submitBtn') }}
             </NButton>
             <template v-if="authStore.oidcEnabled">
-              <NDivider style="margin: 6px 0">或使用企业单点登录</NDivider>
+              <NDivider style="margin: 6px 0">{{ t('login.ssoDivider') }}</NDivider>
               <NButton secondary block size="large" :disabled="submitting" @click="handleSsoLogin">
-                使用 {{ authStore.oidcProviderName }} 登录 (OIDC)
+                {{ t('login.ssoButton', { provider: authStore.oidcProviderName }) }}
               </NButton>
             </template>
           </NSpace>
@@ -284,7 +300,7 @@ onMounted(async () => {
       </div>
 
       <div class="login-pane-foot">
-        仅限授权成员访问 · 登录会话受 JWT 版本吊销与审计日志保护
+        {{ t('login.footerNote') }}
       </div>
     </section>
   </div>

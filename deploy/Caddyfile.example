@@ -19,7 +19,7 @@ apipilot.example.com {
 
     # 仅向内网监控段暴露 /metrics，公网来源默认拦截
     @external_metrics {
-        path /metrics
+        path /metrics /metrics/*
         not remote_ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.1
     }
     respond @external_metrics 403
@@ -27,5 +27,9 @@ apipilot.example.com {
     reverse_proxy api:8000 {
         header_up X-Real-IP {remote_host}
         header_up X-Forwarded-Proto {scheme}
+        transport http {
+            # 与 K8s Ingress / Nginx 保持一致（覆盖 LLM 180s 重试与大库备份接口）
+            response_header_timeout 300s
+        }
     }
 }

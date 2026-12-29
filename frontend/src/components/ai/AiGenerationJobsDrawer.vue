@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import {
   NAlert,
@@ -31,6 +32,7 @@ import { isAiJobActive, useAiJobsStore } from '@/stores/aiJobs';
 import { formatDateTime } from '@/utils/format';
 
 const router = useRouter();
+const { t } = useI18n();
 const message = useMessage();
 const { runAction } = useAsyncAction(message);
 const aiJobsStore = useAiJobsStore();
@@ -64,24 +66,17 @@ const STAGE_INDEX: Record<AiJobStage, number> = {
 };
 
 function getJobTypeLabel(jobType: AiJobType): string {
-  if (jobType === 'batch_endpoints') return '批量并发';
-  if (jobType === 'diagnose_run') return '批量根因诊断';
-  if (jobType === 'repair_proposal') return '受控自愈';
-  if (jobType === 'flow') return '串联流';
-  return '单接口';
+  if (jobType === 'batch_endpoints') return t('aiJobsDrawer.types.batch_endpoints');
+  if (jobType === 'diagnose_run') return t('aiJobsDrawer.types.diagnose_run');
+  if (jobType === 'repair_proposal') return t('aiJobsDrawer.types.repair_proposal');
+  if (jobType === 'flow') return t('aiJobsDrawer.types.flow');
+  return t('aiJobsDrawer.types.single_endpoint');
 }
 
 function getStatusLabel(status: AiJobStatus): string {
-  const map: Record<AiJobStatus, string> = {
-    pending: '排队中',
-    running: '执行中',
-    completed: '已完成',
-    partial_completed: '部分完成',
-    failed: '失败',
-    cancelled: '已取消',
-    interrupted: '已中断',
-  };
-  return map[status] ?? status;
+  const key = `aiJobsDrawer.statuses.${status}`;
+  const translated = t(key);
+  return translated === key ? status : translated;
 }
 
 function getStatusTagType(
@@ -120,7 +115,7 @@ async function handleCancel(job: AiGenerationJobRead): Promise<void> {
   cancellingIds.value[job.id] = true;
   await runAction(async () => {
     await aiJobsStore.cancelJob(job.id);
-    message.info(`已发送取消指令：任务 #${job.id}`);
+    message.info(t('aiJobsDrawer.cancelSent', { id: job.id }));
   });
   cancellingIds.value[job.id] = false;
 }
@@ -141,7 +136,7 @@ async function handleSavePreviewSpecs(job: AiGenerationJobRead): Promise<void> {
       });
     }
     savedPreviewJobIds.value[job.id] = true;
-    message.success(`已将 ${specs.length} 条预览用例保存为草稿`);
+    message.success(t('aiJobsDrawer.savedPreview', { count: specs.length }));
   });
   savingPreviewIds.value[job.id] = false;
 }
@@ -192,9 +187,9 @@ onBeforeUnmount(() => {
         <NSpace align="center" justify="space-between" style="width: 100%; padding-right: 8px">
           <NSpace align="center" :size="8">
             <Sparkles :size="16" />
-            <span>AI 生成任务中心</span>
+            <span>{{ t('aiJobsDrawer.title') }}</span>
             <NTag v-if="aiJobsStore.activeCount > 0" type="info" size="small" round>
-              {{ aiJobsStore.activeCount }} 个运行中
+              {{ t('aiJobsDrawer.runningCount', { count: aiJobsStore.activeCount }) }}
             </NTag>
           </NSpace>
           <NButton
@@ -204,14 +199,14 @@ onBeforeUnmount(() => {
             @click="aiJobsStore.refreshJobs()"
           >
             <template #icon><RefreshCw :size="12" /></template>
-            刷新
+            {{ t('aiJobsDrawer.refresh') }}
           </NButton>
         </NSpace>
       </template>
 
       <NEmpty
         v-if="aiJobsStore.jobs.length === 0"
-        description="当前项目暂无 AI 后台生成任务"
+        :description="t('aiJobsDrawer.empty')"
         style="padding: 48px 0"
       />
 
@@ -248,7 +243,7 @@ onBeforeUnmount(() => {
                 @click="handleCancel(job)"
               >
                 <template #icon><Ban :size="12" /></template>
-                取消
+                {{ t('aiJobsDrawer.cancel') }}
               </NButton>
             </NSpace>
           </template>
@@ -274,9 +269,9 @@ onBeforeUnmount(() => {
                     : 'process'
               "
             >
-              <NStep title="排队" />
-              <NStep title="生成补丁与校验" />
-              <NStep title="提案落库" />
+              <NStep :title="t('aiJobsDrawer.steps.queued')" />
+              <NStep :title="t('aiJobsDrawer.steps.repairPatchVerify')" />
+              <NStep :title="t('aiJobsDrawer.steps.repairPersist')" />
             </NSteps>
 
             <NSteps
@@ -291,11 +286,11 @@ onBeforeUnmount(() => {
                     : 'process'
               "
             >
-              <NStep title="排队" />
-              <NStep title="探测" />
-              <NStep title="生成" />
-              <NStep title="校验" />
-              <NStep title="落库" />
+              <NStep :title="t('aiJobsDrawer.steps.queued')" />
+              <NStep :title="t('aiJobsDrawer.steps.probe')" />
+              <NStep :title="t('aiJobsDrawer.steps.generate')" />
+              <NStep :title="t('aiJobsDrawer.steps.validate')" />
+              <NStep :title="t('aiJobsDrawer.steps.save')" />
             </NSteps>
 
             <NProgress
@@ -316,7 +311,11 @@ onBeforeUnmount(() => {
               "
             >
               {{ job.progress_completed }} / {{ job.progress_total }}
-              {{ job.job_type === 'diagnose_run' ? '条失败用例' : '接口' }}
+              {{
+                job.job_type === 'diagnose_run'
+                  ? t('aiJobsDrawer.progressUnitDiagnose')
+                  : t('aiJobsDrawer.progressUnitEndpoint')
+              }}
             </NProgress>
 
             <NAlert v-if="job.error_msg" type="error" :bordered="false" style="font-size: 12px">
@@ -332,7 +331,7 @@ onBeforeUnmount(() => {
               <NSpace align="center" :size="8" wrap>
                 <template v-if="job.job_type === 'diagnose_run'">
                   <NTag size="tiny" type="success" :bordered="false">
-                    已诊断 {{ job.result_summary?.diagnosed_count ?? 0 }} 条
+                    {{ t('aiJobsDrawer.diagnosedCount', { count: job.result_summary?.diagnosed_count ?? 0 }) }}
                   </NTag>
                   <NTag
                     v-if="(job.result_summary?.failed_count ?? 0) > 0"
@@ -340,7 +339,7 @@ onBeforeUnmount(() => {
                     type="error"
                     :bordered="false"
                   >
-                    失败 {{ job.result_summary?.failed_count }} 条
+                    {{ t('aiJobsDrawer.failedCount', { count: job.result_summary?.failed_count }) }}
                   </NTag>
                 </template>
                 <template v-else-if="job.job_type === 'repair_proposal'">
@@ -351,7 +350,7 @@ onBeforeUnmount(() => {
                     :bordered="false"
                     class="mono-text"
                   >
-                    提案 #{{ job.result_summary.proposal_id }}
+                    {{ t('aiJobsDrawer.proposalTag', { id: job.result_summary.proposal_id }) }}
                   </NTag>
                   <NTag
                     v-if="job.result_summary?.target_scope"
@@ -370,7 +369,7 @@ onBeforeUnmount(() => {
                 </template>
                 <template v-else>
                   <NTag size="tiny" type="success" :bordered="false">
-                    共生成 {{ job.result_summary?.total_cases ?? 0 }} 条
+                    {{ t('aiJobsDrawer.generatedCount', { count: job.result_summary?.total_cases ?? 0 }) }}
                   </NTag>
                   <NTag
                     v-if="(job.result_summary?.saved_case_ids?.length ?? 0) > 0"
@@ -378,7 +377,7 @@ onBeforeUnmount(() => {
                     type="info"
                     :bordered="false"
                   >
-                    已入库草稿 {{ job.result_summary?.saved_case_ids?.length }} 条
+                    {{ t('aiJobsDrawer.savedDraftCount', { count: job.result_summary?.saved_case_ids?.length }) }}
                   </NTag>
                 </template>
                 <NTag
@@ -403,7 +402,7 @@ onBeforeUnmount(() => {
                   @click="handleSavePreviewSpecs(job)"
                 >
                   <template #icon><CheckCircle2 :size="12" /></template>
-                  保存预览用例为草稿
+                  {{ t('aiJobsDrawer.savePreviewBtn') }}
                 </NButton>
                 <NButton
                   v-if="
@@ -428,7 +427,7 @@ onBeforeUnmount(() => {
                   "
                 >
                   <template #icon><ExternalLink :size="12" /></template>
-                  查看执行报告
+                  {{ t('aiJobsDrawer.viewRunReportBtn') }}
                 </NButton>
                 <NButton
                   v-if="
@@ -442,7 +441,7 @@ onBeforeUnmount(() => {
                   @click="goToCases(job)"
                 >
                   <template #icon><ExternalLink :size="12" /></template>
-                  前往用例库审核草稿
+                  {{ t('aiJobsDrawer.goCasesBtn') }}
                 </NButton>
                 <NButton
                   v-if="job.result_summary?.suite_id"
@@ -451,7 +450,7 @@ onBeforeUnmount(() => {
                   secondary
                   @click="goToSuites(job)"
                 >
-                  查看测试集 #{{ job.result_summary.suite_id }}
+                  {{ t('aiJobsDrawer.viewSuiteBtn', { id: job.result_summary.suite_id }) }}
                 </NButton>
               </NSpace>
             </NSpace>
@@ -462,11 +461,11 @@ onBeforeUnmount(() => {
               (job.result_summary?.quality_warnings?.length ?? 0) > 0 ||
               (job.result_summary?.probe_observations?.length ?? 0) > 0
             ">
-              <NCollapseItem title="查看明细、探测与质量告警" :name="`detail-${job.id}`">
+              <NCollapseItem :title="t('aiJobsDrawer.detailCollapse')" :name="`detail-${job.id}`">
                 <NSpace vertical :size="8">
                   <div style="font-size: 11px; opacity: 0.7">
-                    创建于 {{ formatDateTime(job.created_at) }}
-                    <span v-if="job.worker_id"> · 执行节点 {{ job.worker_id }}</span>
+                    {{ t('aiJobsDrawer.createdAt', { time: formatDateTime(job.created_at) }) }}
+                    <span v-if="job.worker_id"> · {{ t('aiJobsDrawer.workerNode', { worker: job.worker_id }) }}</span>
                   </div>
 
                   <div
@@ -497,7 +496,11 @@ onBeforeUnmount(() => {
                               : 'warning'
                         "
                       >
-                        {{ item.status === 'completed' ? `${item.cases_count} 条` : item.status }}
+                        {{
+                          item.status === 'completed'
+                            ? t('aiJobsDrawer.casesCountTag', { count: item.cases_count })
+                            : item.status
+                        }}
                       </NTag>
                       <span v-if="item.error_msg" style="color: #ef4444">{{ item.error_msg }}</span>
                     </NSpace>
@@ -506,19 +509,28 @@ onBeforeUnmount(() => {
                   <NAlert
                     v-if="(job.result_summary?.probe_observations?.length ?? 0) > 0"
                     type="info"
-                    title="实测响应探测观测"
+                    :title="t('aiJobsDrawer.probeTitle')"
                   >
                     <div
                       v-for="obs in job.result_summary?.probe_observations ?? []"
                       :key="`${obs.endpoint_id}-${obs.path}`"
                       style="font-size: 12px"
                     >
-                      <strong>{{ obs.method }} {{ obs.path }}</strong>：
+                      <strong>{{ obs.method }} {{ obs.path }}</strong>:
                       <template v-if="obs.status === 'ok'">
-                        HTTP {{ obs.status_code }} · 采集 {{ obs.skeleton_keys_count ?? 0 }} 条路径
+                        {{
+                          t('aiJobsDrawer.probeOk', {
+                            status: obs.status_code,
+                            count: obs.skeleton_keys_count ?? 0,
+                          })
+                        }}
                       </template>
                       <template v-else>
-                        {{ obs.status === 'skipped' ? '已跳过' : '探测失败' }}（{{ obs.reason || '无详情' }}）
+                        {{
+                          obs.status === 'skipped'
+                            ? t('aiJobsDrawer.probeSkipped')
+                            : t('aiJobsDrawer.probeFailed')
+                        }} ({{ obs.reason || t('aiJobsDrawer.noDetail') }})
                       </template>
                     </div>
                   </NAlert>
@@ -526,29 +538,37 @@ onBeforeUnmount(() => {
                   <NAlert
                     v-if="(job.result_summary?.dropped_cases?.length ?? 0) > 0"
                     type="warning"
-                    :title="`校验丢弃 ${job.result_summary?.dropped_cases?.length} 条`"
+                    :title="
+                      t('aiJobsDrawer.droppedTitle', {
+                        count: job.result_summary?.dropped_cases?.length,
+                      })
+                    "
                   >
                     <div
                       v-for="d in job.result_summary?.dropped_cases ?? []"
                       :key="`drop-${d.index}`"
                       style="font-size: 12px"
                     >
-                      [{{ d.case_code || `#${d.index + 1}` }}] {{ d.errors.join('；') }}
+                      [{{ d.case_code || `#${d.index + 1}` }}] {{ d.errors.join('; ') }}
                     </div>
                   </NAlert>
 
                   <NAlert
                     v-if="(job.result_summary?.quality_warnings?.length ?? 0) > 0"
                     type="warning"
-                    :title="`用例质量与卫生提示（共 ${job.result_summary?.quality_warnings?.length} 条）`"
+                    :title="
+                      t('aiJobsDrawer.warningsTitle', {
+                        count: job.result_summary?.quality_warnings?.length,
+                      })
+                    "
                   >
                     <div
                       v-for="grp in groupWarnings(job.result_summary?.quality_warnings)"
                       :key="grp.rule"
                       style="font-size: 12px"
                     >
-                      <strong>{{ grp.rule }} ({{ grp.items.length }})</strong>：
-                      {{ grp.items.map((w) => `[${w.case_code || w.case_name}] ${w.message}`).join('；') }}
+                      <strong>{{ grp.rule }} ({{ grp.items.length }})</strong>:
+                      {{ grp.items.map((w) => `[${w.case_code || w.case_name}] ${w.message}`).join('; ') }}
                     </div>
                   </NAlert>
                 </NSpace>

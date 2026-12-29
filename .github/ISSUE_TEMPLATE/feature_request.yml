@@ -1,0 +1,24 @@
+name: Feature Request
+description: Propose a new feature, hygiene rule, protocol support, or evaluation scenario
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case (痛点与使用场景)
+      description: 描述您在实际接口测试、AI 生成、自愈或 CI/CD 集成中遇到的问题
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution / 建议方案
+      description: 说明期望的行为、协议扩展、CLI 参数或 UI 交互（注意 ApiPilot 严守零 eval/exec 与隔离子进程原则）
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered / 替代方案与兼容性影响
+      description: 是否涉及数据库 Alembic 迁移、TestCaseSpec 变更或新增第三方依赖？

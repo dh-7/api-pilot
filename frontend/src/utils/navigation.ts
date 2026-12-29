@@ -1,3 +1,5 @@
+import { translate } from '@/locales';
+
 export type ProjectNavIconName =
   | 'overview'
   | 'endpoints'
@@ -35,129 +37,165 @@ export interface GlobalNavItem {
   keywords: string[];
 }
 
-/**
- * 项目工作区侧边栏按测试生命周期组织的 4 大分组。
- * 同时作为 AppShell 侧边栏与 Ctrl+K 命令面板的单一事实源。
- */
-export const PROJECT_NAV_GROUPS: ProjectNavGroup[] = [
+interface ProjectNavItemSchema {
+  key: ProjectNavIconName;
+  i18nKey: string;
+  keywords: string[];
+}
+
+interface ProjectNavGroupSchema {
+  key: string;
+  i18nKey: string;
+  items: ProjectNavItemSchema[];
+}
+
+interface GlobalNavItemSchema {
+  key: GlobalNavIconName;
+  routeName: string;
+  path: string;
+  i18nKey: string;
+  requiresSuperadmin?: boolean;
+  keywords: string[];
+}
+
+const PROJECT_NAV_SCHEMA: ProjectNavGroupSchema[] = [
   {
     key: 'group-workbench',
-    label: '工作台',
+    i18nKey: 'nav.groups.workbench',
     items: [
       {
         key: 'overview',
-        label: '项目概览',
-        description: '查看项目资产统计、新手引导与近期执行批次',
+        i18nKey: 'nav.project.overview',
         keywords: ['overview', 'dashboard', 'home', '概览', '首页', '总览'],
       },
     ],
   },
   {
     key: 'group-assets',
-    label: '资产与调试',
+    i18nKey: 'nav.groups.assets',
     items: [
       {
         key: 'endpoints',
-        label: '接口资产 & AI',
-        description: '导入 OpenAPI / HAR / cURL、契约 Mock 与 AI 生成用例',
+        i18nKey: 'nav.project.endpoints',
         keywords: ['api', 'endpoints', 'openapi', 'swagger', 'mock', 'ai', '接口', '契约'],
       },
       {
         key: 'cases',
-        label: '测试用例库',
-        description: '管理八大要素标准化用例、模块树、审核流与批量编辑',
+        i18nKey: 'nav.project.cases',
         keywords: ['cases', 'test', 'yaml', 'review', '用例', '草稿', '审核'],
       },
       {
         key: 'debug',
-        label: '快速调试',
-        description: '多标签页实时发包调试并一键沉淀为标准化用例',
+        i18nKey: 'nav.project.debug',
         keywords: ['debug', 'postman', 'http', 'request', '调试', '发包'],
       },
       {
         key: 'data-files',
-        label: 'DDT 数据文件',
-        description: '编辑与导入导出参数化测试数据集 (YAML / CSV / Excel)',
+        i18nKey: 'nav.project.dataFiles',
         keywords: ['ddt', 'data', 'csv', 'excel', '数据', '参数化'],
       },
     ],
   },
   {
     key: 'group-execution',
-    label: '编排与执行',
+    i18nKey: 'nav.groups.execution',
     items: [
       {
         key: 'suites',
-        label: '测试集编排',
-        description: '拖拽排序用例依赖链、设置并发度并触发套件执行',
+        i18nKey: 'nav.project.suites',
         keywords: ['suites', 'runner', 'pytest', '测试集', '套件', '编排'],
       },
       {
         key: 'runs',
-        label: '运行历史与诊断',
-        description: '追踪执行批次、断言快照、AI 根因诊断与受控自愈',
+        i18nKey: 'nav.project.runs',
         keywords: ['runs', 'report', 'diagnosis', 'repair', '运行', '报告', '诊断', '自愈'],
       },
     ],
   },
   {
     key: 'group-governance',
-    label: '治理与配置',
+    i18nKey: 'nav.groups.governance',
     items: [
       {
         key: 'environments',
-        label: '环境配置',
-        description: '维护 Base URL、加密密钥、自动登录鉴权与只读数据源',
+        i18nKey: 'nav.project.environments',
         keywords: ['env', 'environments', 'auth', 'secret', '环境', '变量', '鉴权'],
       },
       {
         key: 'quality-ops',
-        label: '质量运营 & 定时',
-        description: '配置 5 段 Cron 定时回归、IM 通知、趋势与 Flaky 雷达',
+        i18nKey: 'nav.project.qualityOps',
         keywords: ['cron', 'schedule', 'flaky', 'trend', '定时', '趋势', '运营', '飞书'],
       },
       {
         key: 'access',
-        label: '协作 & 安全审计',
-        description: '项目成员 RBAC、CI API Token、实名审计与 LLM 用量账单',
+        i18nKey: 'nav.project.access',
         keywords: ['access', 'rbac', 'member', 'token', 'audit', '权限', '成员', '审计', '用量'],
       },
     ],
   },
 ];
 
-export const GLOBAL_NAV_ITEMS: GlobalNavItem[] = [
+const GLOBAL_NAV_SCHEMA: GlobalNavItemSchema[] = [
   {
     key: 'projects',
     routeName: 'projects',
     path: '/projects',
-    label: '项目广场',
-    description: '浏览、搜索、新建或导入导出整项目 Bundle',
+    i18nKey: 'nav.global.projects',
     keywords: ['projects', 'bundle', 'home', '项目', '广场'],
   },
   {
     key: 'llm-settings',
     routeName: 'llm-settings',
     path: '/settings/llm',
-    label: 'LLM 配置中心',
-    description: '管理 DeepSeek / OpenAI 兼容模型、密钥与推理调优参数',
+    i18nKey: 'nav.global.llmSettings',
     keywords: ['llm', 'ai', 'model', 'deepseek', 'openai', '模型', '配置'],
   },
   {
     key: 'admin',
     routeName: 'admin-ops',
     path: '/admin',
-    label: '系统运维',
-    description: '平台用户管理、数据库热备份、产物清理与全局审计',
+    i18nKey: 'nav.global.admin',
     requiresSuperadmin: true,
     keywords: ['admin', 'ops', 'backup', 'users', '运维', '备份', '用户'],
   },
 ];
 
+/**
+ * 项目工作区侧边栏按测试生命周期组织的 4 大分组（实时响应当前 i18n 语言）。
+ */
+export function getProjectNavGroups(): ProjectNavGroup[] {
+  return PROJECT_NAV_SCHEMA.map((group) => ({
+    key: group.key,
+    label: translate(group.i18nKey),
+    items: group.items.map((item) => ({
+      key: item.key,
+      label: translate(`${item.i18nKey}.label`),
+      description: translate(`${item.i18nKey}.description`),
+      keywords: item.keywords,
+    })),
+  }));
+}
+
+export function getGlobalNavItems(): GlobalNavItem[] {
+  return GLOBAL_NAV_SCHEMA.map((item) => ({
+    key: item.key,
+    routeName: item.routeName,
+    path: item.path,
+    label: translate(`${item.i18nKey}.label`),
+    description: translate(`${item.i18nKey}.description`),
+    requiresSuperadmin: item.requiresSuperadmin,
+    keywords: item.keywords,
+  }));
+}
+
+// 兼容既有静态常量导入
+export const PROJECT_NAV_GROUPS: ProjectNavGroup[] = getProjectNavGroups();
+export const GLOBAL_NAV_ITEMS: GlobalNavItem[] = getGlobalNavItems();
+
 export function flattenProjectNavItems(): ProjectNavItem[] {
-  return PROJECT_NAV_GROUPS.flatMap((group) => group.items);
+  return getProjectNavGroups().flatMap((group) => group.items);
 }
 
 export function getVisibleGlobalNavItems(canAccessAdmin: boolean): GlobalNavItem[] {
-  return GLOBAL_NAV_ITEMS.filter((item) => !item.requiresSuperadmin || canAccessAdmin);
+  return getGlobalNavItems().filter((item) => !item.requiresSuperadmin || canAccessAdmin);
 }

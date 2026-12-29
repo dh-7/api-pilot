@@ -519,6 +519,8 @@ async def generate_repair_proposal(
     repair_max_tokens = (
         resolved_repair_cfg.max_tokens if resolved_repair_cfg.max_tokens is not None else 4096
     )
+    if db.in_transaction():
+        db.commit()
     completion = await active_client.chat_completion(
         db,
         messages,

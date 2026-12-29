@@ -1,22 +1,25 @@
 # 安全政策（Security Policy）
 
+> **English Summary**: Security fixes are actively maintained on the **`1.1.x`** release line (Alembic `V017`). Never open public issues for security vulnerabilities — report privately via **GitHub Security Advisories** (`Security → Advisories → Report a vulnerability`). Initial triage within 48 hours; critical/high fixes targeted within 7–14 days.
+
 ## 1. 支持版本（Supported Versions）
 
 仅对当前维护的主版本线提供安全修复更新：
 
 | 版本线 | 支持状态 | 说明 |
 | --- | --- | --- |
-| `1.0.x` | 支持中 | 当前生产主线（Alembic `V017`），优先提供安全补丁 |
-| `0.8.x` | 已停止维护 | 历史单机基线，请升级至 `1.0.x` |
+| `1.1.x` | 支持中 | 当前生产主线（Alembic `V017`），优先提供安全补丁 |
+| `1.0.x` | 仅紧急安全回溯 | 上一代企业级基线（Alembic `V014`），建议平滑升级至 `1.1.x` |
+| `0.8.x` | 已停止维护 | 历史单机基线，请升级至 `1.1.x` |
 
 ## 2. 负责任漏洞披露流程（Reporting a Vulnerability）
 
 如果您在 ApiPilot 中发现安全漏洞，请**切勿**直接在公开 Issue 或公开 Pull Request 中披露复现细节，以保护生产部署用户的安全。
 
 请通过以下方式私密上报：
-1. **GitHub Security Advisories（首选）**：在仓库 **Security → Advisories → Report a vulnerability** 页面提交私密报告；
-2. 若需通过邮件联系维护团队，请在私密渠道提供：
-   - 受影响版本号与部署形态（Docker Compose / K8s / 单机）；
+1. **GitHub Security Advisories（唯一官方私密通道）**：在仓库 **Security → Advisories → Report a vulnerability** 页面提交私密报告（支持加密协作讨论、临时私有补丁分支与 CVE 申请）；
+2. 请在私密报告中尽可能提供：
+   - 受影响版本号与部署形态（Docker Compose / Kubernetes / 单机）；
    - 最小可复现步骤或 PoC（无需包含真实生产密钥）；
    - 潜在安全影响评估与建议修复思路（如有）。
 

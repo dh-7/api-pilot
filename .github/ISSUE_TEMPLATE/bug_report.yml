@@ -1,0 +1,67 @@
+name: Bug Report
+description: Report a reproducible bug or unexpected behavior in ApiPilot
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！如涉及安全漏洞，请**切勿**在此公开提交，请通过 **Security -> Advisories -> Report a vulnerability** 私密上报（详见 `SECURITY.md`）。
+  - type: input
+    id: version
+    attributes:
+      label: ApiPilot Version
+      description: 例如 `v1.1.0` 或 Git Commit SHA
+      placeholder: "v1.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment Mode / 部署形态
+      options:
+        - Local SQLite (embedded)
+        - Docker Compose (PG16 + Redis7 + Worker)
+        - Kubernetes Cluster
+        - Headless CLI (`run-yaml` / `run-bundle` / `trigger` / `mcp`)
+    validations:
+      required: true
+  - type: dropdown
+    id: llm_mode
+    attributes:
+      label: LLM Mode / 模型模式
+      options:
+        - mock (offline)
+        - openai_compatible (DeepSeek / OpenAI / self-hosted)
+        - N/A
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce / 最小复现步骤
+      description: 请描述触发问题的最小操作步骤或命令（切勿粘贴真实 API Key、Token 或密码）
+      placeholder: |
+        1. 启动 ApiPilot ...
+        2. 调用/点击 ...
+        3. 出现报错 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs Actual Behavior / 预期与实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Logs / 脱敏日志与堆栈
+      render: text
+  - type: checkboxes
+    id: redaction_confirm
+    attributes:
+      label: Security Hygiene Check / 脱敏确认
+      options:
+        - label: I confirm no real API keys, passwords, tokens, or internal production secrets are included. / 我确认未包含任何明文密钥、令牌或生产敏感信息。
+          required: true

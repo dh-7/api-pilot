@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import {
   NAlert,
@@ -44,6 +45,7 @@ import { useProjectStore } from '@/stores/project';
 import { downloadTextFile, formatDateTime } from '@/utils/format';
 
 const router = useRouter();
+const { t } = useI18n();
 const message = useMessage();
 const { runAction } = useAsyncAction(message);
 const projectStore = useProjectStore();
@@ -98,7 +100,7 @@ function openEditModal(proj: ProjectRead): void {
 
 async function handleSaveProject(): Promise<void> {
   if (!projectForm.name.trim()) {
-    message.warning('请输入项目名称');
+    message.warning(t('projectsView.nameRequiredWarn'));
     return;
   }
   await runAction(
@@ -109,12 +111,12 @@ async function handleSaveProject(): Promise<void> {
       };
       if (isEditMode.value && editingProjectId.value !== null) {
         await updateProject(editingProjectId.value, payload);
-        message.success('项目已更新');
+        message.success(t('projectsView.updatedSuccess'));
         formModalVisible.value = false;
         await projectStore.loadProjects();
       } else {
         const created = await createProject(payload);
-        message.success(`项目「${created.name}」已创建`);
+        message.success(t('projectsView.createdSuccess', { name: created.name }));
         formModalVisible.value = false;
         await projectStore.loadProjects();
         enterProject(created.id);
@@ -133,7 +135,7 @@ async function handleDeleteProject(proj: ProjectRead): Promise<void> {
       }
       await projectStore.loadProjects();
     },
-    { successMessage: `已删除项目「${proj.name}」` },
+    { successMessage: t('projectsView.deletedSuccess', { name: proj.name }) },
   );
 }
 
@@ -154,7 +156,7 @@ async function handleExportBundle(): Promise<void> {
       downloadTextFile(`project_${exportingProject.value!.id}_bundle.yaml`, yamlContent);
       exportModalVisible.value = false;
     },
-    { loadingRef: exporting, successMessage: '整项目 Bundle YAML 已导出' },
+    { loadingRef: exporting, successMessage: t('projectsView.exportedSuccess') },
   );
 }
 
@@ -173,7 +175,7 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
     async () => {
       const result = await importProjectBundle(rawFile);
       importSummary.value = result;
-      message.success(`成功导入项目「${result.project_name}」`);
+      message.success(t('projectsView.importedToast', { name: result.project_name }));
       await projectStore.loadProjects();
       options.onFinish();
       return true;
@@ -187,39 +189,39 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
 <template>
   <div class="ap-page">
     <PageHeader
-      title="项目广场"
-      subtitle="按业务服务隔离接口契约、测试环境、用例库与回归记录，支持整项目 YAML Bundle 迁移。"
+      :title="t('projectsView.title')"
+      :subtitle="t('projectsView.subtitle')"
     >
       <template #title-extra>
         <NTag size="small" :bordered="false" class="mono-text">
-          {{ projectStore.projects.length }} 个项目
+          {{ t('projectsView.countTag', { count: projectStore.projects.length }) }}
         </NTag>
       </template>
       <template #actions>
         <NButton size="small" :loading="projectStore.loading" @click="projectStore.loadProjects()">
           <template #icon><RefreshCw :size="14" /></template>
-          刷新
+          {{ t('projectsView.refresh') }}
         </NButton>
         <NButton size="small" secondary @click="openImportModal">
           <template #icon><Upload :size="14" /></template>
-          导入 Bundle
+          {{ t('projectsView.importBundle') }}
         </NButton>
         <NButton size="small" type="primary" @click="openCreateModal">
           <template #icon><Plus :size="14" /></template>
-          新建项目
+          {{ t('projectsView.createProject') }}
         </NButton>
       </template>
     </PageHeader>
 
     <NAlert v-if="projectStore.loadError" type="error">
-      加载项目失败：{{ projectStore.loadError }}
+      {{ t('projectsView.loadFailed', { error: projectStore.loadError }) }}
     </NAlert>
 
     <div v-if="projectStore.projects.length > 0" class="projects-filter-bar">
       <NInput
         v-model:value="searchKeyword"
         clearable
-        placeholder="按项目名称、描述或 #ID 搜索..."
+        :placeholder="t('projectsView.searchPlaceholder')"
         style="max-width: 320px"
       >
         <template #prefix>
@@ -227,7 +229,12 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
         </template>
       </NInput>
       <span v-if="searchKeyword.trim()" class="projects-filter-count mono-text">
-        匹配 {{ filteredProjects.length }} / {{ projectStore.projects.length }}
+        {{
+          t('projectsView.matchCount', {
+            matched: filteredProjects.length,
+            total: projectStore.projects.length,
+          })
+        }}
       </span>
     </div>
 
@@ -235,17 +242,17 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
       <div v-if="!projectStore.loading && projectStore.projects.length === 0" class="ap-surface">
         <EmptyState
           :icon="FolderKanban"
-          title="还没有测试项目"
-          description="新建一个项目以导入 OpenAPI / HAR 契约并开始自动化测试，或直接导入团队分享的 YAML Bundle。"
+          :title="t('projectsView.emptyTitle')"
+          :description="t('projectsView.emptyDescription')"
         >
           <template #actions>
             <NButton type="primary" size="small" @click="openCreateModal">
               <template #icon><Plus :size="14" /></template>
-              新建项目
+              {{ t('projectsView.createProject') }}
             </NButton>
             <NButton size="small" secondary @click="openImportModal">
               <template #icon><Upload :size="14" /></template>
-              导入 Bundle
+              {{ t('projectsView.importBundle') }}
             </NButton>
           </template>
         </EmptyState>
@@ -255,11 +262,11 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
         <EmptyState
           compact
           :icon="Search"
-          :title="`未找到匹配「${searchKeyword}」的项目`"
-          description="请尝试更简短的关键词，或清空搜索条件查看全部项目。"
+          :title="t('projectsView.searchEmptyTitle', { keyword: searchKeyword })"
+          :description="t('projectsView.searchEmptyDescription')"
         >
           <template #actions>
-            <NButton size="small" secondary @click="searchKeyword = ''">清空搜索</NButton>
+            <NButton size="small" secondary @click="searchKeyword = ''">{{ t('projectsView.clearSearch') }}</NButton>
           </template>
         </EmptyState>
       </div>
@@ -271,7 +278,7 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
           class="project-card"
           tabindex="0"
           role="button"
-          :aria-label="`进入项目 ${proj.name}`"
+          :aria-label="t('projectsView.enterProjectAria', { name: proj.name })"
           @click="enterProject(proj.id)"
           @keyup.enter.self="enterProject(proj.id)"
         >
@@ -286,7 +293,7 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
           </div>
 
           <p class="project-desc">
-            {{ proj.description || '暂无项目描述，可点击编辑补充目标服务范围。' }}
+            {{ proj.description || t('projectsView.noDescription') }}
           </p>
 
           <div class="project-footer" @click.stop>
@@ -297,13 +304,13 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
                   <NButton
                     size="tiny"
                     quaternary
-                    aria-label="编辑项目"
+                    :aria-label="t('projectsView.editAria')"
                     @click="openEditModal(proj)"
                   >
                     <template #icon><Pencil :size="13" /></template>
                   </NButton>
                 </template>
-                编辑项目信息
+                {{ t('projectsView.editTooltip') }}
               </NTooltip>
 
               <NTooltip trigger="hover">
@@ -311,13 +318,13 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
                   <NButton
                     size="tiny"
                     quaternary
-                    aria-label="导出 Bundle"
+                    :aria-label="t('projectsView.exportAria')"
                     @click="openExportModal(proj)"
                   >
                     <template #icon><Download :size="13" /></template>
                   </NButton>
                 </template>
-                导出整项目 YAML Bundle
+                {{ t('projectsView.exportTooltip') }}
               </NTooltip>
 
               <NPopconfirm @positive-click="handleDeleteProject(proj)">
@@ -326,13 +333,13 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
                     size="tiny"
                     type="error"
                     quaternary
-                    aria-label="删除项目"
-                    title="删除项目"
+                    :aria-label="t('projectsView.deleteAria')"
+                    :title="t('projectsView.deleteAria')"
                   >
                     <template #icon><Trash2 :size="13" /></template>
                   </NButton>
                 </template>
-                确定删除项目「{{ proj.name }}」及其全部环境、接口、用例、测试集和磁盘 YAML 吗？
+                {{ t('projectsView.deleteConfirm', { name: proj.name }) }}
               </NPopconfirm>
 
               <NButton
@@ -342,7 +349,7 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
                 class="project-enter-btn"
                 @click="enterProject(proj.id)"
               >
-                进入
+                {{ t('projectsView.enterBtn') }}
                 <template #icon><ArrowRight :size="14" /></template>
               </NButton>
             </NSpace>
@@ -354,27 +361,27 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
     <NModal
       v-model:show="formModalVisible"
       preset="card"
-      :title="isEditMode ? '编辑项目' : '新建项目'"
+      :title="isEditMode ? t('projectsView.editModalTitle') : t('projectsView.createModalTitle')"
       style="width: 480px; max-width: 95vw"
     >
       <NForm label-placement="top">
-        <NFormItem label="项目名称" required>
-          <NInput v-model:value="projectForm.name" placeholder="例如：电商平台接口测试" />
+        <NFormItem :label="t('projectsView.nameLabel')" required>
+          <NInput v-model:value="projectForm.name" :placeholder="t('projectsView.namePlaceholder')" />
         </NFormItem>
-        <NFormItem label="项目描述">
+        <NFormItem :label="t('projectsView.descLabel')">
           <NInput
             v-model:value="projectForm.description"
             type="textarea"
             :rows="3"
-            placeholder="可选描述项目范围与目标服务"
+            :placeholder="t('projectsView.descPlaceholder')"
           />
         </NFormItem>
       </NForm>
       <template #footer>
         <NSpace justify="end">
-          <NButton @click="formModalVisible = false">取消</NButton>
+          <NButton @click="formModalVisible = false">{{ t('common.cancel') }}</NButton>
           <NButton type="primary" :loading="saving" @click="handleSaveProject">
-            {{ isEditMode ? '保存修改' : '创建并进入' }}
+            {{ isEditMode ? t('projectsView.saveChangesBtn') : t('projectsView.createAndEnterBtn') }}
           </NButton>
         </NSpace>
       </template>
@@ -383,21 +390,24 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
     <NModal
       v-model:show="exportModalVisible"
       preset="card"
-      title="导出整项目 YAML Bundle"
+      :title="t('projectsView.exportModalTitle')"
       style="width: 440px; max-width: 95vw"
     >
       <NSpace vertical :size="12">
         <div>
-          将导出项目 <strong>{{ exportingProject?.name }}</strong> 的环境、DDT 数据文件、测试用例与测试集配置。
+          {{ t('projectsView.exportDescPrefix') }}
+          <strong>{{ exportingProject?.name }}</strong>{{ t('projectsView.exportDescSuffix') }}
         </div>
         <NCheckbox v-model:checked="maskSecretsOnExport">
-          对环境中包含 token / secret / password / key 的变量值执行脱敏（推荐用于分享）
+          {{ t('projectsView.maskSecretsLabel') }}
         </NCheckbox>
       </NSpace>
       <template #footer>
         <NSpace justify="end">
-          <NButton @click="exportModalVisible = false">取消</NButton>
-          <NButton type="primary" :loading="exporting" @click="handleExportBundle">下载 YAML</NButton>
+          <NButton @click="exportModalVisible = false">{{ t('common.cancel') }}</NButton>
+          <NButton type="primary" :loading="exporting" @click="handleExportBundle">
+            {{ t('projectsView.downloadYamlBtn') }}
+          </NButton>
         </NSpace>
       </template>
     </NModal>
@@ -405,7 +415,7 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
     <NModal
       v-model:show="importModalVisible"
       preset="card"
-      title="导入整项目 YAML Bundle"
+      :title="t('projectsView.importModalTitle')"
       style="width: 500px; max-width: 95vw"
     >
       <NSpace vertical :size="14">
@@ -417,18 +427,24 @@ async function handleBundleUpload(options: UploadCustomRequestOptions): Promise<
         >
           <NButton type="primary" :loading="importingBundle">
             <template #icon><Upload :size="14" /></template>
-            选择并上传 Bundle YAML 文件
+            {{ t('projectsView.uploadBundleBtn') }}
           </NButton>
         </NUpload>
 
-        <NAlert v-if="importSummary" type="success" title="导入成功">
-          项目「{{ importSummary.project_name }}」(#{{ importSummary.project_id }}) 已新建：
-          环境 {{ importSummary.environments_imported }} 个、数据文件
-          {{ importSummary.data_files_imported }} 个、用例 {{ importSummary.cases_imported }} 条、测试集
-          {{ importSummary.suites_imported }} 个。
+        <NAlert v-if="importSummary" type="success" :title="t('projectsView.importSuccessTitle')">
+          {{
+            t('projectsView.importSummaryText', {
+              name: importSummary.project_name,
+              id: importSummary.project_id,
+              envs: importSummary.environments_imported,
+              dataFiles: importSummary.data_files_imported,
+              cases: importSummary.cases_imported,
+              suites: importSummary.suites_imported,
+            })
+          }}
           <div style="margin-top: 8px">
             <NButton size="tiny" type="primary" @click="enterProject(importSummary.project_id)">
-              立即进入新项目
+              {{ t('projectsView.enterNewProjectBtn') }}
             </NButton>
           </div>
         </NAlert>

@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from api_pilot.core.config import get_settings
 from api_pilot.core.sec.crypto import encrypt_secret_dict, encrypt_secret_value
 from api_pilot.core.sec.redact import mask_webhook_url
 from api_pilot.core.security import (
@@ -360,6 +361,8 @@ def sync_project_environments_yaml(
     cases_dir: Path | None = None,
 ) -> Path:
     """Write the latest project environments snapshot to environments.yaml."""
+    if not get_settings().yaml_mirror_enabled:
+        return (cases_dir or resolve_cases_dir()) / f"project_{project_id}" / "environments.yaml"
     target = _project_yaml_dir(project_id, cases_dir=cases_dir) / "environments.yaml"
     atomic_write_text(target, export_environments_yaml(db, project_id, mask_secrets=True))
     return target
@@ -582,6 +585,8 @@ def sync_project_suites_yaml(
     cases_dir: Path | None = None,
 ) -> Path:
     """Write the latest project suites snapshot to suites.yaml."""
+    if not get_settings().yaml_mirror_enabled:
+        return (cases_dir or resolve_cases_dir()) / f"project_{project_id}" / "suites.yaml"
     target, yaml_text, _old = build_project_suites_yaml_write(
         db,
         project_id,
@@ -820,6 +825,8 @@ def sync_project_contracts_yaml(
     cases_dir: Path | None = None,
 ) -> Path:
     """将项目最新接口契约原子写入 {CASES_DIR}/project_{pid}/contracts.yaml。"""
+    if not get_settings().yaml_mirror_enabled:
+        return (cases_dir or resolve_cases_dir()) / f"project_{project_id}" / "contracts.yaml"
     target = _project_yaml_dir(project_id, cases_dir=cases_dir) / "contracts.yaml"
     atomic_write_text(target, export_contracts_yaml(db, project_id))
     return target

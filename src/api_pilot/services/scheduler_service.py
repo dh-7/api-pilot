@@ -242,6 +242,19 @@ def trigger_schedule_now(
     return _record_schedule_triggered(db, sched, run)
 
 
+def prepare_schedule_trigger_for_dispatch(
+    db: Session,
+    schedule_id: int,
+    *,
+    settings: Settings | None = None,
+) -> tuple[TestRun, Callable[[], None] | None]:
+    """在同步短 Session 内完成定时回归校验、入队落盘与触发记录，返回待主循环调用的调度回调。"""
+    sched, suite, env, _active, run_kw = _prepare_schedule_trigger(db, schedule_id, settings)
+    run, schedule_fn = prepare_suite_run_for_dispatch(db, suite, env, **run_kw)
+    _record_schedule_triggered(db, sched, run)
+    return run, schedule_fn
+
+
 async def trigger_schedule_now_async(
     db: Session, schedule_id: int, *, settings: Settings | None = None
 ) -> TestRun:
@@ -490,6 +503,7 @@ class MaintenanceTicker:
     def __init__(self, settings: Settings, *, now: datetime | None = None) -> None:
         self._settings = settings
         base_now = now or datetime.now(UTC)
+        self._non_shared_backup_warned = False
         self.next_backup_at = self._init_next(settings.auto_backup_cron, base_now)
         self.next_retention_at = self._init_next(settings.auto_retention_cron, base_now)
 
@@ -524,30 +538,42 @@ class MaintenanceTicker:
         if self.next_backup_at is not None and current >= self.next_backup_at:
             due_backup_at = self.next_backup_at
             self.next_backup_at = self._init_next(self._settings.auto_backup_cron, current)
-            coord = get_coordinator(self._settings)
-            slot_key = self._slot_key(due_backup_at)
-            slot_lock_name = f"maintenance:backup:slot:{slot_key}"
-            slot_token = coord.acquire_lock(slot_lock_name, ttl_seconds=3600)
-            if slot_token is not None:
-                def _do_backup() -> None:
-                    try:
-                        record = create_online_backup(settings=self._settings)
-                        logger.info("Scheduled online backup created: %s", record.filename)
-                        ran["backup"] = True
-                    except Exception:
-                        logger.exception("Scheduled online backup failed")
-
-                try:
-                    _run_with_renewed_lock(
-                        coord,
-                        "maintenance:backup:exec",
-                        ttl_seconds=120,
-                        fn=_do_backup,
+            if (
+                self._settings.run_dispatch_mode == "worker"
+                and not self._settings.backup_storage_shared
+            ):
+                if not self._non_shared_backup_warned:
+                    self._non_shared_backup_warned = True
+                    logger.warning(
+                        "Skipping scheduled local AUTO_BACKUP_CRON because "
+                        "RUN_DISPATCH_MODE=worker and BACKUP_STORAGE_SHARED=false; "
+                        "use standalone backup CronJob (`api-pilot backup`)."
                     )
-                finally:
-                    # 执行抛错或因手工备份占用 exec 锁未执行时统一释放槽位锁，允许同窗口其他节点接手
-                    if not ran["backup"]:
-                        coord.release_lock(slot_lock_name, slot_token)
+            else:
+                coord = get_coordinator(self._settings)
+                slot_key = self._slot_key(due_backup_at)
+                slot_lock_name = f"maintenance:backup:slot:{slot_key}"
+                slot_token = coord.acquire_lock(slot_lock_name, ttl_seconds=3600)
+                if slot_token is not None:
+                    def _do_backup() -> None:
+                        try:
+                            record = create_online_backup(settings=self._settings)
+                            logger.info("Scheduled online backup created: %s", record.filename)
+                            ran["backup"] = True
+                        except Exception:
+                            logger.exception("Scheduled online backup failed")
+
+                    try:
+                        _run_with_renewed_lock(
+                            coord,
+                            "maintenance:backup:exec",
+                            ttl_seconds=120,
+                            fn=_do_backup,
+                        )
+                    finally:
+                        # 抛错或被手工备份阻塞时释放槽位锁，允许同窗口其他节点接手
+                        if not ran["backup"]:
+                            coord.release_lock(slot_lock_name, slot_token)
 
         if self.next_retention_at is not None and current >= self.next_retention_at:
             due_retention_at = self.next_retention_at

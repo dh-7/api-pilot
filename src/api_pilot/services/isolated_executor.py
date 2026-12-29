@@ -21,11 +21,13 @@ from pathlib import Path
 from typing import Any
 
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.security import parse_csv_list
+from api_pilot.core.security import parse_csv_list, strip_dsn_credentials
 from api_pilot.models import Environment
-from api_pilot.services.runner.subprocess_exec import resolve_subprocess_rlimit_kwargs
+from api_pilot.services.runner.subprocess_exec import (
+    resolve_subprocess_cwd,
+    resolve_subprocess_rlimit_kwargs,
+)
 from api_pilot.services.runner_service import (
-    PROJECT_ROOT,
     _build_subprocess_env,
     _close_async_subprocess_transport,
     _subprocess_group_kwargs,
@@ -122,8 +124,11 @@ def build_raw_env_execution_payload(
         "pre_var_presets": dict(pre_var_presets) if isinstance(pre_var_presets, dict) else {},
         "helper_hooks": dict(helper_hooks) if isinstance(helper_hooks, dict) else {},
         "data_source_sqlite_root": active_settings.data_source_sqlite_root,
-        "platform_db_path": active_settings.database_url,
-        "platform_redis_url": active_settings.redis_url,
+        "platform_db_path": strip_dsn_credentials(
+            active_settings.database_url,
+            resolve_sqlite_path=True,
+        ),
+        "platform_redis_url": strip_dsn_credentials(active_settings.redis_url),
         "run_data_checks": bool(data_sources),
         "cases": cases,
     }
@@ -208,7 +213,7 @@ async def run_isolated_executor(
             ):
                 proc = subprocess.Popen(
                     cmd,
-                    cwd=str(PROJECT_ROOT),
+                    cwd=resolve_subprocess_cwd(tmp_root),
                     env=proc_env,
                     stdin=subprocess.PIPE,
                     stdout=stdout_f,
@@ -270,7 +275,7 @@ async def run_isolated_executor(
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
-                cwd=str(PROJECT_ROOT),
+                cwd=resolve_subprocess_cwd(Path(tmp_dir)),
                 env=proc_env,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,

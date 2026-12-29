@@ -1,9 +1,42 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
 [project]
 name = "api-pilot"
-version = "1.0.0"
-description = "AI-assisted OpenAPI test generation, execution, and diagnosis platform"
-readme = "README.md"
+version = "1.1.0"
+description = "AI-assisted API test generation, isolated execution, root-cause diagnosis, and controlled self-healing platform"
+readme = "README_EN.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
+authors = [
+    { name = "ApiPilot Contributors" },
+]
+keywords = [
+    "api-testing",
+    "openapi",
+    "ai-testing",
+    "pytest",
+    "fastapi",
+    "graphql",
+    "websocket",
+    "mcp",
+    "automation",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Web Environment",
+    "Framework :: FastAPI",
+    "Framework :: Pytest",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
@@ -11,6 +44,7 @@ dependencies = [
     "pydantic-settings>=2.6.0",
     "sqlalchemy>=2.0.35",
     "httpx>=0.27.2",
+    "websockets>=14.0",
     "pytest>=8.3.0",
     "jsonpath-ng>=1.6.1",
     "faker>=30.0.0",
@@ -27,6 +61,13 @@ dependencies = [
     "mcp>=2.0.0,<3.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/dh-7/api-pilot"
+Repository = "https://github.com/dh-7/api-pilot"
+Documentation = "https://github.com/dh-7/api-pilot/tree/main/docs"
+Issues = "https://github.com/dh-7/api-pilot/issues"
+Changelog = "https://github.com/dh-7/api-pilot/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 grpc = [
     "grpcio>=1.68.0",
@@ -37,6 +78,18 @@ grpc = [
 [project.scripts]
 api-pilot = "api_pilot.cli:main"
 
+[tool.hatch.build.targets.wheel]
+packages = ["src/api_pilot"]
+exclude = [
+    "**/__pycache__",
+    "*.pyc",
+    "*.pyo",
+]
+
+[tool.hatch.build.targets.wheel.force-include]
+"alembic.ini" = "api_pilot/_alembic_assets/alembic.ini"
+"alembic" = "api_pilot/_alembic_assets/alembic"
+
 [tool.uv]
 package = true
 
@@ -45,6 +98,7 @@ dev = [
     "ruff>=0.7.0",
     "mypy>=1.13.0",
     "pytest-asyncio>=0.24.0",
+    "pytest-cov>=6.0.0",
 ]
 
 [tool.ruff]

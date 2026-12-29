@@ -1,6 +1,6 @@
 # ApiPilot 生产部署与运维手册（PRODUCTION_RUNBOOK）
 
-> 适用范围：企业内网 Docker Compose 单机全栈 / Kubernetes 多副本集群（基线数据库版本 `V017`，应用版本 `1.0.0`）。
+> 适用范围：企业内网 Docker Compose 单机全栈 / Kubernetes 多副本集群（基线数据库版本 `V017`，应用版本 `1.1.0`）。
 > 相关模板：[.env.production.example](../.env.production.example)、[docker-compose.yml](../docker-compose.yml)、[deploy/k8s/](../deploy/k8s/)、[deploy/Caddyfile.example](../deploy/Caddyfile.example)、[deploy/nginx.conf.example](../deploy/nginx.conf.example)。
 
 ---
@@ -26,9 +26,11 @@
 3. **PostgreSQL 连接池容量规划**：
    - 计算公式：`最大连接需求 = (API 副本数 + Worker 副本数) × (DB_POOL_SIZE + DB_MAX_OVERFLOW)`。
    - 示例：参考 [configmap-secret.example.yaml](../deploy/k8s/configmap-secret.example.yaml)（`DB_POOL_SIZE=4`、`DB_MAX_OVERFLOW=4`），若 HPA 满载 8 API + 12 Worker = 20 Pod，则至少需要 `160` 个业务连接，PostgreSQL `max_connections` 建议 `>= 200`（预留运维与迁移连接）。
-4. **Kubernetes 共享卷（RWX）取舍**：
-   - 多副本跨节点共享 `/data`（`cases/`、`runs/`、`backups/`）要求 StorageClass 支持 **`ReadWriteMany` (RWX)**（如 NFS / CephFS / EFS / Azure Files）。
-   - 若集群无 RWX 存储：设置 `YAML_MIRROR_ENABLED=false`，并将 Deployment 的 PVC 改为 `emptyDir`（DB 为唯一事实源，磁盘目录仅作临时运行产物与镜像），同时将备份归档定期同步至外部对象存储。
+4. **Kubernetes 共享卷（RWX）取舍与防分裂保护**：
+   - 多副本跨节点共享 `/data`（`cases/`、`runs/`、`backups/`）要求 StorageClass 支持 **`ReadWriteMany` (RWX)**（如 NFS / CephFS / EFS / Azure Files），此时保持 `BACKUP_STORAGE_SHARED=true`。
+   - 若集群无 RWX 存储：设置 `YAML_MIRROR_ENABLED=false` 与 **`BACKUP_STORAGE_SHARED=false`**（API 层 `/api/v1/admin/backups*` 将显式返回 `503` 避免跨 Pod 静默 404 状态分裂；每台 Worker 每 30 分钟独立清理本机 `/data/runs` 孤儿目录），将 API/Worker 的共享卷改为带 `sizeLimit` 的 `emptyDir`，并部署独立备份 CronJob [backup-cronjob.example.yaml](../deploy/k8s/backup-cronjob.example.yaml)（基于专用 RWO PVC 运行 `api-pilot backup`）。
+5. **PostgreSQL 连接池超时防护**：
+   - 默认对业务连接注入 `DB_POOL_TIMEOUT_SECONDS=30`、`DB_CONNECT_TIMEOUT_SECONDS=10`、`DB_STATEMENT_TIMEOUT_MS=30000`、`DB_IDLE_IN_TRANSACTION_TIMEOUT_MS=60000` 与 TCP Keepalive，防止慢查询或网络黑洞拖垮连接池；Alembic 迁移、逻辑快照备份与全量恢复已自动豁免语句超时。
 
 ---
 
@@ -49,14 +51,16 @@
 | `INITIAL_ADMIN_PASSWORD` | 强口令（`>= 8` 位含字母与数字，禁默认/占位符） | 使用默认密码或管理员重置时强制触发 `must_change_password` 改密；自定义强口令初始化时为 `false` |
 | `METRICS_AUTH_TOKEN` | 非占位符随机 Bearer 令牌 | 供 Prometheus 抓取 `/metrics` |
 | `WEBHOOK_SECRET` | **建议留空**（若启用须 `>= 32` 位且禁占位符） | 全局共享密钥会跳过单项目 RBAC，生产优先签发项目级 CI `ApiToken` |
-| `CORS_ALLOWED_ORIGINS` | 显式 HTTPS 源（禁 `*`） | 例：`https://apipilot.your-org.com` |
+| `CORS_ALLOWED_ORIGINS` | 显式 HTTPS 源（禁 `*`） | 例：`https://apipilot.example.com` |
+| `DATABASE_URL` / `REDIS_URL` | 禁止包含未替换的 `CHANGE_ME` 占位符 | 真实 PG16 与 Redis7 认证连接串 |
+| `LLM_API_KEY` | `LLM_MODE=openai_compatible` 下禁止 `CHANGE_ME*` 或模板 `sk-*` 占位符 | 留空时允许仅通过 Web UI 加密 `llm_configs` 管理（启动期打告警） |
 | `ALLOW_PRIVATE_NETWORK_URLS` | 默认 `false`（强安全边界） | 内部靶机走下述 `ALLOWED_TARGET_HOSTS` 白名单 |
 
 ### 2. 内网靶机白名单与代理 Fake-IP 避坑
 - **测试内网服务**：保持 `ALLOW_PRIVATE_NETWORK_URLS=false`，通过 `ALLOWED_TARGET_HOSTS` 逗号分隔精确放行目标域名、IP 或 CIDR（云元数据地址 `169.254.169.254` / `100.100.100.200` / `fd00:ec2::254` 始终硬拦截）。
 - **透明代理（Fake-IP）避坑**：若宿主机启用了 Clash/TUN 等透明代理将云端 LLM 域名解析到 `198.18.0.0/15`，会被 SSRF 防护拦截为非全局 IP。请在生产服务器直连出网，或为 LLM 域名配置真实 DNS 解析，切勿为此全局放开 `ALLOW_PRIVATE_NETWORK_URLS=true`。
 - **反向代理可信 IP**：部署在 Caddy / Nginx / Ingress 后端时，务必将反代容器或网段加入 `TRUSTED_PROXY_IPS`，否则登录限流与审计 IP 无法正确识别真实来源。TLS 配置示例见 [Caddyfile.example](../deploy/Caddyfile.example) 与 [nginx.conf.example](../deploy/nginx.conf.example)。
-- **IM 通知跳转链接（可选）**：若需通知卡片自带可点击报告链接，配置 `PUBLIC_BASE_URL=https://apipilot.your-org.com`（仅接受合法 `http(s)` 基址）；留空则省略按钮。
+- **IM 通知跳转链接（可选）**：若需通知卡片自带可点击报告链接，配置 `PUBLIC_BASE_URL=https://apipilot.example.com`（仅接受合法 `http(s)` 基址）；留空则省略按钮。
 
 ---
 
@@ -82,7 +86,7 @@ docker compose --env-file .env.production exec worker api-pilot worker-health --
 
 ### 方案 B：Kubernetes 多副本集群
 
-上线前先将 `deploy/k8s/*.yaml` 中的占位镜像 `ghcr.io/your-org/api-pilot:1.0.0` 替换为实际镜像地址与固定版本 Tag，并通过 KMS / ExternalSecrets 注入 `apipilot-secrets`。严格按以下顺序应用：
+上线前先核对 `deploy/k8s/*.yaml` 中的镜像地址 `ghcr.io/dh-7/api-pilot:1.1.0`（或替换为企业私有镜像仓库固定版本 Tag），并通过 KMS / ExternalSecrets 注入 `apipilot-secrets`。严格按以下顺序应用：
 
 ```bash
 # 1. 命名空间与共享 PVC（无 RWX 存储时请先按第 1 节调整 YAML）
@@ -204,14 +208,33 @@ Grafana 看板模板见 [grafana-dashboard-apipilot.json](../deploy/monitoring/g
 - `/health/ready` 连续返回 `503`（DB 或 Redis 异常，P0）
 - 5xx 比例 `> 2%` 或 LLM 断路器触发 `503` 持续 5 分钟（P1）
 
-### 5. 黄金质量门禁复测（`eval-llm`）
+### 5. 黄金质量门禁与预发长稳压测签收（`eval-llm` + `soak_test.py`）
 
-版本升级或更换底层 LLM 模型后，执行双版本差分基准评测（覆盖 `ecommerce` / `ticketing` / `rbac`）：
+版本升级或更换底层 LLM 模型后，执行双版本差分基准评测（覆盖 `ecommerce` / `ticketing` / `rbac`，开启领域上下文消融对比）：
 
 ```bash
-api-pilot eval-llm --scenario all --min-score 0.80 \
+api-pilot eval-llm --scenario all --llm-mode openai_compatible \
+  --domain-context-mode compare --min-score 0.80 \
   --report-out reports/eval_report.json \
   --report-md reports/eval_report.md
+```
+
+在预发 PG16 + Redis7 + API + Worker 环境执行 4 小时以上长稳压测（`scripts/soak_test.py`），采集 P50/P95/P99、错误率、`/health/ready` 与 `/metrics` 水位并留档：
+
+```bash
+uv run python scripts/soak_test.py \
+  --base-url https://apipilot.example.com \
+  --api-token "$APIPILOT_API_TOKEN" \
+  --project-id 1 --suite-id 1 --env-id 1 \
+  --metrics-token "$METRICS_AUTH_TOKEN" \
+  --duration-seconds 14400 --concurrency 16 \
+  --report-out reports/v110_soak_report.md
+```
+
+独立备份与恢复演练命令：
+```bash
+api-pilot backup --backups-dir /data/backups
+api-pilot restore-backup /data/backups/apipilot-backup-*.tar.gz --dry-run
 ```
 
 也可在 GitHub Actions 中手动触发 `ApiPilot Real LLM Golden Evaluation` 工作流并选择目标 `scenario`：

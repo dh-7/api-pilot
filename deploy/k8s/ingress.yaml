@@ -1,4 +1,7 @@
 # ApiPilot HTTPS Ingress 模板（基于 NGINX Ingress Controller + cert-manager TLS）
+# 说明：严禁使用现代 ingress-nginx 默认禁用的自定义 NGINX snippet 注解；
+# /metrics 通过独立标准 Ingress + 不可路由黑洞 CIDR 阻断外部直访，集群内采集走 ServiceMonitor，
+# 非 ingress-nginx 控制器（Traefik/ALB/Gateway API）由应用层 METRICS_AUTH_TOKEN 强鉴权兜底。
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -8,12 +11,6 @@ metadata:
     cert-manager.io/cluster-issuer: letsencrypt-prod
     nginx.ingress.kubernetes.io/proxy-body-size: "25m"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
-    # 阻断公网直接访问 /metrics，仅允许集群内网 Prometheus ServiceMonitor 采集
-    nginx.ingress.kubernetes.io/configuration-snippet: |
-      location = /metrics {
-        deny all;
-        return 403;
-      }
 spec:
   ingressClassName: nginx
   tls:
@@ -25,6 +22,32 @@ spec:
       http:
         paths:
           - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: apipilot-api
+                port:
+                  number: 80
+---
+# 独立 /metrics 外网阻断 Ingress（共享证书 Secret，不重复声明 cert-manager 注解避免签发争抢）
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: apipilot-metrics-deny-ingress
+  namespace: apipilot
+  annotations:
+    nginx.ingress.kubernetes.io/whitelist-source-range: "0.0.0.0/32"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - apipilot.example.com
+      secretName: apipilot-tls-cert
+  rules:
+    - host: apipilot.example.com
+      http:
+        paths:
+          - path: /metrics
             pathType: Prefix
             backend:
               service:

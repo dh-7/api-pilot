@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { computed } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import { NButton } from 'naive-ui';
 import { ArrowLeft } from 'lucide-vue-next';
@@ -13,10 +15,12 @@ interface Props {
 const props = withDefaults(defineProps<Props>(), {
   subtitle: '',
   backTo: '',
-  backLabel: '返回',
+  backLabel: '',
 });
 
 const router = useRouter();
+const { t } = useI18n();
+const resolvedBackLabel = computed(() => props.backLabel || t('common.back'));
 
 function handleBack(): void {
   if (props.backTo) {
@@ -34,8 +38,8 @@ function handleBack(): void {
           size="tiny"
           quaternary
           class="ap-page-back-btn"
-          :aria-label="backLabel"
-          :title="backLabel"
+          :aria-label="resolvedBackLabel"
+          :title="resolvedBackLabel"
           @click="handleBack"
         >
           <template #icon><ArrowLeft :size="15" /></template>

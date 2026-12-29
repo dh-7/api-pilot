@@ -8,15 +8,21 @@ RUN npm run build
 
 # Stage 2: 构建纯净 Python 虚拟环境（构建完成后不带入 uv 及构建缓存）
 FROM python:3.12-slim-bookworm AS backend-builder
+ARG INSTALL_GRPC=false
 ENV UV_NO_DEV=1 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
     UV_CACHE_DIR=/tmp/uv-cache
 WORKDIR /app
-RUN pip install --no-cache-dir "uv>=0.13.4"
-COPY pyproject.toml uv.lock README.md ./
+RUN pip install --no-cache-dir "uv==0.13.4"
+COPY pyproject.toml uv.lock README.md README_EN.md LICENSE alembic.ini ./
+COPY alembic/ ./alembic/
 COPY src/ ./src/
-RUN uv sync --frozen --no-dev
+RUN if [ "$INSTALL_GRPC" = "true" ]; then \
+      uv sync --frozen --no-dev --extra grpc; \
+    else \
+      uv sync --frozen --no-dev; \
+    fi
 
 # Stage 3: 企业级 Python 3.12 通用运行镜像（同时支持 API 与独立 Worker 进程）
 FROM python:3.12-slim-bookworm AS runtime
@@ -53,7 +59,7 @@ RUN apt-get update && \
     chown -R apipilot:apipilot /app /data
 
 COPY --from=backend-builder --chown=apipilot:apipilot /app/.venv /app/.venv
-COPY --chown=apipilot:apipilot pyproject.toml README.md alembic.ini ./
+COPY --chown=apipilot:apipilot pyproject.toml README.md README_EN.md alembic.ini ./
 COPY --chown=apipilot:apipilot alembic/ ./alembic/
 COPY --chown=apipilot:apipilot src/ ./src/
 COPY --from=frontend-builder --chown=apipilot:apipilot /app/frontend/dist ./frontend/dist

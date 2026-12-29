@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import {
   NButton,
@@ -27,6 +28,7 @@ const props = defineProps<{
 }>();
 
 const router = useRouter();
+const { t } = useI18n();
 const authStore = useAuthStore();
 const projectStore = useProjectStore();
 const aiJobsStore = useAiJobsStore();
@@ -42,9 +44,9 @@ const userInitial = computed(() => {
 });
 
 const userMenuOptions = computed<DropdownOption[]>(() => {
-  const opts: DropdownOption[] = [{ label: '修改密码', key: 'change-password' }];
+  const opts: DropdownOption[] = [{ label: t('userMenu.changePassword'), key: 'change-password' }];
   if (authStore.authEnabled) {
-    opts.push({ label: '退出登录', key: 'logout' });
+    opts.push({ label: t('userMenu.logout'), key: 'logout' });
   }
   return opts;
 });
@@ -74,7 +76,7 @@ async function handleChangePassword(): Promise<void> {
   const hasLetter = /[A-Za-z]/.test(pwdForm.next);
   const hasDigit = /\d/.test(pwdForm.next);
   if (!pwdForm.current || pwdForm.next.length < 8 || !hasLetter || !hasDigit) {
-    message.warning('请输入原密码及至少 8 位且同时包含字母与数字的新密码');
+    message.warning(t('userMenu.invalidPasswordWarn'));
     return;
   }
   pwdSaving.value = true;
@@ -86,7 +88,7 @@ async function handleChangePassword(): Promise<void> {
     if (authStore.user) {
       authStore.user.must_change_password = false;
     }
-    message.success('密码修改成功，旧设备登录凭据已自动失效');
+    message.success(t('userMenu.passwordUpdatedSuccess'));
     pwdModalOpen.value = false;
     // 解除强制改密态后补拉项目与环境上下文
     if (props.canFetchWorkspaceData) {
@@ -118,7 +120,7 @@ defineExpose({
     <button
       type="button"
       class="ap-user-pill"
-      aria-label="当前用户菜单"
+      :aria-label="t('userMenu.ariaLabel')"
       :title="authStore.user.username"
     >
       <span class="ap-user-avatar mono-text">{{ userInitial }}</span>
@@ -129,19 +131,21 @@ defineExpose({
   <NModal
     v-model:show="pwdModalOpen"
     preset="card"
-    title="修改登录密码"
+    :title="t('userMenu.modalTitle')"
     style="width: 400px; max-width: 94vw"
   >
     <NForm label-placement="top">
-      <NFormItem label="当前密码">
+      <NFormItem :label="t('userMenu.currentPassword')">
         <NInput v-model:value="pwdForm.current" type="password" show-password-on="click" />
       </NFormItem>
-      <NFormItem label="新密码（至少 8 位，须含字母与数字）">
+      <NFormItem :label="t('userMenu.newPasswordLabel')">
         <NInput v-model:value="pwdForm.next" type="password" show-password-on="click" />
       </NFormItem>
       <NSpace justify="end">
-        <NButton @click="pwdModalOpen = false">取消</NButton>
-        <NButton type="primary" :loading="pwdSaving" @click="handleChangePassword">保存</NButton>
+        <NButton @click="pwdModalOpen = false">{{ t('common.cancel') }}</NButton>
+        <NButton type="primary" :loading="pwdSaving" @click="handleChangePassword">
+          {{ t('common.save') }}
+        </NButton>
       </NSpace>
     </NForm>
   </NModal>

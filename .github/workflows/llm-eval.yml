@@ -20,6 +20,15 @@ on:
           - all
         required: false
         default: ecommerce
+      domain_context_mode:
+        description: Persisted domain context evaluation mode
+        type: choice
+        options:
+          - none
+          - persisted
+          - compare
+        required: false
+        default: compare
       min_score:
         description: Minimum acceptable overall evaluation score (0.0 ~ 1.0)
         required: false
@@ -43,9 +52,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
+          enable-cache: true
       - name: Install dependencies
         run: uv sync --frozen
       - name: Run Golden LLM Evaluation
@@ -56,6 +66,7 @@ jobs:
           LLM_MODEL: ${{ vars.LLM_MODEL || 'deepseek-chat' }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY || 'sk-mock' }}
           INPUT_SCENARIO: ${{ github.event.inputs.scenario || 'ecommerce' }}
+          INPUT_DOMAIN_CONTEXT_MODE: ${{ github.event.inputs.domain_context_mode || 'compare' }}
           INPUT_MIN_SCORE: ${{ github.event.inputs.min_score || '0.80' }}
           INPUT_TIMEOUT: ${{ github.event.inputs.timeout || '120' }}
           INPUT_REQUIRE_REAL_LLM: ${{ github.event.inputs.require_real_llm || 'false' }}
@@ -67,6 +78,7 @@ jobs:
           fi
           uv run api-pilot eval-llm \
             --scenario "${INPUT_SCENARIO}" \
+            --domain-context-mode "${INPUT_DOMAIN_CONTEXT_MODE}" \
             --min-score "${INPUT_MIN_SCORE}" \
             --timeout "${INPUT_TIMEOUT}" \
             --report-out reports/llm_eval_report.json \

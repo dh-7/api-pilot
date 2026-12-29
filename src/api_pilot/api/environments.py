@@ -384,6 +384,8 @@ async def test_project_environment_auth(
 ) -> EnvironmentAuthTestResponse:
     """在受控隔离子进程中测试环境自动鉴权配置连通性（maintainer+）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
+    if db.in_transaction():
+        db.rollback()
     await enforce_debug_rate_limit_async(request, principal, settings)
     response.headers["Cache-Control"] = "no-store"
     with map_domain_errors(
@@ -406,6 +408,8 @@ async def test_project_environment_helper(
 ) -> EnvironmentHelperTestResponse:
     """在受控隔离子进程中测试外部 HTTP Helper Hook 连通性（maintainer+）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
+    if db.in_transaction():
+        db.rollback()
     await enforce_debug_rate_limit_async(request, principal, settings)
     response.headers["Cache-Control"] = "no-store"
     with map_domain_errors(

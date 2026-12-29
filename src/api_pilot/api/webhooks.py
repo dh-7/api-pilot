@@ -202,6 +202,8 @@ async def trigger_suite_webhook(
     verified_secret, principal = _authenticate_webhook_caller(
         db, settings, x_webhook_token, authorization
     )
+    if db.in_transaction():
+        db.rollback()
     await asyncio.to_thread(_enforce_webhook_rate_limit, request, principal, settings)
 
     # 受信任的全局 Secret/离线禁用鉴权调用方先做零 DNS 静态 SSRF 预检；
@@ -237,6 +239,8 @@ async def trigger_suite_webhook(
 
     env = _resolve_env_for_suite(db, suite, payload)
     if payload.callback_url and payload.callback_url.strip():
+        if db.in_transaction():
+            db.commit()
         try:
             await parse_and_validate_webhook_url_async(
                 payload.callback_url.strip(),

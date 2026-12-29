@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ipaddress
+import threading
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -10,10 +12,12 @@ from typing import Any, Literal
 
 import jwt
 from fastapi import HTTPException, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.db import db_utc_datetime
 from api_pilot.core.observability import get_current_request_id
 from api_pilot.core.security import (
     generate_api_token,
@@ -36,6 +40,15 @@ ROLE_LEVELS: dict[ProjectRole, int] = {
 
 _JWT_ALGORITHM = "HS256"
 _DUMMY_PASSWORD_HASH = hash_password("ApiPilotDummyTimingGuard123!")
+_API_TOKEN_TOUCH_INTERVAL_SECONDS = 60.0
+_api_token_touch_lock = threading.Lock()
+_api_token_touch_cache: dict[str, float] = {}
+
+
+def reset_api_token_touch_cache() -> None:
+    """清空 API Token last_used_at 内存节流缓存（供测试隔离夹具使用）。"""
+    with _api_token_touch_lock:
+        _api_token_touch_cache.clear()
 
 
 @dataclass(slots=True, frozen=True)
@@ -179,22 +192,61 @@ def resolve_bearer_principal(
                 detail="API token owner is inactive",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        token_row.last_used_at = utc_now()
-        db.commit()
+        # 提前提取纯 Python 标量，防止 rollback() 后触发懒加载二次 SELECT 500
+        token_id = token_row.id
+        token_project_id = token_row.project_id
+        raw_token_role = token_row.role
+        owner_id = owner.id
+        owner_username = owner.username
+        owner_is_superadmin = bool(owner.is_superadmin)
+
+        now_mono = time.monotonic()
+        with _api_token_touch_lock:
+            prev_mono = _api_token_touch_cache.get(token_hash)
+            should_touch = (
+                prev_mono is None
+                or (now_mono - prev_mono) >= _API_TOKEN_TOUCH_INTERVAL_SECONDS
+            )
+            if should_touch:
+                if len(_api_token_touch_cache) >= 2000:
+                    _api_token_touch_cache.clear()
+                _api_token_touch_cache[token_hash] = now_mono
+        if should_touch:
+            now_dt = utc_now()
+            db_now = db_utc_datetime(db, now_dt)
+            db_cutoff = db_utc_datetime(
+                db,
+                now_dt - timedelta(seconds=_API_TOKEN_TOUCH_INTERVAL_SECONDS),
+            )
+            try:
+                db.execute(
+                    update(ApiToken)
+                    .where(
+                        ApiToken.id == token_id,
+                        (ApiToken.last_used_at.is_(None))
+                        | (ApiToken.last_used_at < db_cutoff),
+                    )
+                    .values(last_used_at=db_now)
+                    .execution_options(synchronize_session=False)
+                )
+                db.commit()
+            except SQLAlchemyError:
+                # 高并发压测下的热路径时间戳更新竞争或短暂抖动不阻断正常业务鉴权
+                db.rollback()
         token_role: ProjectRole = (
-            token_row.role if token_row.role in ROLE_LEVELS else "viewer"
+            raw_token_role if raw_token_role in ROLE_LEVELS else "viewer"
         )  # type: ignore[assignment]
         is_super = (
-            bool(owner.is_superadmin)
-            and token_row.project_id is None
+            owner_is_superadmin
+            and token_project_id is None
             and token_role == "admin"
         )
         return AuthPrincipal(
-            user_id=owner.id,
-            username=owner.username,
+            user_id=owner_id,
+            username=owner_username,
             is_superadmin=is_super,
             auth_method="api_token",
-            token_project_id=token_row.project_id,
+            token_project_id=token_project_id,
             token_role=token_role,
         )
 
@@ -363,7 +415,8 @@ def list_accessible_project_ids(
     if principal.is_superadmin:
         return None
     if principal.auth_method == "api_token" and principal.token_project_id is not None:
-        return {principal.token_project_id}
+        role = get_effective_project_role(db, principal, principal.token_project_id)
+        return {principal.token_project_id} if role is not None else set()
     if principal.user_id is None:
         return set()
     if principal.auth_method == "api_token":

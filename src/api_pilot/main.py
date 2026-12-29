@@ -120,16 +120,6 @@ def validate_production_baseline(
         raise RuntimeError(
             "Production startup blocked: APIPILOT_SECRET_KEY must be a custom key (>=32 chars)"
         )
-    enc_key = settings.apipilot_encryption_key.strip()
-    if enc_key and (
-        len(enc_key) < 32
-        or enc_key == _DEFAULT_DEV_SECRET
-        or enc_key.upper().startswith("CHANGE_ME")
-    ):
-        raise RuntimeError(
-            "Production startup blocked: APIPILOT_ENCRYPTION_KEY must be >=32 chars "
-            "and must not use default placeholders"
-        )
     if not settings.auth_enabled:
         raise RuntimeError(
             "Production startup blocked: AUTH_ENABLED must be true in production mode"
@@ -169,42 +159,96 @@ def validate_production_baseline(
         raise RuntimeError(
             "Production startup blocked: CORS_ALLOWED_ORIGINS cannot contain '*' with credentials"
         )
+    db_url = settings.database_url.strip()
+    if "CHANGE_ME" in db_url.upper():
+        raise RuntimeError(
+            "Production startup blocked: DATABASE_URL contains unreplaced CHANGE_ME placeholder"
+        )
+    redis_url = settings.redis_url.strip()
+    if "CHANGE_ME" in redis_url.upper():
+        raise RuntimeError(
+            "Production startup blocked: REDIS_URL contains unreplaced CHANGE_ME placeholder"
+        )
     if (
         settings.run_dispatch_mode == "worker"
-        and settings.database_url.strip().lower().startswith("sqlite")
+        and db_url.lower().startswith("sqlite")
     ):
         raise RuntimeError(
             "Production startup blocked: RUN_DISPATCH_MODE=worker requires PostgreSQL, "
             "SQLite is not supported for multi-node distributed worker deployments"
         )
-    if not enc_key or len(enc_key) < 32 or enc_key == secret_key:
+    enc_key = settings.apipilot_encryption_key.strip()
+    if (
+        not enc_key
+        or len(enc_key) < 32
+        or enc_key == _DEFAULT_DEV_SECRET
+        or enc_key.upper().startswith("CHANGE_ME")
+        or enc_key == secret_key
+    ):
         raise RuntimeError(
-            "Production startup blocked: APIPILOT_ENCRYPTION_KEY must be set (>=32 chars) "
-            "and must differ from APIPILOT_SECRET_KEY"
+            "Production startup blocked: APIPILOT_ENCRYPTION_KEY must be set (>=32 chars), "
+            "must not use default/CHANGE_ME placeholders, and must differ from APIPILOT_SECRET_KEY"
         )
-    if settings.run_dispatch_mode == "worker" and not settings.redis_url.strip():
+    if settings.run_dispatch_mode == "worker" and not redis_url:
         raise RuntimeError(
             "Production startup blocked: RUN_DISPATCH_MODE=worker requires REDIS_URL"
         )
+    if settings.llm_mode == "openai_compatible":
+        llm_key = settings.llm_api_key.strip()
+        template_llm_placeholder = "sk-" + "replace-with-your-key"
+        if llm_key.upper().startswith("CHANGE_ME") or llm_key == template_llm_placeholder:
+            raise RuntimeError(
+                "Production startup blocked: LLM_API_KEY contains unreplaced template placeholder"
+            )
+        if not llm_key or llm_key == "sk-mock-replace-me":
+            logger.warning(
+                "Production security note: LLM_MODE=openai_compatible without env LLM_API_KEY; "
+                "relying solely on encrypted DB llm_configs"
+            )
     if settings.oidc_enabled:
         oidc_client_id = settings.oidc_client_id.strip()
+        oidc_client_secret = settings.oidc_client_secret.strip()
         oidc_discovery = settings.oidc_discovery_url.strip()
         oidc_redirect = settings.oidc_redirect_uri.strip()
-        if not oidc_client_id:
+        if not oidc_client_id or "CHANGE_ME" in oidc_client_id.upper():
             raise RuntimeError(
-                "Production startup blocked: OIDC_ENABLED=true requires non-empty OIDC_CLIENT_ID"
+                "Production startup blocked: OIDC_ENABLED=true requires valid non-placeholder "
+                "OIDC_CLIENT_ID"
             )
-        if not oidc_discovery.lower().startswith("https://"):
+        if oidc_client_secret and "CHANGE_ME" in oidc_client_secret.upper():
+            raise RuntimeError(
+                "Production startup blocked: OIDC_CLIENT_SECRET contains unreplaced CHANGE_ME "
+                "placeholder"
+            )
+        if (
+            not oidc_discovery.lower().startswith("https://")
+            or "CHANGE_ME" in oidc_discovery.upper()
+        ):
             raise RuntimeError(
                 "Production startup blocked: OIDC_DISCOVERY_URL must use https:// in production"
             )
-        if not oidc_redirect.lower().startswith("https://"):
+        if (
+            not oidc_redirect.lower().startswith("https://")
+            or "CHANGE_ME" in oidc_redirect.upper()
+        ):
             raise RuntimeError(
                 "Production startup blocked: OIDC_REDIRECT_URI must use https:// in production"
             )
     if settings.mock_gateway_allow_anonymous:
         raise RuntimeError(
             "Production startup blocked: MOCK_GATEWAY_ALLOW_ANONYMOUS must be false in production"
+        )
+    if settings.run_dispatch_mode == "embedded" and (
+        db_url.lower().startswith("sqlite") or not redis_url
+    ):
+        logger.warning(
+            "Production topology warning: RUN_DISPATCH_MODE=embedded with SQLite or without Redis "
+            "is supported for single-replica deployments only"
+        )
+    if settings.run_dispatch_mode == "worker" and settings.auto_migrate_on_startup:
+        logger.warning(
+            "Production topology warning: AUTO_MIGRATE_ON_STARTUP=true in worker mode; "
+            "prefer setting false and running a dedicated migrate Job"
         )
     if settings.allow_private_network_urls:
         logger.warning(
@@ -459,7 +503,17 @@ def readiness_check(
     else:
         checks["redis"] = {"ok": True, "mode": coordinator.mode}
 
-    for label, raw_dir in (("runs_dir", settings.runs_dir), ("cases_dir", settings.cases_dir)):
+    dir_targets: list[tuple[str, str]] = [("runs_dir", settings.runs_dir)]
+    if settings.yaml_mirror_enabled:
+        dir_targets.append(("cases_dir", settings.cases_dir))
+    else:
+        checks["cases_dir"] = (
+            {"ok": True}
+            if is_prod
+            else {"ok": True, "skipped": True, "reason": "yaml_mirror_disabled"}
+        )
+
+    for label, raw_dir in dir_targets:
         try:
             target = Path(raw_dir)
             target.mkdir(parents=True, exist_ok=True)

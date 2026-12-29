@@ -5,6 +5,8 @@ __pycache__/
 *$py.class
 .Python
 *.egg-info/
+/dist/
+/build/
 
 # Testing & linting caches
 .pytest_cache/

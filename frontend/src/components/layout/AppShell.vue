@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch, type Component } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import {
   NAlert,
@@ -38,6 +39,7 @@ import { getVisibleGlobalNavItems, type GlobalNavIconName } from '@/utils/naviga
 
 const route = useRoute();
 const router = useRouter();
+const { t } = useI18n();
 const appStore = useAppStore();
 const projectStore = useProjectStore();
 const authStore = useAuthStore();
@@ -99,7 +101,10 @@ const canFetchWorkspaceData = computed(
     !authStore.user?.must_change_password,
 );
 
-const visibleGlobalNavItems = computed(() => getVisibleGlobalNavItems(canAccessAdmin.value));
+const visibleGlobalNavItems = computed(() => {
+  void appStore.locale;
+  return getVisibleGlobalNavItems(canAccessAdmin.value);
+});
 
 const projectOptions = computed<SelectOption[]>(() =>
   projectStore.projects.map((proj) => ({
@@ -120,7 +125,7 @@ const activeNavKey = computed<string>(() =>
 );
 
 const activeProjectName = computed(
-  () => projectStore.activeProject?.name ?? `项目 #${currentPid.value}`,
+  () => projectStore.activeProject?.name ?? t('common.projectNum', { id: currentPid.value }),
 );
 
 const healthDotClass = computed(() => {
@@ -132,12 +137,12 @@ const healthDotClass = computed(() => {
 
 const healthShortLabel = computed<string>(() => {
   if (appStore.healthLoading && !appStore.health) {
-    return '探测中';
+    return t('shell.healthProbing');
   }
   if (!appStore.health) {
-    return '离线';
+    return t('shell.healthOffline');
   }
-  return appStore.health.llm_mode === 'mock' ? 'Mock' : '在线';
+  return appStore.health.llm_mode === 'mock' ? 'Mock' : t('shell.healthOnline');
 });
 
 function handleEnvSwitch(envId: number | null): void {
@@ -201,7 +206,7 @@ onMounted(async () => {
           size="small"
           quaternary
           circle
-          aria-label="打开导航菜单"
+          :aria-label="t('shell.openMenuAria')"
           @click="mobileMenuOpen = true"
         >
           <template #icon><Menu :size="17" /></template>
@@ -210,7 +215,7 @@ onMounted(async () => {
         <button
           type="button"
           class="ap-brand"
-          aria-label="返回项目广场"
+          :aria-label="t('shell.backToProjectsAria')"
           @click="goGlobalPath('/projects')"
         >
           <span class="ap-brand-mark">
@@ -227,7 +232,7 @@ onMounted(async () => {
               :value="currentPid"
               :options="projectOptions"
               :loading="projectStore.loading"
-              placeholder="选择项目"
+              :placeholder="t('shell.selectProject')"
               filterable
               size="small"
               @update:value="(val: number | null) => val && handleProjectSwitch(val)"
@@ -237,7 +242,7 @@ onMounted(async () => {
           <AppEnvSwitcher v-if="!isMobile && !isCompactHeader" :project-id="currentPid" />
         </template>
 
-        <nav v-else class="ap-global-nav" aria-label="平台全局导航">
+        <nav v-else class="ap-global-nav" :aria-label="t('shell.globalNavAria')">
           <button
             v-for="item in visibleGlobalNavItems"
             :key="item.key"
@@ -259,12 +264,12 @@ onMounted(async () => {
           type="button"
           class="ap-palette-trigger"
           :class="{ 'is-compact': isCompactPalette }"
-          aria-label="打开全局命令面板"
-          title="打开全局命令面板 (Ctrl+K)"
+          :aria-label="t('shell.openPaletteAria')"
+          :title="t('shell.openPaletteTitle')"
           @click="paletteOpen = true"
         >
           <Search :size="14" />
-          <span v-if="!isCompactPalette" class="ap-palette-placeholder">快速跳转或命令...</span>
+          <span v-if="!isCompactPalette" class="ap-palette-placeholder">{{ t('shell.palettePlaceholder') }}</span>
           <kbd v-if="!isCompactPalette" class="ap-kbd">Ctrl K</kbd>
         </button>
 
@@ -273,7 +278,7 @@ onMounted(async () => {
             <button
               type="button"
               class="ap-health-pill"
-              aria-label="刷新后端服务健康状态"
+              :aria-label="t('shell.refreshHealthAria')"
               @click="appStore.refreshHealth()"
             >
               <span class="ap-status-dot" :class="healthDotClass" />
@@ -281,10 +286,15 @@ onMounted(async () => {
             </button>
           </template>
           <span v-if="appStore.health">
-            服务: {{ appStore.health.app }} ({{ appStore.health.env }}) · 模式:
-            {{ appStore.health.llm_mode }}，点击刷新
+            {{
+              t('shell.healthTooltip', {
+                app: appStore.health.app,
+                env: appStore.health.env,
+                mode: appStore.health.llm_mode,
+              })
+            }}
           </span>
-          <span v-else>{{ appStore.healthError ?? '后端未连接，点击重试 /health' }}</span>
+          <span v-else>{{ appStore.healthError ?? t('shell.healthOfflineTooltip') }}</span>
         </NTooltip>
 
         <NBadge
@@ -298,8 +308,8 @@ onMounted(async () => {
             quaternary
             circle
             :type="aiJobsStore.activeCount > 0 ? 'primary' : 'default'"
-            aria-label="AI 任务中心"
-            title="AI 任务中心"
+            :aria-label="t('shell.aiJobsTitle')"
+            :title="t('shell.aiJobsTitle')"
             @click="aiJobsStore.openDrawer()"
           >
             <template #icon>
@@ -311,9 +321,21 @@ onMounted(async () => {
         <NButton
           size="small"
           quaternary
+          class="ap-locale-btn mono-text"
+          data-testid="locale-toggle"
+          :aria-label="t('common.switchLocaleAria')"
+          :title="t('common.switchLocaleTitle')"
+          @click="appStore.toggleLocale()"
+        >
+          {{ appStore.locale === 'zh-CN' ? 'EN' : '中文' }}
+        </NButton>
+
+        <NButton
+          size="small"
+          quaternary
           circle
-          aria-label="切换浅色或深色主题"
-          :title="appStore.isDark ? '切换为浅色主题' : '切换为深色主题'"
+          :aria-label="t('common.toggleThemeAria')"
+          :title="appStore.isDark ? t('common.switchToLight') : t('common.switchToDark')"
           @click="appStore.toggleTheme()"
         >
           <template #icon>
@@ -363,13 +385,13 @@ onMounted(async () => {
           style="margin-bottom: 16px"
         >
           <NSpace align="center" justify="space-between" style="width: 100%">
-            <span>检测到当前账号仍在使用初始默认密码，请立即修改密码以确保生产安全。</span>
+            <span>{{ t('shell.mustChangePasswordNotice') }}</span>
             <NButton
               size="tiny"
               type="warning"
               @click="userMenuRef?.openChangePasswordModal()"
             >
-              立即修改密码
+              {{ t('shell.changePasswordNow') }}
             </NButton>
           </NSpace>
         </NAlert>

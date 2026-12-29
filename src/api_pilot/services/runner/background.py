@@ -54,6 +54,7 @@ from api_pilot.services.runner.subprocess_exec import (
     _run_pytest_subprocess_sync,
     _subprocess_group_kwargs,
     _terminate_subprocess_tree,
+    resolve_subprocess_cwd,
     resolve_subprocess_rlimit_kwargs,
 )
 
@@ -390,7 +391,9 @@ async def _execute_run_in_background(
                 try:
                     proc = await asyncio.create_subprocess_exec(
                         *cmd,
-                        cwd=str(PROJECT_ROOT),
+                        cwd=resolve_subprocess_cwd(
+                            input_path.parent if input_path is not None else output_path.parent
+                        ),
                         env=proc_env,
                         stdin=asyncio.subprocess.PIPE if use_stdin else None,
                         stdout=asyncio.subprocess.PIPE,

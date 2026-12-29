@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, h, type Component } from 'vue';
+import { useI18n } from 'vue-i18n';
 import {
   NDivider,
   NDrawer,
@@ -28,11 +29,12 @@ import {
   Wrench,
 } from 'lucide-vue-next';
 import {
-  PROJECT_NAV_GROUPS,
+  getProjectNavGroups,
   type GlobalNavIconName,
   type GlobalNavItem,
   type ProjectNavIconName,
 } from '@/utils/navigation';
+import { useAppStore } from '@/stores/app';
 
 const props = defineProps<{
   currentPid: number | null;
@@ -59,6 +61,9 @@ const emit = defineEmits<{
   (e: 'go-global', path: string): void;
 }>();
 
+const { t } = useI18n();
+const appStore = useAppStore();
+
 const PROJECT_ICON_MAP: Record<ProjectNavIconName, Component> = {
   overview: LayoutDashboard,
   endpoints: Boxes,
@@ -83,10 +88,11 @@ function renderIcon(icon: Component) {
 }
 
 const groupedMenuOptions = computed<MenuOption[]>(() => {
+  void appStore.locale;
   if (!props.currentPid) {
     return [];
   }
-  return PROJECT_NAV_GROUPS.map((group) => ({
+  return getProjectNavGroups().map((group) => ({
     type: 'group',
     label: group.label,
     key: group.key,
@@ -99,10 +105,11 @@ const groupedMenuOptions = computed<MenuOption[]>(() => {
 });
 
 const collapsedMenuOptions = computed<MenuOption[]>(() => {
+  void appStore.locale;
   if (!props.currentPid) {
     return [];
   }
-  return PROJECT_NAV_GROUPS.flatMap((group) =>
+  return getProjectNavGroups().flatMap((group) =>
     group.items.map((item) => ({
       label: item.label,
       key: item.key,
@@ -131,7 +138,7 @@ const siderMenuOptions = computed<MenuOption[]>(() =>
     <div class="ap-sider-inner">
       <div v-if="!props.collapsed" class="ap-sider-project">
         <div class="ap-sider-project-meta">
-          <span>当前项目</span>
+          <span>{{ t('shell.currentProject') }}</span>
           <span class="mono-text">#{{ props.currentPid }}</span>
         </div>
         <div class="ap-sider-project-name" :title="props.projectName">
@@ -189,23 +196,23 @@ const siderMenuOptions = computed<MenuOption[]>(() =>
     <NDrawerContent :title="props.projectName">
       <div class="ap-mobile-drawer-body">
         <div v-if="props.isProjectWorkspace && props.currentPid" class="ap-mobile-env-box">
-          <div class="ap-mobile-env-label">切换项目</div>
+          <div class="ap-mobile-env-label">{{ t('shell.switchProject') }}</div>
           <NSelect
             :value="props.currentPid"
             :options="props.projectOptions"
             :loading="props.projectLoading"
-            placeholder="选择项目"
+            :placeholder="t('shell.selectProject')"
             filterable
             size="small"
             style="margin-bottom: 10px"
             @update:value="(val: number | null) => val && emit('switch-project', val)"
           />
-          <div class="ap-mobile-env-label">当前调试环境</div>
+          <div class="ap-mobile-env-label">{{ t('shell.currentDebugEnv') }}</div>
           <NSelect
             :value="props.activeEnvId"
             :options="props.envOptions"
             :loading="props.envLoading"
-            placeholder="选择调试环境"
+            :placeholder="t('shell.selectDebugEnv')"
             size="small"
             @update:value="(val: number | null) => emit('switch-env', val)"
           />

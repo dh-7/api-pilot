@@ -14,6 +14,7 @@ from api_pilot.core.security import (
     mask_webhook_url,
     parse_csv_list,
     sanitize_headers_snapshot,
+    strip_dsn_credentials,
 )
 from api_pilot.models import (
     ApiEndpoint,
@@ -283,8 +284,11 @@ def build_run_execution_context(
         "pre_var_presets": dict(pre_var_presets) if isinstance(pre_var_presets, dict) else {},
         "helper_hooks": decrypted_helper_hooks,
         "data_source_sqlite_root": runtime_settings.data_source_sqlite_root,
-        "platform_db_path": runtime_settings.database_url,
-        "platform_redis_url": runtime_settings.redis_url,
+        "platform_db_path": strip_dsn_credentials(
+            runtime_settings.database_url,
+            resolve_sqlite_path=True,
+        ),
+        "platform_redis_url": strip_dsn_credentials(runtime_settings.redis_url),
         "run_data_checks": True,
         "cases": execution_cases,
     }

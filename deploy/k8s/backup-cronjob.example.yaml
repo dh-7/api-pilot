@@ -1,0 +1,86 @@
+# ApiPilot Kubernetes 独立数据库备份 CronJob + RWO PVC 模板
+# 适用于无 RWX 共享存储集群（配合 BACKUP_STORAGE_SHARED="false" 避免多副本 API 备份 404 分裂）
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: apipilot-db-backup
+  namespace: apipilot
+  labels:
+    app.kubernetes.io/name: apipilot
+    app.kubernetes.io/component: backup
+spec:
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: apipilot
+            app.kubernetes.io/component: backup
+        spec:
+          serviceAccountName: apipilot-sa
+          automountServiceAccountToken: false
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+          containers:
+            - name: backup
+              image: ghcr.io/dh-7/api-pilot:1.1.0
+              imagePullPolicy: IfNotPresent
+              command: ["/app/.venv/bin/api-pilot", "backup"]
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+                seccompProfile:
+                  type: RuntimeDefault
+              envFrom:
+                - configMapRef:
+                    name: apipilot-config
+                - secretRef:
+                    name: apipilot-secrets
+              resources:
+                requests:
+                  cpu: "200m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "1"
+                  memory: "1Gi"
+              volumeMounts:
+                - name: backups-storage
+                  mountPath: /data/backups
+                - name: tmp-dir
+                  mountPath: /tmp
+          volumes:
+            - name: backups-storage
+              persistentVolumeClaim:
+                claimName: apipilot-backups-pvc
+            - name: tmp-dir
+              emptyDir:
+                sizeLimit: 1Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: apipilot-backups-pvc
+  namespace: apipilot
+  labels:
+    app.kubernetes.io/name: apipilot
+    app.kubernetes.io/component: backup
+spec:
+  accessModes:
+    - ReadWriteOnce
+  # storageClassName: standard-rwo
+  resources:
+    requests:
+      storage: 20Gi
