@@ -306,7 +306,7 @@ def test_executor_monkeypatch_penetrates_ddt_for_each_repeat_poll_and_parallel(
     result = test_executor_mod.execute_run(
         {
             "run_id": 901,
-            "base_url": "http://mock.local",
+            "base_url": "http://127.0.0.1:8080",
             "global_vars": {},
             "parallelism": 2,
             "cases": [

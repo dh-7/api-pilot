@@ -891,6 +891,33 @@ def _convert_swagger2_to_openapi3(doc: dict[str, Any]) -> dict[str, Any]:
     return converted
 
 
+_MAX_JSON_NESTING_DEPTH = 128
+_JSON_DEPTH_TOKEN_RE = re.compile(r'\\[\\"]|"|[{}\[\]]')
+
+
+def _assert_bounded_json_nesting(
+    text: str,
+    *,
+    max_depth: int = _MAX_JSON_NESTING_DEPTH,
+) -> None:
+    """线性扫描 JSON 嵌套深度，不依赖平台 C 栈上限，跨平台阻断深层 JSON 炸弹。"""
+    depth = 0
+    in_string = False
+    for match in _JSON_DEPTH_TOKEN_RE.finditer(text):
+        tok = match.group(0)
+        if tok == '"':
+            in_string = not in_string
+        elif not in_string:
+            if tok in "{[":
+                depth += 1
+                if depth > max_depth:
+                    raise OpenAPIParseError(
+                        f"OpenAPI/Swagger JSON nesting depth exceeded limit ({max_depth})"
+                    )
+            elif tok in "}]" and depth > 0:
+                depth -= 1
+
+
 def parse_swagger_or_openapi_bytes(
     raw_bytes: bytes,
     *,
@@ -907,11 +934,14 @@ def parse_swagger_or_openapi_bytes(
         raise OpenAPIParseError("OpenAPI/Swagger document is empty")
 
     try:
-        loaded = (
-            json.loads(text)
-            if stripped.startswith(("{", "["))
-            else _normalize_yaml_value(safe_load_yaml_bounded(text))
-        )
+        if stripped.startswith(("{", "[")):
+            _assert_bounded_json_nesting(
+                text,
+                max_depth=max(_MAX_JSON_NESTING_DEPTH, max_depth * 2),
+            )
+            loaded = json.loads(text)
+        else:
+            loaded = _normalize_yaml_value(safe_load_yaml_bounded(text))
     except (json.JSONDecodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
         raise OpenAPIParseError(f"Invalid JSON/YAML in OpenAPI/Swagger document: {exc}") from exc
 
@@ -949,11 +979,11 @@ def _parse_yaml_or_json_object(raw_bytes: bytes, label: str) -> dict[str, Any]:
     if not stripped:
         raise OpenAPIParseError(f"{label} 内容为空")
     try:
-        loaded = (
-            json.loads(text)
-            if stripped.startswith(("{", "["))
-            else _normalize_yaml_value(safe_load_yaml_bounded(text))
-        )
+        if stripped.startswith(("{", "[")):
+            _assert_bounded_json_nesting(text)
+            loaded = json.loads(text)
+        else:
+            loaded = _normalize_yaml_value(safe_load_yaml_bounded(text))
     except (json.JSONDecodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
         raise OpenAPIParseError(f"{label} JSON/YAML 解析失败: {exc}") from exc
     if not isinstance(loaded, dict):
