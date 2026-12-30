@@ -21,7 +21,12 @@ from api_pilot.core.llm_client import (
     LLMServiceUnavailableError,
     check_daily_token_quota,
 )
-from api_pilot.core.security import redact_sensitive_payload
+from api_pilot.core.sec.redact import (
+    is_placeholder_auth_or_token,
+    is_sensitive_key_name,
+    redact_openapi_schema_for_prompt,
+    redact_prompt_context,
+)
 from api_pilot.engine.extractor import find_unresolved_placeholders
 from api_pilot.models import ApiEndpoint, CaseResult, Environment, Project, TestCase, TestRun
 from api_pilot.services.domain_context import merge_and_render_domain_context
@@ -397,6 +402,29 @@ def build_diagnosis_context(db: Session, case_result: CaseResult) -> DiagnosisCo
     )
 
 
+def _collect_sensitive_assertion_values(assertions: Any) -> list[str]:
+    """提取敏感目标断言中的明文 expected，防止静态凭据随断言外发。"""
+    values: list[str] = []
+    if not isinstance(assertions, list):
+        return values
+    for rule in assertions:
+        if not isinstance(rule, dict):
+            continue
+        target = rule.get("target")
+        if not isinstance(target, str) or not is_sensitive_key_name(target):
+            continue
+        expected = rule.get("expected")
+        candidates = expected if isinstance(expected, list) else [expected]
+        for candidate in candidates:
+            if (
+                isinstance(candidate, str)
+                and candidate.strip()
+                and not is_placeholder_auth_or_token(candidate)
+            ):
+                values.append(candidate)
+    return values
+
+
 def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
     """Build structured system and user messages for 7-category root-cause diagnosis."""
     endpoint_source_note = (
@@ -410,16 +438,14 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         else "无关联 TestCase（基于执行快照诊断）"
     )
 
-    req_schema_json = json.dumps(
-        prune_schema_for_prompt(context.request_schema, max_chars=8000),
-        ensure_ascii=False,
-        indent=2,
+    safe_req_schema = redact_openapi_schema_for_prompt(
+        prune_schema_for_prompt(context.request_schema, max_chars=8000)
     )
-    resp_schema_json = json.dumps(
-        prune_schema_for_prompt(context.response_schema, max_chars=8000),
-        ensure_ascii=False,
-        indent=2,
+    safe_resp_schema = redact_openapi_schema_for_prompt(
+        prune_schema_for_prompt(context.response_schema, max_chars=8000)
     )
+    req_schema_json = json.dumps(safe_req_schema, ensure_ascii=False, indent=2)
+    resp_schema_json = json.dumps(safe_resp_schema, ensure_ascii=False, indent=2)
     unresolved_vars = context.actual_request.get("unresolved_vars")
     if not isinstance(unresolved_vars, list) or not unresolved_vars:
         unresolved_vars = find_unresolved_placeholders(context.actual_request)
@@ -441,9 +467,17 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         if context.contract_drift
         else ""
     )
-    safe_history = redact_sensitive_payload(
-        context.recent_history,
-        mask_sensitive_keys=True,
+    assertion_secret_values = _collect_sensitive_assertion_values(context.expected_assertions)
+    safe_history = redact_prompt_context(context.recent_history)
+    safe_case_name = str(redact_prompt_context(context.case_name or ""))
+    safe_summary = str(redact_prompt_context(context.endpoint_summary or ""))
+    safe_desc = str(redact_prompt_context(context.endpoint_description or ""))
+    safe_domain_text = str(redact_prompt_context(context.domain_context_text or ""))
+    safe_preconditions = redact_prompt_context(context.preconditions)
+    safe_expected_result = str(redact_prompt_context(context.expected_result or ""))
+    safe_expected_assertions = redact_prompt_context(
+        context.expected_assertions,
+        sensitive_values=assertion_secret_values,
     )
     history_section = (
         "## 6. 最近历史执行记录 (最近 5 次)\n"
@@ -452,30 +486,21 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         else ""
     )
     desc_line = (
-        f"- Description: {context.endpoint_description}\n"
+        f"- Description: {safe_desc}\n"
         if context.endpoint_description
         else ""
     )
     domain_section = (
         "## 1.5 领域业务上下文 (Domain Knowledge Context — 持久化业务/状态机/权限规则)\n"
-        f"{context.domain_context_text}\n\n"
+        f"{safe_domain_text}\n\n"
         if context.domain_context_text
         else ""
     )
-    safe_actual_req = redact_sensitive_payload(
-        context.actual_request,
-        mask_sensitive_keys=True,
-    )
-    safe_actual_resp = redact_sensitive_payload(
-        context.actual_response,
-        mask_sensitive_keys=True,
-    )
-    safe_assertions = redact_sensitive_payload(
-        context.assertion_results,
-        mask_sensitive_keys=True,
-    )
+    safe_actual_req = redact_prompt_context(context.actual_request)
+    safe_actual_resp = redact_prompt_context(context.actual_response)
+    safe_assertions = redact_prompt_context(context.assertion_results)
     safe_err_msg = (
-        redact_sensitive_payload(context.error_msg, mask_sensitive_keys=True)
+        redact_prompt_context(context.error_msg)
         if context.error_msg
         else "(none)"
     )
@@ -484,7 +509,7 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         f"## 1. 接口文档定义（{endpoint_source_note}）\n"
         f"- Method: {context.endpoint_method}\n"
         f"- Path: {context.endpoint_path}\n"
-        f"- Summary: {context.endpoint_summary}\n"
+        f"- Summary: {safe_summary}\n"
         f"{desc_line}"
         f"- Request Schema:\n{req_schema_json}\n"
         f"- Response Schema:\n{resp_schema_json}\n\n"
@@ -492,17 +517,17 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
         f"## 2. 用例基本信息（{case_source_note}）\n"
         f"- Case Code: {context.case_code or '(none)'} | "
         f"Module: {context.module} | Priority: {context.priority}\n"
-        f"- Case Name: {context.case_name}\n"
+        f"- Case Name: {safe_case_name}\n"
         f"- Case Type: {context.case_type}\n"
-        f"- Preconditions: {json.dumps(context.preconditions, ensure_ascii=False)}\n"
-        f"- Expected Result Summary: {context.expected_result or '(none)'}\n"
+        f"- Preconditions: {json.dumps(safe_preconditions, ensure_ascii=False)}\n"
+        f"- Expected Result Summary: {safe_expected_result or '(none)'}\n"
         f"- Execution Status: {context.status} (attempts={context.attempts})\n"
         f"{auth_profile_line}"
         f"{env_auth_line}"
         f"{unresolved_line}"
         f"{drift_line}"
         f"- Expected Assertions:\n"
-        f"{json.dumps(context.expected_assertions, ensure_ascii=False, indent=2)}\n\n"
+        f"{json.dumps(safe_expected_assertions, ensure_ascii=False, indent=2)}\n\n"
         "## 3. 实际请求报文 (actual_request)\n"
         f"{serialize_bounded_json(safe_actual_req, max_chars=6000)}\n\n"
         "## 4. 实际响应报文 (actual_response)\n"
@@ -524,31 +549,35 @@ def build_diagnosis_messages(context: DiagnosisContext) -> list[dict[str, str]]:
 
 def _build_mock_context(context: DiagnosisContext) -> dict[str, Any]:
     """Build structured mock_context payload for LLMClient offline diagnosis."""
+    safe_case_name = str(redact_prompt_context(context.case_name or ""))
     return {
         "task": "diagnose_case",
         "case_result_id": context.case_result_id,
-        "case_name": context.case_name,
+        "case_name": safe_case_name,
         "case_type": context.case_type,
         "status": context.status,
         "attempts": context.attempts,
         "contract_drift": context.contract_drift,
-        "recent_history": context.recent_history,
+        "recent_history": redact_prompt_context(context.recent_history),
         "endpoint": {
             "id": context.endpoint_id,
             "known": context.endpoint_known,
             "method": context.endpoint_method,
             "path": context.endpoint_path,
-            "summary": context.endpoint_summary,
-            "description": context.endpoint_description,
-            "request_schema": context.request_schema,
-            "response_schema": context.response_schema,
+            "summary": redact_prompt_context(context.endpoint_summary),
+            "description": redact_prompt_context(context.endpoint_description),
+            "request_schema": redact_openapi_schema_for_prompt(context.request_schema),
+            "response_schema": redact_openapi_schema_for_prompt(context.response_schema),
         },
-        "expected_assertions": context.expected_assertions,
-        "actual_request": context.actual_request,
-        "actual_response": context.actual_response,
-        "assertion_results": context.assertion_results,
-        "error_msg": context.error_msg,
-        "domain_context": context.domain_context_structured,
+        "expected_assertions": redact_prompt_context(
+            context.expected_assertions,
+            sensitive_values=_collect_sensitive_assertion_values(context.expected_assertions),
+        ),
+        "actual_request": redact_prompt_context(context.actual_request),
+        "actual_response": redact_prompt_context(context.actual_response),
+        "assertion_results": redact_prompt_context(context.assertion_results),
+        "error_msg": redact_prompt_context(context.error_msg),
+        "domain_context": redact_prompt_context(context.domain_context_structured),
     }
 
 

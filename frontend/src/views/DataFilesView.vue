@@ -1,3 +1,180 @@
+<script lang="ts">
+import { computed as vueComputed, ref as vueRef } from 'vue';
+import { extractApiErrorMessage } from '@/api/client';
+import type {
+  DataFileRead as DataFileRecord,
+  DataFileSummary as DataFileSummaryRecord,
+  DataFileUpsert,
+} from '@/api/types';
+
+export interface DataFileSavableState {
+  detailLoading: boolean;
+  saving: boolean;
+  selectedFilename: string | null;
+  currentFile: { filename?: string | null } | null;
+}
+
+export function canSaveDataFileState(state: DataFileSavableState): boolean {
+  return (
+    !state.detailLoading &&
+    !state.saving &&
+    state.selectedFilename !== null &&
+    state.currentFile !== null &&
+    state.currentFile.filename === state.selectedFilename
+  );
+}
+
+export interface DataFileEditorNotify {
+  warning?: (msg: string) => void;
+  success?: (msg: string) => void;
+  error?: (msg: string) => void;
+}
+
+export interface DataFileEditorControllerDeps {
+  getPid: () => number;
+  listDataFiles: (pid: number) => Promise<DataFileSummaryRecord[]>;
+  getDataFile: (pid: number, filename: string) => Promise<DataFileRecord>;
+  upsertDataFile: (pid: number, filename: string, payload: DataFileUpsert) => Promise<DataFileRecord>;
+  notify?: DataFileEditorNotify;
+}
+
+/** 纯状态竞态守卫控制器：切换文件/项目与保存均按递增序号丢弃过期响应。 */
+export function createDataFileEditorController(deps: DataFileEditorControllerDeps) {
+  let filesLoadSeq = 0;
+  let detailLoadSeq = 0;
+
+  const files = vueRef<DataFileSummaryRecord[]>([]);
+  const selectedFilename = vueRef<string | null>(null);
+  const currentFile = vueRef<DataFileRecord | null>(null);
+  const rowsData = vueRef<Array<Record<string, unknown>>>([]);
+  const listLoading = vueRef(false);
+  const detailLoading = vueRef(false);
+  const saving = vueRef(false);
+
+  const canSaveCurrentFile = vueComputed(() =>
+    canSaveDataFileState({
+      detailLoading: detailLoading.value,
+      saving: saving.value,
+      selectedFilename: selectedFilename.value,
+      currentFile: currentFile.value,
+    }),
+  );
+
+  function notifyError(error: unknown): void {
+    deps.notify?.error?.(extractApiErrorMessage(error));
+  }
+
+  async function selectFile(filename: string): Promise<void> {
+    const reqPid = deps.getPid();
+    const seq = ++detailLoadSeq;
+    // 立即清空并锁定旧编辑器状态，避免旧文件 A 的 rowsData 挂在新选中文件 B 名下
+    selectedFilename.value = filename;
+    currentFile.value = null;
+    rowsData.value = [];
+    detailLoading.value = true;
+    try {
+      const detail = await deps.getDataFile(reqPid, filename);
+      if (seq !== detailLoadSeq || deps.getPid() !== reqPid || selectedFilename.value !== filename) {
+        return;
+      }
+      currentFile.value = detail;
+      rowsData.value = detail.rows.map((row) => ({ ...row }));
+    } catch (error) {
+      if (seq === detailLoadSeq && deps.getPid() === reqPid) {
+        selectedFilename.value = null;
+        currentFile.value = null;
+        rowsData.value = [];
+        notifyError(error);
+      }
+    } finally {
+      if (seq === detailLoadSeq) {
+        detailLoading.value = false;
+      }
+    }
+  }
+
+  async function loadFiles(): Promise<void> {
+    const reqPid = deps.getPid();
+    if (!Number.isInteger(reqPid) || reqPid <= 0) return;
+    const seq = ++filesLoadSeq;
+    listLoading.value = true;
+    try {
+      const list = await deps.listDataFiles(reqPid);
+      if (seq !== filesLoadSeq || deps.getPid() !== reqPid) return;
+      files.value = list;
+      if (selectedFilename.value && !list.some((f) => f.filename === selectedFilename.value)) {
+        selectedFilename.value = null;
+        currentFile.value = null;
+        rowsData.value = [];
+      }
+      if (!selectedFilename.value && list.length > 0) {
+        await selectFile(list[0].filename);
+      }
+    } catch (error) {
+      if (seq !== filesLoadSeq || deps.getPid() !== reqPid) return;
+      notifyError(error);
+    } finally {
+      if (seq === filesLoadSeq) {
+        listLoading.value = false;
+      }
+    }
+  }
+
+  async function handleSaveRows(): Promise<void> {
+    if (!canSaveCurrentFile.value || !currentFile.value) return;
+    if (rowsData.value.length === 0) {
+      deps.notify?.warning?.('数据文件至少需要保留 1 行数据');
+      return;
+    }
+    const targetPid = deps.getPid();
+    const targetFilename = currentFile.value.filename;
+    saving.value = true;
+    try {
+      const saved = await deps.upsertDataFile(targetPid, targetFilename, {
+        rows: rowsData.value,
+      });
+      if (deps.getPid() !== targetPid || selectedFilename.value !== targetFilename) return;
+      currentFile.value = saved;
+      rowsData.value = saved.rows.map((row) => ({ ...row }));
+      deps.notify?.success?.(`已保存 ${saved.data_file}（${saved.row_count} 行）`);
+      await loadFiles();
+    } catch (error) {
+      if (deps.getPid() !== targetPid || selectedFilename.value !== targetFilename) return;
+      notifyError(error);
+    } finally {
+      saving.value = false;
+    }
+  }
+
+  function resetForProjectChange(): void {
+    filesLoadSeq += 1;
+    detailLoadSeq += 1;
+    listLoading.value = false;
+    detailLoading.value = false;
+    selectedFilename.value = null;
+    currentFile.value = null;
+    rowsData.value = [];
+  }
+
+  return {
+    files,
+    selectedFilename,
+    currentFile,
+    rowsData,
+    listLoading,
+    detailLoading,
+    saving,
+    canSaveCurrentFile,
+    loadFiles,
+    selectFile,
+    handleSaveRows,
+    resetForProjectChange,
+  };
+}
+
+export const createDataFileSelectionGuard = createDataFileEditorController;
+</script>
+
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
@@ -29,7 +206,6 @@ import {
   listDataFiles,
   upsertDataFile,
 } from '@/api/dataFiles';
-import type { DataFileRead, DataFileSummary } from '@/api/types';
 import DdtGridEditor from '@/components/common/DdtGridEditor.vue';
 import EmptyState from '@/components/common/EmptyState.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
@@ -38,69 +214,35 @@ import { downloadBlobFile } from '@/utils/format';
 const route = useRoute();
 const message = useMessage();
 const { runAction } = useAsyncAction(message);
-
 const pid = computed(() => Number(route.params.pid));
-const listLoading = ref(false);
-const detailLoading = ref(false);
-const saving = ref(false);
 
-const files = ref<DataFileSummary[]>([]);
-const selectedFilename = ref<string | null>(null);
-const currentFile = ref<DataFileRead | null>(null);
-const rowsData = ref<Array<Record<string, unknown>>>([]);
+const {
+  files,
+  selectedFilename,
+  currentFile,
+  rowsData,
+  listLoading,
+  detailLoading,
+  saving,
+  canSaveCurrentFile,
+  loadFiles,
+  selectFile,
+  handleSaveRows,
+  resetForProjectChange,
+} = createDataFileEditorController({
+  getPid: () => pid.value,
+  listDataFiles,
+  getDataFile,
+  upsertDataFile,
+  notify: {
+    warning: (msg) => message.warning(msg),
+    success: (msg) => message.success(msg),
+    error: (msg) => message.error(msg),
+  },
+});
 
 const createModalVisible = ref(false);
 const newFilename = ref('orders.yaml');
-
-async function loadFiles(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
-  await runAction(
-    async () => {
-      files.value = await listDataFiles(pid.value);
-      if (selectedFilename.value && !files.value.some((f) => f.filename === selectedFilename.value)) {
-        selectedFilename.value = null;
-        currentFile.value = null;
-        rowsData.value = [];
-      }
-      if (!selectedFilename.value && files.value.length > 0) {
-        await selectFile(files.value[0].filename);
-      }
-    },
-    { loadingRef: listLoading },
-  );
-}
-
-async function selectFile(filename: string): Promise<void> {
-  selectedFilename.value = filename;
-  await runAction(
-    async () => {
-      const detail = await getDataFile(pid.value, filename);
-      currentFile.value = detail;
-      rowsData.value = detail.rows.map((row) => ({ ...row }));
-    },
-    { loadingRef: detailLoading },
-  );
-}
-
-async function handleSaveRows(): Promise<void> {
-  if (!selectedFilename.value) return;
-  if (rowsData.value.length === 0) {
-    message.warning('数据文件至少需要保留 1 行数据');
-    return;
-  }
-  await runAction(
-    async () => {
-      const saved = await upsertDataFile(pid.value, selectedFilename.value!, {
-        rows: rowsData.value,
-      });
-      currentFile.value = saved;
-      rowsData.value = saved.rows.map((row) => ({ ...row }));
-      message.success(`已保存 ${saved.data_file}（${saved.row_count} 行）`);
-      await loadFiles();
-    },
-    { loadingRef: saving },
-  );
-}
 
 async function handleCreateFile(): Promise<void> {
   const cleanName = newFilename.value.trim();
@@ -152,20 +294,23 @@ async function handleImportTabular(options: UploadCustomRequestOptions): Promise
 }
 
 async function handleExportFormat(key: string): Promise<void> {
-  if (!selectedFilename.value) return;
+  if (!canSaveCurrentFile.value || !currentFile.value) return;
+  const targetFilename = currentFile.value.filename;
   const fmt = key as 'yaml' | 'csv' | 'xlsx';
   await runAction(async () => {
-    const blob = await exportDataFile(pid.value, selectedFilename.value!, fmt);
-    const stem = selectedFilename.value!.replace(/\.(yaml|yml)$/i, '');
+    const blob = await exportDataFile(pid.value, targetFilename, fmt);
+    const stem = targetFilename.replace(/\.(yaml|yml)$/i, '');
     downloadBlobFile(`${stem}.${fmt}`, blob);
     message.success(`已导出 ${stem}.${fmt}`);
   });
 }
 
+function handleRowsDataUpdate(value: Array<Record<string, unknown>>): void {
+  rowsData.value = value;
+}
+
 watch(pid, () => {
-  selectedFilename.value = null;
-  currentFile.value = null;
-  rowsData.value = [];
+  resetForProjectChange();
   void loadFiles();
 });
 
@@ -252,12 +397,12 @@ onMounted(() => {
           <NSpace v-if="currentFile" align="center" :size="8">
             <NTag size="small" :bordered="false" class="mono-text">{{ rowsData.length }} 行</NTag>
             <NDropdown :options="exportFormatOptions" @select="handleExportFormat">
-              <NButton size="small" secondary>
+              <NButton size="small" secondary :disabled="!canSaveCurrentFile">
                 <template #icon><Download :size="14" /></template>
                 导出
               </NButton>
             </NDropdown>
-            <NButton size="small" type="primary" :loading="saving" @click="handleSaveRows">
+            <NButton size="small" type="primary" :loading="saving" :disabled="!canSaveCurrentFile" @click="handleSaveRows">
               <template #icon><Save :size="14" /></template>
               保存数据文件
             </NButton>
@@ -266,7 +411,12 @@ onMounted(() => {
 
         <NSpin :show="detailLoading">
           <NEmpty v-if="!currentFile" description="请在左侧选择或新建一个 DDT 数据文件" />
-          <DdtGridEditor v-else v-model="rowsData" :allow-empty="false" />
+          <DdtGridEditor
+            v-else
+            :model-value="rowsData"
+            :allow-empty="false"
+            @update:model-value="handleRowsDataUpdate"
+          />
         </NSpin>
       </NCard>
 

@@ -966,7 +966,6 @@ def import_project_cases_from_yaml(
     from api_pilot.services.case_risk import assess_cases_risk_with_db
 
     rows: list[TestCase] = []
-    ack_flags: list[bool] = []
     for item in parsed_cases:
         if item.endpoint_id is not None:
             _validate_endpoint_ownership(db, pid, item.endpoint_id)
@@ -974,17 +973,15 @@ def import_project_cases_from_yaml(
         apply_spec_to_case(row, item, is_ai_generated=item.is_ai_generated)
         row.review_status = item.review_status
         rows.append(row)
-        ack_flags.append(bool(item.acknowledge_high_risk))
 
-    # 防止 YAML 导入绕过高危写操作审批：未显式确认的高危用例强制降级为 draft 待审
+    # 上传 YAML 自带的 acknowledge_high_risk 不可信，高危用例一律强制降级 draft 待人工确认
     risk_map = assess_cases_risk_with_db(db, rows)
-    for row, acked in zip(rows, ack_flags, strict=True):
+    for row in rows:
         info = risk_map.get(id(row))
         if (
             row.review_status == "approved"
             and info is not None
             and info.risk_level == "high"
-            and not acked
         ):
             row.review_status = "draft"
 

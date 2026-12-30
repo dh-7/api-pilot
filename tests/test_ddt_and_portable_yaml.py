@@ -304,8 +304,11 @@ async def test_portable_env_suite_and_project_bundle_yaml_roundtrip(
     assert env_import.json()["updated"] == 1
     assert env_import.json()["created"] == 1
 
-    # Export full portable bundle & import into a brand-new project
-    bundle_resp = await client.get(f"/api/v1/projects/{pid}/export-bundle")
+    # Export full portable bundle without masking & import into a brand-new project
+    bundle_resp = await client.get(
+        f"/api/v1/projects/{pid}/export-bundle",
+        params={"mask_secrets": "false"},
+    )
     assert bundle_resp.status_code == 200
     bundle_doc = yaml.safe_load(bundle_resp.text)
     assert bundle_doc["project"]["name"] == "Source Portable Project"
@@ -324,6 +327,23 @@ async def test_portable_env_suite_and_project_bundle_yaml_roundtrip(
     assert imp_summary["data_files_imported"] == 1
     assert imp_summary["cases_imported"] == 1
     assert imp_summary["suites_imported"] == 1
+
+    # Masked bundle with unrecoverable *** placeholders must be rejected (HTTP 400)
+    masked_bundle_resp = await client.get(f"/api/v1/projects/{pid}/export-bundle")
+    assert masked_bundle_resp.status_code == 200
+    masked_doc = yaml.safe_load(masked_bundle_resp.text)
+    assert masked_doc["environments"][0]["global_vars"]["api_key"] == "***"
+    masked_import_resp = await client.post(
+        "/api/v1/projects/import-bundle",
+        files={
+            "file": (
+                "masked_project_bundle.yaml",
+                masked_bundle_resp.content,
+                "text/yaml",
+            )
+        },
+    )
+    assert masked_import_resp.status_code == 400
 
     # Run the imported suite in the new project (case_ids were remapped automatically!)
     new_envs = (await client.get(f"/api/v1/projects/{new_pid}/environments")).json()

@@ -12,7 +12,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from api_pilot.core.sec.redact import mask_webhook_url
+from api_pilot.core.sec.redact import mask_url_userinfo, mask_webhook_url
 from api_pilot.models import Environment, TestCase, TestSuite
 from api_pilot.services.portable_yaml import (
     _AUTH_META_KEYS,
@@ -31,6 +31,11 @@ from api_pilot.services.pytest_export.templates import (
     _HELPERS_PY,
     _HOOKS_PY,
 )
+
+
+def _mask_url_for_export(raw_url: str) -> str:
+    masked = mask_url_userinfo(raw_url)
+    return masked if isinstance(masked, str) else raw_url
 
 
 def _expand_suite_cases(db: Session, suite: TestSuite) -> list[TestCase]:
@@ -295,7 +300,9 @@ def export_cases_as_pytest_zip(
     all_secret_keys = sorted(set(secret_keys) | helper_secret_env_keys)
 
     config_payload: dict[str, Any] = {
-        "base_url": env.base_url if env is not None else "",
+        "base_url": (
+            _mask_url_for_export(env.base_url) if env is not None else ""
+        ),
         "verify_tls": bool(env.verify_tls) if env is not None else True,
         "global_vars": (
             _mask_sensitive_mapping(dict(env.global_vars or {}), mask_secrets=True)
@@ -303,7 +310,14 @@ def export_cases_as_pytest_zip(
             else {}
         ),
         "secret_keys": all_secret_keys,
-        "service_urls": dict(getattr(env, "service_urls", None) or {}) if env is not None else {},
+        "service_urls": (
+            {
+                str(alias): _mask_url_for_export(str(url))
+                for alias, url in dict(getattr(env, "service_urls", None) or {}).items()
+            }
+            if env is not None
+            else {}
+        ),
         "default_headers": (
             _sanitize_headers(getattr(env, "default_headers", None) or {})
             if env is not None
@@ -341,7 +355,12 @@ def export_cases_as_pytest_zip(
 
     env_example_lines = [
         "# 将此文件复制为 .env 并填入真实凭证（本文件不包含任何明文密钥）",
-        f"API_BASE_URL={env.base_url if env is not None else 'http://127.0.0.1:8001'}",
+        "API_BASE_URL="
+        + (
+            _mask_url_for_export(env.base_url)
+            if env is not None
+            else "http://127.0.0.1:8001"
+        ),
     ]
     for key in all_secret_keys:
         env_example_lines.append(f"{key}=")

@@ -26,6 +26,7 @@ from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db
 from api_pilot.core.sec.crypto import encrypt_secret_dict, encrypt_secret_value
 from api_pilot.core.sec.redact import (
+    mask_url_userinfo,
     mask_webhook_url,
     redact_sensitive_payload,
     sanitize_headers_snapshot,
@@ -89,6 +90,90 @@ def _get_environment_or_404(
     return env
 
 
+_VIEWER_AUTH_META_KEYS: frozenset[str] = frozenset(
+    {
+        "type",
+        "method",
+        "path_or_url",
+        "token_url",
+        "client_id",
+        "client_secret_key",
+        "scope",
+        "audience",
+        "inject_header",
+        "token_prefix",
+        "export_var",
+        "extract_source",
+        "extract_expr",
+        "refresh_on_401",
+    }
+)
+
+
+def _mask_viewer_auth_config(auth_config: dict[str, Any] | None) -> dict[str, Any] | None:
+    """对 viewer 角色二次脱敏历史 auth_config 明文并剥离 URL 凭据。"""
+    if not isinstance(auth_config, dict) or not auth_config:
+        return None
+    redacted = redact_sensitive_payload(
+        auth_config,
+        mask_sensitive_keys=True,
+        exempt_keys=_VIEWER_AUTH_META_KEYS,
+    )
+    if not isinstance(redacted, dict):
+        return None
+    out: dict[str, Any] = {str(k): v for k, v in redacted.items()}
+    for url_key in ("token_url", "path_or_url"):
+        raw_url = out.get(url_key)
+        if isinstance(raw_url, str):
+            out[url_key] = mask_url_userinfo(raw_url)
+    return out
+
+
+def _mask_viewer_auth_profiles(profiles: dict[str, Any] | None) -> dict[str, Any]:
+    """逐项脱敏 auth_profiles 中的历史明文凭据。"""
+    if not isinstance(profiles, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for name, cfg in profiles.items():
+        if not isinstance(cfg, dict):
+            continue
+        masked = _mask_viewer_auth_config(cfg)
+        out[str(name)] = masked if masked is not None else {}
+    return out
+
+
+def _mask_viewer_data_sources(sources: dict[str, Any] | None) -> dict[str, Any]:
+    """对 viewer 数据源非 DSN 字段递归脱敏，并显式剥离 DSN userinfo/敏感查询参数。"""
+    if not isinstance(sources, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for name, cfg in sources.items():
+        if not isinstance(cfg, dict):
+            continue
+        has_dsn = "dsn" in cfg
+        dsn = cfg.get("dsn")
+        rest = {k: v for k, v in cfg.items() if k != "dsn"}
+        redacted = redact_sensitive_payload(rest, mask_sensitive_keys=True)
+        item = redacted if isinstance(redacted, dict) else {}
+        if has_dsn:
+            item["dsn"] = mask_url_userinfo(dsn) if isinstance(dsn, str) else dsn
+        out[str(name)] = item
+    return out
+
+
+def _mask_viewer_service_urls(urls: dict[str, Any] | None) -> dict[str, str]:
+    """对 viewer 服务映射 URL 剥离 userinfo 与敏感 query 参数。"""
+    if not isinstance(urls, dict):
+        return {}
+    out: dict[str, str] = {}
+    for alias, raw_url in urls.items():
+        if not isinstance(raw_url, str):
+            continue
+        masked = mask_url_userinfo(raw_url)
+        out[str(alias)] = masked if isinstance(masked, str) else raw_url
+    return out
+
+
 def _mask_viewer_global_vars(global_vars: dict[str, Any] | None) -> dict[str, Any]:
     """对 viewer 角色递归脱敏 global_vars（含嵌套对象、列表与内联凭据），防止明文外泄。"""
     if not isinstance(global_vars, dict):
@@ -143,6 +228,11 @@ def list_environments(
     return [
         EnvironmentRead.model_validate(item).model_copy(
             update={
+                "base_url": mask_url_userinfo(item.base_url) or item.base_url,
+                "service_urls": _mask_viewer_service_urls(item.service_urls),
+                "auth_config": _mask_viewer_auth_config(item.auth_config),
+                "auth_profiles": _mask_viewer_auth_profiles(item.auth_profiles),
+                "data_sources": _mask_viewer_data_sources(item.data_sources),
                 "global_vars": _mask_viewer_global_vars(item.global_vars),
                 "default_headers": sanitize_headers_snapshot(
                     item.default_headers, mask_headers=True

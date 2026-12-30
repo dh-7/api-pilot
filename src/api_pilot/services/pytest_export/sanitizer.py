@@ -10,11 +10,21 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from api_pilot.core.sec.redact import _SENSITIVE_HEADER_NAMES
+from api_pilot.core.sec.redact import (
+    _SENSITIVE_HEADER_NAMES,
+    is_placeholder_auth_or_token,
+    is_pure_placeholder,
+    is_sensitive_key_name,
+    mask_url_userinfo,
+    redact_inline_secret_text,
+)
 from api_pilot.models import Environment, ProjectDataFile, TestCase
 from api_pilot.services.case_storage import read_project_data_file
 from api_pilot.services.portable_yaml import (
-    _SECRET_KEY_RE,
+    _mask_assertions_for_export,
+    _mask_data_checks_for_export,
+    _mask_extract_rules_for_export,
+    _mask_multipart_body_for_export,
     _mask_pre_vars_for_export,
     _mask_sensitive_mapping,
 )
@@ -28,7 +38,9 @@ _SENSITIVE_COOKIE_KEY_RE = re.compile(
 )
 _RAW_SECRET_HINT_RE = re.compile(
     r"(bearer\s+[A-Za-z0-9._\-]{8,}|sk-[A-Za-z0-9_\-]{8,}|"
-    r"(password|passwd|secret|token|api[-_]?key)\s*[:=]\s*['\"]?[^\s&'\",{}]{2,})",
+    r"[\"']?(?:authentication|credentials?|password|passwd|pass|pwd|secret|token|"
+    r"jwt|sid|api[-_]?key|auth|session)"
+    r"[\"']?\s*[:=]\s*[\"']?[^\s&'\",{}]{2,})",
     re.IGNORECASE,
 )
 
@@ -51,6 +63,18 @@ def sanitize_test_func_name(case_code: str, case_id: int, used: set[str]) -> str
     return candidate
 
 
+def _collect_sensitive_keys_from_rows(obj: Any, keys: set[str]) -> None:
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            key_str = str(key).strip()
+            if key_str and is_sensitive_key_name(key_str):
+                keys.add(key_str)
+            _collect_sensitive_keys_from_rows(value, keys)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_sensitive_keys_from_rows(item, keys)
+
+
 def _collect_secret_keys_from_cases(
     cases: Sequence[dict[str, Any]],
     env: Environment | None,
@@ -60,9 +84,25 @@ def _collect_secret_keys_from_cases(
         for k in (env.secret_vars or {}).keys():
             if str(k).strip():
                 keys.add(str(k).strip())
-    raw = json.dumps(cases, ensure_ascii=False)
+    for case in cases:
+        rows = case.get("dataset_rows")
+        if isinstance(rows, list):
+            _collect_sensitive_keys_from_rows(rows, keys)
+    raw_env: dict[str, Any] = {}
+    if env is not None:
+        for attr_name in (
+            "global_vars",
+            "default_headers",
+            "auth_config",
+            "auth_profiles",
+            "pre_var_presets",
+        ):
+            attr_value = getattr(env, attr_name, None)
+            if attr_value:
+                raw_env[attr_name] = attr_value
+    raw = json.dumps({"cases": cases, "env": raw_env}, ensure_ascii=False)
     for var_name in _PLACEHOLDER_VAR_RE.findall(raw):
-        if any(tok in var_name.lower() for tok in ("secret", "password", "token", "key")):
+        if is_sensitive_key_name(var_name):
             keys.add(var_name)
     return sorted(keys)
 
@@ -71,11 +111,14 @@ def _sanitize_headers(headers: dict[str, Any] | None) -> dict[str, str]:
     out: dict[str, str] = {}
     for k, v in (headers or {}).items():
         ks = str(k)
-        vs = str(v)
-        if (ks.lower() in _SENSITIVE_HEADER_KEYS or _SECRET_KEY_RE.search(ks)) and "{{" not in vs:
-            out[ks] = f"{{{{{ks.lower().replace('-', '_')}}}}}"
+        vs = "" if v is None else str(v)
+        if ks.lower() in _SENSITIVE_HEADER_KEYS or is_sensitive_key_name(ks):
+            if is_placeholder_auth_or_token(vs):
+                out[ks] = vs
+            else:
+                out[ks] = f"{{{{{ks.lower().replace('-', '_')}}}}}"
         else:
-            out[ks] = vs
+            out[ks] = redact_inline_secret_text(vs)
     return out
 
 
@@ -84,8 +127,12 @@ def _sanitize_cookies(cookies: dict[str, Any] | None) -> dict[str, Any]:
     for k, v in (cookies or {}).items():
         ks = str(k)
         vs = str(v) if v is not None else ""
-        if _SENSITIVE_COOKIE_KEY_RE.search(ks) and "{{" not in vs:
+        if (
+            _SENSITIVE_COOKIE_KEY_RE.search(ks) or is_sensitive_key_name(ks)
+        ) and not is_pure_placeholder(vs):
             out[ks] = "***"
+        elif isinstance(v, str):
+            out[ks] = redact_inline_secret_text(v)
         else:
             out[ks] = v
     return out
@@ -96,7 +143,13 @@ def _sanitize_raw_body_for_export(raw_body: Any) -> Any:
         return raw_body
     if "{{" not in raw_body and _RAW_SECRET_HINT_RE.search(raw_body):
         return "***"
-    return raw_body
+    return redact_inline_secret_text(raw_body)
+
+
+def _sanitize_path_for_export(path: str) -> str:
+    masked = mask_url_userinfo(path) if "://" in path else path
+    raw = masked if isinstance(masked, str) else "***"
+    return redact_inline_secret_text(raw)
 
 
 def _sanitize_ws_step_data(data: Any) -> Any:
@@ -176,6 +229,13 @@ def _case_to_export_dict(
             if row and isinstance(row.rows_json, list):
                 dataset_rows = [*list(row.rows_json), *dataset_rows]
 
+    sanitized_dataset_rows = [
+        _mask_sensitive_mapping(row, mask_secrets=True)
+        if isinstance(row, dict)
+        else row
+        for row in dataset_rows
+    ]
+
     req = dict(case.request_data or {})
     if isinstance(req.get("headers"), dict):
         req["headers"] = _sanitize_headers(req["headers"])
@@ -184,6 +244,10 @@ def _case_to_export_dict(
     for mapping_key in ("query", "json_body", "form_body"):
         if mapping_key in req and req[mapping_key] is not None:
             req[mapping_key] = _mask_sensitive_mapping(req[mapping_key], mask_secrets=True)
+    if req.get("multipart_body") is not None:
+        req["multipart_body"] = _mask_multipart_body_for_export(req["multipart_body"])
+    if isinstance(req.get("path"), str):
+        req["path"] = _sanitize_path_for_export(req["path"])
     if "raw_body" in req and req["raw_body"] is not None:
         req["raw_body"] = _sanitize_raw_body_for_export(req["raw_body"])
     if isinstance(req.get("graphql"), dict):
@@ -192,19 +256,16 @@ def _case_to_export_dict(
             gql_copy["variables"] = _mask_sensitive_mapping(
                 gql_copy["variables"], mask_secrets=True
             )
+        if isinstance(gql_copy.get("query"), str):
+            gql_copy["query"] = redact_inline_secret_text(gql_copy["query"])
         req["graphql"] = gql_copy
     if isinstance(req.get("websocket"), dict):
         req["websocket"] = _sanitize_websocket_config(req["websocket"])
 
     raw_data_checks = list(getattr(case, "data_checks", None) or [])
-    sanitized_checks: list[Any] = []
-    for chk in raw_data_checks:
-        if isinstance(chk, dict) and "params" in chk and chk["params"] is not None:
-            next_chk = dict(chk)
-            next_chk["params"] = _mask_sensitive_mapping(chk["params"], mask_secrets=True)
-            sanitized_checks.append(next_chk)
-        else:
-            sanitized_checks.append(chk)
+    sanitized_checks = _mask_data_checks_for_export(raw_data_checks)
+    sanitized_extract = _mask_extract_rules_for_export(list(case.extract_rules or []))
+    sanitized_assertions = _mask_assertions_for_export(list(case.assertions or []))
 
     sanitized_pre_vars = _mask_pre_vars_for_export(
         list(getattr(case, "pre_vars", None) or []),
@@ -227,8 +288,8 @@ def _case_to_export_dict(
         "pre_vars": sanitized_pre_vars,
         "post_vars": sanitized_post_vars,
         "request": req,
-        "extract": list(case.extract_rules or []),
-        "assertions": list(case.assertions or []),
-        "dataset_rows": dataset_rows,
+        "extract": sanitized_extract,
+        "assertions": sanitized_assertions,
+        "dataset_rows": sanitized_dataset_rows,
         "data_checks": sanitized_checks,
     }

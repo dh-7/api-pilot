@@ -3,9 +3,15 @@
 import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
+from urllib.parse import parse_qs, parse_qsl, unquote, urlsplit
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from api_pilot.core.sec.redact import (
+    is_placeholder_auth_or_token,
+    is_pure_placeholder,
+    is_sensitive_key_name,
+)
 from api_pilot.schemas.pre_vars import (
     HelperHookConfig,
     PreVarPresetConfig,
@@ -35,9 +41,31 @@ _SENSITIVE_DEFAULT_HEADERS: frozenset[str] = frozenset(
         "x-webhook-token",
         "x-secret-key",
         "x-api-secret",
+        "x-pass",
+        "x-pwd",
+        "x-token",
+        "x-apipilot-mock-token",
     }
 )
 _TEMPLATE_REF_RE = re.compile(r"\{\{.+?\}\}")
+
+
+def _assert_mapping_scalar_secret(key_str: str, value: Any, *, location: str) -> None:
+    if not is_sensitive_key_name(key_str):
+        return
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped and not is_placeholder_auth_or_token(stripped):
+            raise ValueError(
+                f"{location} must reference a secret variable placeholder "
+                "(e.g. '{{secret_key}}') instead of storing plaintext credentials"
+            )
+        return
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        raise ValueError(
+            f"{location} must reference a secret variable placeholder "
+            "(e.g. '{{secret_key}}') instead of storing plaintext credentials"
+        )
 
 
 def _assert_no_plaintext_secret_in_mapping(mapping: Any, *, location: str) -> None:
@@ -50,30 +78,19 @@ def _assert_no_plaintext_secret_in_mapping(mapping: Any, *, location: str) -> No
         return
     for key, value in mapping.items():
         key_str = str(key)
+        field_location = f"{location}.{key_str}"
         if isinstance(value, dict):
-            _assert_no_plaintext_secret_in_mapping(value, location=f"{location}.{key_str}")
-        elif isinstance(value, (list, tuple)):
+            _assert_no_plaintext_secret_in_mapping(value, location=field_location)
+            continue
+        if isinstance(value, (list, tuple)):
             for idx, item in enumerate(value):
+                item_location = f"{field_location}[{idx}]"
                 if isinstance(item, (dict, list, tuple)):
-                    _assert_no_plaintext_secret_in_mapping(
-                        item,
-                        location=f"{location}.{key_str}[{idx}]",
-                    )
-                elif _SECRET_FIELD_KEY_RE.search(key_str) and isinstance(item, str):
-                    stripped = item.strip()
-                    if stripped and not _TEMPLATE_REF_RE.search(stripped):
-                        raise ValueError(
-                            f"{location}.{key_str}[{idx}] must reference a secret variable "
-                            "placeholder (e.g. '{{secret_key}}') instead of storing plaintext "
-                            "credentials"
-                        )
-        elif _SECRET_FIELD_KEY_RE.search(key_str) and isinstance(value, str):
-            stripped = value.strip()
-            if stripped and not _TEMPLATE_REF_RE.search(stripped):
-                raise ValueError(
-                    f"{location}.{key_str} must reference a secret variable placeholder "
-                    "(e.g. '{{secret_key}}') instead of storing plaintext credentials"
-                )
+                    _assert_no_plaintext_secret_in_mapping(item, location=item_location)
+                else:
+                    _assert_mapping_scalar_secret(key_str, item, location=item_location)
+            continue
+        _assert_mapping_scalar_secret(key_str, value, location=field_location)
 
 
 def _assert_no_plaintext_secret_in_headers(headers: dict[str, Any]) -> dict[str, Any]:
@@ -82,12 +99,33 @@ def _assert_no_plaintext_secret_in_headers(headers: dict[str, Any]) -> dict[str,
         lowered = str(raw_key).strip().lower()
         if lowered in _SENSITIVE_DEFAULT_HEADERS and isinstance(raw_val, str):
             stripped = raw_val.strip()
-            if stripped and not _TEMPLATE_REF_RE.search(stripped):
+            if stripped and not is_placeholder_auth_or_token(stripped):
                 raise ValueError(
                     f"default_headers.{raw_key} must reference a secret variable placeholder "
                     "(e.g. '{{secret_key}}') instead of storing plaintext credentials"
                 )
     return headers
+
+
+def _assert_no_plaintext_secret_in_url(raw_url: str, *, location: str) -> None:
+    """校验 URL userinfo 密码与敏感 query 参数不得存放明文凭据。"""
+    parsed = urlsplit(raw_url.strip())
+    password = parsed.password
+    if password and not (
+        is_pure_placeholder(password) or is_pure_placeholder(unquote(password))
+    ):
+        raise ValueError(
+            f"{location} must reference a secret variable placeholder "
+            "(e.g. '{{secret_key}}') instead of storing plaintext credentials"
+        )
+    for query_key, query_value in parse_qsl(parsed.query, keep_blank_values=False):
+        if not query_value:
+            continue
+        if is_sensitive_key_name(query_key) and not is_placeholder_auth_or_token(query_value):
+            raise ValueError(
+                f"{location} query parameter {query_key!r} must reference a secret variable "
+                "placeholder (e.g. '{{secret_key}}') instead of storing plaintext credentials"
+            )
 
 
 class OAuth2ClientCredentialsAuth(BaseModel):
@@ -109,6 +147,11 @@ class OAuth2ClientCredentialsAuth(BaseModel):
     token_prefix: str = Field(default="Bearer", max_length=64)
     export_var: str = Field(default="access_token", min_length=1, max_length=128)
     refresh_on_401: bool = True
+
+    @model_validator(mode="after")
+    def _guard_no_plaintext_secret_in_token_url(self) -> "OAuth2ClientCredentialsAuth":
+        _assert_no_plaintext_secret_in_url(self.token_url, location="auth_config.token_url")
+        return self
 
 
 class HttpLoginAuth(BaseModel):
@@ -136,6 +179,7 @@ class HttpLoginAuth(BaseModel):
         _assert_no_plaintext_secret_in_mapping(self.headers, location="auth_config.headers")
         _assert_no_plaintext_secret_in_mapping(self.json_body, location="auth_config.json_body")
         _assert_no_plaintext_secret_in_mapping(self.form_body, location="auth_config.form_body")
+        _assert_no_plaintext_secret_in_url(self.path_or_url, location="auth_config.path_or_url")
         return self
 
 
@@ -191,8 +235,6 @@ class DataSourceConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_dsn_security(self) -> "DataSourceConfig":
-        from urllib.parse import parse_qs, urlsplit
-
         raw = self.dsn.strip()
         if self.type == "sqlite":
             if not raw or ":memory:" in raw.lower():
@@ -213,12 +255,24 @@ class DataSourceConfig(BaseModel):
         elif self.type == "redis":
             if parsed.scheme not in {"redis", "rediss"}:
                 raise ValueError("Redis data_source dsn must start with redis:// or rediss://")
-        if parsed.password is not None and parsed.password != "":
-            if not _TEMPLATE_REF_RE.search(parsed.password):
-                raise ValueError(
-                    "data_source dsn password must use a secret variable placeholder "
-                    "(e.g. '{{db_password}}') instead of plaintext credentials"
-                )
+        password = parsed.password
+        if password and not (
+            is_pure_placeholder(password) or is_pure_placeholder(unquote(password))
+        ):
+            raise ValueError(
+                "data_source dsn password must use a secret variable placeholder "
+                "(e.g. '{{db_password}}') instead of plaintext credentials"
+            )
+        if self.type in {"postgresql", "redis"} and parsed.query:
+            for query_key, query_value in parse_qsl(parsed.query, keep_blank_values=False):
+                if not query_value:
+                    continue
+                if is_sensitive_key_name(query_key) and not is_pure_placeholder(query_value):
+                    raise ValueError(
+                        "data_source dsn query parameter "
+                        f"{query_key!r} must use a secret variable placeholder "
+                        "(e.g. '{{db_password}}') instead of plaintext credentials"
+                    )
         return self
 
 

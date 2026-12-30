@@ -655,7 +655,16 @@ async function handleImportCasesYaml(options: UploadCustomRequestOptions): Promi
   }
   const ok = await runAction(async () => {
     const res = await importProjectCasesYaml(pid.value, file);
-    message.success(`成功导入 ${res.total} 条用例`);
+    const downgradedHighRiskCount = res.cases.filter(
+      (c) => c.risk_level === 'high' && c.review_status === 'draft',
+    ).length;
+    if (downgradedHighRiskCount > 0) {
+      message.warning(
+        `成功导入 ${res.total} 条用例；其中 ${downgradedHighRiskCount} 条高危写操作已强制降级为草稿（draft），请人工核查后审批`,
+      );
+    } else {
+      message.success(`成功导入 ${res.total} 条用例`);
+    }
     await loadAll();
     options.onFinish();
     return true;

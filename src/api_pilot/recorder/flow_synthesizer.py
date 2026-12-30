@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-from api_pilot.core.sec.redact import redact_sensitive_payload
+from api_pilot.core.sec.redact import redact_inline_secret_text, redact_sensitive_payload
 from api_pilot.schemas.test_case import (
     ALLOWED_HTTP_METHODS,
     TestCaseSpec,
@@ -19,6 +19,7 @@ from api_pilot.schemas.test_case import (
 from api_pilot.specs.har_parser import (
     _STRIPPED_HEADERS,
     _sanitize_har_payload_secrets,
+    redact_short_auth_tokens,
     sanitize_imported_headers,
 )
 
@@ -398,6 +399,7 @@ def _build_request_dict(
     secret_literals: Sequence[str],
 ) -> dict[str, Any]:
     new_path = substitutor.text(req.path) or "/"
+    new_path = redact_inline_secret_text(redact_short_auth_tokens(new_path))
     filtered_headers: dict[str, str] = {}
     for name, value in req.headers.items():
         stripped_name = name.strip()

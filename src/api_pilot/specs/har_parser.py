@@ -8,7 +8,12 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from api_pilot.core.sec.redact import _is_placeholder_auth_or_token, _is_pure_placeholder
+from api_pilot.core.sec.redact import (
+    is_placeholder_auth_or_token,
+    is_pure_placeholder,
+    is_sensitive_key_name,
+    redact_inline_secret_text,
+)
 from api_pilot.schemas.test_case import AssertionRule, RequestSpec, infer_module_from_path
 
 _STATIC_EXTENSIONS: tuple[str, ...] = (
@@ -63,14 +68,34 @@ _STRIPPED_HEADERS: frozenset[str] = frozenset(
         "x-xsrf-token",
     }
 )
+_AUTH_STRIPPED_HEADERS: frozenset[str] = frozenset(
+    {
+        "cookie",
+        "set-cookie",
+        "proxy-authorization",
+        "x-csrf-token",
+        "x-xsrf-token",
+    }
+)
 _PLACEHOLDER_HEADER_NAMES: frozenset[str] = frozenset(
-    {"authorization", "x-api-key", "api-key", "x-auth-token", "x-access-token"}
+    {
+        "authorization",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-access-token",
+        "x-webhook-token",
+        "x-token",
+        "x-pass",
+        "x-pwd",
+        "x-secret-key",
+        "x-api-secret",
+        "x-apipilot-mock-token",
+    }
 )
 _AUTH_SCHEME_PREFIX_RE = re.compile(r"^(Bearer|Basic|Token|ApiKey)\s+\S", re.IGNORECASE)
-_SENSITIVE_FIELD_RE = re.compile(
-    r"(password|passwd|secret|api_key|apikey|access_token|refresh_token|"
-    r"id_token|private_key|client_secret|authorization|cookie|credential)",
-    re.IGNORECASE,
+_SHORT_AUTH_SCHEME_RE = re.compile(
+    r"""(?i)\b(Bearer|Basic)\s+(?!\{\{[^{}]+\}\}(?:$|[\s,'\";}\]]))([^\s,'\";}\]&]+)"""
 )
 
 _ALLOWED_METHODS: frozenset[str] = frozenset(
@@ -79,9 +104,44 @@ _ALLOWED_METHODS: frozenset[str] = frozenset(
 _SIMPLE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
+def is_sensitive_har_header(lowered_name: str) -> bool:
+    """判定请求头是否携带凭据，自动豁免 x-token-type 等非敏感元数据头。"""
+    lowered = lowered_name.strip().lower()
+    return (
+        lowered in _PLACEHOLDER_HEADER_NAMES
+        or lowered in _AUTH_STRIPPED_HEADERS
+        or is_sensitive_key_name(lowered)
+    )
+
+
+def _replace_short_auth_token(match: re.Match[str]) -> str:
+    token = match.group(2)
+    if (
+        token.startswith("***")
+        or is_pure_placeholder(token)
+        or token in {"<redacted>", "<secret>"}
+    ):
+        return match.group(0)
+    return f"{match.group(1)} ***"
+
+
+def redact_short_auth_tokens(text: str) -> str:
+    """兜底脱敏不足 8 字符的 Bearer/Basic 内联令牌。"""
+    if not text or is_placeholder_auth_or_token(text):
+        return text
+    return _SHORT_AUTH_SCHEME_RE.sub(_replace_short_auth_token, text)
+
+
+def _redact_har_inline_text(text: str) -> str:
+    """先兜底超短认证令牌，再执行统一内联凭据脱敏。"""
+    if not text or is_placeholder_auth_or_token(text):
+        return text
+    return redact_inline_secret_text(redact_short_auth_tokens(text))
+
+
 def _sanitize_har_header_value(lowered_name: str, val: str) -> str:
     """对导入请求中的认证请求头进行占位符脱敏，严禁会话令牌明文落库与落盘。"""
-    if _is_placeholder_auth_or_token(val):
+    if is_placeholder_auth_or_token(val):
         return val
     if lowered_name == "authorization":
         m = _AUTH_SCHEME_PREFIX_RE.match(val.strip())
@@ -96,7 +156,7 @@ def _sanitize_har_header_value(lowered_name: str, val: str) -> str:
 
 
 def _sanitize_har_payload_secrets(value: Any, *, key_hint: str | None = None) -> Any:
-    """递归对导入 query/form/json 请求参数中的明文敏感凭据字段占位符化。"""
+    """递归对导入 query/form/json 请求参数中的明文敏感凭据与内联凭据执行脱敏。"""
     if isinstance(value, dict):
         return {
             k: _sanitize_har_payload_secrets(v, key_hint=str(k))
@@ -104,27 +164,53 @@ def _sanitize_har_payload_secrets(value: Any, *, key_hint: str | None = None) ->
         }
     if isinstance(value, list):
         return [_sanitize_har_payload_secrets(item, key_hint=key_hint) for item in value]
-    if isinstance(value, str) and key_hint and _SENSITIVE_FIELD_RE.search(key_hint):
-        if value.strip() and not _is_pure_placeholder(value):
-            clean_var = re.sub(r"[^A-Za-z0-9_]+", "_", key_hint.strip().lower()).strip("_")
-            return f"{{{{{clean_var or 'secret_value'}}}}}"
+    if isinstance(value, str):
+        if key_hint and is_sensitive_key_name(key_hint):
+            if value.strip() and not is_pure_placeholder(value):
+                clean_var = re.sub(
+                    r"[^A-Za-z0-9_]+", "_", key_hint.strip().lower()
+                ).strip("_")
+                return f"{{{{{clean_var or 'secret_value'}}}}}"
+            return value
+        if value.strip() and not is_pure_placeholder(value):
+            return _redact_har_inline_text(value)
     return value
 
 
+def _sanitize_har_multipart_value(value: Any, *, key_hint: str) -> Any:
+    """清洗 multipart 文本字段与文件字典内容，保留文件名与 MIME 元数据。"""
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for sub_key, sub_val in value.items():
+            sub_key_str = str(sub_key)
+            if sub_key_str in {"filename", "content_type"}:
+                cleaned[sub_key_str] = sub_val
+            elif sub_key_str == "content":
+                cleaned[sub_key_str] = _sanitize_har_payload_secrets(
+                    sub_val, key_hint=key_hint
+                )
+            else:
+                cleaned[sub_key_str] = _sanitize_har_multipart_value(
+                    sub_val, key_hint=sub_key_str
+                )
+        return cleaned
+    if isinstance(value, list):
+        return [
+            _sanitize_har_multipart_value(item, key_hint=key_hint) for item in value
+        ]
+    return _sanitize_har_payload_secrets(value, key_hint=key_hint)
+
+
 def sanitize_imported_headers(headers: dict[str, str]) -> dict[str, str]:
-    """统一清洗 cURL/Postman 导入请求头：脱敏敏感凭据头并剥离 Cookie 明文。"""
+    """统一清洗 cURL/Postman 导入请求头：脱敏敏感凭据头并清洗内联凭据。"""
     sanitized: dict[str, str] = {}
     for key, val in headers.items():
         lowered = str(key).strip().lower()
-        if lowered in _PLACEHOLDER_HEADER_NAMES or lowered in {
-            "cookie",
-            "proxy-authorization",
-            "x-csrf-token",
-            "x-xsrf-token",
-        }:
-            sanitized[key] = _sanitize_har_header_value(lowered, str(val))
+        val_str = str(val)
+        if is_sensitive_har_header(lowered):
+            sanitized[key] = _sanitize_har_header_value(lowered, val_str)
         else:
-            sanitized[key] = val
+            sanitized[key] = _redact_har_inline_text(val_str)
     return sanitized
 
 
@@ -317,14 +403,19 @@ def _build_assertions_and_schema(
     if isinstance(parsed_body, dict):
         added = 0
         for key, val in parsed_body.items():
-            if added >= 3:
+            if added >= 4:
                 break
             key_str = str(key)
             if not _SIMPLE_KEY_RE.match(key_str):
                 continue
             target = f"$.{key_str}"
-            if _SENSITIVE_FIELD_RE.search(key_str):
+            if is_sensitive_key_name(key_str):
                 # 敏感字段禁止将明文 Token/密码写死为 jsonpath_eq 断言
+                assertions.append(
+                    AssertionRule(type="jsonpath_exists", target=target, expected=True)
+                )
+            elif isinstance(val, str) and _redact_har_inline_text(val) != val:
+                # 非敏感字段若内联 Bearer/SK/KV 凭据，同样降级为 exists 防明文落库
                 assertions.append(
                     AssertionRule(type="jsonpath_exists", target=target, expected=True)
                 )
@@ -420,6 +511,7 @@ def parse_har_bytes(
             req_path = "/" + req_path
         if normalized_prefix and not req_path.startswith(normalized_prefix):
             continue
+        req_path = _redact_har_inline_text(req_path)
 
         raw_headers_dict: dict[str, str] = {}
         clean_headers: dict[str, str] = {}
@@ -435,8 +527,10 @@ def parse_har_bytes(
                 raw_headers_dict[lowered_name] = hval
                 if hname.startswith(":") or lowered_name in _STRIPPED_HEADERS:
                     continue
-                if lowered_name in _PLACEHOLDER_HEADER_NAMES:
+                if is_sensitive_har_header(lowered_name):
                     hval = _sanitize_har_header_value(lowered_name, hval)
+                else:
+                    hval = _redact_har_inline_text(hval)
                 clean_headers[hname] = hval
 
         raw_resp = raw_entry.get("response")
@@ -485,6 +579,13 @@ def parse_har_bytes(
             json_body = _sanitize_har_payload_secrets(json_body)
         if form_body is not None:
             form_body = _sanitize_har_payload_secrets(form_body)
+        if multipart_body is not None:
+            multipart_body = {
+                str(k): _sanitize_har_multipart_value(v, key_hint=str(k))
+                for k, v in multipart_body.items()
+            }
+        if raw_body is not None:
+            raw_body = _redact_har_inline_text(raw_body)
         assertions, response_schema = _build_assertions_and_schema(
             expected_status,
             resp_mime,

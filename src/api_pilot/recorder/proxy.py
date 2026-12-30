@@ -19,7 +19,11 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from api_pilot.core.sec.ssrf import SSRFBlockedError, validate_static_outbound_url
+from api_pilot.core.sec.ssrf import (
+    SSRFBlockedError,
+    create_ssrf_safe_async_httpx_client,
+    validate_static_outbound_url,
+)
 from api_pilot.mcp_server.config import is_loopback_host
 from api_pilot.recorder.normalizer import TrafficRecorderStore
 
@@ -194,6 +198,43 @@ def _entry_matches_host(entry: str, host: str, port: int) -> bool:
     return target_ip in network
 
 
+def _extract_ssrf_allowed_ips_and_cidrs(allow_hosts: Sequence[str]) -> tuple[str, ...]:
+    """仅提取白名单中的 IP/CIDR（附回环基础集），域名/通配符不得豁免建连期 SSRF 校验。"""
+    entries: list[str] = ["127.0.0.1", "::1", "localhost"]
+    seen = set(entries)
+    for raw_entry in allow_hosts:
+        cleaned = str(raw_entry or "").strip().lower()
+        if not cleaned:
+            continue
+        if "://" in cleaned:
+            cleaned = urlsplit(cleaned).netloc
+        host_part = cleaned
+        if cleaned.startswith("["):
+            if "]:" in cleaned:
+                host_part = cleaned[1:].split("]:", 1)[0]
+            else:
+                host_part = cleaned.strip("[]")
+        elif cleaned.count(":") == 1 and "/" not in cleaned:
+            maybe_host, maybe_port = cleaned.rsplit(":", 1)
+            if maybe_port.isdigit():
+                host_part = maybe_host
+        candidate = host_part.strip().rstrip(".")
+        if not candidate:
+            continue
+        normalized = ""
+        try:
+            normalized = str(ipaddress.ip_address(candidate))
+        except ValueError:
+            try:
+                normalized = str(ipaddress.ip_network(candidate, strict=False))
+            except ValueError:
+                continue
+        if normalized not in seen:
+            seen.add(normalized)
+            entries.append(normalized)
+    return tuple(entries)
+
+
 def validate_forward_target_url(
     raw_url: str,
     *,
@@ -308,7 +349,8 @@ def _create_reverse_proxy_app(
 
     @asynccontextmanager
     async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
-        async with httpx.AsyncClient(
+        async with create_ssrf_safe_async_httpx_client(
+            allow_private_networks=True,
             base_url=target_origin,
             follow_redirects=False,
             trust_env=False,
@@ -368,6 +410,11 @@ def _create_reverse_proxy_app(
                 resp_body = b"".join(resp_chunks)
                 resp_headers_raw = list(upstream_resp.headers.multi_items())
                 status_code = upstream_resp.status_code
+        except SSRFBlockedError as exc:
+            return JSONResponse(
+                {"detail": f"Upstream blocked by SSRF policy: {exc}"},
+                status_code=403,
+            )
         except httpx.TimeoutException:
             return JSONResponse(
                 {"detail": f"Upstream target timed out after {request_timeout:.0f}s"},
@@ -432,11 +479,14 @@ def _create_forward_proxy_app(
 ) -> Starlette:
     """构造显式明文 HTTP 正向代理 ASGI 应用（仅回环 + 白名单主机）。"""
     normalized_allow_hosts = tuple(str(h).strip() for h in allow_hosts if str(h).strip())
+    ssrf_allowed_hosts = _extract_ssrf_allowed_ips_and_cidrs(normalized_allow_hosts)
     client_holder: dict[str, httpx.AsyncClient] = {}
 
     @asynccontextmanager
     async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
-        async with httpx.AsyncClient(
+        async with create_ssrf_safe_async_httpx_client(
+            allow_private_networks=False,
+            allowed_hosts=ssrf_allowed_hosts,
             follow_redirects=False,
             trust_env=False,
             timeout=request_timeout,
@@ -520,6 +570,11 @@ def _create_forward_proxy_app(
                 resp_body = b"".join(resp_chunks)
                 resp_headers_raw = list(upstream_resp.headers.multi_items())
                 status_code = upstream_resp.status_code
+        except SSRFBlockedError as exc:
+            return JSONResponse(
+                {"detail": f"Upstream blocked by SSRF policy: {exc}"},
+                status_code=403,
+            )
         except httpx.TimeoutException:
             return JSONResponse(
                 {"detail": f"Upstream target timed out after {request_timeout:.0f}s"},

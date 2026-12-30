@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from api_pilot.core.sec.redact import redact_sensitive_payload
+from api_pilot.core.sec.ssrf import SSRFBlockedError, create_ssrf_safe_async_httpx_client
 from api_pilot.mcp_server.config import McpServerConfig
 
 _SAFE_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
@@ -146,8 +147,9 @@ class ApiPilotHttpClient:
             }
             if self._config.api_token is not None:
                 headers["Authorization"] = f"Bearer {self._config.api_token.get_secret_value()}"
-            # 强制禁用自动重定向与系统代理，防止 Bearer Token 在 3xx 跳转或环境代理中泄露
-            self._client = httpx.AsyncClient(
+            # 强制禁用自动重定向与系统代理，并在建连期执行 SSRF DNS Pinning 防 Token 泄露
+            self._client = create_ssrf_safe_async_httpx_client(
+                allow_private_networks=self._config.allow_private_server,
                 base_url=self._config.server_url,
                 headers=headers,
                 follow_redirects=False,
@@ -236,6 +238,13 @@ class ApiPilotHttpClient:
                 resp_headers = {k.lower(): v for k, v in response.headers.items()}
         except ApiPilotApiError:
             raise
+        except SSRFBlockedError as exc:
+            safe_err = str(self.sanitize(f"{type(exc).__name__}: {exc}"))[:400]
+            raise ApiPilotApiError(
+                error_code="SSRF_BLOCKED",
+                message=f"请求目标被安全策略拦截: {safe_err}",
+                hint="请确认 --server 地址未解析至云元数据或受禁网段。",
+            ) from exc
         except httpx.TimeoutException as exc:
             raise ApiPilotApiError(
                 error_code="REQUEST_TIMEOUT",

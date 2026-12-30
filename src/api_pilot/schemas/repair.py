@@ -33,8 +33,15 @@ class ApplyRepairProposalRequest(BaseModel):
     """人工审核后应用修复提案的请求体。"""
 
     force: bool = False
+    acknowledge_high_risk: bool = False
     operator: str = Field(default="user", min_length=1, max_length=100)
     note: str = Field(default="", max_length=500)
+
+
+class RollbackCaseRequest(BaseModel):
+    """一键回滚用例版本的可选请求体（高危用例需显式二次确认）。"""
+
+    acknowledge_high_risk: bool = False
 
 
 class RejectRepairProposalRequest(BaseModel):

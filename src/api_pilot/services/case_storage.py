@@ -871,6 +871,10 @@ def import_legacy_cases_directory(
 ) -> dict[str, int]:
     """将存量磁盘 cases/project_{pid} 下的 YAML 用例与 data/*.yaml 幂等导入数据库唯一事实源。"""
     from api_pilot.models import Project
+    from api_pilot.services.case_risk import (
+        assess_cases_risk_with_db,
+        assess_single_case_risk_with_db,
+    )
 
     if not cases_dir.is_dir():
         raise CaseYamlError(f"Legacy cases directory does not exist: {cases_dir}")
@@ -895,6 +899,15 @@ def import_legacy_cases_directory(
     for pid, pdir in dirs:
         if db.get(Project, pid) is None:
             continue
+
+        # 覆写 data/*.yaml 前冻结既有用例风险基线，防止 DDT 数据升级绕过审批
+        existing_cases = list(
+            db.scalars(select(TestCase).where(TestCase.project_id == pid)).all()
+        )
+        prev_risk_map = assess_cases_risk_with_db(db, existing_cases)
+        prev_risk_by_id = {tc.id: prev_risk_map.get(tc.id) for tc in existing_cases}
+        prev_review_by_id = {tc.id: tc.review_status for tc in existing_cases}
+
         data_dir = pdir / "data"
         if data_dir.is_dir():
             for df_path in sorted(data_dir.iterdir()):
@@ -911,10 +924,8 @@ def import_legacy_cases_directory(
                 )
                 data_files_imported += 1
 
-        existing_cases = list(
-            db.scalars(select(TestCase).where(TestCase.project_id == pid)).all()
-        )
         by_code = {tc.case_code: tc for tc in existing_cases if tc.case_code}
+        touched_existing_ids: set[int] = set()
         for yaml_path in sorted(pdir.iterdir()):
             if (
                 not yaml_path.is_file()
@@ -943,15 +954,47 @@ def import_legacy_cases_directory(
                     spec,
                     is_ai_generated=bool(raw_doc.get("is_ai_generated", False)),
                 )
-                target.review_status = "approved"
+                new_risk = assess_single_case_risk_with_db(db, target)
+                target.review_status = (
+                    "draft" if new_risk.risk_level == "high" else "approved"
+                )
                 db.add(target)
                 db.flush()
                 if target.case_code:
                     by_code[target.case_code] = target
                 cases_created += 1
             else:
+                prev_risk = prev_risk_by_id.get(target.id)
+                prev_review_status = prev_review_by_id.get(target.id)
                 apply_spec_to_case(target, spec)
+                updated_risk = assess_single_case_risk_with_db(db, target)
+                if (
+                    prev_risk is not None
+                    and prev_risk.risk_level != "high"
+                    and updated_risk.risk_level == "high"
+                    and prev_review_status == "approved"
+                ):
+                    target.review_status = "draft"
+                touched_existing_ids.add(target.id)
                 cases_updated += 1
+
+        # 仅 data/*.yaml 覆写也可能使未触碰的既有 approved 用例升级为高危
+        untouched_approved_cases: list[TestCase] = []
+        for tc in existing_cases:
+            if tc.id in touched_existing_ids:
+                continue
+            if prev_review_by_id.get(tc.id) != "approved":
+                continue
+            prev_risk = prev_risk_by_id.get(tc.id)
+            if prev_risk is not None and prev_risk.risk_level == "high":
+                continue
+            untouched_approved_cases.append(tc)
+        if untouched_approved_cases:
+            updated_risk_map = assess_cases_risk_with_db(db, untouched_approved_cases)
+            for tc in untouched_approved_cases:
+                risk = updated_risk_map.get(tc.id)
+                if risk is not None and risk.risk_level == "high":
+                    tc.review_status = "draft"
         db.commit()
 
     return {

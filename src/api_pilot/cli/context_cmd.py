@@ -16,6 +16,7 @@ from api_pilot.cli.common import EXIT_CONFIG_ERROR, EXIT_SUCCESS
 from api_pilot.context_sync.builder import scan_repo_domain_context
 from api_pilot.context_sync.python_ast_scanner import normalize_route_path
 from api_pilot.core.sec.redact import _redact_inline_secret_text, redact_sensitive_payload
+from api_pilot.core.sec.ssrf import SSRFBlockedError, create_ssrf_safe_httpx_client
 from api_pilot.mcp_server.config import McpConfigError, validate_apipilot_server_url
 
 _PATH_PARAM_RE = re.compile(r"\{[^}/]+\}")
@@ -162,11 +163,15 @@ def sync_context_to_server(
     api_token: str | None = None,
     timeout_seconds: float = 30.0,
     transport: httpx.BaseTransport | None = None,
+    allow_private_networks: bool = True,
 ) -> dict[str, Any]:
     """向 ApiPilot 同步项目级与端点级领域上下文（PUT 幂等更新，禁用系统代理）。"""
     if project_id < 1 or project_id > 2_147_483_647:
         raise ValueError(f"非法 project_id: {project_id}")
-    clean_server = validate_apipilot_server_url(server, allow_private_networks=True)
+    clean_server = validate_apipilot_server_url(
+        server,
+        allow_private_networks=allow_private_networks,
+    )
     token = (api_token or "").strip()
     if token and any(ch in token for ch in ("\r", "\n", "\x00")):
         raise ValueError("API Token 包含非法控制字符")
@@ -182,44 +187,50 @@ def sync_context_to_server(
     if not isinstance(project_context, dict) or not isinstance(endpoint_contexts, dict):
         raise ValueError("扫描结果格式非法：缺少 project_context 或 endpoint_contexts")
 
-    with httpx.Client(
-        base_url=clean_server,
-        headers=headers,
-        follow_redirects=False,
-        trust_env=False,
-        timeout=timeout_seconds,
-        transport=transport,
-    ) as client:
-        project_resp = client.put(
-            f"/api/v1/projects/{project_id}/domain-context",
-            json=project_context,
-        )
-        _check_response(project_resp, action="同步项目级领域上下文")
-        endpoints_resp = client.get(f"/api/v1/projects/{project_id}/endpoints")
-        endpoints = _parse_endpoints_response(
-            _check_response(endpoints_resp, action="查询项目端点列表")
-        )
-        updated_endpoint_ids: list[int] = []
-        matched_keys: set[str] = set()
-        for endpoint in endpoints:
-            endpoint_id = endpoint.get("id")
-            if not isinstance(endpoint_id, int) or isinstance(endpoint_id, bool):
-                continue
-            method = str(endpoint.get("method") or "").strip().upper()
-            path = str(endpoint.get("path") or "").strip()
-            if not method or not path:
-                continue
-            key, context = _lookup_endpoint_context(method, path, endpoint_contexts)
-            if key is None or context is None:
-                continue
-            matched_keys.add(key)
-            ep_resp = client.put(
-                f"/api/v1/endpoints/{endpoint_id}/domain-context",
-                json=context,
+    secret_values: tuple[str, ...] = (token,) if token else ()
+    try:
+        with create_ssrf_safe_httpx_client(
+            allow_private_networks=allow_private_networks,
+            base_url=clean_server,
+            headers=headers,
+            follow_redirects=False,
+            trust_env=False,
+            timeout=timeout_seconds,
+            transport=transport,
+        ) as client:
+            project_resp = client.put(
+                f"/api/v1/projects/{project_id}/domain-context",
+                json=project_context,
             )
-            _check_response(ep_resp, action=f"同步端点 #{endpoint_id} 领域上下文")
-            if endpoint_id not in updated_endpoint_ids:
-                updated_endpoint_ids.append(endpoint_id)
+            _check_response(project_resp, action="同步项目级领域上下文")
+            endpoints_resp = client.get(f"/api/v1/projects/{project_id}/endpoints")
+            endpoints = _parse_endpoints_response(
+                _check_response(endpoints_resp, action="查询项目端点列表")
+            )
+            updated_endpoint_ids: list[int] = []
+            matched_keys: set[str] = set()
+            for endpoint in endpoints:
+                endpoint_id = endpoint.get("id")
+                if not isinstance(endpoint_id, int) or isinstance(endpoint_id, bool):
+                    continue
+                method = str(endpoint.get("method") or "").strip().upper()
+                path = str(endpoint.get("path") or "").strip()
+                if not method or not path:
+                    continue
+                key, context = _lookup_endpoint_context(method, path, endpoint_contexts)
+                if key is None or context is None:
+                    continue
+                matched_keys.add(key)
+                ep_resp = client.put(
+                    f"/api/v1/endpoints/{endpoint_id}/domain-context",
+                    json=context,
+                )
+                _check_response(ep_resp, action=f"同步端点 #{endpoint_id} 领域上下文")
+                if endpoint_id not in updated_endpoint_ids:
+                    updated_endpoint_ids.append(endpoint_id)
+    except SSRFBlockedError as exc:
+        safe_error = _sanitize_output(str(exc), secret_values=secret_values)
+        raise RuntimeError(f"同步领域上下文被 SSRF 安全策略拦截: {safe_error}") from exc
 
     unmatched_keys = sorted(set(endpoint_contexts) - matched_keys)
     return {

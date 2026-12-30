@@ -17,6 +17,7 @@ import {
   NSpin,
   NSwitch,
   NTag,
+  useDialog,
   useMessage,
   type DataTableColumns,
   type DropdownOption,
@@ -73,6 +74,7 @@ import CodeEditor from '@/components/common/CodeEditor.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
 import DiagnosisCard from '@/components/runs/DiagnosisCard.vue';
 import { isAiJobActive, useAiJobsStore } from '@/stores/aiJobs';
+import { extractHighRiskReviewDetail, type HighRiskReviewErrorDetail } from '@/utils/caseRisk';
 import { appendSsrfGuidance } from '@/utils/ssrfHint';
 import {
   downloadTextFile,
@@ -85,6 +87,7 @@ import {
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
+const dialog = useDialog();
 const { runAction } = useAsyncAction(message);
 const aiJobsStore = useAiJobsStore();
 const windowWidth = useWindowWidth();
@@ -225,14 +228,68 @@ async function handleVerifyProposal(prop: RepairProposalRead): Promise<void> {
   );
 }
 
-async function handleApplyProposal(prop: RepairProposalRead): Promise<void> {
-  await runAction(
-    async () => {
-      await applyRepairProposal(prop.id, { operator: 'web-user', note: '已通过前端 Diff 审核并应用' });
-      await loadRepairAndRevisions(prop.case_id);
-    },
-    { loadingRef: repairLoading, successMessage: '修复补丁已应用，原版本已自动归档可随时回滚' },
-  );
+function confirmHighRiskAction(
+  title: string,
+  highRisk: HighRiskReviewErrorDetail,
+  positiveText: string,
+  onConfirm: () => void,
+): void {
+  dialog.warning({
+    title,
+    content: () =>
+      h('div', { style: { maxHeight: '280px', overflowY: 'auto' } }, [
+        h('p', { style: { marginBottom: '8px' } }, highRisk.message),
+        h(
+          'ul',
+          { style: { margin: '0', paddingLeft: '18px' } },
+          highRisk.high_risk_cases.map((item) =>
+            h('li', { style: { marginBottom: '6px' } }, [
+              h('strong', null, `${item.case_code || `#${item.id}`} · ${item.name}`),
+              h(
+                'div',
+                { style: { fontSize: '12px', opacity: '0.85' } },
+                item.risk_reasons.join('；'),
+              ),
+            ]),
+          ),
+        ),
+      ]),
+    positiveText,
+    negativeText: '取消',
+    onPositiveClick: onConfirm,
+  });
+}
+
+async function handleApplyProposal(
+  prop: RepairProposalRead,
+  acknowledgeHighRisk = false,
+): Promise<void> {
+  repairLoading.value = true;
+  try {
+    await applyRepairProposal(prop.id, {
+      operator: 'web-user',
+      note: '已通过前端 Diff 审核并应用',
+      acknowledge_high_risk: acknowledgeHighRisk,
+    });
+    message.success('修复补丁已应用，原版本已自动归档可随时回滚');
+    await loadRepairAndRevisions(prop.case_id);
+  } catch (error) {
+    const highRisk = extractHighRiskReviewDetail(error);
+    if (highRisk && !acknowledgeHighRisk) {
+      confirmHighRiskAction(
+        `应用修复补丁将影响 ${highRisk.high_risk_cases.length} 条高危写操作用例`,
+        highRisk,
+        '确认已隔离测试库并强制应用',
+        () => {
+          void handleApplyProposal(prop, true);
+        },
+      );
+      return;
+    }
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    repairLoading.value = false;
+  }
 }
 
 async function handleRejectProposal(prop: RepairProposalRead): Promise<void> {
@@ -246,15 +303,34 @@ async function handleRejectProposal(prop: RepairProposalRead): Promise<void> {
   );
 }
 
-async function handleRollbackRevision(rev: CaseRevisionRead): Promise<void> {
-  await runAction(
-    async () => {
-      const res = await rollbackCaseToVersion(rev.case_id, rev.version);
-      message.success(`已回滚至 v${res.restored_from_version}（新版本号 v${res.new_version}）`);
-      await loadRepairAndRevisions(rev.case_id);
-    },
-    { loadingRef: repairLoading },
-  );
+async function handleRollbackRevision(
+  rev: CaseRevisionRead,
+  acknowledgeHighRisk = false,
+): Promise<void> {
+  repairLoading.value = true;
+  try {
+    const res = await rollbackCaseToVersion(rev.case_id, rev.version, {
+      acknowledge_high_risk: acknowledgeHighRisk,
+    });
+    message.success(`已回滚至 v${res.restored_from_version}（新版本号 v${res.new_version}）`);
+    await loadRepairAndRevisions(rev.case_id);
+  } catch (error) {
+    const highRisk = extractHighRiskReviewDetail(error);
+    if (highRisk && !acknowledgeHighRisk) {
+      confirmHighRiskAction(
+        `回滚用例将恢复 ${highRisk.high_risk_cases.length} 条高危写操作用例`,
+        highRisk,
+        '确认已隔离测试库并强制回滚',
+        () => {
+          void handleRollbackRevision(rev, true);
+        },
+      );
+      return;
+    }
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    repairLoading.value = false;
+  }
 }
 
 function buildStatusQueryParam(): string | undefined {

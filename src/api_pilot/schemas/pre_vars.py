@@ -15,6 +15,8 @@ from pydantic import (
     model_validator,
 )
 
+from api_pilot.core.sec.redact import is_placeholder_auth_or_token, is_sensitive_key_name
+
 PRE_VAR_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 PRESET_OR_HOOK_KEY_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
 MAX_CASE_PRE_VARS = 30
@@ -43,11 +45,6 @@ _SENSITIVE_HELPER_HEADER_NAMES: frozenset[str] = frozenset(
         "x-api-secret",
     }
 )
-_SECRET_HEADER_KEY_RE = re.compile(
-    r"(password|passwd|secret|api[-_]?key|apikey|authorization|token|cookie|credential)",
-    re.IGNORECASE,
-)
-_TEMPLATE_REF_RE = re.compile(r"\{\{.+?\}\}")
 _RESERVED_VAR_PREFIXES = ("_req_", "_resp_")
 _WHEN_OPERATORS = frozenset({"eq", "ne", "empty", "not_empty", "contains", "not_contains"})
 
@@ -427,10 +424,10 @@ class HelperHookConfig(BaseModel):
             lowered = key.lower()
             if (
                 lowered in _SENSITIVE_HELPER_HEADER_NAMES
-                or _SECRET_HEADER_KEY_RE.search(key)
+                or is_sensitive_key_name(key)
             ):
                 stripped = val.strip()
-                if stripped and not _TEMPLATE_REF_RE.search(stripped):
+                if stripped and not is_placeholder_auth_or_token(stripped):
                     raise ValueError(
                         f"helper_hook headers.{key} must reference '{{secret_key}}' or be "
                         "stored in 'secret_headers' instead of plaintext headers"

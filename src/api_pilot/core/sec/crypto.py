@@ -34,18 +34,44 @@ def _resolve_encryption_master_key(secret_key: str | None = None) -> bytes:
     return master.encode("utf-8")
 
 
-def _derive_aead_subkeys(secret_key: str | None = None) -> tuple[bytes, bytes]:
-    """Derive independent encryption and MAC subkeys from the application master secret."""
-    master = _resolve_encryption_master_key(secret_key)
+def _resolve_decryption_candidate_keys(secret_key: str | None = None) -> list[bytes]:
+    """解析解密候选主密钥：显式传参仅返回单密钥，否则新密钥优先、旧密钥回退去重保序。"""
+    if secret_key is not None and secret_key != "":
+        return [secret_key.encode("utf-8")]
+    settings = get_settings()
+    candidates: list[bytes] = []
+    explicit_enc_key = (settings.apipilot_encryption_key or "").strip()
+    if explicit_enc_key:
+        candidates.append(explicit_enc_key.encode("utf-8"))
+    # 兼容旧版仅配置 APIPILOT_SECRET_KEY 时写入的密文；保留原始取值以与加密路径一致
+    fallback_secret_key = settings.apipilot_secret_key or ""
+    if fallback_secret_key.strip():
+        fallback_master = fallback_secret_key.encode("utf-8")
+        if fallback_master not in candidates:
+            candidates.append(fallback_master)
+    return candidates
+
+
+def _derive_aead_subkeys_from_master(master: bytes) -> tuple[bytes, bytes]:
+    """从主密钥派生 v1 加密与 MAC 子密钥。"""
     enc_key = hmac.new(master, b"apipilot-enc-subkey-v1", hashlib.sha256).digest()
     mac_key = hmac.new(master, b"apipilot-mac-subkey-v1", hashlib.sha256).digest()
     return enc_key, mac_key
 
 
+def _derive_aead_subkeys(secret_key: str | None = None) -> tuple[bytes, bytes]:
+    """Derive independent encryption and MAC subkeys from the application master secret."""
+    return _derive_aead_subkeys_from_master(_resolve_encryption_master_key(secret_key))
+
+
+def _derive_aesgcm_key_from_master(master: bytes) -> bytes:
+    """从主密钥派生 256-bit AES-GCM 密钥。"""
+    return hmac.new(master, b"apipilot-aesgcm-key-v2", hashlib.sha256).digest()
+
+
 def _derive_aesgcm_key(secret_key: str | None = None) -> bytes:
     """从静态加密主密钥派生 256-bit AES-GCM 密钥。"""
-    master = _resolve_encryption_master_key(secret_key)
-    return hmac.new(master, b"apipilot-aesgcm-key-v2", hashlib.sha256).digest()
+    return _derive_aesgcm_key_from_master(_resolve_encryption_master_key(secret_key))
 
 
 def _xor_keystream(data: bytes, enc_key: bytes, nonce: bytes) -> bytes:
@@ -129,18 +155,19 @@ def decrypt_secret_value(
             return value
         nonce = blob[:12]
         ct_with_tag = blob[12:]
-        aes_key = _derive_aesgcm_key(secret_key)
-        try:
-            plaintext_bytes = AESGCM(aes_key).decrypt(
-                nonce,
-                ct_with_tag,
-                _ENC_V2_PREFIX.encode("ascii"),
-            )
-        except Exception as exc:
-            raise SecretDecryptionError(
-                "Secret decryption failed: AES-GCM authentication mismatch"
-            ) from exc
-        return plaintext_bytes.decode("utf-8")
+        aad = _ENC_V2_PREFIX.encode("ascii")
+        last_exc: Exception | None = None
+        for master in _resolve_decryption_candidate_keys(secret_key):
+            aes_key = _derive_aesgcm_key_from_master(master)
+            try:
+                plaintext_bytes = AESGCM(aes_key).decrypt(nonce, ct_with_tag, aad)
+            except Exception as exc:
+                last_exc = exc
+                continue
+            return plaintext_bytes.decode("utf-8")
+        raise SecretDecryptionError(
+            "Secret decryption failed: AES-GCM authentication mismatch"
+        ) from last_exc
 
     if not value.startswith(_ENC_V1_PREFIX):
         return value
@@ -158,16 +185,17 @@ def decrypt_secret_value(
     nonce = blob[:16]
     tag = blob[-16:]
     ciphertext = blob[16:-16]
-    enc_key, mac_key = _derive_aead_subkeys(secret_key)
-    expected_tag = hmac.new(
-        mac_key,
-        _ENC_V1_PREFIX.encode("ascii") + nonce + ciphertext,
-        hashlib.sha256,
-    ).digest()[:16]
-    if not hmac.compare_digest(tag, expected_tag):
-        raise SecretDecryptionError("Secret decryption failed: MAC authentication mismatch")
-    plaintext_bytes = _xor_keystream(ciphertext, enc_key, nonce)
-    return plaintext_bytes.decode("utf-8")
+    for master in _resolve_decryption_candidate_keys(secret_key):
+        enc_key, mac_key = _derive_aead_subkeys_from_master(master)
+        expected_tag = hmac.new(
+            mac_key,
+            _ENC_V1_PREFIX.encode("ascii") + nonce + ciphertext,
+            hashlib.sha256,
+        ).digest()[:16]
+        if hmac.compare_digest(tag, expected_tag):
+            plaintext_bytes = _xor_keystream(ciphertext, enc_key, nonce)
+            return plaintext_bytes.decode("utf-8")
+    raise SecretDecryptionError("Secret decryption failed: MAC authentication mismatch")
 
 
 def encrypt_secret_dict(

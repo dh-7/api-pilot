@@ -13,6 +13,10 @@ from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.llm_client import LLMClient
+from api_pilot.core.sec.redact import (
+    redact_openapi_schema_for_prompt,
+    redact_prompt_context,
+)
 from api_pilot.models import ApiEndpoint, Environment, Project, TestCase
 from api_pilot.schemas.test_case import (
     ALL_CASE_STRATEGIES,
@@ -285,20 +289,20 @@ async def generate_test_cases_for_endpoint(
             "project_id": endpoint.project_id,
             "method": endpoint.method,
             "path": endpoint.path,
-            "summary": endpoint.summary,
-            "description": getattr(endpoint, "description", None),
+            "summary": redact_prompt_context(endpoint.summary),
+            "description": redact_prompt_context(getattr(endpoint, "description", None)),
             "tags": endpoint.tags or [],
-            "request_schema": endpoint.request_schema or {},
-            "response_schema": endpoint.response_schema or {},
+            "request_schema": redact_openapi_schema_for_prompt(endpoint.request_schema or {}),
+            "response_schema": redact_openapi_schema_for_prompt(endpoint.response_schema or {}),
         },
         "strategies": active_strategies,
         "available_vars": merged_available_vars,
         "coverage_level": coverage_level,
         "max_cases": max_cases,
         "load_profile": load_profile.model_dump() if load_profile else None,
-        "business_rules": clean_rules,
-        "role_matrix": clean_roles,
-        "domain_context": merged_domain.structured_payload,
+        "business_rules": redact_prompt_context(clean_rules),
+        "role_matrix": redact_prompt_context(clean_roles),
+        "domain_context": redact_prompt_context(merged_domain.structured_payload),
         "sibling_methods": sibling_methods,
     }
 

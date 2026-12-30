@@ -1,7 +1,7 @@
 """REST API endpoints for controlled AI self-healing repair proposals and case revisions."""
 
 from collections.abc import Callable
-from typing import Annotated
+from typing import Annotated, NoReturn
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
@@ -39,6 +39,7 @@ from api_pilot.schemas.repair import (
     CreateRepairProposalRequest,
     RejectRepairProposalRequest,
     RepairProposalRead,
+    RollbackCaseRequest,
     RollbackCaseResponse,
     VerifyRepairProposalRequest,
 )
@@ -49,6 +50,7 @@ from api_pilot.services.ai_job_service import (
 )
 from api_pilot.services.ai_jobs.submitters import build_embedded_ai_job_scheduler
 from api_pilot.services.ai_repairer import (
+    HighRiskRepairApprovalRequiredError,
     RepairNotAllowedError,
     RepairNotFoundError,
     apply_repair_proposal,
@@ -60,6 +62,7 @@ from api_pilot.services.ai_repairer import (
     verify_repair_proposal,
 )
 from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
+from api_pilot.services.case_risk import assess_single_case_risk_with_db
 from api_pilot.services.case_storage import resolve_cases_dir
 
 router = APIRouter(tags=["repairs"])
@@ -89,6 +92,18 @@ def _assert_case_access(
         )
     require_project_access(db, principal, tc.project_id, min_role=min_role)
     return tc.project_id
+
+
+def _raise_high_risk_409(exc: HighRiskRepairApprovalRequiredError) -> NoReturn:
+    """将高危确认缺失异常转换为结构化 409，避免被通用领域错误映射压平。"""
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": "HIGH_RISK_CASES_REQUIRE_ACK",
+            "message": str(exc),
+            "high_risk_cases": exc.risk_reports,
+        },
+    ) from exc
 
 
 @router.post(
@@ -268,17 +283,45 @@ def apply_repair_proposal_route(
     else:
         operator = req.operator if req.operator and req.operator != "user" else principal.username
     with map_domain_errors(_VERIFY_REPAIR_ERRORS):
-        applied = apply_repair_proposal(
-            db, pid, force=req.force, operator=operator,
-            operator_user_id=principal.user_id, note=req.note,
-            cases_dir=resolve_cases_dir(settings),
-        )
+        try:
+            applied = apply_repair_proposal(
+                db, pid, force=req.force, operator=operator,
+                operator_user_id=principal.user_id, note=req.note,
+                acknowledge_high_risk=req.acknowledge_high_risk,
+                cases_dir=resolve_cases_dir(settings),
+            )
+        except HighRiskRepairApprovalRequiredError as exc:
+            _raise_high_risk_409(exc)
     record_audit_log(
         db, action="repair.apply", resource_type="repair_proposal",
         resource_id=applied.id, project_id=project_id, principal=principal,
         detail={"case_id": applied.case_id, "force": req.force, "note": req.note},
         request=request,
     )
+    if req.acknowledge_high_risk:
+        confirmed_high = any(
+            isinstance(entry, dict) and entry.get("high_risk_acknowledged") is True
+            for entry in (applied.audit_log or [])
+        )
+        tc_row = db.get(TestCase, applied.case_id)
+        current_risk = (
+            assess_single_case_risk_with_db(db, tc_row) if tc_row is not None else None
+        )
+        if confirmed_high or (current_risk is not None and current_risk.risk_level == "high"):
+            record_audit_log(
+                db,
+                action="case.approve_high_risk",
+                resource_type="test_case",
+                resource_id=applied.case_id,
+                project_id=project_id,
+                principal=principal,
+                detail={
+                    "source": "repair.apply",
+                    "proposal_id": applied.id,
+                    "acknowledge_high_risk": True,
+                },
+                request=request,
+            )
     return applied
 
 
@@ -331,20 +374,48 @@ def rollback_case_route(
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    payload: Annotated[RollbackCaseRequest | None, Body()] = None,
 ) -> RollbackCaseResponse:
     """一键回滚测试用例到指定历史版本（maintainer+ 并写入审计日志）。"""
     project_id = _assert_case_access(db, principal, cid, min_role="maintainer")
+    req = payload or RollbackCaseRequest()
     with map_domain_errors(_VERIFY_REPAIR_ERRORS):
-        tc, new_rev = rollback_case_to_version(
-            db, cid, version, cases_dir=resolve_cases_dir(settings)
-        )
+        try:
+            tc, new_rev = rollback_case_to_version(
+                db, cid, version,
+                acknowledge_high_risk=req.acknowledge_high_risk,
+                cases_dir=resolve_cases_dir(settings),
+            )
+        except HighRiskRepairApprovalRequiredError as exc:
+            _raise_high_risk_409(exc)
+    new_version = int(tc.version)
+    revision_read = CaseRevisionRead.model_validate(new_rev)
     record_audit_log(
         db, action="case.rollback", resource_type="test_case",
         resource_id=tc.id, project_id=project_id, principal=principal,
-        detail={"restored_from_version": version, "new_version": tc.version},
+        detail={"restored_from_version": version, "new_version": new_version},
         request=request,
     )
+    if (
+        req.acknowledge_high_risk
+        and assess_single_case_risk_with_db(db, tc).risk_level == "high"
+    ):
+        record_audit_log(
+            db,
+            action="case.approve_high_risk",
+            resource_type="test_case",
+            resource_id=tc.id,
+            project_id=project_id,
+            principal=principal,
+            detail={
+                "source": "case.rollback",
+                "restored_from_version": version,
+                "new_version": new_version,
+                "acknowledge_high_risk": True,
+            },
+            request=request,
+        )
     return RollbackCaseResponse(
-        case_id=tc.id, restored_from_version=version, new_version=tc.version,
-        revision=CaseRevisionRead.model_validate(new_rev),
+        case_id=tc.id, restored_from_version=version, new_version=new_version,
+        revision=revision_read,
     )

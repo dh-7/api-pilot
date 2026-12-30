@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 from pydantic import ValidationError
@@ -14,13 +16,27 @@ from sqlalchemy.orm import Session
 
 from api_pilot.core.config import get_settings
 from api_pilot.core.sec.crypto import encrypt_secret_dict, encrypt_secret_value
-from api_pilot.core.sec.redact import mask_webhook_url
+from api_pilot.core.sec.redact import (
+    is_placeholder_auth_or_token,
+    is_pure_placeholder,
+    is_sensitive_key_name,
+    mask_url_userinfo,
+    mask_webhook_url,
+    redact_inline_secret_text,
+)
 from api_pilot.core.security import (
     SSRFBlockedError,
     safe_load_yaml_bounded,
     validate_static_outbound_url,
 )
-from api_pilot.models import ApiEndpoint, Environment, Project, TestCase, TestSuite
+from api_pilot.models import (
+    ApiEndpoint,
+    Environment,
+    Project,
+    ProjectDataFile,
+    TestCase,
+    TestSuite,
+)
 from api_pilot.models.base import utc_now
 from api_pilot.schemas.environment import EnvironmentCreate
 from api_pilot.schemas.pre_vars import dump_pre_var_preset_config
@@ -48,10 +64,14 @@ from api_pilot.services.domain_context import (
 from api_pilot.specs.schema_utils import compute_contract_hash
 
 _SECRET_KEY_RE = re.compile(
-    r"(token|secret|password|passwd|api[-_]?key|apikey|private[-_]?key|credential|cookie|auth)",
+    r"(token(?![a-z_-])|secret|password|passwd|api[-_]?key|apikey|private[-_]?key|"
+    r"credential|cookie|auth|(?<![a-z])(?:pass|pwd|jwt|sid)(?![a-z]))",
     re.IGNORECASE,
 )
-_TEMPLATE_REF_RE = re.compile(r"\{\{.+?\}\}")
+_SENSITIVE_COOKIE_KEY_RE = re.compile(
+    r"(session|sid|jsessionid|phpsessid|csrf|xsrf|auth|token|jwt|secret|password|key)",
+    re.IGNORECASE,
+)
 _AUTH_META_KEYS: frozenset[str] = frozenset(
     {
         "type",
@@ -69,6 +89,17 @@ _AUTH_META_KEYS: frozenset[str] = frozenset(
         "extract_expr",
         "refresh_on_401",
     }
+)
+_BARE_SENSITIVE_CONTAINER_KEYS: frozenset[str] = frozenset(
+    {"auth", "authentication", "credential", "credentials"}
+)
+_AUTH_URL_META_KEYS: frozenset[str] = frozenset({"token_url", "path_or_url"})
+_ASSERTION_TARGET_SPLIT_RE = re.compile(r"[.\[\]/'\"\s]+")
+_RESTORE_PLACEHOLDER = "{{__restored_secret__}}"
+_MASKED_SENTINEL = "***"
+_MASK_SENTINEL_MSG = (
+    "contains masked placeholder '***'; "
+    "re-export with mask_secrets=false for cross-project migration"
 )
 
 
@@ -104,11 +135,62 @@ def _load_yaml_mapping(raw_bytes: bytes, *, label: str) -> dict[str, Any]:
 
 
 def _has_template_ref(val: Any) -> bool:
-    return isinstance(val, str) and bool(_TEMPLATE_REF_RE.search(val))
+    return isinstance(val, str) and is_placeholder_auth_or_token(val)
+
+
+def _is_template_only_expression(value: str) -> bool:
+    """允许纯 {{var}} 及嵌套 {{$fn({{x}})}} 表达式，拒绝混写明文或外部拼接。"""
+    text = value.strip()
+    if not text:
+        return False
+    if is_pure_placeholder(text) or is_placeholder_auth_or_token(text):
+        return True
+    idx = 0
+    length = len(text)
+    while idx < length:
+        while idx < length and text[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        if not text.startswith("{{", idx):
+            return False
+        idx += 2
+        depth = 1
+        while idx < length and depth > 0:
+            if text.startswith("{{", idx):
+                depth += 1
+                idx += 2
+            elif text.startswith("}}", idx):
+                depth -= 1
+                idx += 2
+            else:
+                idx += 1
+        if depth != 0:
+            return False
+    return idx >= length
 
 
 def _mask_global_vars(global_vars: dict[str, Any], *, mask_secrets: bool) -> dict[str, Any]:
     return dict(_mask_sensitive_mapping(global_vars, mask_secrets=mask_secrets))
+
+
+def _mask_exempt_value(key: str, value: Any) -> Any:
+    if isinstance(value, str):
+        masked = _mask_url_credentials(value) if "://" in value else value
+        if (
+            key in _AUTH_URL_META_KEYS
+            or masked.startswith(("http://", "https://", "/"))
+        ):
+            masked = redact_inline_secret_text(masked)
+        return masked
+    if isinstance(value, (dict, list)):
+        return _mask_sensitive_mapping(
+            value,
+            mask_secrets=True,
+            exempt_keys=frozenset(),
+            parent_sensitive=False,
+        )
+    return value
 
 
 def _mask_sensitive_mapping(
@@ -129,9 +211,18 @@ def _mask_sensitive_mapping(
         for k, v in obj.items():
             ks = str(k)
             if ks in exempt_keys:
-                out[k] = v
+                out[k] = _mask_exempt_value(ks, v)
                 continue
-            is_sens = parent_sensitive or bool(_SECRET_KEY_RE.search(ks))
+            is_bare_container = ks.strip().lower() in _BARE_SENSITIVE_CONTAINER_KEYS
+            is_sens = parent_sensitive or is_bare_container or is_sensitive_key_name(ks)
+            if is_bare_container and isinstance(v, dict):
+                out[k] = _mask_sensitive_mapping(
+                    v,
+                    mask_secrets=True,
+                    exempt_keys=frozenset(),
+                    parent_sensitive=False,
+                )
+                continue
             out[k] = _mask_sensitive_mapping(
                 v,
                 mask_secrets=True,
@@ -149,16 +240,30 @@ def _mask_sensitive_mapping(
             )
             for item in obj
         ]
-    if parent_sensitive and obj is not None and not _has_template_ref(obj):
-        return "***"
-    if isinstance(obj, str) and "://" in obj and "@" in obj and not _has_template_ref(obj):
-        return _mask_dsn_userinfo(obj)
+    if obj is None:
+        return None
+    if parent_sensitive:
+        if isinstance(obj, str) and _has_template_ref(obj):
+            return obj
+        return _MASKED_SENTINEL
+    if isinstance(obj, str):
+        if _has_template_ref(obj):
+            return obj
+        masked = obj
+        if "://" in masked:
+            masked = _mask_url_credentials(masked)
+        return redact_inline_secret_text(masked)
     return obj
 
 
+def _mask_url_credentials(raw_url: str) -> str:
+    masked = mask_url_userinfo(raw_url)
+    return masked if isinstance(masked, str) else raw_url
+
+
 def _mask_dsn_userinfo(raw_dsn: str) -> str:
-    """脱敏数据源 DSN 中的 user:password@ 与无用户名 :password@ 凭据片段。"""
-    return re.sub(r"://([^:/?#\s]*):([^@/?#\s]+)@", r"://\1:***@", raw_dsn)
+    """脱敏 DSN 明文凭据并保留 {{placeholder}}，含 query 敏感参数。"""
+    return _mask_url_credentials(raw_dsn)
 
 
 def _validate_single_auth_urls_static(auth_config: dict[str, Any] | None) -> None:
@@ -174,12 +279,45 @@ def _validate_single_auth_urls_static(auth_config: dict[str, Any] | None) -> Non
             validate_static_outbound_url(raw_login, allow_private_networks=True)
 
 
+def _mask_pre_var_helper_extract_for_export(rules: Any) -> list[Any]:
+    """脱敏 helper 步骤 extract 默认值，保留纯占位符与模板表达式。"""
+    if not isinstance(rules, list):
+        return []
+    out: list[Any] = []
+    for raw in rules:
+        if not isinstance(raw, dict):
+            out.append(raw)
+            continue
+        rule = dict(raw)
+        if "default" in rule and rule["default"] is not None:
+            default_val = rule["default"]
+            var_name = str(rule.get("var_name") or "")
+            sensitive = bool(rule.get("sensitive")) or is_sensitive_key_name(var_name)
+            if sensitive:
+                preserve = isinstance(default_val, str) and is_placeholder_auth_or_token(
+                    default_val
+                )
+                rule["default"] = default_val if preserve else _MASKED_SENTINEL
+            elif isinstance(default_val, str) and (
+                is_placeholder_auth_or_token(default_val)
+                or _is_template_only_expression(default_val)
+            ):
+                rule["default"] = default_val
+            else:
+                masked = _mask_sensitive_mapping(default_val, mask_secrets=True)
+                if isinstance(masked, str) and masked == default_val and default_val.strip():
+                    masked = _MASKED_SENTINEL
+                rule["default"] = masked
+        out.append(rule)
+    return out
+
+
 def _mask_pre_vars_for_export(
     steps: Any,
     *,
     mask_secrets: bool,
 ) -> list[dict[str, Any]]:
-    """导出 pre_vars 时脱敏 sensitive=True 步骤的非占位符表达式与敏感入参。"""
+    """导出 pre_vars/post_vars/preset 时脱敏敏感表达式、helper 入参与 when 条件。"""
     if not isinstance(steps, list):
         return []
     out: list[dict[str, Any]] = []
@@ -189,24 +327,267 @@ def _mask_pre_vars_for_export(
         item = dict(raw)
         if mask_secrets:
             kind = str(item.get("kind") or "expr").strip().lower()
+            when = item.get("when")
+            if isinstance(when, dict):
+                when_copy = dict(when)
+                for field in ("left", "right"):
+                    if field in when_copy:
+                        when_copy[field] = _mask_sensitive_mapping(
+                            when_copy[field],
+                            mask_secrets=True,
+                        )
+                item["when"] = when_copy
             if kind == "expr":
                 raw_expr = item.get("expr")
-                if (
-                    bool(item.get("sensitive"))
-                    and isinstance(raw_expr, str)
-                    and raw_expr.strip()
-                    and not _has_template_ref(raw_expr)
-                ):
-                    item["expr"] = "***"
+                if isinstance(raw_expr, str) and raw_expr.strip():
+                    if bool(item.get("sensitive")):
+                        if not _is_template_only_expression(raw_expr):
+                            item["expr"] = _MASKED_SENTINEL
+                    elif not is_pure_placeholder(raw_expr):
+                        item["expr"] = redact_inline_secret_text(raw_expr)
             elif kind == "helper":
+                if isinstance(item.get("path"), str):
+                    item["path"] = _mask_path_for_export(item["path"])
                 if isinstance(item.get("query"), dict):
                     item["query"] = _mask_sensitive_mapping(item["query"], mask_secrets=True)
                 if item.get("json_body") is not None:
                     item["json_body"] = _mask_sensitive_mapping(
                         item["json_body"], mask_secrets=True
                     )
+                if isinstance(item.get("extract"), list):
+                    item["extract"] = _mask_pre_var_helper_extract_for_export(
+                        item["extract"]
+                    )
         out.append(item)
     return out
+
+
+def _mask_path_for_export(path: str) -> str:
+    if "://" in path:
+        webhook_masked = mask_webhook_url(path)
+        masked = _mask_url_credentials(
+            webhook_masked if isinstance(webhook_masked, str) else path
+        )
+    elif path.startswith("/"):
+        virtual_masked = mask_webhook_url(f"http://placeholder{path}")
+        virtual_url = virtual_masked if isinstance(virtual_masked, str) else ""
+        if virtual_url:
+            parts = urlsplit(virtual_url)
+            masked = urlunsplit(("", "", parts.path, parts.query, parts.fragment))
+        else:
+            masked = path
+    else:
+        masked = path
+    return redact_inline_secret_text(masked)
+
+
+def _mask_cookies_for_export(cookies: Any) -> Any:
+    if not isinstance(cookies, dict):
+        return _mask_sensitive_mapping(cookies, mask_secrets=True)
+    out: dict[Any, Any] = {}
+    for key, value in cookies.items():
+        key_str = str(key)
+        sensitive = bool(_SENSITIVE_COOKIE_KEY_RE.search(key_str)) or is_sensitive_key_name(
+            key_str
+        )
+        if sensitive:
+            if isinstance(value, str) and is_pure_placeholder(value):
+                out[key] = value
+            elif value is not None:
+                out[key] = _MASKED_SENTINEL
+            else:
+                out[key] = value
+            continue
+        if isinstance(value, str):
+            out[key] = redact_inline_secret_text(value)
+        else:
+            out[key] = value
+    return out
+
+
+def _mask_multipart_body_for_export(body: Any) -> Any:
+    """递归脱敏 multipart 文本字段，保留文件 filename/content_type 元数据。"""
+    if isinstance(body, list):
+        return [_mask_multipart_body_for_export(item) for item in body]
+    if not isinstance(body, dict):
+        if isinstance(body, str):
+            return redact_inline_secret_text(body)
+        return body
+    out: dict[Any, Any] = {}
+    for key, value in body.items():
+        key_str = str(key)
+        if key_str in {"filename", "content_type"} and isinstance(value, str):
+            out[key] = value
+            continue
+        if isinstance(value, (dict, list)):
+            out[key] = _mask_multipart_body_for_export(value)
+            continue
+        if isinstance(value, str):
+            if is_sensitive_key_name(key_str) and not is_placeholder_auth_or_token(value):
+                out[key] = _MASKED_SENTINEL
+            elif is_placeholder_auth_or_token(value):
+                out[key] = value
+            else:
+                out[key] = redact_inline_secret_text(value)
+            continue
+        if is_sensitive_key_name(key_str) and value is not None:
+            out[key] = _MASKED_SENTINEL
+        else:
+            out[key] = value
+    return out
+
+
+def _is_sensitive_assertion_target(target: Any) -> bool:
+    if not isinstance(target, str):
+        return False
+    cleaned = target.strip()
+    if not cleaned:
+        return False
+    if is_sensitive_key_name(cleaned):
+        return True
+    for segment in _ASSERTION_TARGET_SPLIT_RE.split(cleaned):
+        seg = segment.strip().lstrip("$")
+        if seg and is_sensitive_key_name(seg):
+            return True
+    return False
+
+
+def _mask_expected_value(value: Any, *, sensitive_target: bool) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if is_placeholder_auth_or_token(value):
+            return value
+        if sensitive_target:
+            return _MASKED_SENTINEL
+        redacted = redact_inline_secret_text(value)
+        return _MASKED_SENTINEL if redacted != value else value
+    if isinstance(value, list):
+        return [
+            _mask_expected_value(item, sensitive_target=sensitive_target)
+            for item in value
+        ]
+    if isinstance(value, dict):
+        if sensitive_target:
+            return {
+                k: _mask_expected_value(v, sensitive_target=True)
+                for k, v in value.items()
+            }
+        return _mask_sensitive_mapping(value, mask_secrets=True)
+    if sensitive_target:
+        return _MASKED_SENTINEL
+    return value
+
+
+def _mask_assertions_for_export(assertions: Any) -> Any:
+    if not isinstance(assertions, list):
+        return assertions
+    out: list[Any] = []
+    for rule in assertions:
+        if not isinstance(rule, dict):
+            out.append(rule)
+            continue
+        rule_copy = dict(rule)
+        if "expected" in rule_copy:
+            rule_copy["expected"] = _mask_expected_value(
+                rule_copy["expected"],
+                sensitive_target=_is_sensitive_assertion_target(rule_copy.get("target")),
+            )
+        out.append(rule_copy)
+    return out
+
+
+def _mask_extract_rules_for_export(rules: Any) -> Any:
+    if not isinstance(rules, list):
+        return rules
+    out: list[Any] = []
+    for rule in rules:
+        if not isinstance(rule, dict) or "default" not in rule:
+            out.append(rule)
+            continue
+        rule_copy = dict(rule)
+        sensitive = bool(rule_copy.get("sensitive")) or is_sensitive_key_name(
+            str(rule_copy.get("var_name") or "")
+        )
+        rule_copy["default"] = _mask_expected_value(
+            rule_copy.get("default"),
+            sensitive_target=sensitive,
+        )
+        out.append(rule_copy)
+    return out
+
+
+def _mask_data_checks_for_export(checks: Any) -> Any:
+    if not isinstance(checks, list):
+        return checks
+    out: list[Any] = []
+    for check in checks:
+        if not isinstance(check, dict):
+            out.append(check)
+            continue
+        check_copy = dict(check)
+        if "params" in check_copy and check_copy["params"] is not None:
+            check_copy["params"] = _mask_sensitive_mapping(
+                check_copy["params"],
+                mask_secrets=True,
+            )
+        if isinstance(check_copy.get("sql"), str):
+            check_copy["sql"] = redact_inline_secret_text(check_copy["sql"])
+        if isinstance(check_copy.get("redis_args"), list):
+            check_copy["redis_args"] = [
+                redact_inline_secret_text(arg) if isinstance(arg, str) else arg
+                for arg in check_copy["redis_args"]
+            ]
+        if "extract" in check_copy:
+            check_copy["extract"] = _mask_extract_rules_for_export(
+                check_copy["extract"]
+            )
+        if "assertions" in check_copy:
+            check_copy["assertions"] = _mask_assertions_for_export(
+                check_copy["assertions"]
+            )
+        out.append(check_copy)
+    return out
+
+
+def _mask_request_for_export(request: Any) -> Any:
+    if not isinstance(request, dict):
+        return request
+    req = dict(request)
+    for key in ("headers", "query", "json_body", "form_body"):
+        if key in req and req[key] is not None:
+            req[key] = _mask_sensitive_mapping(req[key], mask_secrets=True)
+    if req.get("cookies") is not None:
+        req["cookies"] = _mask_cookies_for_export(req["cookies"])
+    if req.get("multipart_body") is not None:
+        req["multipart_body"] = _mask_multipart_body_for_export(req["multipart_body"])
+    if isinstance(req.get("raw_body"), str):
+        req["raw_body"] = redact_inline_secret_text(req["raw_body"])
+    if isinstance(req.get("path"), str):
+        req["path"] = _mask_path_for_export(req["path"])
+    if isinstance(req.get("graphql"), dict):
+        gql = dict(req["graphql"])
+        if gql.get("variables") is not None:
+            gql["variables"] = _mask_sensitive_mapping(
+                gql["variables"],
+                mask_secrets=True,
+            )
+        if isinstance(gql.get("query"), str):
+            gql["query"] = redact_inline_secret_text(gql["query"])
+        req["graphql"] = gql
+    if isinstance(req.get("websocket"), dict):
+        req["websocket"] = _mask_sensitive_mapping(
+            req["websocket"],
+            mask_secrets=True,
+        )
+    if isinstance(req.get("poll_until"), dict):
+        poll = dict(req["poll_until"])
+        if "until_assertions" in poll:
+            poll["until_assertions"] = _mask_assertions_for_export(
+                poll["until_assertions"]
+            )
+        req["poll_until"] = poll
+    return req
 
 
 def _validate_env_urls_static(
@@ -255,9 +636,22 @@ def build_environments_yaml_payload(
     """Serialize environments into a portable dictionary (never exporting plaintext secret_vars)."""
     items: list[dict[str, Any]] = []
     for env in environments:
+        raw_base_url = str(env.base_url)
+        exported_base_url = (
+            _mask_url_credentials(raw_base_url) if mask_secrets else raw_base_url
+        )
+        raw_service_urls = dict(getattr(env, "service_urls", None) or {})
+        exported_service_urls = (
+            {
+                str(alias): _mask_url_credentials(str(url))
+                for alias, url in raw_service_urls.items()
+            }
+            if mask_secrets
+            else raw_service_urls
+        )
         entry: dict[str, Any] = {
             "name": env.name,
-            "base_url": env.base_url,
+            "base_url": exported_base_url,
             "global_vars": _mask_global_vars(
                 dict(env.global_vars or {}),
                 mask_secrets=mask_secrets,
@@ -267,7 +661,7 @@ def build_environments_yaml_payload(
                 mask_secrets=mask_secrets,
             ),
             "verify_tls": bool(getattr(env, "verify_tls", True)),
-            "service_urls": dict(getattr(env, "service_urls", None) or {}),
+            "service_urls": exported_service_urls,
         }
         if getattr(env, "auth_config", None):
             entry["auth_config"] = _mask_sensitive_mapping(
@@ -368,6 +762,525 @@ def sync_project_environments_yaml(
     return target
 
 
+def _contains_mask_sentinel(value: Any) -> bool:
+    if isinstance(value, str):
+        return _MASKED_SENTINEL in value
+    if isinstance(value, dict):
+        return any(
+            _contains_mask_sentinel(key) or _contains_mask_sentinel(val)
+            for key, val in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_contains_mask_sentinel(item) for item in value)
+    return False
+
+
+def _normalize_env_raw_item(raw_item: dict[str, Any]) -> dict[str, Any]:
+    item = copy.deepcopy(raw_item)
+    raw_presets = item.get("pre_var_presets")
+    if isinstance(raw_presets, dict):
+        item["pre_var_presets"] = {
+            name: {"steps": cfg} if isinstance(cfg, list) else cfg
+            for name, cfg in raw_presets.items()
+        }
+    return item
+
+
+def _url_origin(raw_url: str) -> tuple[str, str, int | None] | None:
+    try:
+        parts = urlsplit(raw_url.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if not scheme or not host:
+        return None
+    return (scheme, host, port)
+
+
+def _placeholderize_url(raw_url: str) -> str:
+    if _MASKED_SENTINEL not in raw_url:
+        return raw_url
+    try:
+        parts = urlsplit(raw_url)
+    except ValueError:
+        return raw_url.replace(_MASKED_SENTINEL, _RESTORE_PLACEHOLDER)
+    netloc = parts.netloc
+    if "@" in netloc:
+        userinfo, host_port = netloc.rsplit("@", 1)
+        if ":" in userinfo:
+            username, password = userinfo.split(":", 1)
+            password = password.replace(_MASKED_SENTINEL, _RESTORE_PLACEHOLDER)
+            userinfo = f"{username}:{password}"
+        else:
+            userinfo = userinfo.replace(_MASKED_SENTINEL, _RESTORE_PLACEHOLDER)
+        netloc = f"{userinfo}@{host_port}"
+    path = "/".join(
+        segment.replace(_MASKED_SENTINEL, _RESTORE_PLACEHOLDER)
+        for segment in parts.path.split("/")
+    )
+    query = parts.query
+    if query:
+        query_pairs: list[str] = []
+        for pair in query.split("&"):
+            if "=" in pair:
+                key, value = pair.split("=", 1)
+                value = value.replace(_MASKED_SENTINEL, _RESTORE_PLACEHOLDER)
+                query_pairs.append(f"{key}={value}")
+            else:
+                query_pairs.append(pair.replace(_MASKED_SENTINEL, _RESTORE_PLACEHOLDER))
+        query = "&".join(query_pairs)
+    fragment = parts.fragment.replace(_MASKED_SENTINEL, _RESTORE_PLACEHOLDER)
+    return urlunsplit((parts.scheme, netloc, path, query, fragment))
+
+
+def _restore_url_components(
+    incoming_url: str,
+    existing_url: str,
+    *,
+    restore_path_segments: bool,
+    restore_missing_userinfo: bool,
+) -> str | None:
+    """在同源 URL 中按 userinfo/path/query 三段恢复掩码槽位，不跨主机继承凭据。"""
+    try:
+        inc = urlsplit(incoming_url.strip())
+        old = urlsplit(existing_url.strip())
+        inc_port = inc.port
+        old_port = old.port
+    except ValueError:
+        return None
+    inc_origin = (inc.scheme.lower(), (inc.hostname or "").lower(), inc_port)
+    old_origin = (old.scheme.lower(), (old.hostname or "").lower(), old_port)
+    if not inc_origin[0] or not inc_origin[1] or inc_origin != old_origin:
+        return None
+    unresolved = _MASKED_SENTINEL in inc.fragment
+    inc_netloc = inc.netloc
+    host_port = inc_netloc.rsplit("@", 1)[-1]
+    inc_userinfo = inc_netloc.rsplit("@", 1)[0] if "@" in inc_netloc else None
+    old_userinfo = old.netloc.rsplit("@", 1)[0] if "@" in old.netloc else None
+    new_userinfo = inc_userinfo
+    if inc_userinfo is not None:
+        if _MASKED_SENTINEL in inc_userinfo:
+            if not old_userinfo:
+                unresolved = True
+            else:
+                if ":" in inc_userinfo:
+                    inc_user, inc_pwd = inc_userinfo.split(":", 1)
+                else:
+                    inc_user, inc_pwd = inc_userinfo, ""
+                if ":" in old_userinfo:
+                    old_user, old_pwd = old_userinfo.split(":", 1)
+                else:
+                    old_user, old_pwd = old_userinfo, ""
+                if _MASKED_SENTINEL in inc_pwd:
+                    inc_pwd = old_pwd
+                if _MASKED_SENTINEL in inc_user:
+                    inc_user = old_user
+                if _MASKED_SENTINEL in inc_user or _MASKED_SENTINEL in inc_pwd:
+                    unresolved = True
+                new_userinfo = (
+                    f"{inc_user}:{inc_pwd}" if ":" in inc_userinfo else inc_user
+                )
+    elif restore_missing_userinfo and old_userinfo and _MASKED_SENTINEL in incoming_url:
+        new_userinfo = old_userinfo
+    inc_segments = inc.path.split("/")
+    if any(_MASKED_SENTINEL in segment for segment in inc_segments):
+        if restore_path_segments:
+            old_segments = old.path.split("/")
+            if len(inc_segments) == len(old_segments):
+                restored_segments: list[str] = []
+                for idx, segment in enumerate(inc_segments):
+                    if segment == _MASKED_SENTINEL:
+                        restored_segments.append(old_segments[idx])
+                    else:
+                        if _MASKED_SENTINEL in segment:
+                            unresolved = True
+                        restored_segments.append(segment)
+                inc_segments = restored_segments
+            else:
+                unresolved = True
+        else:
+            unresolved = True
+    new_path = "/".join(inc_segments)
+    new_query = inc.query
+    if _MASKED_SENTINEL in inc.query:
+        old_query_values: dict[str, str] = {}
+        for old_pair in old.query.split("&"):
+            if "=" in old_pair:
+                old_key, old_value = old_pair.split("=", 1)
+                old_query_values.setdefault(old_key, old_value)
+        query_pairs: list[str] = []
+        for pair in inc.query.split("&"):
+            if not pair:
+                query_pairs.append(pair)
+                continue
+            if "=" in pair:
+                key, value = pair.split("=", 1)
+                if _MASKED_SENTINEL in key:
+                    unresolved = True
+                elif value == _MASKED_SENTINEL:
+                    if key in old_query_values:
+                        value = old_query_values[key]
+                    else:
+                        unresolved = True
+                elif _MASKED_SENTINEL in value:
+                    unresolved = True
+                query_pairs.append(f"{key}={value}")
+            else:
+                if _MASKED_SENTINEL in pair:
+                    unresolved = True
+                query_pairs.append(pair)
+        new_query = "&".join(query_pairs)
+    if unresolved:
+        return None
+    new_netloc = f"{new_userinfo}@{host_port}" if new_userinfo else host_port
+    return urlunsplit((inc.scheme, new_netloc, new_path, new_query, inc.fragment))
+
+
+def _restore_relative_path_components(incoming: str, existing: str) -> str | None:
+    """对相对路径中的 *** 按 / 分段与 query 键对位恢复既有值。"""
+    try:
+        inc = urlsplit(incoming.strip())
+        old = urlsplit(existing.strip())
+    except ValueError:
+        return None
+    if inc.scheme or inc.netloc or not inc.path.startswith("/"):
+        return None
+    inc_segments = inc.path.split("/")
+    old_segments = old.path.split("/")
+    if len(inc_segments) != len(old_segments):
+        return None
+    restored_segments: list[str] = []
+    for idx, segment in enumerate(inc_segments):
+        if segment == _MASKED_SENTINEL:
+            restored_segments.append(old_segments[idx])
+        elif _MASKED_SENTINEL in segment:
+            return None
+        else:
+            restored_segments.append(segment)
+    new_path = "/".join(restored_segments)
+    new_query = inc.query
+    if _MASKED_SENTINEL in inc.query:
+        old_query_values: dict[str, str] = {}
+        for old_pair in old.query.split("&"):
+            if "=" in old_pair:
+                old_key, old_value = old_pair.split("=", 1)
+                old_query_values.setdefault(old_key, old_value)
+        query_pairs: list[str] = []
+        for pair in inc.query.split("&"):
+            if not pair:
+                query_pairs.append(pair)
+                continue
+            if "=" in pair:
+                key, value = pair.split("=", 1)
+                if value == _MASKED_SENTINEL:
+                    restored_val = old_query_values.get(key)
+                    if restored_val is None or _MASKED_SENTINEL in restored_val:
+                        return None
+                    value = restored_val
+                elif _MASKED_SENTINEL in value or _MASKED_SENTINEL in key:
+                    return None
+                query_pairs.append(f"{key}={value}")
+            else:
+                if _MASKED_SENTINEL in pair:
+                    return None
+                query_pairs.append(pair)
+        new_query = "&".join(query_pairs)
+    if _MASKED_SENTINEL in inc.fragment:
+        return None
+    result = new_path
+    if new_query:
+        result = f"{result}?{new_query}"
+    if inc.fragment:
+        result = f"{result}#{inc.fragment}"
+    if _MASKED_SENTINEL in result:
+        return None
+    return result
+
+
+def _restore_helper_hook_url(
+    incoming_url: str,
+    existing_url: str | None,
+) -> tuple[str, str | None, bool]:
+    """返回 (校验用 URL, 最终恢复 URL, 是否存在不可恢复哨兵)。"""
+    if _MASKED_SENTINEL not in incoming_url:
+        if existing_url and "@" in existing_url:
+            masked_existing = mask_webhook_url(existing_url)
+            if isinstance(masked_existing, str) and masked_existing == incoming_url:
+                return incoming_url, existing_url, False
+        return incoming_url, None, False
+    if not existing_url:
+        return incoming_url, None, True
+    inc_origin = _url_origin(incoming_url)
+    old_origin = _url_origin(existing_url)
+    if inc_origin is None or old_origin is None or inc_origin != old_origin:
+        return incoming_url, None, True
+    restored = _restore_url_components(
+        incoming_url,
+        existing_url,
+        restore_path_segments=True,
+        restore_missing_userinfo=True,
+    )
+    if restored is None:
+        return incoming_url, None, True
+    return _placeholderize_url(incoming_url), restored, False
+
+
+def _restore_tree(
+    incoming: Any,
+    existing: Any,
+    *,
+    path: tuple[Any, ...],
+    restorations: list[tuple[tuple[Any, ...], Any]],
+) -> tuple[Any, bool]:
+    if isinstance(incoming, dict):
+        existing_dict = existing if isinstance(existing, dict) else {}
+        out: dict[Any, Any] = {}
+        unresolved = False
+        for key, value in incoming.items():
+            child_existing = existing_dict.get(key) if isinstance(existing, dict) else None
+            child, child_unresolved = _restore_tree(
+                value,
+                child_existing,
+                path=(*path, key),
+                restorations=restorations,
+            )
+            out[key] = child
+            unresolved = unresolved or child_unresolved
+        return out, unresolved
+    if isinstance(incoming, list):
+        existing_list = existing if isinstance(existing, list) else []
+        out_list: list[Any] = []
+        unresolved = False
+        for idx, item in enumerate(incoming):
+            child_existing = existing_list[idx] if idx < len(existing_list) else None
+            child, child_unresolved = _restore_tree(
+                item,
+                child_existing,
+                path=(*path, idx),
+                restorations=restorations,
+            )
+            out_list.append(child)
+            unresolved = unresolved or child_unresolved
+        return out_list, unresolved
+    if isinstance(incoming, str) and _MASKED_SENTINEL in incoming:
+        if isinstance(existing, str) and existing == incoming:
+            return incoming, False
+        if existing is not None and not (
+            isinstance(existing, str) and existing.strip() == _MASKED_SENTINEL
+        ):
+            if incoming.strip() == _MASKED_SENTINEL:
+                restorations.append((path, existing))
+                if isinstance(existing, str) and "://" in existing:
+                    masked_existing = _mask_url_credentials(existing)
+                    return _placeholderize_url(masked_existing), False
+                return _RESTORE_PLACEHOLDER, False
+            if isinstance(existing, str) and "://" in incoming and "://" in existing:
+                restored = _restore_url_components(
+                    incoming,
+                    existing,
+                    restore_path_segments=False,
+                    restore_missing_userinfo=False,
+                )
+                if restored is not None:
+                    restorations.append((path, restored))
+                    return _placeholderize_url(incoming), False
+                return incoming, True
+            if isinstance(existing, str) and existing:
+                inline_masked = redact_inline_secret_text(existing)
+                url_masked = (
+                    _mask_url_credentials(existing) if "://" in existing else existing
+                )
+                if incoming == inline_masked or incoming == url_masked:
+                    restorations.append((path, existing))
+                    return incoming.replace(
+                        _MASKED_SENTINEL,
+                        _RESTORE_PLACEHOLDER,
+                    ), False
+                if existing.startswith("/") and incoming.startswith("/"):
+                    relative_restored = _restore_relative_path_components(
+                        incoming,
+                        existing,
+                    )
+                    if relative_restored is not None:
+                        restorations.append((path, relative_restored))
+                        return incoming.replace(
+                            _MASKED_SENTINEL,
+                            _RESTORE_PLACEHOLDER,
+                        ), False
+        return incoming, True
+    return incoming, False
+
+
+def _build_existing_validation_item(
+    item: dict[str, Any],
+    existing: Environment,
+    *,
+    restorations: list[tuple[tuple[Any, ...], Any]],
+) -> tuple[dict[str, Any], bool]:
+    validation_item = dict(item)
+    unresolved = False
+    for field in (
+        "global_vars",
+        "default_headers",
+        "auth_config",
+        "auth_profiles",
+        "data_sources",
+        "pre_var_presets",
+    ):
+        if field not in item:
+            continue
+        existing_value = getattr(existing, field, None)
+        masked_value, field_unresolved = _restore_tree(
+            item[field],
+            existing_value,
+            path=(field,),
+            restorations=restorations,
+        )
+        validation_item[field] = masked_value
+        unresolved = unresolved or field_unresolved
+
+    if "base_url" in item:
+        base_value, base_unresolved = _restore_tree(
+            item["base_url"],
+            getattr(existing, "base_url", None),
+            path=("base_url",),
+            restorations=restorations,
+        )
+        validation_item["base_url"] = base_value
+        unresolved = unresolved or base_unresolved
+
+    if "service_urls" in item:
+        existing_service_urls = dict(getattr(existing, "service_urls", None) or {})
+        services_value, services_unresolved = _restore_tree(
+            item["service_urls"],
+            existing_service_urls,
+            path=("service_urls",),
+            restorations=restorations,
+        )
+        validation_item["service_urls"] = services_value
+        unresolved = unresolved or services_unresolved
+
+    if "helper_hooks" in item:
+        raw_hooks = item["helper_hooks"]
+        if isinstance(raw_hooks, dict):
+            existing_hooks_raw = getattr(existing, "helper_hooks", None)
+            existing_hooks = (
+                dict(existing_hooks_raw) if isinstance(existing_hooks_raw, dict) else {}
+            )
+            normalized_hooks: dict[Any, Any] = {}
+            for hook_name, hook_cfg in raw_hooks.items():
+                if not isinstance(hook_cfg, dict):
+                    normalized_hooks[hook_name] = hook_cfg
+                    continue
+                prev_raw = existing_hooks.get(hook_name)
+                prev_cfg = prev_raw if isinstance(prev_raw, dict) else {}
+                new_cfg = dict(hook_cfg)
+                incoming_url = hook_cfg.get("url")
+                if isinstance(incoming_url, str):
+                    prev_url = prev_cfg.get("url")
+                    validation_url, final_url, url_unresolved = _restore_helper_hook_url(
+                        incoming_url,
+                        prev_url if isinstance(prev_url, str) else None,
+                    )
+                    new_cfg["url"] = validation_url
+                    if final_url is not None:
+                        restorations.append(
+                            (("helper_hooks", hook_name, "url"), final_url)
+                        )
+                    unresolved = unresolved or url_unresolved
+                other_incoming = {
+                    key: value
+                    for key, value in hook_cfg.items()
+                    if key not in {"url", "secret_headers"}
+                }
+                if other_incoming:
+                    other_existing = {
+                        key: value
+                        for key, value in prev_cfg.items()
+                        if key not in {"url", "secret_headers"}
+                    }
+                    other_masked, other_unresolved = _restore_tree(
+                        other_incoming,
+                        other_existing,
+                        path=("helper_hooks", hook_name),
+                        restorations=restorations,
+                    )
+                    if isinstance(other_masked, dict):
+                        for key, value in other_masked.items():
+                            new_cfg[key] = value
+                    unresolved = unresolved or other_unresolved
+                normalized_hooks[hook_name] = new_cfg
+            validation_item["helper_hooks"] = normalized_hooks
+        else:
+            validation_item["helper_hooks"] = raw_hooks
+
+    return validation_item, unresolved
+
+
+def _apply_restoration_path(
+    data: Any,
+    path: tuple[Any, ...],
+    value: Any,
+) -> None:
+    if not path:
+        return
+    current = data
+    for step in path[:-1]:
+        if isinstance(current, dict) and step in current:
+            current = current[step]
+        elif isinstance(current, list) and isinstance(step, int) and 0 <= step < len(current):
+            current = current[step]
+        else:
+            return
+    last = path[-1]
+    if isinstance(current, dict) and last in current:
+        current[last] = value
+    elif isinstance(current, list) and isinstance(last, int) and 0 <= last < len(current):
+        current[last] = value
+
+
+def _assert_new_environment_no_masked_sentinels(
+    item: dict[str, Any],
+    idx: int,
+) -> None:
+    for field in (
+        "global_vars",
+        "default_headers",
+        "auth_config",
+        "auth_profiles",
+        "data_sources",
+        "pre_var_presets",
+    ):
+        if field in item and _contains_mask_sentinel(item[field]):
+            raise PortableYamlError(f"environments[{idx}].{field} {_MASK_SENTINEL_MSG}")
+    if _contains_mask_sentinel(item.get("base_url")):
+        raise PortableYamlError(f"environments[{idx}].base_url {_MASK_SENTINEL_MSG}")
+    service_urls = item.get("service_urls")
+    if isinstance(service_urls, dict):
+        for alias, raw_url in service_urls.items():
+            if _contains_mask_sentinel(raw_url):
+                raise PortableYamlError(
+                    f"environments[{idx}].service_urls.{alias} {_MASK_SENTINEL_MSG}"
+                )
+    raw_hooks = item.get("helper_hooks")
+    if isinstance(raw_hooks, dict):
+        for hook_name, hook_cfg in raw_hooks.items():
+            if not isinstance(hook_cfg, dict):
+                continue
+            if _contains_mask_sentinel(hook_cfg.get("url")):
+                raise PortableYamlError(
+                    f"environments[{idx}].helper_hooks.{hook_name}.url "
+                    f"{_MASK_SENTINEL_MSG}"
+                )
+            if _contains_mask_sentinel(hook_cfg.get("headers")):
+                raise PortableYamlError(
+                    f"environments[{idx}].helper_hooks.{hook_name}.headers "
+                    f"{_MASK_SENTINEL_MSG}"
+                )
+
+
 def _upsert_environments_from_items(
     db: Session,
     project_id: int,
@@ -388,11 +1301,28 @@ def _upsert_environments_from_items(
     created = 0
     updated = 0
     touched: list[Environment] = []
-    for idx, item in enumerate(raw_items):
-        if not isinstance(item, dict):
+    for idx, raw_item in enumerate(raw_items):
+        if not isinstance(raw_item, dict):
             raise PortableYamlError(f"environments[{idx}] must be a mapping object")
+        item = _normalize_env_raw_item(raw_item)
+        raw_name = item.get("name")
+        existing = (
+            existing_by_name.get(raw_name) if isinstance(raw_name, str) else None
+        )
+        restorations: list[tuple[tuple[Any, ...], Any]] = []
+        if existing is None:
+            _assert_new_environment_no_masked_sentinels(item, idx)
+            validation_item = item
+        else:
+            validation_item, unresolved = _build_existing_validation_item(
+                item,
+                existing,
+                restorations=restorations,
+            )
+            if unresolved:
+                raise PortableYamlError(f"environments[{idx}] {_MASK_SENTINEL_MSG}")
         try:
-            spec = EnvironmentCreate.model_validate(item)
+            spec = EnvironmentCreate.model_validate(validation_item)
         except ValidationError as exc:
             raise PortableYamlError(f"environments[{idx}] invalid: {exc}") from exc
 
@@ -400,7 +1330,7 @@ def _upsert_environments_from_items(
             {
                 str(k): str(v)
                 for k, v in (spec.secret_vars or {}).items()
-                if str(v).strip() not in {"", "***", "****"}
+                if str(v).strip() not in {"", _MASKED_SENTINEL, "****"}
             },
             force=True,
         )
@@ -418,6 +1348,17 @@ def _upsert_environments_from_items(
         raw_helper_hooks_dict = {
             k: v.model_dump() for k, v in (spec.helper_hooks or {}).items()
         }
+        raw_root: dict[str, Any] = {
+            "base_url": spec.base_url,
+            "global_vars": dict(spec.global_vars),
+            "default_headers": dict(spec.default_headers),
+            "service_urls": dict(spec.service_urls),
+            "auth_config": auth_dict,
+            "auth_profiles": auth_profiles_dict,
+            "data_sources": data_sources_dict,
+            "pre_var_presets": pre_var_presets_dict,
+            "helper_hooks": raw_helper_hooks_dict,
+        }
         clean_base, clean_services = _validate_env_urls_static(
             base_url=spec.base_url,
             service_urls=dict(spec.service_urls),
@@ -425,44 +1366,55 @@ def _upsert_environments_from_items(
             auth_profiles=auth_profiles_dict,
             helper_hooks=raw_helper_hooks_dict,
         )
-        existing = existing_by_name.get(spec.name)
+        raw_root["base_url"] = clean_base
+        raw_root["service_urls"] = clean_services
+        for path, value in restorations:
+            _apply_restoration_path(raw_root, path, value)
+
         existing_hooks_map = (
             dict(existing.helper_hooks or {})
             if existing is not None and isinstance(existing.helper_hooks, dict)
             else {}
         )
         encrypted_helper_hooks: dict[str, dict[str, Any]] = {}
-        for h_name, h_cfg in raw_helper_hooks_dict.items():
+        hooks_root = raw_root.get("helper_hooks")
+        if not isinstance(hooks_root, dict):
+            hooks_root = {}
+        for h_name, h_cfg in hooks_root.items():
+            if not isinstance(h_cfg, dict):
+                continue
             h_copy = dict(h_cfg)
             prev_h = existing_hooks_map.get(h_name)
             prev_sec = (
                 dict(prev_h.get("secret_headers") or {})
-                if isinstance(prev_h, dict) and isinstance(prev_h.get("secret_headers"), dict)
+                if isinstance(prev_h, dict)
+                and isinstance(prev_h.get("secret_headers"), dict)
                 else {}
             )
-            next_sec: dict[str, str] = {}
-            for hk, hv in (h_copy.get("secret_headers") or {}).items():
-                hk_s = str(hk).strip()
-                hv_s = "" if hv is None else str(hv)
-                if not hk_s:
-                    continue
-                if hv_s.strip() in {"", "***", "****"}:
-                    if hk_s in prev_sec:
-                        next_sec[hk_s] = prev_sec[hk_s]
-                else:
+            next_sec = dict(prev_sec)
+            raw_sec_headers = h_copy.get("secret_headers")
+            if isinstance(raw_sec_headers, dict):
+                for hk, hv in raw_sec_headers.items():
+                    hk_s = str(hk).strip()
+                    hv_s = "" if hv is None else str(hv)
+                    if not hk_s:
+                        continue
+                    if hv_s.strip() in {"", _MASKED_SENTINEL, "****"}:
+                        continue
                     next_sec[hk_s] = encrypt_secret_value(hv_s, force=True)
             h_copy["secret_headers"] = next_sec
             encrypted_helper_hooks[str(h_name)] = h_copy
+
         if existing is not None:
-            existing.base_url = clean_base
-            existing.global_vars = dict(spec.global_vars)
-            existing.default_headers = dict(spec.default_headers)
+            existing.base_url = raw_root["base_url"]
+            existing.global_vars = dict(raw_root["global_vars"] or {})
+            existing.default_headers = dict(raw_root["default_headers"] or {})
             existing.verify_tls = bool(spec.verify_tls)
-            existing.service_urls = clean_services
-            existing.auth_config = auth_dict
-            existing.auth_profiles = auth_profiles_dict
-            existing.data_sources = data_sources_dict
-            existing.pre_var_presets = pre_var_presets_dict
+            existing.service_urls = dict(raw_root["service_urls"] or {})
+            existing.auth_config = raw_root["auth_config"]
+            existing.auth_profiles = dict(raw_root["auth_profiles"] or {})
+            existing.data_sources = dict(raw_root["data_sources"] or {})
+            existing.pre_var_presets = dict(raw_root["pre_var_presets"] or {})
             existing.helper_hooks = encrypted_helper_hooks
             if cleaned_secrets:
                 merged_secrets = dict(existing.secret_vars or {})
@@ -474,16 +1426,16 @@ def _upsert_environments_from_items(
             env = Environment(
                 project_id=project_id,
                 name=spec.name,
-                base_url=clean_base,
-                global_vars=dict(spec.global_vars),
+                base_url=raw_root["base_url"],
+                global_vars=dict(raw_root["global_vars"] or {}),
                 secret_vars=cleaned_secrets,
-                default_headers=dict(spec.default_headers),
+                default_headers=dict(raw_root["default_headers"] or {}),
                 verify_tls=bool(spec.verify_tls),
-                service_urls=clean_services,
-                auth_config=auth_dict,
-                auth_profiles=auth_profiles_dict,
-                data_sources=data_sources_dict,
-                pre_var_presets=pre_var_presets_dict,
+                service_urls=dict(raw_root["service_urls"] or {}),
+                auth_config=raw_root["auth_config"],
+                auth_profiles=dict(raw_root["auth_profiles"] or {}),
+                data_sources=dict(raw_root["data_sources"] or {}),
+                pre_var_presets=dict(raw_root["pre_var_presets"] or {}),
                 helper_hooks=encrypted_helper_hooks,
             )
             db.add(env)
@@ -878,6 +1830,8 @@ def export_project_bundle_yaml(
             db=db,
             cases_dir=cases_dir,
         )
+        if mask_secrets:
+            rows = _mask_sensitive_mapping(rows, mask_secrets=True)
         data_files_payload.append({"filename": summary["filename"], "rows": rows})
 
     portable_cases: list[dict[str, Any]] = []
@@ -897,16 +1851,31 @@ def export_project_bundle_yaml(
             payload["post_vars"] = _mask_pre_vars_for_export(
                 payload["post_vars"], mask_secrets=mask_secrets
             )
-        if mask_secrets and isinstance(payload.get("request"), dict):
-            req_copy = dict(payload["request"])
-            if isinstance(req_copy.get("graphql"), dict):
-                gql_copy = dict(req_copy["graphql"])
-                if isinstance(gql_copy.get("variables"), dict):
-                    gql_copy["variables"] = _mask_sensitive_mapping(
-                        gql_copy["variables"], mask_secrets=True
-                    )
-                req_copy["graphql"] = gql_copy
-                payload["request"] = req_copy
+        if mask_secrets:
+            if isinstance(payload.get("request"), dict):
+                payload["request"] = _mask_request_for_export(payload["request"])
+            if "parameters" in payload:
+                payload["parameters"] = _mask_sensitive_mapping(
+                    payload["parameters"],
+                    mask_secrets=True,
+                )
+            if "test_data" in payload:
+                payload["test_data"] = _mask_sensitive_mapping(
+                    payload["test_data"],
+                    mask_secrets=True,
+                )
+            if payload.get("data_checks"):
+                payload["data_checks"] = _mask_data_checks_for_export(
+                    payload["data_checks"]
+                )
+            if payload.get("assertions"):
+                payload["assertions"] = _mask_assertions_for_export(
+                    payload["assertions"]
+                )
+            if payload.get("extract"):
+                payload["extract"] = _mask_extract_rules_for_export(
+                    payload["extract"]
+                )
         portable_cases.append(payload)
 
     proj_block: dict[str, Any] = {
@@ -1046,6 +2015,11 @@ def import_project_bundle_yaml(
         raw_data_files = parsed.get("data_files") or []
         if not isinstance(raw_data_files, list):
             raise PortableYamlError("'data_files' in bundle YAML must be a list")
+        for df_idx, df_item in enumerate(raw_data_files):
+            if isinstance(df_item, dict) and _contains_mask_sentinel(df_item.get("rows")):
+                raise PortableYamlError(
+                    f"data_files[{df_idx}].rows {_MASK_SENTINEL_MSG}"
+                )
         data_files_count = 0
         for idx, df_item in enumerate(raw_data_files):
             if not isinstance(df_item, dict):
@@ -1071,6 +2045,23 @@ def import_project_bundle_yaml(
         raw_cases = parsed.get("cases") or []
         if not isinstance(raw_cases, list):
             raise PortableYamlError("'cases' in bundle YAML must be a list")
+        for case_idx, case_item in enumerate(raw_cases):
+            if not isinstance(case_item, dict):
+                continue
+            for field in (
+                "request",
+                "parameters",
+                "test_data",
+                "data_checks",
+                "assertions",
+                "extract",
+                "pre_vars",
+                "post_vars",
+            ):
+                if field in case_item and _contains_mask_sentinel(case_item.get(field)):
+                    raise PortableYamlError(
+                        f"cases[{case_idx}].{field} {_MASK_SENTINEL_MSG}"
+                    )
         case_rows: list[TestCase] = []
         for idx, item in enumerate(raw_cases):
             if not isinstance(item, dict):
@@ -1129,6 +2120,15 @@ def import_project_bundle_yaml(
         db.rollback()
         orphan = db.get(Project, project.id)
         if orphan is not None:
+            data_files = list(
+                db.scalars(
+                    select(ProjectDataFile).where(
+                        ProjectDataFile.project_id == project.id
+                    )
+                ).all()
+            )
+            for data_file in data_files:
+                db.delete(data_file)
             db.delete(orphan)
             db.commit()
         delete_project_cases_dir(project.id, cases_dir=cases_dir)

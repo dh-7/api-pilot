@@ -1,5 +1,6 @@
 """ORM model and key-masking helper for dynamic LLM configurations."""
 
+import logging
 from datetime import datetime
 from typing import Any
 
@@ -21,8 +22,11 @@ from api_pilot.core.security import (
     SecretDecryptionError,
     decrypt_secret_value,
     encrypt_secret_value,
+    is_encrypted_secret,
 )
 from api_pilot.models.base import utc_now
+
+logger = logging.getLogger(__name__)
 
 
 def mask_api_key(api_key: str) -> str:
@@ -58,9 +62,27 @@ class LLMConfig(Base):
     def decrypted_api_key(self) -> str:
         """Decrypt and return the plaintext API key in memory for outbound LLM calls."""
         try:
-            return decrypt_secret_value(self.api_key)
-        except SecretDecryptionError:
+            return decrypt_secret_value(self.api_key, strict=True)
+        except SecretDecryptionError as exc:
+            # 仅记录定位信息与通用错误原因，严禁输出明文、密文或主密钥
+            logger.error(
+                "Failed to decrypt LLMConfig api_key (config_id=%s, name=%s): %s",
+                self.id,
+                self.name,
+                exc,
+            )
             return ""
+
+    @property
+    def has_decryption_error(self) -> bool:
+        """Return True when a stored encrypted API key cannot be decrypted; never logs."""
+        if not self.api_key or not is_encrypted_secret(self.api_key):
+            return False
+        try:
+            decrypt_secret_value(self.api_key, strict=True)
+        except SecretDecryptionError:
+            return True
+        return False
 
     @property
     def api_key_masked(self) -> str:

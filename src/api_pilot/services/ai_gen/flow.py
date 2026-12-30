@@ -12,6 +12,10 @@ from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.llm_client import LLMClient
+from api_pilot.core.sec.redact import (
+    redact_openapi_schema_for_prompt,
+    redact_prompt_context,
+)
 from api_pilot.models import ApiEndpoint, Environment, Project, TestCase, TestSuite
 from api_pilot.schemas.test_case import (
     FlowMode,
@@ -180,24 +184,24 @@ async def generate_flow_for_endpoints(
     mock_context: dict[str, Any] = {
         "task": "generate_flow",
         "project_id": project_id,
-        "scenario": scenario,
+        "scenario": redact_prompt_context(scenario),
         "flow_mode": flow_mode,
         "include_defect_probes": include_defect_probes,
         "max_cases": max_cases,
-        "business_rules": clean_rules,
-        "role_matrix": clean_roles,
-        "domain_context": merged_domain.structured_payload,
+        "business_rules": redact_prompt_context(clean_rules),
+        "role_matrix": redact_prompt_context(clean_roles),
+        "domain_context": redact_prompt_context(merged_domain.structured_payload),
         "endpoints": [
             {
                 "id": ep.id,
                 "project_id": ep.project_id,
                 "method": ep.method,
                 "path": ep.path,
-                "summary": ep.summary,
-                "description": getattr(ep, "description", None),
+                "summary": redact_prompt_context(ep.summary),
+                "description": redact_prompt_context(getattr(ep, "description", None)),
                 "tags": ep.tags or [],
-                "request_schema": ep.request_schema or {},
-                "response_schema": ep.response_schema or {},
+                "request_schema": redact_openapi_schema_for_prompt(ep.request_schema or {}),
+                "response_schema": redact_openapi_schema_for_prompt(ep.response_schema or {}),
             }
             for ep in ordered_eps
         ],

@@ -36,7 +36,12 @@ export const verifyRepairProposal = (
 
 export const applyRepairProposal = (
   pid: number,
-  payload: { force?: boolean; operator?: string; note?: string } = {},
+  payload: {
+    force?: boolean;
+    operator?: string;
+    note?: string;
+    acknowledge_high_risk?: boolean;
+  } = {},
 ) => postJson<RepairProposalRead>(`/api/v1/repair-proposals/${pid}/apply`, payload);
 
 export const rejectRepairProposal = (
@@ -47,5 +52,12 @@ export const rejectRepairProposal = (
 export const listCaseRevisions = (cid: number) =>
   getJson<CaseRevisionRead[]>(`/api/v1/cases/${cid}/revisions`);
 
-export const rollbackCaseToVersion = (cid: number, version: number) =>
-  postJson<RollbackCaseResponse>(`/api/v1/cases/${cid}/rollback/${version}`);
+export const rollbackCaseToVersion = (
+  cid: number,
+  version: number,
+  payload: { acknowledge_high_risk?: boolean } = {},
+) =>
+  postJson<RollbackCaseResponse>(
+    `/api/v1/cases/${cid}/rollback/${version}`,
+    payload,
+  );

@@ -11,6 +11,8 @@ from typing import Any
 from jsonpath_ng.ext import parse as parse_jsonpath
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 
 from api_pilot.engine.extraction.templates import (
     _MAX_REGEX_EXPRESSION_LEN,
@@ -99,10 +101,25 @@ def _as_finite_number(value: Any) -> float | None:
     return None
 
 
-def _normalize_openapi_schema_for_jsonschema(node: Any) -> Any:
+_MAX_SCHEMA_NORMALIZE_DEPTH = 32
+
+
+def _normalize_openapi_schema_for_jsonschema(
+    node: Any,
+    _depth: int = 0,
+    _max_depth: int = _MAX_SCHEMA_NORMALIZE_DEPTH,
+) -> Any:
     """Convert OpenAPI 3.0 schema extensions (e.g. nullable: true) into JSON Schema."""
+    if _depth > _max_depth:
+        # 超深度节点原样保留，交由 _assert_safe_local_json_schema 拒绝，避免递归栈溢出
+        return node
     if isinstance(node, list):
-        return [_normalize_openapi_schema_for_jsonschema(item) for item in node]
+        return [
+            _normalize_openapi_schema_for_jsonschema(
+                item, _depth=_depth + 1, _max_depth=_max_depth
+            )
+            for item in node
+        ]
     if not isinstance(node, dict):
         return node
 
@@ -110,7 +127,9 @@ def _normalize_openapi_schema_for_jsonschema(node: Any) -> Any:
     for key, val in node.items():
         if key == "nullable":
             continue
-        normalized[key] = _normalize_openapi_schema_for_jsonschema(val)
+        normalized[key] = _normalize_openapi_schema_for_jsonschema(
+            val, _depth=_depth + 1, _max_depth=_max_depth
+        )
 
     if node.get("nullable") is True:
         schema_type = normalized.get("type")
@@ -139,43 +158,100 @@ def _resolve_json_schema_for_assertion(
     endpoint_response_schema: dict[str, Any] | None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Select an inline JSON Schema from expected or reuse api_endpoints.response_schema."""
+    raw_schema: dict[str, Any] | None = None
     if isinstance(expected, dict) and expected:
-        return _normalize_openapi_schema_for_jsonschema(expected), None
-
-    if expected is not None and expected != "" and expected != "endpoint" and expected != {}:
-        return None, f"Invalid json_schema expected value: {expected!r}"
-
-    if not isinstance(endpoint_response_schema, dict) or not endpoint_response_schema:
-        return None, "No response_schema available on endpoint or assertion expected"
-
-    responses = endpoint_response_schema.get("responses")
-    error_responses = endpoint_response_schema.get("error_responses")
-    for source_map in (responses, error_responses):
-        if not isinstance(source_map, dict):
-            continue
-        for candidate_code in (
-            str(status_code),
-            str(endpoint_response_schema.get("status_code", "")),
-            "default",
+        raw_schema = expected
+    else:
+        if (
+            expected is not None
+            and expected != ""
+            and expected != "endpoint"
+            and expected != {}
         ):
-            if not candidate_code:
+            return None, f"Invalid json_schema expected value: {expected!r}"
+
+        if not isinstance(endpoint_response_schema, dict) or not endpoint_response_schema:
+            return None, "No response_schema available on endpoint or assertion expected"
+
+        responses = endpoint_response_schema.get("responses")
+        error_responses = endpoint_response_schema.get("error_responses")
+        for source_map in (responses, error_responses):
+            if not isinstance(source_map, dict):
                 continue
-            entry = source_map.get(candidate_code)
-            if (
-                isinstance(entry, dict)
-                and isinstance(entry.get("schema"), dict)
-                and entry["schema"]
+            for candidate_code in (
+                str(status_code),
+                str(endpoint_response_schema.get("status_code", "")),
+                "default",
             ):
-                return _normalize_openapi_schema_for_jsonschema(entry["schema"]), None
+                if not candidate_code:
+                    continue
+                entry = source_map.get(candidate_code)
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("schema"), dict)
+                    and entry["schema"]
+                ):
+                    raw_schema = entry["schema"]
+                    break
+            if raw_schema is not None:
+                break
 
-    primary_schema = endpoint_response_schema.get("schema")
-    if isinstance(primary_schema, dict) and primary_schema:
-        return _normalize_openapi_schema_for_jsonschema(primary_schema), None
+        if raw_schema is None:
+            primary_schema = endpoint_response_schema.get("schema")
+            if isinstance(primary_schema, dict) and primary_schema:
+                raw_schema = primary_schema
+            elif (
+                "type" in endpoint_response_schema
+                or "properties" in endpoint_response_schema
+            ):
+                raw_schema = endpoint_response_schema
+            else:
+                return None, "Endpoint response_schema contains no JSON Schema definition"
 
-    if "type" in endpoint_response_schema or "properties" in endpoint_response_schema:
-        return _normalize_openapi_schema_for_jsonschema(endpoint_response_schema), None
+    # 必须在归一化递归前完成深度/节点/外联 $ref 安全校验，阻断深度 600 的 RecursionError
+    safety_err = _assert_safe_local_json_schema(raw_schema)
+    if safety_err is not None:
+        return None, safety_err
+    return _normalize_openapi_schema_for_jsonschema(raw_schema), None
 
-    return None, "Endpoint response_schema contains no JSON Schema definition"
+
+def _assert_safe_local_json_schema(
+    schema_obj: Any,
+    *,
+    max_depth: int = 32,
+    max_nodes: int = 2000,
+) -> str | None:
+    """静态校验 JSON Schema 仅含本地引用且处于深度与节点预算内，阻断外联 SSRF。"""
+    stack: list[tuple[Any, int]] = [(schema_obj, 0)]
+    visited = 0
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            return f"JSON Schema exceeds maximum nesting depth ({max_depth})"
+        visited += 1
+        if visited > max_nodes:
+            return f"JSON Schema exceeds maximum node budget ({max_nodes})"
+        if isinstance(node, dict):
+            for ref_key in ("$ref", "$dynamicRef"):
+                if ref_key not in node:
+                    continue
+                ref_val = node[ref_key]
+                is_local_ref = (
+                    isinstance(ref_val, str)
+                    and ref_val.strip().startswith("#")
+                    and "://" not in ref_val
+                )
+                if not is_local_ref:
+                    return (
+                        f"External or unsupported JSON Schema {ref_key} "
+                        f"is forbidden: {ref_val!r}"
+                    )
+            for child in node.values():
+                stack.append((child, depth + 1))
+        elif isinstance(node, list):
+            for child in node:
+                stack.append((child, depth + 1))
+    return None
 
 
 _NUM_OPS: dict[str, tuple[Any, str]] = {
@@ -426,22 +502,34 @@ def evaluate_assertions(
                 else:
                     target_data = response_json
                 if error is None:
-                    actual = target_data
-                    try:
-                        Draft202012Validator.check_schema(schema_obj)
-                        schema_errors = sorted(
-                            Draft202012Validator(schema_obj).iter_errors(target_data),
-                            key=lambda err: list(err.path),
-                        )
-                    except SchemaError as exc:
-                        error = f"Invalid JSON Schema definition: {exc.message}"
+                    safety_err = _assert_safe_local_json_schema(schema_obj)
+                    if safety_err is not None:
+                        error = safety_err
                     else:
-                        if not schema_errors:
-                            passed = True
+                        actual = target_data
+                        try:
+                            empty_registry: Registry[Any] = Registry()
+                            Draft202012Validator.check_schema(schema_obj)
+                            validator = Draft202012Validator(
+                                schema_obj, registry=empty_registry
+                            )
+                            schema_errors = sorted(
+                                validator.iter_errors(target_data),
+                                key=lambda err: list(err.path),
+                            )
+                        except SchemaError as exc:
+                            error = f"Invalid JSON Schema definition: {exc.message}"
+                        except (Unresolvable, RecursionError) as exc:
+                            error = f"JSON Schema resolution failed: {exc}"
                         else:
-                            first_err = schema_errors[0]
-                            err_path = ".".join(str(p) for p in first_err.path) or "$"
-                            error = f"JSON Schema mismatch at '{err_path}': {first_err.message}"
+                            if not schema_errors:
+                                passed = True
+                            else:
+                                first_err = schema_errors[0]
+                                err_path = ".".join(str(p) for p in first_err.path) or "$"
+                                error = (
+                                    f"JSON Schema mismatch at '{err_path}': {first_err.message}"
+                                )
 
         elif assertion_type in {"header_eq", "header_exists", "header_contains"}:
             header_name = target.strip()

@@ -8,16 +8,22 @@ import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import parse_qsl, urlencode
 
-from api_pilot.core.sec.redact import redact_sensitive_payload
+from api_pilot.core.sec.redact import (
+    is_sensitive_key_name,
+    redact_inline_secret_text,
+    redact_sensitive_payload,
+)
 from api_pilot.specs.har_parser import (
     _ALLOWED_METHODS,
-    _PLACEHOLDER_HEADER_NAMES,
     _STRIPPED_HEADERS,
     _is_static_asset,
     _sanitize_har_header_value,
     _sanitize_har_payload_secrets,
+    is_sensitive_har_header,
+    redact_short_auth_tokens,
 )
 
 _UUID_SEGMENT_RE = re.compile(
@@ -80,10 +86,26 @@ def _is_text_or_json_mime(content_type: str) -> bool:
     return any(tok in lowered for tok in _TEXT_MIME_TOKENS)
 
 
+def _sanitize_inline_har_text(text: str) -> str:
+    """对普通头/文本值叠加短认证令牌兜底与内联凭据清洗。"""
+    return redact_inline_secret_text(redact_short_auth_tokens(text))
+
+
+def _apply_inline_har_to_obj(obj: Any) -> Any:
+    """递归清洗脱敏后 JSON 结构的字符串叶子，保护纯占位符不被改写。"""
+    if isinstance(obj, str):
+        return _sanitize_inline_har_text(obj)
+    if isinstance(obj, list):
+        return [_apply_inline_har_to_obj(item) for item in obj]
+    if isinstance(obj, dict):
+        return {key: _apply_inline_har_to_obj(value) for key, value in obj.items()}
+    return obj
+
+
 def sanitize_request_headers_for_har(
     headers: Sequence[tuple[str, str]],
 ) -> tuple[list[dict[str, str]], dict[str, str]]:
-    """剥离危险与逐跳请求头，并对 Authorization / X-Api-Key 等认证头占位符脱敏。"""
+    """剥离危险与逐跳请求头，对敏感认证头占位符化并清洗普通头内联凭据。"""
     har_headers: list[dict[str, str]] = []
     raw_lowered: dict[str, str] = {}
     for name, value in headers:
@@ -91,14 +113,13 @@ def sanitize_request_headers_for_har(
         if not hname:
             continue
         lowered = hname.lower()
-        raw_lowered[lowered] = value
+        raw_lowered[lowered] = "***" if is_sensitive_key_name(lowered) else value
         if hname.startswith(":") or lowered in _STRIPPED_HEADERS:
             continue
-        safe_val = (
-            _sanitize_har_header_value(lowered, value)
-            if lowered in _PLACEHOLDER_HEADER_NAMES
-            else value
-        )
+        if is_sensitive_har_header(lowered):
+            safe_val = _sanitize_har_header_value(lowered, value)
+        else:
+            safe_val = _sanitize_inline_har_text(value)
         har_headers.append({"name": hname, "value": safe_val})
     return har_headers, raw_lowered
 
@@ -106,7 +127,7 @@ def sanitize_request_headers_for_har(
 def sanitize_response_headers_for_har(
     headers: Sequence[tuple[str, str]],
 ) -> list[dict[str, str]]:
-    """剥离 Set-Cookie 与逐跳响应头，仅保留无害元数据头。"""
+    """剥离 Set-Cookie 与逐跳响应头，脱敏回显敏感头并清洗其余内联凭据。"""
     har_headers: list[dict[str, str]] = []
     for name, value in headers:
         hname = name.strip()
@@ -115,7 +136,11 @@ def sanitize_response_headers_for_har(
         lowered = hname.lower()
         if hname.startswith(":") or lowered in _RESPONSE_STRIPPED_HEADERS:
             continue
-        har_headers.append({"name": hname, "value": value})
+        if is_sensitive_har_header(lowered):
+            safe_val = "***"
+        else:
+            safe_val = _sanitize_inline_har_text(value)
+        har_headers.append({"name": hname, "value": safe_val})
     return har_headers
 
 
@@ -160,7 +185,9 @@ def sanitize_request_body_for_har(
         safe_qs, _ = sanitize_query_string_for_har(text)
         return safe_qs, "application/x-www-form-urlencoded"
 
-    redacted = redact_sensitive_payload(text, mask_sensitive_keys=True)
+    redacted = redact_sensitive_payload(
+        _sanitize_inline_har_text(text), mask_sensitive_keys=True
+    )
     return str(redacted), clean_mime
 
 
@@ -183,11 +210,13 @@ def sanitize_response_body_for_har(
         try:
             parsed = json.loads(text)
             redacted = redact_sensitive_payload(parsed, mask_sensitive_keys=True)
-            return json.dumps(redacted, ensure_ascii=False), "application/json", True
+            cleaned = _apply_inline_har_to_obj(redacted)
+            return json.dumps(cleaned, ensure_ascii=False), "application/json", True
         except json.JSONDecodeError:
             pass
 
     redacted_text = str(redact_sensitive_payload(text, mask_sensitive_keys=True))
+    redacted_text = _sanitize_inline_har_text(redacted_text)
     return redacted_text, clean_mime, False
 
 

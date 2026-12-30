@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from api_pilot.core.sec.redact import redact_sensitive_payload
+from api_pilot.core.sec.ssrf import SSRFBlockedError, create_ssrf_safe_httpx_client
 from api_pilot.mcp_server.config import (
     McpConfigError,
     SecretToken,
@@ -36,13 +37,17 @@ def push_har_to_apipilot(
     max_entries: int = 500,
     timeout_seconds: float = 60.0,
     transport: httpx.BaseTransport | None = None,
+    allow_private_networks: bool = True,
 ) -> dict[str, Any]:
     """通过 POST /api/v1/projects/{pid}/import/har 推送录制流量，绝不绕过 RBAC 与元数据保护。"""
     if project_id < 1 or project_id > 2_147_483_647:
         raise HarUploadError(f"非法 project_id: {project_id}")
 
     try:
-        clean_server = validate_apipilot_server_url(server_url, allow_private_networks=True)
+        clean_server = validate_apipilot_server_url(
+            server_url,
+            allow_private_networks=allow_private_networks,
+        )
         token_obj = SecretToken(api_token) if (api_token and api_token.strip()) else None
         if token_obj is None and not allow_anonymous:
             raise McpConfigError(
@@ -73,7 +78,8 @@ def push_har_to_apipilot(
         params["suite_name"] = suite_name
 
     try:
-        with httpx.Client(
+        with create_ssrf_safe_httpx_client(
+            allow_private_networks=allow_private_networks,
             base_url=clean_server,
             headers=headers,
             follow_redirects=False,
@@ -86,6 +92,15 @@ def push_har_to_apipilot(
                 params=params,
                 files={"file": (filename, har_bytes, "application/json")},
             )
+    except SSRFBlockedError as exc:
+        safe_msg = str(
+            redact_sensitive_payload(
+                f"{type(exc).__name__}: {exc}",
+                sensitive_values=secrets,
+                mask_sensitive_keys=True,
+            )
+        )[:400]
+        raise HarUploadError(f"推送 HAR 被 SSRF 安全策略拦截: {safe_msg}") from exc
     except httpx.HTTPError as exc:
         safe_msg = str(
             redact_sensitive_payload(
@@ -143,6 +158,7 @@ def upload_har_as_mocks(
     filename: str = "recorded.har",
     timeout_seconds: float = 60.0,
     transport: httpx.BaseTransport | None = None,
+    allow_private_networks: bool = True,
 ) -> dict[str, Any]:
     """将录制 HAR 推送并转换为项目契约 Mock 桩（通过 har-to-mocks 导入接口）。"""
     if project_id < 1 or project_id > 2_147_483_647:
@@ -150,7 +166,10 @@ def upload_har_as_mocks(
     har_bytes = _coerce_har_payload_bytes(har_payload)
 
     try:
-        clean_server = validate_apipilot_server_url(server_url, allow_private_networks=True)
+        clean_server = validate_apipilot_server_url(
+            server_url,
+            allow_private_networks=allow_private_networks,
+        )
         token_obj = SecretToken(api_token) if (api_token and api_token.strip()) else None
         if token_obj is None and not allow_anonymous:
             raise McpConfigError(
@@ -169,7 +188,8 @@ def upload_har_as_mocks(
         headers["Authorization"] = f"Bearer {token_obj.get_secret_value()}"
 
     try:
-        with httpx.Client(
+        with create_ssrf_safe_httpx_client(
+            allow_private_networks=allow_private_networks,
             base_url=clean_server,
             headers=headers,
             follow_redirects=False,
@@ -181,6 +201,15 @@ def upload_har_as_mocks(
                 f"/api/v1/projects/{project_id}/import/har-to-mocks",
                 files={"file": (filename, har_bytes, "application/json")},
             )
+    except SSRFBlockedError as exc:
+        safe_msg = str(
+            redact_sensitive_payload(
+                f"{type(exc).__name__}: {exc}",
+                sensitive_values=secrets,
+                mask_sensitive_keys=True,
+            )
+        )[:400]
+        raise HarUploadError(f"推送 HAR 契约 Mock 桩被 SSRF 安全策略拦截: {safe_msg}") from exc
     except httpx.HTTPError as exc:
         safe_msg = str(
             redact_sensitive_payload(

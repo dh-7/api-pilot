@@ -8,9 +8,11 @@ from typing import Any
 
 from api_pilot.core.config import get_settings
 from api_pilot.core.sec.redact import (
-    _is_pure_placeholder,
-    _is_sensitive_key_name,
-    _redact_inline_secret_text,
+    is_pure_placeholder,
+    is_sensitive_key_name,
+    redact_inline_secret_text,
+    redact_openapi_schema_for_prompt,
+    redact_prompt_context,
 )
 from api_pilot.models import ApiEndpoint, Environment
 from api_pilot.schemas.test_case import (
@@ -239,16 +241,22 @@ def format_environment_context(env: Environment | None) -> tuple[str | None, lis
         all_var_names.append(k_str)
         if len(non_secret_items) < 30:
             raw_val = (env.global_vars or {})[key]
-            val_str = (
-                raw_val
-                if isinstance(raw_val, str)
-                else json.dumps(raw_val, ensure_ascii=False)
-            )
+            if isinstance(raw_val, (dict, list)):
+                # 嵌套结构与内联凭据必须先递归脱敏，避免顶层键名非敏感导致内层明文外发
+                val_str = json.dumps(redact_prompt_context(raw_val), ensure_ascii=False)
+                val_str = redact_inline_secret_text(val_str)
+            elif isinstance(raw_val, str):
+                val_str = (
+                    raw_val
+                    if is_pure_placeholder(raw_val)
+                    else redact_inline_secret_text(raw_val)
+                )
+            else:
+                val_str = json.dumps(raw_val, ensure_ascii=False)
             # 严禁将 global_vars 中的敏感键值或内联凭据原样外发给外部 LLM
-            if _is_sensitive_key_name(k_str) and not _is_pure_placeholder(val_str):
+            if is_sensitive_key_name(k_str) and not is_pure_placeholder(val_str):
                 non_secret_items.append(f"{k_str}=<redacted>")
                 continue
-            val_str = _redact_inline_secret_text(val_str)
             if len(val_str) > 120:
                 val_str = val_str[:120] + "…"
             non_secret_items.append(f"{k_str}={val_str}")
@@ -418,6 +426,13 @@ def format_baseline_request_for_prompt(
     return serialize_bounded_json(compact, max_chars=3000, indent=2)
 
 
+def _redact_inline_items(items: Sequence[str] | None) -> list[str]:
+    """逐项清洗业务规则/角色矩阵中的内联凭据。"""
+    if not items:
+        return []
+    return [redact_inline_secret_text(str(item)) for item in items]
+
+
 def build_generation_messages(
     endpoint: ApiEndpoint,
     strategies: Sequence[CaseType],
@@ -441,29 +456,37 @@ def build_generation_messages(
     strategies_text = ", ".join(strategies)
     if giant_schema_mode:
         request_schema_json = json.dumps(
-            prune_schema_for_prompt(
-                endpoint.request_schema,
-                max_chars=8000,
-                aggressive=True,
-                compact=True,
-                drop_read_only=True,
+            redact_openapi_schema_for_prompt(
+                prune_schema_for_prompt(
+                    endpoint.request_schema,
+                    max_chars=8000,
+                    aggressive=True,
+                    compact=True,
+                    drop_read_only=True,
+                )
             ),
             ensure_ascii=False,
             separators=(",", ":"),
         )
         response_schema_json = json.dumps(
-            _summarize_response_schema_for_giant(endpoint.response_schema),
+            redact_openapi_schema_for_prompt(
+                _summarize_response_schema_for_giant(endpoint.response_schema)
+            ),
             ensure_ascii=False,
             separators=(",", ":"),
         )
     else:
         request_schema_json = json.dumps(
-            prune_schema_for_prompt(endpoint.request_schema),
+            redact_openapi_schema_for_prompt(
+                prune_schema_for_prompt(endpoint.request_schema)
+            ),
             ensure_ascii=False,
             indent=2,
         )
         response_schema_json = json.dumps(
-            prune_schema_for_prompt(endpoint.response_schema),
+            redact_openapi_schema_for_prompt(
+                prune_schema_for_prompt(endpoint.response_schema)
+            ),
             ensure_ascii=False,
             indent=2,
         )
@@ -473,8 +496,16 @@ def build_generation_messages(
         else ""
     )
     tags_text = ", ".join(endpoint.tags or []) if endpoint.tags else "(none)"
+    raw_summary = endpoint.summary
+    safe_summary = (
+        redact_inline_secret_text(raw_summary) if raw_summary else "(none)"
+    )
     raw_desc = getattr(endpoint, "description", None)
-    desc_text = raw_desc.strip()[:1500] if isinstance(raw_desc, str) and raw_desc.strip() else ""
+    desc_text = (
+        redact_inline_secret_text(raw_desc.strip())[:1500]
+        if isinstance(raw_desc, str) and raw_desc.strip()
+        else ""
+    )
     desc_line = f"- Description: {desc_text}\n" if desc_text else ""
     gql_line = ""
     if (
@@ -528,10 +559,15 @@ def build_generation_messages(
         if load_profile
         else ""
     )
-    if domain_context_text:
+    safe_business_rules = _redact_inline_items(business_rules)
+    safe_role_matrix = _redact_inline_items(role_matrix)
+    safe_domain_context_text = (
+        redact_inline_secret_text(domain_context_text) if domain_context_text else ""
+    )
+    if safe_domain_context_text:
         domain_section = (
-            f"\nDomain Knowledge Context (merged project/endpoint/request rules):\n"
-            f"{domain_context_text}\n"
+            "\nDomain Knowledge Context (merged project/endpoint/request rules):\n"
+            f"{safe_domain_context_text}\n"
         )
         rules_section = ""
         roles_section = ""
@@ -539,26 +575,29 @@ def build_generation_messages(
         domain_section = ""
         rules_section = (
             "- Business Rules / State Machine Constraints (cover via dedicated cases):\n"
-            + "\n".join(f"  * {r}" for r in business_rules if str(r).strip())
+            + "\n".join(
+                f"  * {r}" for r in safe_business_rules if str(r).strip()
+            )
             + "\n"
-            if business_rules
+            if safe_business_rules
             else ""
         )
         roles_section = (
             "- Role / RBAC Matrix (cover with coverage_points=['security:vertical_rbac']):\n"
-            + "\n".join(f"  * {r}" for r in role_matrix if str(r).strip())
+            + "\n".join(f"  * {r}" for r in safe_role_matrix if str(r).strip())
             + "\n"
-            if role_matrix
+            if safe_role_matrix
             else ""
         )
     baseline_obj = (
         baseline_request if baseline_request is not None else build_baseline_request(endpoint)
     )
+    safe_baseline = redact_prompt_context(baseline_obj)
     req_only_keys = (
         _extract_required_body_keys(endpoint.request_schema) if giant_schema_mode else None
     )
     baseline_json = format_baseline_request_for_prompt(
-        baseline_obj,
+        safe_baseline if isinstance(safe_baseline, dict) else None,
         required_only_keys=req_only_keys,
     )
     baseline_section = (
@@ -573,8 +612,16 @@ def build_generation_messages(
         if giant_schema_mode
         else ""
     )
-    probe_section = f"\n{probe_context_text}\n" if probe_context_text else ""
-    checklist_section = f"\n{coverage_plan_text}\n" if coverage_plan_text else ""
+    probe_section = (
+        f"\n{redact_inline_secret_text(probe_context_text)}\n"
+        if probe_context_text
+        else ""
+    )
+    checklist_section = (
+        f"\n{redact_inline_secret_text(coverage_plan_text)}\n"
+        if coverage_plan_text
+        else ""
+    )
     if coverage_level == "exhaustive":
         budget_note = (
             f" Keep total generated cases within {max_cases} cases while prioritizing P0/P1 items."
@@ -611,7 +658,7 @@ def build_generation_messages(
         "Generate API test cases for the following OpenAPI endpoint:\n"
         f"- Method: {endpoint.method.upper()}\n"
         f"- Path: {endpoint.path}\n"
-        f"- Summary: {endpoint.summary or '(none)'}\n"
+        f"- Summary: {safe_summary}\n"
         f"{desc_line}"
         f"{gql_line}"
         f"- Tags: {tags_text}\n"
@@ -661,34 +708,48 @@ def build_flow_generation_messages(
 ) -> list[dict[str, str]]:
     """Build chat messages instructing the LLM to generate an ordered, chained flow."""
     giant_threshold = get_settings().ai_giant_schema_chars
+    safe_scenario = redact_inline_secret_text(scenario) if scenario else scenario
+    safe_domain_context_text = (
+        redact_inline_secret_text(domain_context_text) if domain_context_text else ""
+    )
+    safe_business_rules = _redact_inline_items(business_rules)
+    safe_role_matrix = _redact_inline_items(role_matrix)
     step_blocks: list[str] = []
     for idx, endpoint in enumerate(endpoints, start=1):
         is_step_giant = measure_schema_weight(endpoint) > giant_threshold
         if is_step_giant:
             req_json = json.dumps(
-                prune_schema_for_prompt(
-                    endpoint.request_schema,
-                    max_chars=8000,
-                    aggressive=True,
-                    compact=True,
-                    drop_read_only=True,
+                redact_openapi_schema_for_prompt(
+                    prune_schema_for_prompt(
+                        endpoint.request_schema,
+                        max_chars=8000,
+                        aggressive=True,
+                        compact=True,
+                        drop_read_only=True,
+                    )
                 ),
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
             resp_json = json.dumps(
-                _summarize_response_schema_for_giant(endpoint.response_schema),
+                redact_openapi_schema_for_prompt(
+                    _summarize_response_schema_for_giant(endpoint.response_schema)
+                ),
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
         else:
             req_json = json.dumps(
-                prune_schema_for_prompt(endpoint.request_schema, max_chars=8000),
+                redact_openapi_schema_for_prompt(
+                    prune_schema_for_prompt(endpoint.request_schema, max_chars=8000)
+                ),
                 ensure_ascii=False,
                 indent=2,
             )
             resp_json = json.dumps(
-                prune_schema_for_prompt(endpoint.response_schema, max_chars=8000),
+                redact_openapi_schema_for_prompt(
+                    prune_schema_for_prompt(endpoint.response_schema, max_chars=8000)
+                ),
                 ensure_ascii=False,
                 indent=2,
             )
@@ -697,20 +758,25 @@ def build_flow_generation_messages(
             if '"$sameAs"' in req_json or '"$sameAs"' in resp_json
             else ""
         )
+        raw_summary = endpoint.summary
+        safe_summary = (
+            redact_inline_secret_text(raw_summary) if raw_summary else "(none)"
+        )
         raw_desc = getattr(endpoint, "description", None)
         desc_line = (
-            f"- Description: {raw_desc.strip()[:1000]}\n"
+            f"- Description: {redact_inline_secret_text(raw_desc.strip())[:1000]}\n"
             if isinstance(raw_desc, str) and raw_desc.strip()
             else ""
         )
-        probe_block = (
-            f"\n{probe_contexts_by_ep[endpoint.id]}"
+        probe_text = (
+            redact_inline_secret_text(probe_contexts_by_ep[endpoint.id])
             if probe_contexts_by_ep and endpoint.id in probe_contexts_by_ep
             else ""
         )
+        probe_block = f"\n{probe_text}" if probe_text else ""
         step_blocks.append(
             f"### Step {idx}: {endpoint.method.upper()} {endpoint.path}\n"
-            f"- Summary: {endpoint.summary or '(none)'}\n"
+            f"- Summary: {safe_summary}\n"
             f"{desc_line}"
             f"{step_same_as}"
             f"- Request Schema:\n{req_json}\n"
@@ -746,10 +812,10 @@ def build_flow_generation_messages(
             "  * Mark cleanup DELETE steps with phase='teardown' so cleanup runs "
             "even if main steps fail.\n"
         )
-    if domain_context_text:
+    if safe_domain_context_text:
         domain_block = (
-            f"\nDomain Knowledge Context (merged project/endpoint/request rules):\n"
-            f"{domain_context_text}\n\n"
+            "\nDomain Knowledge Context (merged project/endpoint/request rules):\n"
+            f"{safe_domain_context_text}\n\n"
         )
         rules_block = ""
         roles_block = ""
@@ -757,19 +823,19 @@ def build_flow_generation_messages(
         domain_block = ""
         rules_block = (
             "- Business Rules to enforce:\n"
-            + "\n".join(f"  * {r}" for r in business_rules if str(r).strip())
+            + "\n".join(f"  * {r}" for r in safe_business_rules if str(r).strip())
             + "\n"
-            if business_rules
+            if safe_business_rules
             else ""
         )
         roles_block = (
             "- Role / RBAC Matrix to verify:\n"
-            + "\n".join(f"  * {r}" for r in role_matrix if str(r).strip())
+            + "\n".join(f"  * {r}" for r in safe_role_matrix if str(r).strip())
             + "\n"
-            if role_matrix
+            if safe_role_matrix
             else ""
         )
-    scenario_line = f"Scenario Goal: {scenario}\n\n" if scenario else ""
+    scenario_line = f"Scenario Goal: {safe_scenario}\n\n" if safe_scenario else ""
     env_line = (
         f"Environment Context (non-secret values & secret key names): {env_context_text}\n\n"
         if env_context_text
