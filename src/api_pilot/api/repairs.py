@@ -12,7 +12,7 @@ from api_pilot.api.deps import (
     get_current_principal,
     get_current_principal_detached,
     get_llm_client,
-    get_or_404,
+    get_opaque_or_404,
     map_domain_errors,
     require_project_access,
 )
@@ -84,12 +84,7 @@ _VERIFY_REPAIR_ERRORS: dict[type[BaseException], int] = {
 def _assert_case_access(
     db: Session, principal: AuthPrincipal, case_id: int, *, min_role: ProjectRole = "viewer"
 ) -> int:
-    tc = db.get(TestCase, case_id)
-    if tc is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"TestCase {case_id} not found",
-        )
+    tc = get_opaque_or_404(db, TestCase, case_id)
     require_project_access(db, principal, tc.project_id, min_role=min_role)
     return tc.project_id
 
@@ -121,16 +116,17 @@ async def create_repair_proposal(
     payload: Annotated[CreateRepairProposalRequest | None, Body()] = None,
 ) -> CaseRepairProposal:
     """为可自修类别的失败用例结果生成受控 AI 增量修复提案（maintainer+）。"""
-    cr = db.get(CaseResult, crid)
-    if cr is not None:
-        if cr.case_id is not None:
-            _assert_case_access(db, principal, cr.case_id, min_role="maintainer")
-        else:
-            run_row = db.get(TestRun, cr.run_id)
-            if run_row is not None and run_row.suite is not None:
-                require_project_access(
-                    db, principal, run_row.suite.project_id, min_role="maintainer"
-                )
+    cr = get_opaque_or_404(db, CaseResult, crid)
+    if cr.case_id is not None:
+        _assert_case_access(db, principal, cr.case_id, min_role="maintainer")
+    else:
+        run_row = db.get(TestRun, cr.run_id)
+        if run_row is None or run_row.suite is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Not found",
+            )
+        require_project_access(db, principal, run_row.suite.project_id, min_role="maintainer")
     if db.in_transaction():
         db.rollback()
     await enforce_llm_rate_limit_async(request, principal, settings)
@@ -157,21 +153,23 @@ async def create_repair_proposal_async(
 ) -> AiGenerationJobRead:
     """异步提交受控 AI 自愈提案任务（maintainer+，返回 202；同 crid 活跃任务去重返 409）。"""
     def _authorize_and_get_project_id(db: Session) -> int:
-        cr = get_or_404(db, CaseResult, crid, "Case result")
+        cr = get_opaque_or_404(db, CaseResult, crid)
         project_id: int | None = None
         if cr.case_id is not None:
             project_id = _assert_case_access(db, principal, cr.case_id, min_role="maintainer")
         else:
             run_row = db.get(TestRun, cr.run_id)
-            if run_row is not None and run_row.suite is not None:
-                require_project_access(
-                    db, principal, run_row.suite.project_id, min_role="maintainer"
+            if run_row is None or run_row.suite is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Not found",
                 )
-                project_id = run_row.suite.project_id
+            require_project_access(db, principal, run_row.suite.project_id, min_role="maintainer")
+            project_id = run_row.suite.project_id
         if project_id is None:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Case result {crid} is not linked to a persisted TestCase",
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Not found",
             )
         return project_id
 
@@ -233,7 +231,7 @@ def get_repair_proposal(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> CaseRepairProposal:
     """查询单条修复提案详情（viewer+）。"""
-    proposal = get_or_404(db, CaseRepairProposal, pid, "Repair proposal")
+    proposal = get_opaque_or_404(db, CaseRepairProposal, pid)
     _assert_case_access(db, principal, proposal.case_id, min_role="viewer")
     return proposal
 
@@ -248,7 +246,7 @@ async def verify_repair_proposal_route(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> CaseRepairProposal:
     """在隔离沙箱子进程中验证修复提案（maintainer+，含速率限制与并发隔离）。"""
-    proposal = get_or_404(db, CaseRepairProposal, pid, "Repair proposal")
+    proposal = get_opaque_or_404(db, CaseRepairProposal, pid)
     _assert_case_access(db, principal, proposal.case_id, min_role="maintainer")
     if db.in_transaction():
         db.rollback()
@@ -271,11 +269,8 @@ def apply_repair_proposal_route(
     payload: Annotated[ApplyRepairProposalRequest | None, Body()] = None,
 ) -> CaseRepairProposal:
     """人工审核通过后应用修复提案（maintainer+ 并写入审计日志）。"""
-    proposal = db.get(CaseRepairProposal, pid)
-    project_id = (
-        _assert_case_access(db, principal, proposal.case_id, min_role="maintainer")
-        if proposal is not None else None
-    )
+    proposal = get_opaque_or_404(db, CaseRepairProposal, pid)
+    project_id = _assert_case_access(db, principal, proposal.case_id, min_role="maintainer")
     req = payload or ApplyRepairProposalRequest()
     # 非匿名鉴权态强制使用真实登录主体用户名，禁止客户端伪造审计操作人
     if principal.auth_method != "anonymous_disabled":
@@ -334,11 +329,8 @@ def reject_repair_proposal_route(
     payload: Annotated[RejectRepairProposalRequest | None, Body()] = None,
 ) -> CaseRepairProposal:
     """人工拒绝修复提案并写入审计记录（maintainer+）。"""
-    proposal = db.get(CaseRepairProposal, pid)
-    project_id = (
-        _assert_case_access(db, principal, proposal.case_id, min_role="maintainer")
-        if proposal is not None else None
-    )
+    proposal = get_opaque_or_404(db, CaseRepairProposal, pid)
+    project_id = _assert_case_access(db, principal, proposal.case_id, min_role="maintainer")
     req = payload or RejectRepairProposalRequest()
     if principal.auth_method != "anonymous_disabled":
         operator = principal.username

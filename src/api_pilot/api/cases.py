@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import (
     enforce_debug_rate_limit_async,
     get_current_principal,
-    get_or_404,
+    get_opaque_or_404,
     map_domain_errors,
     require_project_access,
 )
@@ -107,8 +107,8 @@ _CASE_ERRORS: dict[type[BaseException], int] = {
 
 
 def _get_case_or_404(db: Session, case_id: int) -> TestCase:
-    """Fetch a test case by ID or raise HTTP 404."""
-    return get_or_404(db, TestCase, case_id, "Test case")
+    """Fetch a test case by ID or raise unified anti-enumeration HTTP 404."""
+    return get_opaque_or_404(db, TestCase, case_id)
 
 
 def _read_data_file_rows(
@@ -458,6 +458,29 @@ def batch_review_cases(
     )
 
 
+def _prune_deleted_cases_from_suites(
+    db: Session,
+    project_id: int,
+    deleted_ids: set[int],
+) -> int:
+    """加行锁清理同项目套件中的已删除用例引用，返回受影响套件数量。"""
+    suite_rows = list(
+        db.scalars(
+            select(TestSuite)
+            .where(TestSuite.project_id == project_id)
+            .with_for_update()
+        ).all()
+    )
+    suites_updated = 0
+    for suite in suite_rows:
+        orig_ids = list(suite.case_ids or [])
+        cleaned_ids = [cid for cid in orig_ids if cid not in deleted_ids]
+        if len(cleaned_ids) != len(orig_ids):
+            suite.case_ids = cleaned_ids
+            suites_updated += 1
+    return suites_updated
+
+
 @router.post(
     "/projects/{pid}/cases/batch-delete",
     response_model=TestCaseBatchDeleteResponse,
@@ -476,20 +499,7 @@ def batch_delete_cases(
 
     deleted_set = set(unique_ids)
     yaml_paths = [tc.yaml_path for tc in rows]
-    suites_updated = 0
-    suite_rows = list(
-        db.scalars(
-            select(TestSuite)
-            .where(TestSuite.project_id == pid)
-            .with_for_update()
-        ).all()
-    )
-    for suite in suite_rows:
-        orig_ids = list(suite.case_ids or [])
-        cleaned_ids = [cid for cid in orig_ids if cid not in deleted_set]
-        if len(cleaned_ids) != len(orig_ids):
-            suite.case_ids = cleaned_ids
-            suites_updated += 1
+    suites_updated = _prune_deleted_cases_from_suites(db, pid, deleted_set)
 
     for tc in rows:
         db.delete(tc)
@@ -1186,6 +1196,27 @@ def list_data_files(
     return [DataFileSummary.model_validate(item) for item in items]
 
 
+def _normalize_data_file_label(filename: str) -> str:
+    raw = (filename or "").strip()
+    return raw[5:] if raw.startswith("data/") else raw
+
+
+def _reject_data_file_overwrite(
+    db: Session,
+    pid: int,
+    filename: str,
+    settings: Settings,
+) -> None:
+    """overwrite=false 时拒绝覆盖同名 DDT 数据文件，已存在则抛出 HTTP 409。"""
+    resolved_name = _normalize_data_file_label(filename)
+    existing = list_project_data_files(pid, db=db, cases_dir=resolve_cases_dir(settings))
+    if any(str(item.get("filename")) == resolved_name for item in existing):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Data file '{resolved_name}' already exists",
+        )
+
+
 @router.post("/projects/{pid}/data-files/import", response_model=DataFileRead)
 def import_data_file(
     pid: int,
@@ -1195,6 +1226,7 @@ def import_data_file(
     file: Annotated[UploadFile, File(...)],
     target_filename: Annotated[str | None, Query(max_length=120)] = None,
     sheet_name: Annotated[str | None, Query(max_length=120)] = None,
+    overwrite: Annotated[bool, Query()] = True,
 ) -> DataFileRead:
     """导入 .csv / .xlsx / .yaml DDT 数据文件并归一化存入 DB SSOT（maintainer+）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
@@ -1203,6 +1235,8 @@ def import_data_file(
     with map_domain_errors(_CASE_ERRORS):
         rows = parse_tabular_ddt_bytes(raw_bytes, upload_name, sheet_name=sheet_name)
         resolved_name = normalize_ddt_target_filename(target_filename or upload_name)
+        if not overwrite:
+            _reject_data_file_overwrite(db, pid, resolved_name, settings)
         saved = save_project_data_file(
             pid, resolved_name, rows, db=db, cases_dir=resolve_cases_dir(settings)
         )
@@ -1255,10 +1289,13 @@ def upsert_data_file(
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    overwrite: Annotated[bool, Query()] = True,
 ) -> DataFileRead:
     """Create or replace a project's DDT YAML data file (maintainer+)."""
     require_project_access(db, principal, pid, min_role="maintainer")
     with map_domain_errors(_CASE_ERRORS):
+        if not overwrite:
+            _reject_data_file_overwrite(db, pid, filename, settings)
         saved = save_project_data_file(
             pid, filename, payload.rows, db=db, cases_dir=resolve_cases_dir(settings)
         )
@@ -1292,17 +1329,21 @@ def delete_case(
     cid: int,
     request: Request,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> DeleteResponse:
-    """Delete a test case by ID along with its persisted YAML file (maintainer+)."""
+    """Delete a test case by ID, prune suite references, and sync persisted YAML files."""
     test_case = _get_case_or_404(db, cid)
     require_project_access(db, principal, test_case.project_id, min_role="maintainer")
     project_id = test_case.project_id
     case_name = test_case.name
     yaml_path = test_case.yaml_path
+    suites_updated = _prune_deleted_cases_from_suites(db, project_id, {cid})
     db.delete(test_case)
     db.commit()
     delete_case_yaml(yaml_path)
+    if suites_updated > 0:
+        sync_project_suites_yaml(db, project_id, cases_dir=resolve_cases_dir(settings))
     record_audit_log(
         db,
         action="case.delete",
@@ -1310,7 +1351,7 @@ def delete_case(
         resource_id=cid,
         project_id=project_id,
         principal=principal,
-        detail={"name": case_name},
+        detail={"name": case_name, "suites_updated": suites_updated},
         request=request,
     )
     return DeleteResponse(id=cid)

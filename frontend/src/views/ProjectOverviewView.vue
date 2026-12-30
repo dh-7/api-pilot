@@ -1,3 +1,175 @@
+<script lang="ts">
+import { ref as vueRef } from 'vue';
+import { extractApiErrorMessage } from '@/api/client';
+import type {
+  DomainContextSpec as DomainContextSpecRecord,
+  ProjectDomainContextRead as ProjectDomainContextRecord,
+  ProjectRead as ProjectReadRecord,
+  TestRunRead as TestRunRecord,
+} from '@/api/types';
+import {
+  cloneDomainContext,
+  createEmptyDomainContext,
+  normalizeDomainContext,
+  validateDomainContextSpec,
+} from '@/utils/domainContext';
+
+export interface ProjectOverviewNotify {
+  warning?: (message: string) => void;
+  success?: (message: string) => void;
+  error?: (message: string) => void;
+}
+
+export interface ProjectOverviewDeps {
+  getPid: () => number;
+  getProject: (pid: number) => Promise<ProjectReadRecord>;
+  listEndpointsPaged: (pid: number, options: { limit: number; offset: number }) => Promise<{ total: number }>;
+  listCasesPaged: (pid: number, options: { limit: number; offset: number }) => Promise<{ total: number }>;
+  listSuitesPaged: (pid: number, options: { limit: number; offset: number }) => Promise<{ total: number }>;
+  listProjectRunsPaged: (pid: number, options: { limit: number; offset: number }) => Promise<{ items: TestRunRecord[] }>;
+  getDomainContext: (pid: number) => Promise<ProjectDomainContextRecord>;
+  updateDomainContext: (pid: number, payload: DomainContextSpecRecord) => Promise<ProjectDomainContextRecord>;
+  notify?: ProjectOverviewNotify;
+}
+
+/**
+ * 项目概览与领域上下文抽屉守卫：概览与抽屉分别维护递增序号与目标 pid，
+ * 切换项目立即关闭抽屉并清空旧概览/草稿，禁止将旧项目草稿保存到新项目。
+ */
+export function createProjectOverviewGuard(deps: ProjectOverviewDeps) {
+  let overviewSeq = 0;
+  let domainSeq = 0;
+  const loading = vueRef(false);
+  const project = vueRef<ProjectReadRecord | null>(null);
+  const endpointCount = vueRef(0);
+  const caseCount = vueRef(0);
+  const suiteCount = vueRef(0);
+  const runs = vueRef<TestRunRecord[]>([]);
+  const domainDrawerVisible = vueRef(false);
+  const domainLoading = vueRef(false);
+  const domainSaving = vueRef(false);
+  const domainDraft = vueRef<DomainContextSpecRecord>(createEmptyDomainContext());
+  const domainTargetPid = vueRef<number | null>(null);
+
+  function resetForProjectChange(): void {
+    overviewSeq += 1;
+    domainSeq += 1;
+    loading.value = false;
+    project.value = null;
+    endpointCount.value = 0;
+    caseCount.value = 0;
+    suiteCount.value = 0;
+    runs.value = [];
+    domainDrawerVisible.value = false;
+    domainLoading.value = false;
+    domainSaving.value = false;
+    domainTargetPid.value = null;
+    domainDraft.value = createEmptyDomainContext();
+  }
+
+  async function loadOverview(): Promise<void> {
+    const reqPid = deps.getPid();
+    if (!Number.isInteger(reqPid) || reqPid <= 0) return;
+    const seq = ++overviewSeq;
+    const isStale = (): boolean => seq !== overviewSeq || deps.getPid() !== reqPid;
+    loading.value = true;
+    try {
+      const [projRes, epRes, caseRes, suiteRes, runRes] = await Promise.all([
+        deps.getProject(reqPid),
+        deps.listEndpointsPaged(reqPid, { limit: 1, offset: 0 }),
+        deps.listCasesPaged(reqPid, { limit: 1, offset: 0 }),
+        deps.listSuitesPaged(reqPid, { limit: 1, offset: 0 }),
+        deps.listProjectRunsPaged(reqPid, { limit: 10, offset: 0 }),
+      ]);
+      if (isStale()) return;
+      project.value = projRes;
+      endpointCount.value = epRes.total;
+      caseCount.value = caseRes.total;
+      suiteCount.value = suiteRes.total;
+      runs.value = runRes.items;
+    } catch (error) {
+      if (!isStale()) deps.notify?.error?.(extractApiErrorMessage(error));
+    } finally {
+      if (seq === overviewSeq) loading.value = false;
+    }
+  }
+
+  function handleProjectChange(): Promise<void> {
+    resetForProjectChange();
+    return loadOverview();
+  }
+
+  async function openDomainContextDrawer(): Promise<void> {
+    const targetPid = deps.getPid();
+    if (!Number.isInteger(targetPid) || targetPid <= 0) return;
+    const seq = ++domainSeq;
+    domainTargetPid.value = targetPid;
+    domainDrawerVisible.value = true;
+    domainDraft.value = cloneDomainContext(project.value?.domain_context);
+    const isStale = (): boolean =>
+      seq !== domainSeq || deps.getPid() !== targetPid || !domainDrawerVisible.value;
+    domainLoading.value = true;
+    try {
+      const res = await deps.getDomainContext(targetPid);
+      if (isStale()) return;
+      domainDraft.value = cloneDomainContext(res.domain_context);
+    } catch (error) {
+      if (!isStale()) deps.notify?.error?.(extractApiErrorMessage(error));
+    } finally {
+      if (seq === domainSeq) domainLoading.value = false;
+    }
+  }
+
+  async function handleSaveDomainContext(): Promise<boolean> {
+    const targetPid = deps.getPid();
+    if (domainLoading.value || domainSaving.value) return false;
+    if (domainTargetPid.value !== targetPid) return false;
+    const err = validateDomainContextSpec(domainDraft.value);
+    if (err) {
+      deps.notify?.warning?.(err);
+      return false;
+    }
+    const payload = normalizeDomainContext(domainDraft.value);
+    domainSaving.value = true;
+    try {
+      const res = await deps.updateDomainContext(targetPid, payload);
+      if (deps.getPid() !== targetPid || domainTargetPid.value !== targetPid) return false;
+      domainDraft.value = cloneDomainContext(res.domain_context);
+      if (project.value) {
+        project.value = { ...project.value, domain_context: res.domain_context };
+      }
+      domainDrawerVisible.value = false;
+      deps.notify?.success?.('项目级领域业务上下文已保存，将自动注入 AI 生成、诊断与自愈');
+      return true;
+    } catch (error) {
+      if (deps.getPid() === targetPid) deps.notify?.error?.(extractApiErrorMessage(error));
+      return false;
+    } finally {
+      domainSaving.value = false;
+    }
+  }
+
+  return {
+    loading,
+    project,
+    endpointCount,
+    caseCount,
+    suiteCount,
+    runs,
+    domainDrawerVisible,
+    domainLoading,
+    domainSaving,
+    domainDraft,
+    domainTargetPid,
+    loadOverview,
+    resetForProjectChange,
+    handleProjectChange,
+    openDomainContextDrawer,
+    handleSaveDomainContext,
+  };
+}
+</script>
+
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -42,19 +214,13 @@ import {
 } from '@/api/projects';
 import { listProjectRunsPaged } from '@/api/runs';
 import { listSuitesPaged } from '@/api/suites';
-import type { DomainContextSpec, ProjectRead, TestRunRead } from '@/api/types';
+import type { TestRunRead } from '@/api/types';
 import EmptyState from '@/components/common/EmptyState.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
 import DomainContextEditor from '@/components/domain/DomainContextEditor.vue';
 import { useAsyncAction } from '@/composables/useAsyncAction';
 import { useProjectStore } from '@/stores/project';
-import {
-  cloneDomainContext,
-  createEmptyDomainContext,
-  normalizeDomainContext,
-  summarizeDomainContextCounts,
-  validateDomainContextSpec,
-} from '@/utils/domainContext';
+import { summarizeDomainContextCounts } from '@/utils/domainContext';
 import {
   downloadTextFile,
   formatDateTime,
@@ -65,60 +231,48 @@ import {
 const route = useRoute();
 const router = useRouter();
 const message = useMessage();
-const loading = ref(false);
 const { runAction } = useAsyncAction(message);
 const projectStore = useProjectStore();
 
 const pid = computed(() => Number(route.params.pid));
-const project = ref<ProjectRead | null>(null);
-const endpointCount = ref(0);
-const caseCount = ref(0);
-const suiteCount = ref(0);
-const runs = ref<TestRunRead[]>([]);
+
+const {
+  loading,
+  project,
+  endpointCount,
+  caseCount,
+  suiteCount,
+  runs,
+  domainDrawerVisible,
+  domainLoading,
+  domainSaving,
+  domainDraft,
+  loadOverview,
+  handleProjectChange,
+  openDomainContextDrawer,
+  handleSaveDomainContext,
+} = createProjectOverviewGuard({
+  getPid: () => pid.value,
+  getProject,
+  listEndpointsPaged,
+  listCasesPaged,
+  listSuitesPaged,
+  listProjectRunsPaged,
+  getDomainContext: getProjectDomainContext,
+  updateDomainContext: updateProjectDomainContext,
+  notify: {
+    warning: (msg) => message.warning(msg),
+    success: (msg) => message.success(msg),
+    error: (msg) => message.error(msg),
+  },
+});
 
 const editModalVisible = ref(false);
 const saving = ref(false);
 const editForm = reactive({ name: '', description: '' });
 const guideDismissed = ref(false);
 
-const domainDrawerVisible = ref(false);
-const domainLoading = ref(false);
-const domainSaving = ref(false);
-const domainDraft = ref<DomainContextSpec>(createEmptyDomainContext());
-
 const domainCounts = computed(() => summarizeDomainContextCounts(project.value?.domain_context));
-
-async function openDomainContextDrawer(): Promise<void> {
-  domainDrawerVisible.value = true;
-  domainDraft.value = cloneDomainContext(project.value?.domain_context);
-  await runAction(
-    async () => {
-      const res = await getProjectDomainContext(pid.value);
-      domainDraft.value = cloneDomainContext(res.domain_context);
-    },
-    { loadingRef: domainLoading },
-  );
-}
-
-async function handleSaveDomainContext(): Promise<void> {
-  const err = validateDomainContextSpec(domainDraft.value);
-  if (err) {
-    message.warning(err);
-    return;
-  }
-  const payload = normalizeDomainContext(domainDraft.value);
-  await runAction(
-    async () => {
-      const res = await updateProjectDomainContext(pid.value, payload);
-      domainDraft.value = cloneDomainContext(res.domain_context);
-      if (project.value) {
-        project.value = { ...project.value, domain_context: res.domain_context };
-      }
-      domainDrawerVisible.value = false;
-    },
-    { loadingRef: domainSaving, successMessage: '项目级领域业务上下文已保存，将自动注入 AI 生成、诊断与自愈' },
-  );
-}
 
 const showQuickStartGuide = computed(
   () =>
@@ -147,27 +301,6 @@ const latestPassTone = computed<'is-success' | 'is-warning' | 'is-accent'>(() =>
   const num = Number.parseInt(latestPassRate.value, 10);
   return num >= 90 ? 'is-success' : 'is-warning';
 });
-
-async function loadOverview(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
-  await runAction(
-    async () => {
-      const [projRes, epRes, caseRes, suiteRes, runRes] = await Promise.all([
-        getProject(pid.value),
-        listEndpointsPaged(pid.value, { limit: 1, offset: 0 }),
-        listCasesPaged(pid.value, { limit: 1, offset: 0 }),
-        listSuitesPaged(pid.value, { limit: 1, offset: 0 }),
-        listProjectRunsPaged(pid.value, { limit: 10, offset: 0 }),
-      ]);
-      project.value = projRes;
-      endpointCount.value = epRes.total;
-      caseCount.value = caseRes.total;
-      suiteCount.value = suiteRes.total;
-      runs.value = runRes.items;
-    },
-    { loadingRef: loading },
-  );
-}
 
 function openEditModal(): void {
   if (!project.value) {
@@ -268,7 +401,7 @@ const runColumns = computed<DataTableColumns<TestRunRead>>(() => [
 ]);
 
 watch(pid, () => {
-  void loadOverview();
+  void handleProjectChange();
 });
 
 onMounted(() => {
@@ -546,7 +679,12 @@ onMounted(() => {
           <template #footer>
             <NSpace justify="end">
               <NButton @click="domainDrawerVisible = false">取消</NButton>
-              <NButton type="primary" :loading="domainSaving" @click="handleSaveDomainContext">
+              <NButton
+                type="primary"
+                :loading="domainSaving"
+                :disabled="domainLoading || domainSaving"
+                @click="handleSaveDomainContext"
+              >
                 保存项目领域规则
               </NButton>
             </NSpace>

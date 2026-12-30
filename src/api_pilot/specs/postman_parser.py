@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from api_pilot.core.sec.redact import _is_pure_placeholder
+from api_pilot.core.sec.redact import (
+    JsonDepthLimitError,
+    _is_pure_placeholder,
+    bounded_json_loads,
+)
 from api_pilot.schemas.test_case import RequestSpec
 from api_pilot.specs.har_parser import (
     _sanitize_har_payload_secrets,
@@ -178,8 +181,12 @@ def _parse_postman_body(
         if not isinstance(raw_text, str) or not raw_text.strip():
             return None, None, None
         try:
-            return json.loads(raw_text), None, None
-        except json.JSONDecodeError:
+            return bounded_json_loads(raw_text, max_depth=64), None, None
+        except (JsonDepthLimitError, RecursionError) as exc:
+            raise PostmanParseError(
+                "Postman raw JSON body nesting depth exceeds limit"
+            ) from exc
+        except ValueError:
             return raw_text, None, None
 
     if mode == "urlencoded":
@@ -217,6 +224,7 @@ def _walk_postman_items(
     folder_stack: list[str],
     inherited_auth: Any,
     out: list[ParsedPostmanItem],
+    _depth: int = 0,
 ) -> None:
     if not isinstance(raw_items, list):
         return
@@ -225,6 +233,10 @@ def _walk_postman_items(
             continue
         item_auth = entry.get("auth") if "auth" in entry else inherited_auth
         if "item" in entry and isinstance(entry["item"], list):
+            if _depth >= 32:
+                raise PostmanParseError(
+                    "Postman collection folder nesting exceeds limit (32)"
+                )
             folder_name = str(entry.get("name") or "").strip()
             next_stack = [*folder_stack, folder_name] if folder_name else folder_stack
             _walk_postman_items(
@@ -232,6 +244,7 @@ def _walk_postman_items(
                 folder_stack=next_stack,
                 inherited_auth=item_auth,
                 out=out,
+                _depth=_depth + 1,
             )
             continue
 
@@ -298,8 +311,8 @@ def parse_postman_collection_bytes(raw_bytes: bytes) -> ParsedPostmanCollection:
     except UnicodeDecodeError as exc:
         raise PostmanParseError("Postman collection must be UTF-8 encoded") from exc
     try:
-        doc = json.loads(text)
-    except json.JSONDecodeError as exc:
+        doc = bounded_json_loads(text, max_depth=64)
+    except (JsonDepthLimitError, ValueError, RecursionError) as exc:
         raise PostmanParseError(f"Invalid JSON in Postman collection: {exc}") from exc
 
     if not isinstance(doc, dict) or not isinstance(doc.get("item"), list):

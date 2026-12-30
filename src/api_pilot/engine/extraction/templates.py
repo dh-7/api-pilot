@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, NamedTuple
 
 from api_pilot.engine.functions import (
     TemplateFunctionError,
@@ -103,82 +103,398 @@ def _quantifier_bounds(pattern: str, idx: int) -> tuple[int, bool, int, int | No
     return None
 
 
-def _atom_char_bucket(atom: str) -> str:
-    """归类单原子匹配集合，判断紧邻无界量词原子是否可能存在字符交叠。"""
-    if atom in {".", r"\w", r"\W", r"\s", r"\S", r"\d", r"\D"}:
-        return atom
-    if atom.startswith("[") and atom.endswith("]"):
-        return "class"
-    if atom.startswith(r"\1") or atom.startswith(r"\2") or atom.startswith(r"\3"):
-        return "wildcard"
-    if len(atom) == 2 and atom.startswith("\\"):
-        return f"lit:{atom[1]}"
-    if len(atom) == 1:
-        return f"lit:{atom}"
-    return "wildcard"
+_ASCII_ORDINALS = frozenset(range(128))
+_DIGIT_ORDS = frozenset(range(ord("0"), ord("9") + 1))
+_UPPER_ORDS = frozenset(range(ord("A"), ord("Z") + 1))
+_LOWER_ORDS = frozenset(range(ord("a"), ord("z") + 1))
+_WORD_ORDS = _DIGIT_ORDS | _UPPER_ORDS | _LOWER_ORDS | frozenset({ord("_")})
+_SPACE_ORDS = frozenset({9, 10, 11, 12, 13, 32})
 
 
-def _buckets_can_overlap(b1: str, b2: str) -> bool:
-    if "wildcard" in {b1, b2} or "." in {b1, b2} or "class" in {b1, b2}:
-        return True
-    if b1 == b2:
-        return True
-    shorthand = {r"\w", r"\W", r"\s", r"\S", r"\d", r"\D"}
-    if b1 in shorthand and b2 in shorthand:
-        return not (
-            {b1, b2} == {r"\d", r"\s"}
-            or {b1, b2} == {r"\d", r"\W"}
-            or {b1, b2} == {r"\w", r"\s"}
-            or {b1, b2} == {r"\w", r"\W"}
-            or {b1, b2} == {r"\s", r"\S"}
-            or {b1, b2} == {r"\d", r"\D"}
+class _CharBucket(NamedTuple):
+    """单原子匹配字符集特征：ASCII 精确集合 + 是否含非 ASCII 匹配能力。"""
+
+    wildcard: bool
+    ascii_ords: frozenset[int]
+    non_ascii: bool
+    shorthand: str | None = None
+
+
+_WILDCARD_BUCKET = _CharBucket(True, frozenset(), False)
+_NON_ASCII_BUCKET = _CharBucket(False, frozenset(), True)
+_INLINE_FLAGS_RE = re.compile(r"\(\?([aiLmsux]*)(?:-([aiLmsux]*))?([:)])")
+_HEX_DIGIT_CHARS = frozenset("0123456789abcdefABCDEF")
+_OCTAL_DIGIT_CHARS = frozenset("01234567")
+_SIMPLE_CHAR_ESCAPES = {"n": 10, "r": 13, "t": 9, "f": 12, "v": 11, "a": 7}
+_DISJOINT_SHORTHAND_PAIRS = frozenset(
+    {
+        frozenset({r"\d", r"\s"}),
+        frozenset({r"\d", r"\W"}),
+        frozenset({r"\w", r"\s"}),
+        frozenset({r"\w", r"\W"}),
+        frozenset({r"\s", r"\S"}),
+        frozenset({r"\d", r"\D"}),
+    }
+)
+
+
+def _shorthand_bucket(atom: str) -> _CharBucket:
+    if atom == r"\d":
+        return _CharBucket(False, _DIGIT_ORDS, True, atom)
+    if atom == r"\D":
+        return _CharBucket(False, _ASCII_ORDINALS - _DIGIT_ORDS, True, atom)
+    if atom == r"\w":
+        return _CharBucket(False, _WORD_ORDS, True, atom)
+    if atom == r"\W":
+        return _CharBucket(False, _ASCII_ORDINALS - _WORD_ORDS, True, atom)
+    if atom == r"\s":
+        return _CharBucket(False, _SPACE_ORDS, True, atom)
+    if atom == r"\S":
+        return _CharBucket(False, _ASCII_ORDINALS - _SPACE_ORDS, True, atom)
+    return _WILDCARD_BUCKET
+
+
+def _fold_ascii_case_ords(ords: frozenset[int]) -> frozenset[int]:
+    """将 ASCII 字母位图对称折叠大小写，供 IGNORECASE 作用域精确比较。"""
+    folded = set(ords)
+    for code in ords:
+        if 65 <= code <= 90:
+            folded.add(code + 32)
+        elif 97 <= code <= 122:
+            folded.add(code - 32)
+    return frozenset(folded)
+
+
+def _apply_ignorecase(bucket: _CharBucket, ignorecase: bool) -> _CharBucket:
+    if not ignorecase or bucket.wildcard:
+        return bucket
+    folded = _fold_ascii_case_ords(bucket.ascii_ords)
+    if folded == bucket.ascii_ords:
+        return bucket
+    return _CharBucket(False, folded, bucket.non_ascii, bucket.shorthand)
+
+
+def _single_char_bucket(code: int, *, ignorecase: bool = False) -> _CharBucket:
+    if code > 127:
+        return _NON_ASCII_BUCKET
+    return _apply_ignorecase(_CharBucket(False, frozenset({code}), False), ignorecase)
+
+
+def _classified_codepoint(value: int, next_idx: int) -> tuple[str, Any, int]:
+    if value <= 127:
+        return ("char", value, next_idx)
+    return ("non_ascii", None, next_idx)
+
+
+def _read_escape_sequence(
+    seq: str,
+    idx: int,
+    *,
+    in_class: bool,
+) -> tuple[str, Any, int] | None:
+    """完整解析反斜杠转义：\\xHH/\\uHHHH/\\UHHHHHHHH/\\0oo、简写类与反向引用。"""
+    n = len(seq)
+    if idx + 1 >= n:
+        return None
+    nxt = seq[idx + 1]
+    if nxt in {"d", "D", "w", "W", "s", "S"}:
+        return ("set", _shorthand_bucket(f"\\{nxt}"), idx + 2)
+    if not in_class and nxt in {"b", "B", "A", "Z", "z"}:
+        return ("anchor", None, idx + 2)
+    if nxt == "x":
+        if (
+            idx + 4 <= n
+            and all(c in _HEX_DIGIT_CHARS for c in seq[idx + 2 : idx + 4])
+        ):
+            return _classified_codepoint(int(seq[idx + 2 : idx + 4], 16), idx + 4)
+        return None
+    if nxt == "u":
+        if (
+            idx + 6 <= n
+            and all(c in _HEX_DIGIT_CHARS for c in seq[idx + 2 : idx + 6])
+        ):
+            return _classified_codepoint(int(seq[idx + 2 : idx + 6], 16), idx + 6)
+        return None
+    if nxt == "U":
+        if (
+            idx + 10 <= n
+            and all(c in _HEX_DIGIT_CHARS for c in seq[idx + 2 : idx + 10])
+        ):
+            return _classified_codepoint(int(seq[idx + 2 : idx + 10], 16), idx + 10)
+        return None
+    if nxt in _SIMPLE_CHAR_ESCAPES:
+        return ("char", _SIMPLE_CHAR_ESCAPES[nxt], idx + 2)
+    if nxt in _OCTAL_DIGIT_CHARS:
+        three_octal = (
+            idx + 4 <= n
+            and seq[idx + 2] in _OCTAL_DIGIT_CHARS
+            and seq[idx + 3] in _OCTAL_DIGIT_CHARS
         )
-    if b1 in shorthand or b2 in shorthand:
+        if nxt == "0" or three_octal:
+            j = idx + 1
+            octal_digits: list[str] = []
+            while j < n and len(octal_digits) < 3 and seq[j] in _OCTAL_DIGIT_CHARS:
+                octal_digits.append(seq[j])
+                j += 1
+            value = int("".join(octal_digits), 8)
+            return _classified_codepoint(value, j)
+        if in_class:
+            return None
+        j = idx + 2
+        while j < n and seq[j].isdigit():
+            j += 1
+        return ("backref", None, j)
+    if nxt.isdigit():
+        if in_class:
+            return None
+        j = idx + 2
+        while j < n and seq[j].isdigit():
+            j += 1
+        return ("backref", None, j)
+    if in_class and (nxt.isalnum() or nxt == "_"):
+        return None
+    return _classified_codepoint(ord(nxt), idx + 2)
+
+
+def _read_class_element(inner: str, idx: int) -> tuple[str, Any, int] | None:
+    """解析字符类内单个元素，复杂语法返回 None 保守降级。"""
+    ch = inner[idx]
+    if ch != "\\":
+        if ord(ch) > 127:
+            return ("non_ascii", None, idx + 1)
+        return ("char", ord(ch), idx + 1)
+    return _read_escape_sequence(inner, idx, in_class=True)
+
+
+def _parse_char_class_bucket(raw: str, *, ignorecase: bool = False) -> _CharBucket:
+    inner = raw[1:-1]
+    if not inner:
+        return _WILDCARD_BUCKET
+    idx = 0
+    negated = False
+    if inner[0] == "^":
+        negated = True
+        idx = 1
+    if idx >= len(inner):
+        return _WILDCARD_BUCKET
+    included: set[int] = set()
+    non_ascii = False
+    while idx < len(inner):
+        parsed = _read_class_element(inner, idx)
+        if parsed is None:
+            return _WILDCARD_BUCKET
+        kind, value, next_idx = parsed
+        if kind == "set":
+            bucket: _CharBucket = value
+            included.update(bucket.ascii_ords)
+            non_ascii = non_ascii or bucket.non_ascii
+            idx = next_idx
+            continue
+        if kind == "non_ascii":
+            if next_idx < len(inner) and inner[next_idx] == "-":
+                return _WILDCARD_BUCKET
+            non_ascii = True
+            idx = next_idx
+            continue
+        if kind == "backref":
+            return _WILDCARD_BUCKET
+        start_ord = int(value)
+        if next_idx < len(inner) and inner[next_idx] == "-":
+            if next_idx + 1 < len(inner):
+                end_parsed = _read_class_element(inner, next_idx + 1)
+                if end_parsed is None:
+                    return _WILDCARD_BUCKET
+                end_kind, end_value, after_end = end_parsed
+                if end_kind != "char":
+                    return _WILDCARD_BUCKET
+                end_ord = int(end_value)
+                if start_ord > end_ord:
+                    return _WILDCARD_BUCKET
+                included.update(range(start_ord, end_ord + 1))
+                idx = after_end
+                continue
+        included.add(start_ord)
+        idx = next_idx
+    if ignorecase:
+        included = set(_fold_ascii_case_ords(frozenset(included)))
+    if negated:
+        return _CharBucket(False, _ASCII_ORDINALS - frozenset(included), True)
+    return _CharBucket(False, frozenset(included), non_ascii)
+
+
+def _atom_char_bucket(atom: str, *, ignorecase: bool = False) -> _CharBucket:
+    """归类单原子匹配集合，判断紧邻无界量词原子是否可能存在字符交叠。"""
+    if atom == ".":
+        return _WILDCARD_BUCKET
+    if atom in {r"\w", r"\W", r"\s", r"\S", r"\d", r"\D"}:
+        return _apply_ignorecase(_shorthand_bucket(atom), ignorecase)
+    if atom.startswith("[") and atom.endswith("]"):
+        return _parse_char_class_bucket(atom, ignorecase=ignorecase)
+    if atom.startswith("\\"):
+        parsed = _read_escape_sequence(atom, 0, in_class=False)
+        if parsed is not None:
+            kind, value, _next_idx = parsed
+            if kind == "set":
+                return _apply_ignorecase(value, ignorecase)
+            if kind == "char":
+                return _single_char_bucket(int(value), ignorecase=ignorecase)
+            if kind == "non_ascii":
+                return _NON_ASCII_BUCKET
+            return _WILDCARD_BUCKET
+        if len(atom) >= 2:
+            return _single_char_bucket(ord(atom[1]), ignorecase=ignorecase)
+        return _WILDCARD_BUCKET
+    if len(atom) == 1:
+        return _single_char_bucket(ord(atom), ignorecase=ignorecase)
+    return _WILDCARD_BUCKET
+
+
+def _buckets_can_overlap(b1: _CharBucket, b2: _CharBucket) -> bool:
+    if b1.wildcard or b2.wildcard:
         return True
-    return False
+    if (
+        b1.shorthand is not None
+        and b2.shorthand is not None
+        and frozenset({b1.shorthand, b2.shorthand}) in _DISJOINT_SHORTHAND_PAIRS
+    ):
+        return False
+    if b1.ascii_ords & b2.ascii_ords:
+        return True
+    return bool(b1.non_ascii and b2.non_ascii)
+
+
+_MAX_UNBOUNDED_BUCKETS = 16
+
+
+def _merge_bucket_lists(
+    first: list[_CharBucket], second: list[_CharBucket]
+) -> list[_CharBucket]:
+    """合并并去重无界量词桶集合，超过上限时保守退化为通配桶。"""
+    merged = list(first)
+    for bucket in second:
+        if bucket not in merged:
+            merged.append(bucket)
+    if len(merged) > _MAX_UNBOUNDED_BUCKETS:
+        return [_WILDCARD_BUCKET]
+    return merged
+
+
+def _bucket_lists_overlap(
+    first: list[_CharBucket], second: list[_CharBucket]
+) -> bool:
+    return any(_buckets_can_overlap(a, b) for a in first for b in second)
+
+
+def _new_regex_frame(
+    *,
+    ignorecase: bool,
+    outer_prev_buckets: list[_CharBucket],
+    zero_width: bool = False,
+) -> dict[str, Any]:
+    return {
+        "has_quantifier": False,
+        "has_variable_quantifier": False,
+        "has_multi_quantifier": False,
+        "has_unbounded": False,
+        "has_alt": False,
+        "has_backref": False,
+        "has_nested_group": False,
+        "atom_count": 0,
+        "first_atom_fixed_non_quant": False,
+        "first_atom_bucket": None,
+        "inner_unbounded_buckets": [],
+        "nested_repeat_product": 1,
+        "outer_prev_buckets": list(outer_prev_buckets),
+        "entry_buckets": [],
+        "tail_buckets": [],
+        "branch_entry_open": True,
+        "branch_nullable": True,
+        "group_nullable": False,
+        "ignorecase": ignorecase,
+        "zero_width": zero_width,
+    }
 
 
 def _is_unsafe_regex_pattern(pattern: str) -> bool:
-    """线性扫描检测嵌套量词、带量词反向引用及紧邻可交叠无界量词序列（拦截 ReDoS，放行合法正则）。"""
+    """线性扫描检测嵌套量词、带量词反向引用及跨分组可交叠无界量词（拦截 ReDoS）。"""
     stack: list[dict[str, Any]] = []
     in_char_class = False
     class_start = -1
-    prev_unbounded_bucket: str | None = None
+    prev_unbounded_buckets: list[_CharBucket] = []
+    top_ignorecase = False
     i = 0
     n = len(pattern)
+
+    def _consume_atom(
+        bucket: _CharBucket,
+        q: tuple[int, bool, int, int | None] | None,
+    ) -> bool:
+        nonlocal prev_unbounded_buckets
+        unbounded = q is not None and q[1]
+        min_repeat = q[2] if q is not None else 1
+        max_repeat = q[3] if q is not None else 1
+        if stack:
+            frame = stack[-1]
+            if frame["atom_count"] == 0 and q is None:
+                frame["first_atom_fixed_non_quant"] = True
+                frame["first_atom_bucket"] = bucket
+            frame["atom_count"] += 1
+        if q is not None and stack:
+            frame = stack[-1]
+            frame["has_quantifier"] = True
+            if unbounded or max_repeat is None or min_repeat != max_repeat:
+                frame["has_variable_quantifier"] = True
+            if max_repeat is None or max_repeat >= 2:
+                frame["has_multi_quantifier"] = True
+            if unbounded:
+                frame["has_unbounded"] = True
+                frame["inner_unbounded_buckets"] = _merge_bucket_lists(
+                    frame["inner_unbounded_buckets"], [bucket]
+                )
+        nullable_atom = q is not None and min_repeat == 0
+        if unbounded:
+            if _bucket_lists_overlap(prev_unbounded_buckets, [bucket]):
+                return True
+            if stack:
+                frame = stack[-1]
+                if frame["branch_entry_open"]:
+                    frame["entry_buckets"] = _merge_bucket_lists(
+                        frame["entry_buckets"], [bucket]
+                    )
+            if nullable_atom:
+                prev_unbounded_buckets = _merge_bucket_lists(
+                    prev_unbounded_buckets, [bucket]
+                )
+            else:
+                prev_unbounded_buckets = [bucket]
+        elif nullable_atom:
+            pass
+        else:
+            prev_unbounded_buckets = []
+        if not nullable_atom and stack:
+            frame = stack[-1]
+            frame["branch_nullable"] = False
+            frame["branch_entry_open"] = False
+        return False
 
     while i < n:
         ch = pattern[i]
         if in_char_class:
             if ch == "\\" and i + 1 < n:
+                if pattern[i : i + 3] == "\\N{":
+                    return True
                 i += 2
                 continue
             if ch == "]":
                 in_char_class = False
                 atom_tok = pattern[class_start : i + 1]
+                current_ic = stack[-1]["ignorecase"] if stack else top_ignorecase
+                bucket = _atom_char_bucket(atom_tok, ignorecase=current_ic)
                 q = _quantifier_bounds(pattern, i + 1)
-                if q is not None:
-                    q_len, unbounded, min_repeat, max_repeat = q
-                    if stack:
-                        if unbounded:
-                            stack[-1]["has_unbounded"] = True
-                        stack[-1]["has_quantifier"] = True
-                        if unbounded or max_repeat is None or min_repeat != max_repeat:
-                            stack[-1]["has_variable_quantifier"] = True
-                        if max_repeat is None or max_repeat >= 2:
-                            stack[-1]["has_multi_quantifier"] = True
-                    bucket = _atom_char_bucket(atom_tok)
-                    if unbounded:
-                        if prev_unbounded_bucket is not None and _buckets_can_overlap(
-                            prev_unbounded_bucket, bucket
-                        ):
-                            return True
-                        prev_unbounded_bucket = bucket
-                    else:
-                        prev_unbounded_bucket = None
-                    i += 1 + q_len
-                    continue
-                prev_unbounded_bucket = None
+                if _consume_atom(bucket, q):
+                    return True
+                i += 1 + (q[0] if q is not None else 0)
+                continue
             i += 1
             continue
 
@@ -189,9 +505,15 @@ def _is_unsafe_regex_pattern(pattern: str) -> bool:
             continue
 
         if ch == "(":
-            prev_unbounded_bucket = None
+            # 注释组 (?#...) 与启用 VERBOSE 的 (?x) 会破坏静态词法分析，直接拒绝
+            if pattern[i : i + 3] == "(?#":
+                return True
             # 检查 (?P=name) 命名反向引用
             if pattern[i : i + 4] == "(?P=":
+                prev_unbounded_buckets = []
+                if stack:
+                    stack[-1]["branch_nullable"] = False
+                    stack[-1]["branch_entry_open"] = False
                 close = pattern.find(")", i + 4)
                 if close != -1:
                     q = _quantifier_bounds(pattern, close + 1)
@@ -201,16 +523,50 @@ def _is_unsafe_regex_pattern(pattern: str) -> bool:
                         stack[-1]["has_backref"] = True
                     i = close + 1 + (q[0] if q is not None else 0)
                     continue
+            flag_match = _INLINE_FLAGS_RE.match(pattern, i)
+            if flag_match is not None:
+                enable_flags = flag_match.group(1) or ""
+                disable_flags = flag_match.group(2) or ""
+                if "x" in enable_flags:
+                    return True
+                if flag_match.group(3) == ")":
+                    if "i" in enable_flags:
+                        if stack:
+                            stack[-1]["ignorecase"] = True
+                        else:
+                            top_ignorecase = True
+                    if "i" in disable_flags:
+                        if stack:
+                            stack[-1]["ignorecase"] = False
+                        else:
+                            top_ignorecase = False
+                    i = flag_match.end()
+                    continue
+                parent_ic = stack[-1]["ignorecase"] if stack else top_ignorecase
+                scoped_ic = parent_ic
+                if "i" in enable_flags:
+                    scoped_ic = True
+                if "i" in disable_flags:
+                    scoped_ic = False
+                stack.append(
+                    _new_regex_frame(
+                        ignorecase=scoped_ic,
+                        outer_prev_buckets=prev_unbounded_buckets,
+                    )
+                )
+                i = flag_match.end()
+                continue
+            parent_ic = stack[-1]["ignorecase"] if stack else top_ignorecase
+            zero_width_group = (
+                pattern[i : i + 3] in {"(?=", "(?!"}
+                or pattern[i : i + 4] in {"(?<=", "(?<!"}
+            )
             stack.append(
-                {
-                    "has_quantifier": False,
-                    "has_variable_quantifier": False,
-                    "has_multi_quantifier": False,
-                    "has_unbounded": False,
-                    "has_alt": False,
-                    "has_backref": False,
-                    "nested_repeat_product": 1,
-                }
+                _new_regex_frame(
+                    ignorecase=parent_ic,
+                    outer_prev_buckets=prev_unbounded_buckets,
+                    zero_width=zero_width_group,
+                )
             )
             # 跳过分组前缀 (?:/(?= 等标志避免 '?' 被误认为量词
             if i + 1 < n and pattern[i + 1] == "?":
@@ -229,7 +585,6 @@ def _is_unsafe_regex_pattern(pattern: str) -> bool:
             continue
 
         if ch == ")":
-            prev_unbounded_bucket = None
             if stack:
                 frame = stack.pop()
                 q = _quantifier_bounds(pattern, i + 1)
@@ -245,14 +600,45 @@ def _is_unsafe_regex_pattern(pattern: str) -> bool:
                     if (is_multi_bounded and max_repeat is not None)
                     else frame["nested_repeat_product"]
                 )
+                tail_buckets = _merge_bucket_lists(
+                    frame["tail_buckets"], prev_unbounded_buckets
+                )
+                group_nullable = bool(
+                    frame["group_nullable"] or frame["branch_nullable"]
+                )
+                entry_buckets = frame["entry_buckets"]
+                outer_prev = frame["outer_prev_buckets"]
+                zero_width = bool(frame["zero_width"])
+                group_overall_nullable = zero_width or group_nullable or (
+                    q is not None and min_repeat == 0
+                )
                 # 拦截无界嵌套量词、可选/有界放大（(a?){25}/(a+){1,25}）及多层有界堆叠
                 if is_unbounded and (
-                    frame["has_unbounded"]
-                    or frame["has_quantifier"]
-                    or frame["has_alt"]
+                    frame["has_alt"]
                     or frame["has_backref"]
+                    or group_nullable
+                    or (
+                        frame["has_variable_quantifier"]
+                        and not frame["has_unbounded"]
+                    )
                 ):
                     return True
+                if is_unbounded and frame["has_unbounded"]:
+                    first_bucket = frame["first_atom_bucket"]
+                    safe_separator_repeat = (
+                        not frame["has_nested_group"]
+                        and not frame["has_alt"]
+                        and not frame["has_backref"]
+                        and not group_nullable
+                        and frame["first_atom_fixed_non_quant"]
+                        and first_bucket is not None
+                        and not _bucket_lists_overlap(
+                            [first_bucket], frame["inner_unbounded_buckets"]
+                        )
+                        and not _bucket_lists_overlap(tail_buckets, entry_buckets)
+                    )
+                    if not safe_separator_repeat:
+                        return True
                 if is_multi_bounded and (
                     frame["has_unbounded"]
                     or frame["has_backref"]
@@ -268,26 +654,42 @@ def _is_unsafe_regex_pattern(pattern: str) -> bool:
                     or (frame["nested_repeat_product"] >= 2 and group_product >= 8)
                 ):
                     return True
+                if not zero_width:
+                    if is_unbounded and _bucket_lists_overlap(
+                        tail_buckets, entry_buckets
+                    ):
+                        return True
+                    if _bucket_lists_overlap(entry_buckets, outer_prev):
+                        return True
                 if stack:
-                    stack[-1]["has_unbounded"] = (
-                        stack[-1]["has_unbounded"] or frame["has_unbounded"] or is_unbounded
+                    parent = stack[-1]
+                    parent["has_nested_group"] = True
+                    parent["atom_count"] += 1
+                    parent["has_unbounded"] = (
+                        parent["has_unbounded"]
+                        or frame["has_unbounded"]
+                        or is_unbounded
                     )
-                    stack[-1]["has_quantifier"] = (
-                        stack[-1]["has_quantifier"] or frame["has_quantifier"] or (q is not None)
+                    parent["has_quantifier"] = (
+                        parent["has_quantifier"]
+                        or frame["has_quantifier"]
+                        or (q is not None)
                     )
-                    stack[-1]["has_variable_quantifier"] = (
-                        stack[-1]["has_variable_quantifier"]
+                    parent["has_variable_quantifier"] = (
+                        parent["has_variable_quantifier"]
                         or frame["has_variable_quantifier"]
                         or is_group_variable
                     )
-                    stack[-1]["has_multi_quantifier"] = (
-                        stack[-1]["has_multi_quantifier"]
+                    parent["has_multi_quantifier"] = (
+                        parent["has_multi_quantifier"]
                         or frame["has_multi_quantifier"]
                         or is_unbounded
                         or is_multi_bounded
                     )
-                    stack[-1]["has_alt"] = stack[-1]["has_alt"] or frame["has_alt"]
-                    stack[-1]["has_backref"] = stack[-1]["has_backref"] or frame["has_backref"]
+                    parent["has_alt"] = parent["has_alt"] or frame["has_alt"]
+                    parent["has_backref"] = (
+                        parent["has_backref"] or frame["has_backref"]
+                    )
                     if is_multi_bounded and (
                         frame["has_variable_quantifier"]
                         or frame["has_multi_quantifier"]
@@ -295,90 +697,104 @@ def _is_unsafe_regex_pattern(pattern: str) -> bool:
                         or frame["nested_repeat_product"] >= 2
                         or is_group_variable
                     ):
-                        stack[-1]["nested_repeat_product"] = max(
-                            stack[-1]["nested_repeat_product"], group_product
+                        parent["nested_repeat_product"] = max(
+                            parent["nested_repeat_product"], group_product
                         )
                     else:
-                        stack[-1]["nested_repeat_product"] = max(
-                            stack[-1]["nested_repeat_product"], frame["nested_repeat_product"]
+                        parent["nested_repeat_product"] = max(
+                            parent["nested_repeat_product"],
+                            frame["nested_repeat_product"],
                         )
+                    if not zero_width and parent["branch_entry_open"]:
+                        parent["entry_buckets"] = _merge_bucket_lists(
+                            parent["entry_buckets"], entry_buckets
+                        )
+                    if not zero_width and not group_overall_nullable:
+                        parent["branch_nullable"] = False
+                        parent["branch_entry_open"] = False
+                if zero_width:
+                    prev_unbounded_buckets = list(outer_prev)
+                elif group_overall_nullable:
+                    prev_unbounded_buckets = _merge_bucket_lists(
+                        outer_prev, tail_buckets
+                    )
+                else:
+                    prev_unbounded_buckets = tail_buckets
                 i += 1 + (q[0] if q is not None else 0)
                 continue
+            prev_unbounded_buckets = []
             i += 1
             continue
 
         if ch == "|":
-            prev_unbounded_bucket = None
             if stack:
-                stack[-1]["has_alt"] = True
+                frame = stack[-1]
+                frame["tail_buckets"] = _merge_bucket_lists(
+                    frame["tail_buckets"], prev_unbounded_buckets
+                )
+                frame["group_nullable"] = bool(
+                    frame["group_nullable"] or frame["branch_nullable"]
+                )
+                frame["has_alt"] = True
+                frame["branch_nullable"] = True
+                frame["branch_entry_open"] = True
+                frame["atom_count"] = 0
+                frame["first_atom_fixed_non_quant"] = False
+                frame["first_atom_bucket"] = None
+                prev_unbounded_buckets = list(frame["outer_prev_buckets"])
+            else:
+                prev_unbounded_buckets = []
             i += 1
             continue
 
         if ch in {"^", "$"}:
-            prev_unbounded_bucket = None
             i += 1
             continue
 
         if ch == "\\" and i + 1 < n:
-            next_ch = pattern[i + 1]
-            atom_tok = pattern[i : i + 2]
-            is_backref = next_ch.isdigit() and next_ch != "0"
+            if pattern[i : i + 3] == "\\N{":
+                return True
+            current_ic = stack[-1]["ignorecase"] if stack else top_ignorecase
+            parsed = _read_escape_sequence(pattern, i, in_class=False)
+            is_backref = False
+            if parsed is None:
+                next_i = i + 2
+                bucket = _single_char_bucket(
+                    ord(pattern[i + 1]), ignorecase=current_ic
+                )
+            else:
+                kind, value, next_i = parsed
+                if kind == "anchor":
+                    i = next_i
+                    continue
+                if kind == "backref":
+                    is_backref = True
+                    bucket = _WILDCARD_BUCKET
+                elif kind == "set":
+                    bucket = _apply_ignorecase(value, current_ic)
+                elif kind == "non_ascii":
+                    bucket = _NON_ASCII_BUCKET
+                else:
+                    bucket = _single_char_bucket(int(value), ignorecase=current_ic)
             if is_backref and stack:
                 stack[-1]["has_backref"] = True
-            q = _quantifier_bounds(pattern, i + 2)
-            if q is not None:
-                q_len, unbounded, min_repeat, max_repeat = q
-                if is_backref and (unbounded or (max_repeat is not None and max_repeat >= 2)):
-                    return True
-                if stack:
-                    if unbounded:
-                        stack[-1]["has_unbounded"] = True
-                    stack[-1]["has_quantifier"] = True
-                    if unbounded or max_repeat is None or min_repeat != max_repeat:
-                        stack[-1]["has_variable_quantifier"] = True
-                    if max_repeat is None or max_repeat >= 2:
-                        stack[-1]["has_multi_quantifier"] = True
-                bucket = _atom_char_bucket(atom_tok)
-                if unbounded:
-                    if prev_unbounded_bucket is not None and _buckets_can_overlap(
-                        prev_unbounded_bucket, bucket
-                    ):
-                        return True
-                    prev_unbounded_bucket = bucket
-                else:
-                    prev_unbounded_bucket = None
-                i += 2 + q_len
-                continue
-            prev_unbounded_bucket = None
-            i += 2
+            q = _quantifier_bounds(pattern, next_i)
+            if is_backref and q is not None and (
+                q[1] or (q[3] is not None and q[3] >= 2)
+            ):
+                return True
+            if _consume_atom(bucket, q):
+                return True
+            i = next_i + (q[0] if q is not None else 0)
             continue
 
         atom_tok = ch
+        current_ic = stack[-1]["ignorecase"] if stack else top_ignorecase
+        bucket = _atom_char_bucket(atom_tok, ignorecase=current_ic)
         q = _quantifier_bounds(pattern, i + 1)
-        if q is not None:
-            q_len, unbounded, min_repeat, max_repeat = q
-            if stack:
-                if unbounded:
-                    stack[-1]["has_unbounded"] = True
-                stack[-1]["has_quantifier"] = True
-                if unbounded or max_repeat is None or min_repeat != max_repeat:
-                    stack[-1]["has_variable_quantifier"] = True
-                if max_repeat is None or max_repeat >= 2:
-                    stack[-1]["has_multi_quantifier"] = True
-            bucket = _atom_char_bucket(atom_tok)
-            if unbounded:
-                if prev_unbounded_bucket is not None and _buckets_can_overlap(
-                    prev_unbounded_bucket, bucket
-                ):
-                    return True
-                prev_unbounded_bucket = bucket
-            else:
-                prev_unbounded_bucket = None
-            i += 1 + q_len
-            continue
-
-        prev_unbounded_bucket = None
-        i += 1
+        if _consume_atom(bucket, q):
+            return True
+        i += 1 + (q[0] if q is not None else 0)
 
     return False
 
@@ -448,6 +864,12 @@ def _resolve_token(
         except TemplateFunctionError as exc:
             if render_errors is not None:
                 render_errors.append(str(exc))
+            return False, None
+        except RecursionError:
+            if render_errors is not None:
+                render_errors.append(
+                    "Template function evaluation exceeded recursion depth"
+                )
             return False, None
     if token in merged_vars:
         return True, merged_vars[token]

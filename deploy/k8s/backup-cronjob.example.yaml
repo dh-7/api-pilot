@@ -44,11 +44,52 @@ spec:
                   drop: ["ALL"]
                 seccompProfile:
                   type: RuntimeDefault
-              envFrom:
-                - configMapRef:
-                    name: apipilot-config
-                - secretRef:
-                    name: apipilot-secrets
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: apipilot-secrets
+                      key: DATABASE_URL
+                - name: APP_ENV
+                  valueFrom:
+                    configMapKeyRef:
+                      name: apipilot-config
+                      key: APP_ENV
+                - name: BACKUPS_DIR
+                  valueFrom:
+                    configMapKeyRef:
+                      name: apipilot-config
+                      key: BACKUPS_DIR
+                - name: CASES_DIR
+                  valueFrom:
+                    configMapKeyRef:
+                      name: apipilot-config
+                      key: CASES_DIR
+                - name: BACKUP_KEEP_COUNT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: apipilot-config
+                      key: BACKUP_KEEP_COUNT
+                - name: BACKUP_STORAGE_SHARED
+                  valueFrom:
+                    configMapKeyRef:
+                      name: apipilot-config
+                      key: BACKUP_STORAGE_SHARED
+                - name: DB_CONNECT_TIMEOUT_SECONDS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: apipilot-config
+                      key: DB_CONNECT_TIMEOUT_SECONDS
+                - name: DB_STATEMENT_TIMEOUT_MS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: apipilot-config
+                      key: DB_STATEMENT_TIMEOUT_MS
+                - name: DB_IDLE_IN_TRANSACTION_TIMEOUT_MS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: apipilot-config
+                      key: DB_IDLE_IN_TRANSACTION_TIMEOUT_MS
               resources:
                 requests:
                   cpu: "200m"

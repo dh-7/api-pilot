@@ -62,17 +62,35 @@ def _extract_referenced_vars(
             for item in node:
                 _walk(item, exclude=exclude)
 
+    def _walk_condition(cond: Any, *, exclude: set[str]) -> None:
+        if not isinstance(cond, dict):
+            return
+        left_val = cond.get("left")
+        if isinstance(left_val, str):
+            cleaned_left = left_val.strip()
+            if "{{" in cleaned_left:
+                _walk(cleaned_left, exclude=exclude)
+            else:
+                root = cleaned_left.split(".", 1)[0].strip()
+                if root and root.isidentifier() and root not in exclude:
+                    found.add(root)
+        _walk(cond.get("right"), exclude=exclude)
+
     # 先按执行顺序扫描展开后的 pre_vars（前序产出变量不计作外部依赖）
     expanded_pre, _err = expand_case_pre_var_steps(
         case_payload.get("pre_vars"),
         env_pre_var_presets,
     )
     for step in expanded_pre:
+        when = step.get("when")
+        has_condition = isinstance(when, dict)
+        if has_condition:
+            _walk_condition(when, exclude=produced_by_pre_vars)
         kind = str(step.get("kind") or "expr").strip().lower()
         if kind == "expr":
             _walk(step.get("expr"), exclude=produced_by_pre_vars)
             vname = str(step.get("name") or "").strip()
-            if vname:
+            if vname and not has_condition:
                 produced_by_pre_vars.add(vname)
         elif kind == "helper":
             _walk(step.get("query"), exclude=produced_by_pre_vars)
@@ -80,7 +98,7 @@ def _extract_referenced_vars(
             for ext in step.get("extract") or []:
                 if isinstance(ext, dict):
                     vname = str(ext.get("var_name") or "").strip()
-                    if vname:
+                    if vname and not has_condition:
                         produced_by_pre_vars.add(vname)
 
     req = case_payload.get("request") or {}
@@ -90,11 +108,15 @@ def _extract_referenced_vars(
         env_pre_var_presets,
     )
     for step in expanded_post:
+        when = step.get("when")
+        has_condition = isinstance(when, dict)
+        if has_condition:
+            _walk_condition(when, exclude=produced_by_pre_vars)
         kind = str(step.get("kind") or "expr").strip().lower()
         if kind == "expr":
             _walk(step.get("expr"), exclude=produced_by_pre_vars)
             vname = str(step.get("name") or "").strip()
-            if vname:
+            if vname and not has_condition:
                 produced_by_pre_vars.add(vname)
         elif kind == "helper":
             _walk(step.get("query"), exclude=produced_by_pre_vars)
@@ -102,9 +124,39 @@ def _extract_referenced_vars(
             for ext in step.get("extract") or []:
                 if isinstance(ext, dict):
                     vname = str(ext.get("var_name") or "").strip()
-                    if vname:
+                    if vname and not has_condition:
                         produced_by_pre_vars.add(vname)
     _walk(case_payload.get("assertions") or [], exclude=produced_by_pre_vars)
+    for rule in case_payload.get("assertions") or []:
+        if not isinstance(rule, dict):
+            continue
+        rule_type = str(rule.get("type") or "").strip()
+        if rule_type not in {"var_eq", "var_contains", "var_jsonpath_eq"}:
+            continue
+        target = str(rule.get("target") or "").strip()
+        if not target:
+            continue
+        if rule_type == "var_jsonpath_eq" and ":" in target:
+            var_part, _ = target.split(":", 1)
+            var_part = var_part.strip()
+        else:
+            var_part = target.strip()
+        if not var_part or "{{" in var_part or "}}" in var_part:
+            continue
+        candidates = [var_part]
+        if "." in var_part:
+            head = var_part.split(".", 1)[0].strip()
+            if head and head != var_part:
+                candidates.append(head)
+        for candidate in candidates:
+            if (
+                candidate
+                and "{{" not in candidate
+                and "}}" not in candidate
+                and not candidate.startswith("_resp_")
+                and candidate not in produced_by_pre_vars
+            ):
+                found.add(candidate)
     _walk(case_payload.get("dataset_rows") or [], exclude=produced_by_pre_vars)
     _walk(case_payload.get("data_checks") or [], exclude=produced_by_pre_vars)
 
@@ -123,15 +175,7 @@ def _extract_referenced_vars(
 
     skip_if = case_payload.get("skip_if")
     if isinstance(skip_if, dict):
-        left_val = skip_if.get("left")
-        if isinstance(left_val, str):
-            cleaned_left = left_val.strip()
-            if "{{" in cleaned_left:
-                _walk(cleaned_left, exclude=produced_by_pre_vars)
-            else:
-                root = cleaned_left.split(".", 1)[0].strip()
-                if root and root.isidentifier() and root not in produced_by_pre_vars:
-                    found.add(root)
+        _walk_condition(skip_if, exclude=produced_by_pre_vars)
 
     # 剥离引擎内置只读请求/响应元变量
     for meta_var in (
@@ -583,12 +627,62 @@ def execute_suite_run(
                 sync_client_factory=sync_client_factory,
             )
 
+        def _make_entry_error_result(
+            item: dict[str, Any],
+            exc: Exception,
+        ) -> dict[str, Any]:
+            with sensitive_lock:
+                snap_sens = tuple(sensitive_values)
+            case_id = item.get("case_id")
+            if case_id is None:
+                case_id = item.get("id")
+            safe_msg = redact_sensitive_payload(
+                f"Unexpected case execution error: {type(exc).__name__}: {exc}",
+                snap_sens,
+                mask_sensitive_keys=True,
+            )
+            return {
+                "case_id": case_id,
+                "case_name": str(item.get("name", "")),
+                "status": "error",
+                "duration_ms": 0,
+                "actual_request": {},
+                "actual_response": {},
+                "assertion_results": [],
+                "coverage_points": list(item.get("coverage_points") or []),
+                "attempts": 1,
+                "dataset_row_index": None,
+                "error_msg": str(safe_msg),
+            }
+
+        def _run_entry_safe(
+            item: dict[str, Any],
+            target_ctx: dict[str, Any],
+            target_results: list[dict[str, Any]],
+            *,
+            skip_reason_val: str | None = None,
+            init_err_val: str | None = None,
+        ) -> str:
+            try:
+                return _run_entry(
+                    item,
+                    target_ctx,
+                    target_results,
+                    skip_reason_val=skip_reason_val,
+                    init_err_val=init_err_val,
+                )
+            except Exception as exc:
+                err_item = _make_entry_error_result(item, exc)
+                target_results.append(err_item)
+                _emit_stream_result(err_item)
+                return "error"
+
         def _flush_parallel_batch(batch: list[dict[str, Any]]) -> None:
             if not batch:
                 return
             if len(batch) == 1 or parallelism <= 1:
                 for item in batch:
-                    agg = _run_entry(item, context_vars, case_results)
+                    agg = _run_entry_safe(item, context_vars, case_results)
                     _record_case_outcome(item, agg)
                 return
 
@@ -602,7 +696,14 @@ def execute_suite_run(
             with ThreadPoolExecutor(max_workers=min(parallelism, len(batch))) as pool:
                 futures = [pool.submit(copy_context().run, _worker_exec, item) for item in batch]
                 for item, fut in zip(batch, futures, strict=True):
-                    agg, local_results = fut.result()
+                    try:
+                        agg, local_results = fut.result()
+                    except Exception as exc:
+                        err_item = _make_entry_error_result(item, exc)
+                        case_results.append(err_item)
+                        _emit_stream_result(err_item)
+                        _record_case_outcome(item, "error")
+                        continue
                     case_results.extend(local_results)
                     _record_case_outcome(item, agg)
 
@@ -619,7 +720,7 @@ def execute_suite_run(
                     case_payload, skip_reason
                 )
                 effective_skip_arg = skip_reason or auth_skip_arg
-                agg_status = _run_entry(
+                agg_status = _run_entry_safe(
                     case_payload,
                     context_vars,
                     case_results,
@@ -676,7 +777,7 @@ def execute_suite_run(
                     case_payload, skip_reason
                 )
                 effective_skip_arg = skip_reason or auth_skip_arg
-                agg_status = _run_entry(
+                agg_status = _run_entry_safe(
                     case_payload,
                     context_vars,
                     case_results,

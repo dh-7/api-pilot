@@ -985,35 +985,34 @@ def _normalize_diagnosis_output(
         )
 
     # 确定性护栏：非正主键路径参数返回 2xx（防止零值逃逸漏报或诱导自动放宽边界断言为 200）
-    if non_positive_id_anomaly == "real_bug" and category in {
-        "outdated_case",
-        "invalid_test_data",
-        "indeterminate",
-    }:
+    if non_positive_id_anomaly == "real_bug" and category != "real_bug":
         prev_cat = category
         category = "real_bug"
         parsed["category"] = "real_bug"
+        parsed["is_repairable_by_case_update"] = False
         _append_guardrail_note(
             "[系统护栏改判] 检测到路径主键 ID <= 0 且期望 4xx 时服务端返回 2xx 零值对象逃逸"
             f"（如 id=0 或 0001-01-01 零值时间），已由 {prev_cat} 改判为 real_bug 并禁止自修。"
         )
-    elif non_positive_id_anomaly == "indeterminate" and category == "outdated_case":
+    elif (
+        non_positive_id_anomaly == "indeterminate"
+        and category in {"outdated_case", "contract_change"}
+    ):
+        prev_cat = category
         category = "indeterminate"
         parsed["category"] = "indeterminate"
+        parsed["is_repairable_by_case_update"] = False
         _append_guardrail_note(
             "[系统护栏改判] 契约显式声明 404 且未注明幂等删除，路径主键 ID <= 0 边界返回 2xx，"
-            "已由 outdated_case 改判为 indeterminate 并禁止自动放宽断言为 200，请人工核实。"
+            f"已由 {prev_cat} 改判为 indeterminate 并禁止自动放宽断言为 200，请人工核实。"
         )
 
     # 确定性领域状态机护栏：forbidden_transitions 禁止流转被服务端 2xx 放行，必判 real_bug
-    if forbidden_transition_hit and category in {
-        "invalid_test_data",
-        "outdated_case",
-        "indeterminate",
-    }:
+    if forbidden_transition_hit and category != "real_bug":
         prev_cat = category
         category = "real_bug"
         parsed["category"] = "real_bug"
+        parsed["is_repairable_by_case_update"] = False
         _append_guardrail_note(
             f"[领域规则护栏改判] 持久化领域状态机明确禁止流转（{forbidden_transition_hit}），"
             f"用例期望 4xx 而服务端返 2xx，已由 {prev_cat} 改判为 real_bug 并禁止自动自修。"

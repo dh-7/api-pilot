@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import copy
-import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-from api_pilot.core.sec.redact import redact_inline_secret_text, redact_sensitive_payload
+from api_pilot.core.sec.redact import (
+    JsonDepthLimitError,
+    bounded_json_loads,
+    redact_inline_secret_text,
+    redact_sensitive_payload,
+)
 from api_pilot.schemas.test_case import (
     ALLOWED_HTTP_METHODS,
     TestCaseSpec,
@@ -126,8 +130,8 @@ def _parse_json_text(text: Any, mime: str = "") -> Any:
     if "json" not in mime.lower() and not stripped.startswith(("{", "[")):
         return None
     try:
-        return json.loads(stripped)
-    except json.JSONDecodeError:
+        return bounded_json_loads(stripped, max_depth=64)
+    except (JsonDepthLimitError, ValueError, RecursionError):
         return None
 
 

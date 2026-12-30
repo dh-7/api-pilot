@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import UTC, timedelta
+from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from api_pilot.models import CaseResult, TestRun, TestSuite
@@ -16,6 +17,14 @@ from api_pilot.schemas.schedule import (
     ProjectFlakyReport,
     ProjectTrendsReport,
     TrendPointRead,
+)
+
+_TERMINAL_RUN_STATUSES = (
+    "completed",
+    "failed",
+    "cancelled",
+    "timed_out",
+    "interrupted",
 )
 
 
@@ -46,49 +55,62 @@ def get_project_trends(
             recent_runs=[],
         )
 
-    runs = list(
-        db.scalars(
-            select(TestRun)
-            .where(
-                TestRun.suite_id.in_(list(suite_name_by_id.keys())),
-                TestRun.status.in_(("completed", "failed", "cancelled")),
-            )
-            .order_by(TestRun.id.desc())
-            .limit(safe_limit * 3)
-        ).all()
-    )
+    # 轻量列投影 + SQL 窗口下推：避免加载大 JSON 快照且不截断汇总批次
+    run_rows = db.execute(
+        select(
+            TestRun.id,
+            TestRun.suite_id,
+            TestRun.status,
+            TestRun.trigger_source,
+            TestRun.total,
+            TestRun.passed,
+            TestRun.failed,
+            TestRun.skipped,
+            TestRun.duration_ms,
+            TestRun.started_at,
+            TestRun.finished_at,
+        )
+        .where(
+            TestRun.suite_id.in_(list(suite_name_by_id.keys())),
+            TestRun.status.in_(_TERMINAL_RUN_STATUSES),
+            func.coalesce(TestRun.started_at, TestRun.finished_at) >= cutoff,
+        )
+        .order_by(TestRun.id.desc())
+    ).all()
 
-    filtered_runs: list[TestRun] = []
-    for run in runs:
-        ts = run.started_at or run.finished_at
+    filtered_runs: list[Any] = []
+    for row in run_rows:
+        ts = row.started_at or row.finished_at
         if ts is not None:
             aware_ts = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
             if aware_ts < cutoff:
                 continue
-        filtered_runs.append(run)
+        filtered_runs.append(row)
 
     recent_slice = filtered_runs[:safe_limit]
-    daily_map: dict[str, list[TestRun]] = defaultdict(list)
+    daily_map: dict[str, list[Any]] = defaultdict(list)
     total_cases = 0
     total_passed = 0
     total_duration = 0
 
-    for run in filtered_runs:
-        total_cases += run.total
-        total_passed += run.passed
-        total_duration += run.duration_ms
-        ts = run.started_at or run.finished_at or utc_now()
+    for row in filtered_runs:
+        total_cases += int(row.total or 0)
+        total_passed += int(row.passed or 0)
+        total_duration += int(row.duration_ms or 0)
+        ts = row.started_at or row.finished_at or utc_now()
         day_key = ts.strftime("%Y-%m-%d")
-        daily_map[day_key].append(run)
+        daily_map[day_key].append(row)
 
     daily_buckets: list[DailyTrendBucket] = []
     for day_key in sorted(daily_map.keys()):
         day_runs = daily_map[day_key]
-        d_total = sum(r.total for r in day_runs)
-        d_passed = sum(r.passed for r in day_runs)
-        d_failed = sum(r.failed for r in day_runs)
-        d_skipped = sum(r.skipped for r in day_runs)
-        d_avg_dur = int(round(sum(r.duration_ms for r in day_runs) / max(1, len(day_runs))))
+        d_total = sum(int(r.total or 0) for r in day_runs)
+        d_passed = sum(int(r.passed or 0) for r in day_runs)
+        d_failed = sum(int(r.failed or 0) for r in day_runs)
+        d_skipped = sum(int(r.skipped or 0) for r in day_runs)
+        d_avg_dur = int(
+            round(sum(int(r.duration_ms or 0) for r in day_runs) / max(1, len(day_runs)))
+        )
         daily_buckets.append(
             DailyTrendBucket(
                 date=day_key,
@@ -108,13 +130,17 @@ def get_project_trends(
             suite_id=r.suite_id,
             suite_name=suite_name_by_id.get(r.suite_id, f"Suite #{r.suite_id}"),
             status=r.status,
-            trigger_source=getattr(r, "trigger_source", "manual") or "manual",
-            total=r.total,
-            passed=r.passed,
-            failed=r.failed,
-            skipped=r.skipped,
-            pass_rate=round((r.passed / r.total) * 100.0, 2) if r.total > 0 else 0.0,
-            duration_ms=r.duration_ms,
+            trigger_source=r.trigger_source or "manual",
+            total=int(r.total or 0),
+            passed=int(r.passed or 0),
+            failed=int(r.failed or 0),
+            skipped=int(r.skipped or 0),
+            pass_rate=(
+                round((int(r.passed or 0) / int(r.total or 0)) * 100.0, 2)
+                if int(r.total or 0) > 0
+                else 0.0
+            ),
+            duration_ms=int(r.duration_ms or 0),
             started_at=r.started_at,
         )
         for r in reversed(recent_slice)
@@ -124,12 +150,14 @@ def get_project_trends(
         project_id=project_id,
         days=safe_days,
         total_runs=len(filtered_runs),
-        overall_pass_rate=round((total_passed / total_cases) * 100.0, 2)
-        if total_cases > 0
-        else 0.0,
-        avg_duration_ms=int(round(total_duration / max(1, len(filtered_runs))))
-        if filtered_runs
-        else 0,
+        overall_pass_rate=(
+            round((total_passed / total_cases) * 100.0, 2) if total_cases > 0 else 0.0
+        ),
+        avg_duration_ms=(
+            int(round(total_duration / max(1, len(filtered_runs))))
+            if filtered_runs
+            else 0
+        ),
         daily=daily_buckets,
         recent_runs=recent_points,
     )

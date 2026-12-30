@@ -278,6 +278,49 @@ def execute_single_case(
     return agg_result
 
 
+def _make_unexpected_case_error_result(
+    *,
+    case_payload: dict[str, Any],
+    case_name: str,
+    dataset_row_index: int | None,
+    coverage_points: list[str],
+    exc: Exception,
+    sensitive_values: list[str] | None,
+    sensitive_lock: threading.Lock | None,
+) -> dict[str, Any]:
+    """构造单用例未预期异常隔离结果（错误文本先脱敏，避免泄露凭据）。"""
+    active_sensitive = sensitive_values if sensitive_values is not None else []
+    if active_sensitive:
+        with (sensitive_lock or nullcontext()):
+            snap_sensitive = tuple(active_sensitive)
+    else:
+        snap_sensitive = ()
+    phase_name = str(case_payload.get("phase") or "main").strip().lower()
+    if phase_name == "teardown":
+        raw_msg = f"Teardown execution failed: {type(exc).__name__}: {exc}"
+    else:
+        raw_msg = f"Unexpected case execution error: {type(exc).__name__}: {exc}"
+    safe_msg = str(
+        redact_sensitive_payload(raw_msg, snap_sensitive, mask_sensitive_keys=True)
+    )
+    case_id = case_payload.get("case_id")
+    if case_id is None:
+        case_id = case_payload.get("id")
+    return {
+        "case_id": case_id,
+        "case_name": case_name,
+        "status": "error",
+        "duration_ms": 0,
+        "actual_request": {},
+        "actual_response": {},
+        "assertion_results": [],
+        "coverage_points": list(coverage_points),
+        "attempts": 1,
+        "dataset_row_index": dataset_row_index,
+        "error_msg": safe_msg,
+    }
+
+
 def _execute_case_entry(
     client: httpx.Client,
     base_url: str,
@@ -455,33 +498,44 @@ def _execute_case_entry(
             if on_result is not None:
                 on_result(res)
             return "skipped"
-        result = active_single(
-            client=client,
-            base_url=base_url,
-            case_payload=case_payload,
-            global_vars=global_vars,
-            context_vars=context_vars,
-            mask_request_headers=mask_request_headers,
-            sensitive_values=sensitive_values,
-            allow_private_networks=allow_private_networks,
-            allowed_target_hosts=allowed_target_hosts,
-            max_response_bytes=max_response_bytes,
-            verify_tls=verify_tls,
-            persist_cookies=persist_cookies,
-            service_urls=service_urls,
-            default_headers=default_headers,
-            auth_manager=auth_manager,
-            auth_registry=auth_registry,
-            sensitive_lock=sensitive_lock,
-            include_extracted_vars=include_extracted_vars,
-            secret_keys=secret_keys,
-            auth_export_var=auth_export_var,
-            auth_export_vars=auth_export_vars,
-            data_sources=data_sources,
-            pre_var_presets=pre_var_presets,
-            helper_hooks=helper_hooks,
-            sync_client_factory=sync_client_factory,
-        )
+        try:
+            result = active_single(
+                client=client,
+                base_url=base_url,
+                case_payload=case_payload,
+                global_vars=global_vars,
+                context_vars=context_vars,
+                mask_request_headers=mask_request_headers,
+                sensitive_values=sensitive_values,
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+                max_response_bytes=max_response_bytes,
+                verify_tls=verify_tls,
+                persist_cookies=persist_cookies,
+                service_urls=service_urls,
+                default_headers=default_headers,
+                auth_manager=auth_manager,
+                auth_registry=auth_registry,
+                sensitive_lock=sensitive_lock,
+                include_extracted_vars=include_extracted_vars,
+                secret_keys=secret_keys,
+                auth_export_var=auth_export_var,
+                auth_export_vars=auth_export_vars,
+                data_sources=data_sources,
+                pre_var_presets=pre_var_presets,
+                helper_hooks=helper_hooks,
+                sync_client_factory=sync_client_factory,
+            )
+        except Exception as exc:
+            result = _make_unexpected_case_error_result(
+                case_payload=case_payload,
+                case_name=str(case_payload.get("name", "")),
+                dataset_row_index=None,
+                coverage_points=list(case_payload.get("coverage_points") or []),
+                exc=exc,
+                sensitive_values=sensitive_values,
+                sensitive_lock=sensitive_lock,
+            )
         case_results.append(result)
         if on_result is not None:
             on_result(result)
@@ -528,36 +582,47 @@ def _execute_case_entry(
             if prof_err is not None:
                 named_profile_init_err = prof_err
 
-        result = active_single(
-            client=client,
-            base_url=base_url,
-            case_payload=case_payload,
-            global_vars=global_vars,
-            context_vars=context_vars,
-            row_vars=row,
-            case_name_override=f"{base_name} [{row_label}]",
-            mask_request_headers=mask_request_headers,
-            sensitive_values=sensitive_values,
-            dataset_row_index=idx,
-            allow_private_networks=allow_private_networks,
-            allowed_target_hosts=allowed_target_hosts,
-            max_response_bytes=max_response_bytes,
-            verify_tls=verify_tls,
-            persist_cookies=persist_cookies,
-            service_urls=service_urls,
-            default_headers=default_headers,
-            auth_manager=auth_manager,
-            auth_registry=auth_registry,
-            sensitive_lock=sensitive_lock,
-            include_extracted_vars=include_extracted_vars,
-            secret_keys=secret_keys,
-            auth_export_var=auth_export_var,
-            auth_export_vars=auth_export_vars,
-            data_sources=data_sources,
-            pre_var_presets=pre_var_presets,
-            helper_hooks=helper_hooks,
-            sync_client_factory=sync_client_factory,
-        )
+        try:
+            result = active_single(
+                client=client,
+                base_url=base_url,
+                case_payload=case_payload,
+                global_vars=global_vars,
+                context_vars=context_vars,
+                row_vars=row,
+                case_name_override=f"{base_name} [{row_label}]",
+                mask_request_headers=mask_request_headers,
+                sensitive_values=sensitive_values,
+                dataset_row_index=idx,
+                allow_private_networks=allow_private_networks,
+                allowed_target_hosts=allowed_target_hosts,
+                max_response_bytes=max_response_bytes,
+                verify_tls=verify_tls,
+                persist_cookies=persist_cookies,
+                service_urls=service_urls,
+                default_headers=default_headers,
+                auth_manager=auth_manager,
+                auth_registry=auth_registry,
+                sensitive_lock=sensitive_lock,
+                include_extracted_vars=include_extracted_vars,
+                secret_keys=secret_keys,
+                auth_export_var=auth_export_var,
+                auth_export_vars=auth_export_vars,
+                data_sources=data_sources,
+                pre_var_presets=pre_var_presets,
+                helper_hooks=helper_hooks,
+                sync_client_factory=sync_client_factory,
+            )
+        except Exception as exc:
+            result = _make_unexpected_case_error_result(
+                case_payload=case_payload,
+                case_name=f"{base_name} [{row_label}]",
+                dataset_row_index=idx,
+                coverage_points=pts,
+                exc=exc,
+                sensitive_values=sensitive_values,
+                sensitive_lock=sensitive_lock,
+            )
         case_results.append(result)
         if on_result is not None:
             on_result(result)

@@ -1,6 +1,71 @@
+<script lang="ts">
+export interface KvRow {
+  id: number;
+  key: string;
+  value: string;
+}
+
+function parseValue(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  if (trimmed === 'null') return null;
+  if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
+/**
+ * 找出修剪后重复出现的键（按首次重复出现顺序返回，忽略空键）。
+ */
+export function findDuplicateKeys(rows: readonly KvRow[]): string[] {
+  const seen = new Set<string>();
+  const reported = new Set<string>();
+  const duplicates: string[] = [];
+  for (const row of rows) {
+    const key = (row?.key ?? '').trim();
+    if (!key) continue;
+    if (seen.has(key)) {
+      if (!reported.has(key)) {
+        reported.add(key);
+        duplicates.push(key);
+      }
+    } else {
+      seen.add(key);
+    }
+  }
+  return duplicates;
+}
+
+/**
+ * 构建可安全提交的键值对象：重复键仅保留首次出现的值，后行不覆盖先行。
+ */
+export function buildSafeKvObject(
+  rows: readonly KvRow[],
+  rawString: boolean,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const row of rows) {
+    const key = (row?.key ?? '').trim();
+    if (!key || Object.prototype.hasOwnProperty.call(out, key)) continue;
+    out[key] = rawString ? row.value : parseValue(row.value);
+  }
+  return out;
+}
+</script>
+
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { NButton, NInput, NSpace, NTag, NTooltip } from 'naive-ui';
+import { NAlert, NButton, NInput, NSpace, NTag, NTooltip } from 'naive-ui';
 import { Lock, Plus, Trash2 } from 'lucide-vue-next';
 import TemplateInsertPopover from '@/components/common/TemplateInsertPopover.vue';
 import {
@@ -34,12 +99,6 @@ const emit = defineEmits<{
   'update:modelValue': [value: Record<string, unknown>];
 }>();
 
-interface KvRow {
-  id: number;
-  key: string;
-  value: string;
-}
-
 let nextRowId = 1;
 const valueInputRefs = new Map<number, NaiveInputLike>();
 
@@ -57,6 +116,9 @@ const showTemplateInsert = computed(
 
 const SENSITIVE_RE = /(token|secret|password|passwd|api_?key|authorization)/i;
 
+const rows = ref<KvRow[]>([]);
+let syncing = false;
+
 function serializeValue(val: unknown): string {
   if (val === null || val === undefined) {
     return '';
@@ -66,28 +128,6 @@ function serializeValue(val: unknown): string {
   }
   return JSON.stringify(val);
 }
-
-function parseValue(raw: string): unknown {
-  const trimmed = raw.trim();
-  if (trimmed === 'true') return true;
-  if (trimmed === 'false') return false;
-  if (trimmed === 'null') return null;
-  if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
-  if (
-    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-    (trimmed.startsWith('[') && trimmed.endsWith(']'))
-  ) {
-    try {
-      return JSON.parse(trimmed);
-    } catch {
-      return raw;
-    }
-  }
-  return raw;
-}
-
-const rows = ref<KvRow[]>([]);
-let syncing = false;
 
 function loadFromProps(obj: Record<string, unknown>): void {
   syncing = true;
@@ -100,28 +140,24 @@ function loadFromProps(obj: Record<string, unknown>): void {
   syncing = false;
 }
 
+const duplicateKeys = computed(() => findDuplicateKeys(rows.value));
+const duplicateKeySet = computed(() => new Set(duplicateKeys.value));
+
+function isDuplicateKey(key: string): boolean {
+  const trimmed = key.trim();
+  return trimmed !== '' && duplicateKeySet.value.has(trimmed);
+}
+
 function emitRows(): void {
   if (syncing) return;
-  const out: Record<string, unknown> = {};
-  for (const row of rows.value) {
-    const k = row.key.trim();
-    if (k) {
-      out[k] = props.rawString ? row.value : parseValue(row.value);
-    }
-  }
-  emit('update:modelValue', out);
+  // 重复键时仅保留首次出现的值，后行不覆盖先行已有值；界面高亮并提示去重
+  emit('update:modelValue', buildSafeKvObject(rows.value, props.rawString));
 }
 
 watch(
   () => [props.modelValue, props.rawString] as const,
   ([next, useRaw]) => {
-    const currentOut: Record<string, unknown> = {};
-    for (const row of rows.value) {
-      const k = row.key.trim();
-      if (k) {
-        currentOut[k] = useRaw ? row.value : parseValue(row.value);
-      }
-    }
+    const currentOut = buildSafeKvObject(rows.value, useRaw);
     if (JSON.stringify(currentOut) !== JSON.stringify(next || {})) {
       loadFromProps(next || {});
     }
@@ -154,6 +190,9 @@ const rowCount = computed(() => rows.value.length);
 
 <template>
   <NSpace vertical style="width: 100%" :size="8">
+    <NAlert v-if="duplicateKeys.length > 0" type="error" size="small" :bordered="false">
+      检测到重复键：{{ duplicateKeys.join('、') }}，请去重后再保存
+    </NAlert>
     <div v-for="(item, idx) in rows" :key="item.id" class="kv-row">
       <div class="key-col">
         <NInput
@@ -161,6 +200,7 @@ const rowCount = computed(() => rows.value.length);
           size="small"
           :placeholder="keyPlaceholder"
           class="mono-text"
+          :status="isDuplicateKey(item.key) ? 'error' : undefined"
           @update:value="emitRows"
         />
         <NTooltip v-if="highlightSensitive && SENSITIVE_RE.test(item.key)" trigger="hover">
@@ -181,6 +221,7 @@ const rowCount = computed(() => rows.value.length);
           :placeholder="valuePlaceholder"
           class="mono-text"
           style="flex: 1; min-width: 0"
+          :status="isDuplicateKey(item.key) ? 'error' : undefined"
           @update:value="emitRows"
         />
         <TemplateInsertPopover
@@ -197,6 +238,7 @@ const rowCount = computed(() => rows.value.length);
         size="small"
         :placeholder="valuePlaceholder"
         class="mono-text"
+        :status="isDuplicateKey(item.key) ? 'error' : undefined"
         @update:value="emitRows"
       />
       <NButton size="small" type="error" quaternary @click="removeRow(idx)">

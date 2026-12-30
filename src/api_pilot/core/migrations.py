@@ -371,6 +371,16 @@ MIGRATIONS: tuple[MigrationSpec, ...] = (
         ),
         upgrade_fn=None,
     ),
+    MigrationSpec(
+        version="V018",
+        name="audit_remediation_hardening",
+        description=(
+            "Widen audit_logs.resource_id/llm_configs.api_key/test_runs.callback_url, "
+            "add unique/partial indexes on case_revisions/test_cases/llm_configs, "
+            "and normalize legacy JSON 'null' payloads"
+        ),
+        upgrade_fn=None,
+    ),
 )
 
 HEAD_MIGRATION_VERSION = MIGRATIONS[-1].version

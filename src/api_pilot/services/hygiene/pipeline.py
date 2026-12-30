@@ -101,6 +101,8 @@ def _h9_case(spec: TestCaseSpec, ctx: HygieneContext) -> tuple[TestCaseSpec, lis
         ctx.endpoint,
         auth_posture=ctx.auth_posture,
         inject_header=ctx.inject_header,
+        managed_auth_headers=ctx.managed_auth_headers,
+        profile_managed_headers=ctx.profile_managed_headers,
     )
 
 
@@ -187,7 +189,12 @@ def _h12_case(spec: TestCaseSpec, ctx: HygieneContext) -> tuple[TestCaseSpec, li
 
 
 def _h5_case(spec: TestCaseSpec, ctx: HygieneContext) -> tuple[TestCaseSpec, list[HygieneWarning]]:
-    return _apply_h5_unauth_header_guard(spec, inject_header=ctx.inject_header)
+    return _apply_h5_unauth_header_guard(
+        spec,
+        inject_header=ctx.inject_header,
+        managed_auth_headers=ctx.managed_auth_headers,
+        profile_managed_headers=ctx.profile_managed_headers,
+    )
 
 
 def _h17_case(spec: TestCaseSpec, ctx: HygieneContext) -> tuple[TestCaseSpec, list[HygieneWarning]]:
@@ -446,6 +453,8 @@ def apply_pre_grounding_hygiene(
     valid_auth_profiles: Collection[str] | None = None,
     has_default_auth: bool = False,
     recommended_auth_profile: str | None = None,
+    managed_auth_headers: Collection[str] | None = None,
+    profile_managed_headers: Mapping[str, Collection[str]] | None = None,
 ) -> tuple[list[TestCaseSpec], list[HygieneWarning]]:
     """接地清洗前顺序执行前置卫生规则。
 
@@ -463,6 +472,8 @@ def apply_pre_grounding_hygiene(
         valid_auth_profiles=valid_auth_profiles,
         has_default_auth=has_default_auth,
         recommended_auth_profile=recommended_auth_profile,
+        managed_auth_headers=managed_auth_headers,
+        profile_managed_headers=profile_managed_headers,
         path_types=_collect_2xx_path_types(endpoint, observation),
     )
     return run_hygiene_stage("pre", specs, ctx)

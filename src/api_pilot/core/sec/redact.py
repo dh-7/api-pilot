@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -93,6 +94,58 @@ _PLACEHOLDER_RE = re.compile(r"\{\{[^{}]+\}\}")
 class UploadSizeExceededError(ValueError):
     """Raised when an uploaded file exceeds the configured maximum byte size."""
 
+
+class JsonDepthLimitError(ValueError):
+    """当 JSON 文本嵌套深度或容器规模超出安全上限时抛出。"""
+
+
+def bounded_json_loads(
+    raw: str | bytes | bytearray,
+    *,
+    max_depth: int = 64,
+    max_bytes: int | None = None,
+) -> Any:
+    """在解析前做线性括号深度预检，防止超深 JSON 触发 CPython RecursionError。"""
+    if isinstance(raw, str):
+        text = raw
+        if max_bytes is not None and len(text.encode("utf-8")) > max_bytes:
+            raise JsonDepthLimitError(
+                f"JSON input exceeds maximum allowed size of {max_bytes} bytes"
+            )
+    elif isinstance(raw, (bytes, bytearray)):
+        if max_bytes is not None and len(raw) > max_bytes:
+            raise JsonDepthLimitError(
+                f"JSON input exceeds maximum allowed size of {max_bytes} bytes"
+            )
+        text = raw.decode("utf-8")
+    else:
+        raise TypeError("JSON input must be str, bytes, or bytearray")
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise JsonDepthLimitError(f"JSON nesting depth exceeds limit ({max_depth})")
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+
+    try:
+        return json.loads(text)
+    except RecursionError as exc:
+        raise JsonDepthLimitError(f"JSON nesting depth exceeds limit ({max_depth})") from exc
 
 
 _WEBHOOK_SECRET_QUERY_KEYS = frozenset(
@@ -490,6 +543,18 @@ def mask_url_userinfo(raw_url: str | None) -> str | None:
     ):
         userinfo = f"{username}:***" if username else ":***"
         new_netloc = f"{userinfo}@{host_port}"
+    elif (
+        not password
+        and username
+        and not (
+            is_pure_placeholder(username) or is_pure_placeholder(unquote(username))
+        )
+    ):
+        # 裸用户名凭据（https://token@host）与空密码（https://token:@host）均不得泄露明文
+        if password == "":
+            new_netloc = f"***:@{host_port}"
+        else:
+            new_netloc = f"***@{host_port}"
     safe_query = parts.query
     if parts.query:
         query_items: list[str] = []
@@ -527,7 +592,7 @@ _INLINE_SAFE_AFTER_SCHEME_RE = re.compile(r"^\s+(?:\{\{[^{}]+\}\}(?:$|[\s,'\";}\
 _INLINE_KV_SECRET_RE = re.compile(
     r"""(?ix)
     (?<![A-Za-z0-9_.@/-])
-    (?P<key_q>["']?)
+    (?P<key_q>(?:\\["']|["'])?)
     (?P<key>
         [A-Za-z0-9_-]*
         (?:pass|pwd|secret|token|cookie|credential|auth|jwt|sid|key|session)
@@ -536,9 +601,10 @@ _INLINE_KV_SECRET_RE = re.compile(
     (?P=key_q)
     (?P<sep>\s*[:=]\s*)
     (?:
-        "(?P<dq>[^"\r\n]+)"
-        |'(?P<sq>[^'\r\n]+)'
-        |(?P<uq>(?:\{\{[^{}]*\}\}|[^\s,'";&}\]])+)
+        \\"(?P<edq>(?:\\.|[^"\\])*)\\"
+        |"(?P<dq>(?:\\.|[^"\\])*)"
+        |'(?P<sq>(?:\\.|[^'\\])*)'
+        |(?P<uq>(?:\{\{[^{}]*\}\}|[^\s,'";&}\]\[{])+)
     )
     """
 )
@@ -571,6 +637,229 @@ _INLINE_MIXED_KV_SECRET_RE = re.compile(
 _INLINE_PEM_PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]*?)-----END [A-Z ]*PRIVATE KEY-----"
 )
+_JSON_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_JSON_SAFE_VALUE_MARKERS = frozenset({"***", "****", "<redacted>", "<secret>"})
+
+
+def _decode_json_key_escapes(raw_key: str) -> str:
+    """将 JSON 键名中的 \\uXXXX 还原为真实字符，防转义键名绕过敏感判定。"""
+    if "\\u" not in raw_key:
+        return raw_key
+    return _JSON_UNICODE_ESCAPE_RE.sub(
+        lambda m: chr(int(m.group(1), 16)), raw_key
+    )
+
+
+def _scan_escaped_quote_string_end(text: str, start: int) -> int | None:
+    """扫描单层转义 JSON 字符串（以 \\" 起始），按引号前连续反斜杠模 4 判定闭合。
+
+    单层转义下每对 \\\\ 还原为一个字面反斜杠：k % 4 为 0/1 时引号闭合，
+    为 2/3 时属于内部转义内容（含 \\\" 等）。
+    """
+    n = len(text)
+    j = start + 2
+    while j < n:
+        if text[j] == "\\":
+            k = 0
+            while j + k < n and text[j + k] == "\\":
+                k += 1
+            if j + k < n and text[j + k] == '"':
+                if k % 4 in (0, 1):
+                    return j + k + 1
+                j += k + 1
+                continue
+            j += k
+            continue
+        j += 1
+    return None
+
+
+def _scan_json_quoted_end(text: str, start: int, *, escaped: bool) -> int | None:
+    """从起始引号扫描至闭合引号之后；escaped=True 时按 \\" 作为引号分隔符。"""
+    n = len(text)
+    if escaped:
+        return _scan_escaped_quote_string_end(text, start)
+    j = start + 1
+    while j < n:
+        ch = text[j]
+        if ch == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if ch == '"':
+            return j + 1
+        j += 1
+    return None
+
+
+def _scan_json_string_value(
+    text: str, start: int, *, escaped: bool
+) -> tuple[int, str] | None:
+    close_end = _scan_json_quoted_end(text, start, escaped=escaped)
+    if close_end is None:
+        return None
+    open_len = 2 if escaped else 1
+    return close_end, text[start + open_len : close_end - open_len]
+
+
+def _scan_json_container_end(text: str, start: int, *, escaped_strings: bool) -> int:
+    """O(n) 括号平衡扫描容器值，返回配对闭括号之后索引；未闭合返回 -1。"""
+    n = len(text)
+    stack: list[str] = []
+    i = start
+    while i < n:
+        ch = text[i]
+        if escaped_strings:
+            if ch == "\\":
+                k = 0
+                while i + k < n and text[i + k] == "\\":
+                    k += 1
+                if i + k < n and text[i + k] == '"':
+                    if k == 1:
+                        end = _scan_escaped_quote_string_end(text, i)
+                        i = n if end is None else end
+                        continue
+                    if k % 2 == 1:
+                        i += k + 1
+                    else:
+                        i += k
+                    continue
+                i += k + (1 if k % 2 == 1 and i + k < n else 0)
+                continue
+            if ch == "[":
+                stack.append("]")
+            elif ch == "{":
+                stack.append("}")
+            elif ch in "]}":
+                if stack:
+                    stack.pop()
+                    if not stack:
+                        return i + 1
+            i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "[":
+            stack.append("]")
+        elif ch == "{":
+            stack.append("}")
+        elif ch in "]}":
+            if stack:
+                stack.pop()
+                if not stack:
+                    return i + 1
+        i += 1
+    return -1
+
+
+def _redact_json_inline_secrets(text: str, *, _depth: int = 0) -> str:
+    """O(n) 扫描 JSON 风格键值，脱敏容器值、转义键名标量与数值标量，杜绝明文残留。"""
+    n = len(text)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        ch = text[i]
+        key_start: int | None = None
+        escaped_key = False
+        close_end: int | None = None
+        if ch == '"':
+            key_start = i
+            close_end = _scan_json_quoted_end(text, i, escaped=False)
+        elif ch == "\\" and i + 1 < n and text[i + 1] == '"':
+            key_start = i
+            escaped_key = True
+            close_end = _scan_json_quoted_end(text, i, escaped=True)
+        if key_start is None or close_end is None:
+            out.append(ch)
+            i += 1
+            continue
+        j = close_end
+        while j < n and text[j] in " \t\r\n":
+            j += 1
+        if j >= n or text[j] != ":":
+            open_len = 2 if escaped_key else 1
+            inner = text[key_start + open_len : close_end - open_len]
+            if _depth < 4 and '\\"' in inner and ":" in inner:
+                redacted_inner = _redact_json_inline_secrets(
+                    inner, _depth=_depth + 1
+                )
+                if redacted_inner != inner:
+                    quote = '\\"' if escaped_key else '"'
+                    out.append(f"{quote}{redacted_inner}{quote}")
+                    i = close_end
+                    continue
+            out.append(text[key_start:close_end])
+            i = close_end
+            continue
+        open_len = 2 if escaped_key else 1
+        key_raw = text[key_start + open_len : close_end - open_len]
+        decoded_key = _decode_json_key_escapes(key_raw)
+        if not is_sensitive_key_name(decoded_key):
+            out.append(text[key_start:close_end])
+            i = close_end
+            continue
+        vs = j + 1
+        while vs < n and text[vs] in " \t\r\n":
+            vs += 1
+        if vs >= n:
+            out.append(text[key_start:vs])
+            i = vs
+            continue
+        prefix = text[key_start:vs]
+        value_ch = text[vs]
+        if value_ch in "[{":
+            end = _scan_json_container_end(text, vs, escaped_strings=escaped_key)
+            if end == -1:
+                nl = text.find("\n", vs)
+                end = nl if nl != -1 else n
+            replacement = '["***"]' if value_ch == "[" else '{"***": "***"}'
+            if escaped_key:
+                replacement = replacement.replace('"', '\\"')
+            out.append(prefix + replacement)
+            i = end
+            continue
+        if value_ch == '"' or (
+            value_ch == "\\" and vs + 1 < n and text[vs + 1] == '"'
+        ):
+            val_escaped = value_ch == "\\"
+            scanned = _scan_json_string_value(text, vs, escaped=val_escaped)
+            if scanned is not None:
+                value_end, content = scanned
+                stripped_content = content.strip()
+                if (
+                    is_pure_placeholder(content)
+                    or is_placeholder_auth_or_token(content)
+                    or stripped_content in _JSON_SAFE_VALUE_MARKERS
+                ):
+                    out.append(text[key_start:value_end])
+                else:
+                    quote = '\\"' if val_escaped else '"'
+                    out.append(f"{prefix}{quote}***{quote}")
+                i = value_end
+                continue
+        k = vs
+        while k < n and text[k] not in ' \t\r\n,}];':
+            k += 1
+        token = text[vs:k]
+        if (
+            token
+            and token not in {"null", "true", "false"}
+            and token.strip() not in _JSON_SAFE_VALUE_MARKERS
+            and not is_pure_placeholder(token)
+        ):
+            out.append(f"{prefix}***")
+        else:
+            out.append(text[key_start:k])
+        i = k
+    return "".join(out)
 
 
 def _replace_inline_url_userinfo(match: re.Match[str]) -> str:
@@ -587,7 +876,7 @@ def _replace_inline_url_userinfo(match: re.Match[str]) -> str:
 def _replace_inline_bearer_or_basic(match: re.Match[str]) -> str:
     scheme = match.group(1)
     token = match.group(2)
-    if is_pure_placeholder(token) or token in {"***", "****"} or len(token) < 3:
+    if is_pure_placeholder(token) or token in {"***", "****"}:
         return match.group(0)
     return f"{scheme} ***"
 
@@ -620,9 +909,20 @@ def _replace_inline_kv_secret(match: re.Match[str]) -> str:
     if not is_sensitive_key_name(key):
         return match.group(0)
     dq = match.group("dq")
+    edq = match.group("edq")
     sq = match.group("sq")
-    val_q = '"' if dq is not None else ("'" if sq is not None else "")
-    val = dq if dq is not None else (sq if sq is not None else match.group("uq"))
+    if dq is not None:
+        val = dq
+        val_q = '"'
+    elif edq is not None:
+        val = edq
+        val_q = '\\"'
+    elif sq is not None:
+        val = sq
+        val_q = "'"
+    else:
+        val = match.group("uq")
+        val_q = ""
     if not val or is_pure_placeholder(val) or is_placeholder_auth_or_token(val):
         return match.group(0)
     if val.strip() in {"***", "****", "<redacted>", "<secret>"}:
@@ -640,7 +940,8 @@ def _replace_inline_kv_secret(match: re.Match[str]) -> str:
 def redact_inline_secret_text(text: str) -> str:
     if not text or is_placeholder_auth_or_token(text):
         return text
-    out = _INLINE_PEM_PRIVATE_KEY_RE.sub("***", text)
+    out = _redact_json_inline_secrets(text)
+    out = _INLINE_PEM_PRIVATE_KEY_RE.sub("***", out)
     out = _INLINE_URL_USERINFO_RE.sub(_replace_inline_url_userinfo, out)
     out = _INLINE_AUTH_HEADER_MIXED_RE.sub(_replace_inline_auth_header_mixed, out)
     out = _INLINE_WHOLE_BEARER_MIXED_RE.sub(_replace_inline_whole_bearer_mixed, out)

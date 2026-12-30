@@ -68,6 +68,19 @@ def configure_logging(*, app_env: str = "dev") -> None:
 
 
 _LATENCY_BUCKETS: tuple[float, ...] = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
+_ALLOWED_METRIC_METHODS: frozenset[str] = frozenset(
+    {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+)
+
+
+def _escape_prometheus_label(value: str) -> str:
+    """转义 Prometheus 标签值中的反斜杠、引号与换行，杜绝标签注入。"""
+    return (
+        value.replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace('"', '\\"')
+    )
 
 
 class MetricsRegistry:
@@ -97,15 +110,27 @@ class MetricsRegistry:
         duration_seconds: float,
     ) -> None:
         """Record a single completed HTTP request observation."""
+        raw_method = str(method or "").strip().upper()
+        safe_method = raw_method if raw_method in _ALLOWED_METRIC_METHODS else "OTHER"
+        try:
+            parsed_status = int(status_code)
+        except (TypeError, ValueError):
+            parsed_status = 0
+        safe_status = parsed_status if 100 <= parsed_status <= 599 else 0
         normalized_path = path if len(path) <= 120 else path[:120]
-        series_key = (method.upper(), normalized_path, int(status_code))
+        series_key = (safe_method, normalized_path, safe_status)
         clamped_duration = max(0.0, float(duration_seconds))
         with self._lock:
             if (
                 series_key not in self._http_requests
                 and len(self._http_requests) >= self._max_series
             ):
-                series_key = (method.upper(), "/__other__", int(status_code))
+                series_key = (safe_method, "/__other__", safe_status)
+                if (
+                    series_key not in self._http_requests
+                    and len(self._http_requests) >= self._max_series
+                ):
+                    series_key = ("OTHER", "/__other__", 0)
             self._http_requests[series_key] += 1
             for idx, upper in enumerate(_LATENCY_BUCKETS):
                 if clamped_duration <= upper:
@@ -220,9 +245,10 @@ class MetricsRegistry:
                 llm_requests_processed = self._llm_requests_processed
 
             for (method, path, status_code), count in items:
-                safe_path = path.replace("\\", "\\\\").replace('"', '\\"')
+                safe_method = _escape_prometheus_label(method)
+                safe_path = _escape_prometheus_label(path)
                 lines.append(
-                    f'apipilot_http_requests_total{{method="{method}",'
+                    f'apipilot_http_requests_total{{method="{safe_method}",'
                     f'path="{safe_path}",status="{status_code}"}} {count}'
                 )
 

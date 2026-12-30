@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -10,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
 from api_pilot.recorder.normalizer import TrafficRecorderStore
 
 AccessLogFormat = Literal["auto", "nginx", "json"]
@@ -52,8 +52,8 @@ def _split_target_uri(raw_target: str) -> tuple[str, str]:
 
 def _parse_json_line(line: str) -> tuple[str, str, str, int, list[tuple[str, str]], float] | None:
     try:
-        obj = json.loads(line)
-    except json.JSONDecodeError:
+        obj = bounded_json_loads(line, max_depth=64)
+    except (JsonDepthLimitError, ValueError, RecursionError):
         return None
     if not isinstance(obj, dict):
         return None

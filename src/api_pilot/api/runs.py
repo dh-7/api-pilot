@@ -13,7 +13,7 @@ from api_pilot.api.deps import (
     get_current_principal,
     get_current_principal_detached,
     get_llm_client,
-    get_or_404,
+    get_opaque_or_404,
     map_domain_errors,
     paginate_scalars,
     require_project_access,
@@ -102,7 +102,7 @@ def _assert_run_project_access(
     if suite is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"TestSuite {run.suite_id} not found",
+            detail="Not found",
         )
     require_project_access(db, principal, suite.project_id, min_role=min_role)
 
@@ -130,7 +130,7 @@ def get_run_detail(
     if test_run is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test run {rid} not found",
+            detail="Not found",
         )
     _assert_run_project_access(db, principal, test_run, min_role="viewer")
     if include_results:
@@ -188,7 +188,7 @@ def list_run_case_results(
     if test_run is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test run {rid} not found",
+            detail="Not found",
         )
     _assert_run_project_access(db, principal, test_run, min_role="viewer")
 
@@ -275,8 +275,8 @@ def get_case_result_detail(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> CaseResult:
     """Fetch full request/response snapshot and diagnosis for one CaseResult (viewer+)."""
-    cr = get_or_404(db, CaseResult, crid, "Case result")
-    run_row = get_or_404(db, TestRun, cr.run_id, "Test run")
+    cr = get_opaque_or_404(db, CaseResult, crid)
+    run_row = get_opaque_or_404(db, TestRun, cr.run_id)
     _assert_run_project_access(db, principal, run_row, min_role="viewer")
     return cr
 
@@ -336,8 +336,12 @@ def cancel_run(
 ) -> TestRun:
     """Cancel a pending or running test suite execution batch (maintainer+)."""
     test_run = db.get(TestRun, rid)
-    if test_run is not None:
-        _assert_run_project_access(db, principal, test_run, min_role="maintainer")
+    if test_run is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+    _assert_run_project_access(db, principal, test_run, min_role="maintainer")
     with map_domain_errors(_RUN_ERRORS):
         return cancel_suite_run(db, rid, settings=settings)
 
@@ -367,7 +371,7 @@ async def rerun_incomplete_run(
         if source_run is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Test run {rid} not found",
+                detail="Not found",
             )
         _assert_run_project_access(db, principal, source_run, min_role="maintainer")
         if source_run.status in {"pending", "running"}:
@@ -401,6 +405,13 @@ async def rerun_incomplete_run(
         by_id = {tc.id: tc for tc in expanded_cases}
         by_code = {tc.case_code: tc.id for tc in expanded_cases if tc.case_code}
 
+        remaining_incomplete = [cid for cid in incomplete_case_ids if cid in by_id]
+        if not remaining_incomplete:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No incomplete test cases remain in the suite to rerun",
+            )
+
         selected_ids: set[int] = set(incomplete_case_ids)
         for tc in expanded_cases:
             effective_phase = phase_overrides.get(tc.id, tc.phase or "main")
@@ -420,6 +431,11 @@ async def rerun_incomplete_run(
                     queue.append(dep_id)
 
         ordered_filter = [tc.id for tc in expanded_cases if tc.id in selected_ids]
+        if not ordered_filter:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No incomplete test cases remain in the suite to rerun",
+            )
         from pathlib import Path
         from typing import cast
 
@@ -486,8 +502,8 @@ async def rerun_incomplete_run(
         src_run_id, suite_id, env_id, allow_draft_flag, ordered_filter = compat_hook
         runs_dir = Path(settings.runs_dir).resolve()
         with open_request_db_session(request) as compat_db:
-            suite_obj = get_or_404(compat_db, TestSuite, suite_id, "Test suite")
-            env_obj = get_or_404(compat_db, Environment, env_id, "Environment")
+            suite_obj = get_opaque_or_404(compat_db, TestSuite, suite_id)
+            env_obj = get_opaque_or_404(compat_db, Environment, env_id)
             try:
                 new_run = await create_and_schedule_suite_run_async(
                     compat_db,
@@ -540,8 +556,12 @@ async def diagnose_run_failed(
 ) -> RunBatchDiagnoseResponse:
     """Batch-diagnose all failed/error CaseResults in a finished run (maintainer+)."""
     test_run = db.get(TestRun, rid)
-    if test_run is not None:
-        _assert_run_project_access(db, principal, test_run, min_role="maintainer")
+    if test_run is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+    _assert_run_project_access(db, principal, test_run, min_role="maintainer")
     if db.in_transaction():
         db.rollback()
     await enforce_llm_rate_limit_async(request, principal, settings)
@@ -577,8 +597,8 @@ async def diagnose_run_failed_async(
 ) -> AiGenerationJobRead:
     """异步提交批量失败用例 AI 根因诊断任务（maintainer+，返回 202）。"""
     def _authorize_and_get_project_id(db: Session) -> int:
-        test_run = get_or_404(db, TestRun, rid, "Test run")
-        suite = get_or_404(db, TestSuite, test_run.suite_id, "Test suite")
+        test_run = get_opaque_or_404(db, TestRun, rid)
+        suite = get_opaque_or_404(db, TestSuite, test_run.suite_id)
         require_project_access(db, principal, suite.project_id, min_role="maintainer")
         return suite.project_id
 
@@ -620,7 +640,7 @@ def _load_finished_run_for_report(
     if test_run is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test run {rid} not found",
+            detail="Not found",
         )
     _assert_run_project_access(db, principal, test_run, min_role="viewer")
     if test_run.status in {"pending", "running"}:
@@ -668,7 +688,7 @@ def compare_run_with_baseline(
     if test_run is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Test run {rid} not found",
+            detail="Not found",
         )
     _assert_run_project_access(db, principal, test_run, min_role="viewer")
     try:
@@ -752,11 +772,9 @@ async def diagnose_case(
     payload: Annotated[DiagnoseRequest | None, Body()] = None,
 ) -> CaseResult:
     """Trigger AI root-cause diagnosis for a failed/error CaseResult (maintainer+)."""
-    cr = db.get(CaseResult, crid)
-    if cr is not None:
-        run_row = db.get(TestRun, cr.run_id)
-        if run_row is not None:
-            _assert_run_project_access(db, principal, run_row, min_role="maintainer")
+    cr = get_opaque_or_404(db, CaseResult, crid)
+    run_row = get_opaque_or_404(db, TestRun, cr.run_id)
+    _assert_run_project_access(db, principal, run_row, min_role="maintainer")
     if db.in_transaction():
         db.rollback()
     await enforce_llm_rate_limit_async(request, principal, settings)

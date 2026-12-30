@@ -27,6 +27,7 @@ from api_pilot.core.db import SessionLocal, get_db, init_db
 from api_pilot.core.llm_client import LLMQuotaExceededError, aclose_cached_llm_clients
 from api_pilot.core.migrations import get_migration_status
 from api_pilot.core.observability import (
+    _ALLOWED_METRIC_METHODS,
     configure_logging,
     metrics_registry,
     request_id_ctx,
@@ -355,6 +356,91 @@ def _active_runtime_settings() -> Settings:
     return provider()  # type: ignore[no-any-return]
 
 
+class _PayloadTooLargeError(Exception):
+    """内部信号：分块请求体累计字节数超过全局上限。"""
+
+
+class RequestBodySizeLimitMiddleware:
+    """纯 ASGI 请求体大小限制：优先 Content-Length 快拒，流式请求累计字节拦截。"""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        active_settings = _active_runtime_settings()
+        max_upload = int(active_settings.max_upload_bytes)
+        path = str(scope.get("path") or "")
+        content_type = ""
+        raw_content_length: bytes | None = None
+        for raw_key, raw_value in scope.get("headers") or []:
+            key = bytes(raw_key).lower()
+            if key == b"content-type":
+                content_type = bytes(raw_value).decode("latin-1").lower()
+            elif key == b"content-length":
+                raw_content_length = bytes(raw_value)
+
+        is_upload_request = "multipart/form-data" in content_type or any(
+            marker in path for marker in ("/import", "/upload", "/restore")
+        )
+        if is_upload_request:
+            limit_bytes = max(max_upload + 1_048_576, 12 * 1024 * 1024)
+        else:
+            limit_bytes = min(max_upload, 4 * 1024 * 1024)
+
+        too_large_response = JSONResponse(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            content={"detail": "Request payload too large"},
+        )
+        if raw_content_length is not None:
+            try:
+                content_length = int(raw_content_length)
+            except (TypeError, ValueError):
+                content_length = -1
+            if content_length > limit_bytes:
+                await too_large_response(scope, receive, send)
+                return
+
+        total_bytes = 0
+        exceeded = False
+        response_started = False
+
+        async def limited_receive() -> Any:
+            nonlocal total_bytes, exceeded
+            message = await receive()
+            if message.get("type") == "http.request":
+                body = message.get("body") or b""
+                total_bytes += len(body)
+                if total_bytes > limit_bytes:
+                    exceeded = True
+                    raise _PayloadTooLargeError
+            return message
+
+        async def tracking_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            # 一旦流式体超限，丢弃内层框架捕获异常后可能误生成的 400/500 响应，统一由外层返回 413
+            if exceeded:
+                return
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracking_send)
+        except _PayloadTooLargeError:
+            pass
+        if exceeded:
+            if response_started:
+                raise _PayloadTooLargeError
+            await too_large_response(scope, receive, send)
+
+
+app.add_middleware(RequestBodySizeLimitMiddleware)
+
+
 @app.middleware("http")
 async def observability_middleware(
     request: Request,
@@ -422,8 +508,17 @@ async def observability_middleware(
             metric_path = "/__spa_or_unmatched__"
         else:
             metric_path = str(route_path)
+        metric_path = (
+            metric_path.replace("\r", "").replace("\n", "").replace("\x00", "")[:120]
+        )
+        raw_metric_method = str(request.method or "").strip().upper()
+        metric_method = (
+            raw_metric_method
+            if raw_metric_method in _ALLOWED_METRIC_METHODS
+            else "OTHER"
+        )
         metrics_registry.record_http_request(
-            method=request.method,
+            method=metric_method,
             path=metric_path,
             status_code=status_code,
             duration_seconds=elapsed,

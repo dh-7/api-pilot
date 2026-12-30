@@ -1,3 +1,196 @@
+<script lang="ts">
+export interface YamlDirtyBaselineTracker {
+  readonly formWasCleanBeforeYaml: boolean;
+  markEnteringYaml(currentFormSnapshot: string, initialFormSnapshot: string): boolean;
+  shouldResetBaselineOnLeaveYaml(yamlSource: string, yamlBaseline: string): boolean;
+  reset(): void;
+}
+
+/**
+ * YAML 往返脏基线追踪：仅当切入 YAML 前表单干净且 YAML 未修改时，
+ * 切回表单才允许重设持久化基线，避免脏表单往返 YAML 后丢失未保存提示。
+ */
+export function createYamlDirtyBaselineTracker(): YamlDirtyBaselineTracker {
+  let formWasCleanBeforeYaml = true;
+  return {
+    get formWasCleanBeforeYaml() {
+      return formWasCleanBeforeYaml;
+    },
+    markEnteringYaml(currentFormSnapshot: string, initialFormSnapshot: string): boolean {
+      formWasCleanBeforeYaml = currentFormSnapshot === initialFormSnapshot;
+      return formWasCleanBeforeYaml;
+    },
+    shouldResetBaselineOnLeaveYaml(yamlSource: string, yamlBaseline: string): boolean {
+      const yamlChanged = yamlSource !== yamlBaseline;
+      return formWasCleanBeforeYaml && !yamlChanged;
+    },
+    reset(): void {
+      formWasCleanBeforeYaml = true;
+    },
+  };
+}
+
+export interface CaseDrawerGuardState {
+  show: boolean;
+  saving: boolean;
+  debugging: boolean;
+  highRiskConfirmOpen: boolean;
+}
+
+export function canStartCaseSubmit(
+  state: Pick<CaseDrawerGuardState, 'saving' | 'highRiskConfirmOpen'>,
+): boolean {
+  return !state.saving && !state.highRiskConfirmOpen;
+}
+
+export function canStartCaseDebug(
+  state: Pick<CaseDrawerGuardState, 'debugging'>,
+): boolean {
+  return !state.debugging;
+}
+
+export function shouldHandleCaseShortcut(state: CaseDrawerGuardState): boolean {
+  return state.show && !state.saving && !state.debugging && !state.highRiskConfirmOpen;
+}
+
+export function canHandleCaseDrawerKeydown(state: CaseDrawerGuardState): boolean {
+  return shouldHandleCaseShortcut(state);
+}
+
+export function canCloseCaseDrawer(
+  state: Pick<CaseDrawerGuardState, 'saving'>,
+): boolean {
+  return !state.saving;
+}
+
+export function isCaseDrawerDirty(baseDirty: boolean, ddtYamlDirty: boolean): boolean {
+  return baseDirty || ddtYamlDirty;
+}
+
+export type CaseDrawerCloseAction = 'blocked' | 'close-immediately' | 'confirm-discard';
+
+export interface CaseDrawerCloseDecisionInput {
+  saving: boolean;
+  skipDirtyConfirmOnce: boolean;
+  dirty: boolean;
+}
+
+export function resolveCaseDrawerCloseDecision(
+  input: CaseDrawerCloseDecisionInput,
+): CaseDrawerCloseAction {
+  if (input.saving) return 'blocked';
+  if (input.skipDirtyConfirmOnce) return 'close-immediately';
+  if (input.dirty) return 'confirm-discard';
+  return 'close-immediately';
+}
+
+export interface CaseDrawerDirtyGuard {
+  readonly skipDirtyConfirmOnce: boolean;
+  markSaveSucceeded(): void;
+  completeSave(closeDrawer: () => void): void;
+  resetOnDrawerWatch(): void;
+  requestClose(input: { saving: boolean; dirty: boolean }): CaseDrawerCloseAction;
+}
+
+/**
+ * 抽屉脏关闭守卫：保存成功的一次性跳过仅在本次同步关闭事件内有效，
+ * 抽屉关闭/重开 watcher 触发时强制清零，杜绝标记跨会话泄漏后绕过脏确认。
+ */
+export function createCaseDrawerDirtyGuard(): CaseDrawerDirtyGuard {
+  let skipDirtyConfirmOnce = false;
+
+  function resetSkip(): void {
+    skipDirtyConfirmOnce = false;
+  }
+
+  return {
+    get skipDirtyConfirmOnce() {
+      return skipDirtyConfirmOnce;
+    },
+    markSaveSucceeded(): void {
+      skipDirtyConfirmOnce = true;
+    },
+    completeSave(closeDrawer: () => void): void {
+      skipDirtyConfirmOnce = true;
+      try {
+        closeDrawer();
+      } finally {
+        resetSkip();
+      }
+    },
+    resetOnDrawerWatch: resetSkip,
+    requestClose(input: { saving: boolean; dirty: boolean }): CaseDrawerCloseAction {
+      const action = resolveCaseDrawerCloseDecision({
+        saving: input.saving,
+        skipDirtyConfirmOnce,
+        dirty: input.dirty,
+      });
+      if (action === 'close-immediately') resetSkip();
+      return action;
+    },
+  };
+}
+
+export interface CaseViewModeSwitchDecision {
+  allowed: boolean;
+  reason?: string;
+}
+
+export function evaluateCaseViewModeSwitch(
+  currentMode: 'form' | 'yaml',
+  targetMode: 'form' | 'yaml',
+  ddtYamlDirty: boolean,
+): CaseViewModeSwitchDecision {
+  if (currentMode === 'form' && targetMode === 'yaml' && ddtYamlDirty) {
+    return {
+      allowed: false,
+      reason: '内联 DDT 表格存在未应用的 YAML 草稿，请先点击应用或放弃后再切换至整用例 YAML 模式',
+    };
+  }
+  return { allowed: true };
+}
+
+export interface DebugRequestSeqGuard {
+  readonly inFlight: boolean;
+  tryStart(): number | null;
+  isCurrent(token: number): boolean;
+  finish(token: number): boolean;
+  invalidate(): void;
+}
+
+/**
+ * 调试请求序号守卫：同一时刻仅允许 1 个请求在途，
+ * 项目切换/抽屉重开时 invalidate 递增 debugSeq，迟到响应不得覆写 debugResult。
+ */
+export function createDebugRequestSeqGuard(): DebugRequestSeqGuard {
+  let debugSeq = 0;
+  let inFlight = false;
+  return {
+    get inFlight() {
+      return inFlight;
+    },
+    tryStart(): number | null {
+      if (inFlight) return null;
+      inFlight = true;
+      debugSeq += 1;
+      return debugSeq;
+    },
+    isCurrent(token: number): boolean {
+      return token === debugSeq;
+    },
+    finish(token: number): boolean {
+      if (token !== debugSeq) return false;
+      inFlight = false;
+      return true;
+    },
+    invalidate(): void {
+      debugSeq += 1;
+      inFlight = false;
+    },
+  };
+}
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useWindowWidth } from '@/composables/useWindowWidth';
@@ -65,7 +258,9 @@ const dialog = useDialog();
 const projectStore = useProjectStore();
 
 const saving = ref(false);
+const highRiskConfirmOpen = ref(false);
 const viewMode = ref<'form' | 'yaml'>('form');
+const ddtYamlDirty = ref(false);
 const activeTab = ref('request');
 const yamlNarrowTab = ref<'yaml-code' | 'yaml-result'>('yaml-code');
 const yamlSource = ref('');
@@ -87,7 +282,9 @@ const debugRowIndex = ref<number>(0);
 // 脏检查与响应式宽度
 const windowWidth = useWindowWidth();
 const initialFormSnapshot = ref('');
-const skipDirtyConfirmOnce = ref(false);
+const dirtyGuard = createCaseDrawerDirtyGuard();
+const yamlDirtyTracker = createYamlDirtyBaselineTracker();
+const debugGuard = createDebugRequestSeqGuard();
 
 const form = reactive<CaseFormState>(createEmptyCaseFormState());
 
@@ -204,9 +401,11 @@ const formConflicts = computed(() =>
 
 function isFormDirty(): boolean {
   const formChanged = captureCaseFormSnapshot(form) !== initialFormSnapshot.value;
-  return viewMode.value === 'yaml'
-    ? yamlSource.value !== yamlBaseline.value || formChanged
-    : formChanged;
+  const baseDirty =
+    viewMode.value === 'yaml'
+      ? yamlSource.value !== yamlBaseline.value || formChanged
+      : formChanged;
+  return isCaseDrawerDirty(baseDirty, ddtYamlDirty.value);
 }
 
 function patchForm(updates: Partial<CaseFormState>): void {
@@ -275,7 +474,20 @@ const inspectorHandlers = {
 
 function handleSwitchViewMode(nextMode: 'form' | 'yaml'): void {
   if (nextMode === viewMode.value) return;
+  const decision = evaluateCaseViewModeSwitch(
+    viewMode.value,
+    nextMode,
+    ddtYamlDirty.value,
+  );
+  if (!decision.allowed) {
+    message.warning(decision.reason ?? '存在未应用的草稿，无法切换视图');
+    return;
+  }
   if (nextMode === 'yaml') {
+    yamlDirtyTracker.markEnteringYaml(
+      captureCaseFormSnapshot(form),
+      initialFormSnapshot.value,
+    );
     try {
       const dumped = jsYaml.dump(buildPayloadFromForm(form, { requireName: false }), {
         noRefs: true,
@@ -293,9 +505,12 @@ function handleSwitchViewMode(nextMode: 'form' | 'yaml'): void {
   }
   try {
     const payload = parseYamlToPayload(yamlSource.value, form, { requireName: false });
-    const yamlChanged = yamlSource.value !== yamlBaseline.value;
+    const shouldResetBaseline = yamlDirtyTracker.shouldResetBaselineOnLeaveYaml(
+      yamlSource.value,
+      yamlBaseline.value,
+    );
     applySourceDataToFormState(form, payload);
-    if (!yamlChanged) initialFormSnapshot.value = captureCaseFormSnapshot(form);
+    if (shouldResetBaseline) initialFormSnapshot.value = captureCaseFormSnapshot(form);
     viewMode.value = 'form';
   } catch (error) {
     message.error(error instanceof Error ? error.message : 'YAML 解析失败');
@@ -303,6 +518,7 @@ function handleSwitchViewMode(nextMode: 'form' | 'yaml'): void {
 }
 
 async function handleRunDebug(): Promise<void> {
+  if (!canStartCaseDebug({ debugging: debugging.value })) return;
   const envId = debugEnvId.value ?? projectStore.activeEnvId;
   if (!envId) {
     message.warning('请先在项目下创建或选择一个目标调试环境');
@@ -323,10 +539,12 @@ async function handleRunDebug(): Promise<void> {
     if (viewMode.value === 'yaml') yamlNarrowTab.value = 'yaml-result';
     else activeTab.value = 'debug-result';
   }
+  const token = debugGuard.tryStart();
+  if (token === null) return;
   debugging.value = true;
   try {
     const { debugCase } = await import('@/api/cases');
-    debugResult.value = await debugCase(props.projectId, {
+    const result = await debugCase(props.projectId, {
       env_id: envId,
       case_id: props.editingCase?.id ?? null,
       draft_case: draft,
@@ -336,14 +554,23 @@ async function handleRunDebug(): Promise<void> {
       run_data_checks: debugRunDataChecks.value,
       dataset_row_index: hasDdtData.value ? debugRowIndex.value || 0 : 0,
     });
+    if (debugGuard.isCurrent(token)) debugResult.value = result;
   } catch (error) {
-    message.error(extractApiErrorMessage(error));
+    if (debugGuard.isCurrent(token)) message.error(extractApiErrorMessage(error));
   } finally {
-    debugging.value = false;
+    if (debugGuard.finish(token)) debugging.value = false;
   }
 }
 
 async function handleSubmit(): Promise<void> {
+  if (ddtYamlDirty.value) {
+    message.warning('内联 DDT 表格存在未应用的 YAML 草稿，请先点击应用或放弃后再保存用例');
+    return;
+  }
+  if (!canStartCaseSubmit({
+    saving: saving.value,
+    highRiskConfirmOpen: highRiskConfirmOpen.value,
+  })) return;
   let payload: TestCaseCreate;
   try {
     payload =
@@ -402,8 +629,8 @@ async function handleSubmit(): Promise<void> {
       await createCase(props.projectId, payload);
       message.success('用例已创建并持久化 YAML');
     }
-    skipDirtyConfirmOnce.value = true;
-    emit('update:show', false);
+    ddtYamlDirty.value = false;
+    dirtyGuard.completeSave(() => emit('update:show', false));
     emit('saved');
   } catch (error) {
     const highRisk = extractHighRiskReviewDetail(error);
@@ -412,6 +639,7 @@ async function handleSubmit(): Promise<void> {
       return;
     }
     const editingTargetId = props.editingCase?.id ?? null;
+    highRiskConfirmOpen.value = true;
     dialog.warning({
       title: '确认通过高危写操作用例？',
       content: `${highRisk.message}\n${highRisk.high_risk_cases
@@ -438,14 +666,21 @@ async function handleSubmit(): Promise<void> {
             });
             message.success('用例已创建并确认高危风险');
           }
-          skipDirtyConfirmOnce.value = true;
-          emit('update:show', false);
+          ddtYamlDirty.value = false;
+          dirtyGuard.completeSave(() => emit('update:show', false));
           emit('saved');
         } catch (retryError) {
           message.error(extractApiErrorMessage(retryError));
         } finally {
+          highRiskConfirmOpen.value = false;
           saving.value = false;
         }
+      },
+      onNegativeClick: () => {
+        highRiskConfirmOpen.value = false;
+      },
+      onClose: () => {
+        highRiskConfirmOpen.value = false;
       },
     });
   } finally {
@@ -455,25 +690,40 @@ async function handleSubmit(): Promise<void> {
 
 function handleDrawerUpdateShow(nextShow: boolean): void {
   if (nextShow) return emit('update:show', true);
-  if (skipDirtyConfirmOnce.value) {
-    skipDirtyConfirmOnce.value = false;
-    return emit('update:show', false);
-  }
-  if (isFormDirty()) {
+  if (!canCloseCaseDrawer({ saving: saving.value })) return;
+  const action = dirtyGuard.requestClose({
+    saving: saving.value,
+    dirty: isFormDirty(),
+  });
+  if (action === 'blocked') return;
+  if (action === 'confirm-discard') {
     dialog.warning({
       title: '放弃未保存更改？',
       content: '当前用例表单存在未保存的编辑或新增断言，确定直接关闭抽屉吗？',
       positiveText: '放弃并关闭',
       negativeText: '继续编辑',
-      onPositiveClick: () => emit('update:show', false),
+      onPositiveClick: () => {
+        ddtYamlDirty.value = false;
+        emit('update:show', false);
+      },
     });
     return;
   }
+  ddtYamlDirty.value = false;
   emit('update:show', false);
 }
 
 function handleKeydown(evt: KeyboardEvent): void {
-  if (!props.show) return;
+  if (
+    !shouldHandleCaseShortcut({
+      show: props.show,
+      saving: saving.value,
+      debugging: debugging.value,
+      highRiskConfirmOpen: highRiskConfirmOpen.value,
+    })
+  ) {
+    return;
+  }
   if ((evt.ctrlKey || evt.metaKey) && evt.key === 'Enter') {
     evt.preventDefault();
     void handleRunDebug();
@@ -487,6 +737,8 @@ watch(
   () => props.projectId,
   () => {
     resetSupportOnProjectChange();
+    debugGuard.invalidate();
+    debugging.value = false;
     debugEnvId.value = null;
     debugResult.value = null;
   },
@@ -495,15 +747,22 @@ watch(
 watch(
   () => [props.show, props.editingCase, props.initialDraft] as const,
   async ([visible, tc, draft]) => {
+    // 抽屉关闭或重开都必须清零一次性跳过标记，防止跨会话泄漏绕过脏确认
+    dirtyGuard.resetOnDrawerWatch();
     if (focusTimer) {
       clearTimeout(focusTimer);
       focusTimer = null;
     }
+    ddtYamlDirty.value = false;
     if (!visible) return;
     viewMode.value = 'form';
     yamlNarrowTab.value = 'yaml-code';
     yamlSource.value = '';
     yamlBaseline.value = '';
+    yamlDirtyTracker.reset();
+    highRiskConfirmOpen.value = false;
+    debugGuard.invalidate();
+    debugging.value = false;
     activeTab.value = 'request';
     debugResult.value = null;
     prereqCaseIds.value = [];
@@ -572,10 +831,10 @@ onBeforeUnmount(() => {
         <div class="workbench-left">
           <div v-if="viewMode === 'yaml'">
             <NTabs v-if="!isWideWorkbench" v-model:value="yamlNarrowTab" type="line">
-              <NTabPane name="yaml-code" tab="YAML 源码">
+              <NTabPane name="yaml-code" display-directive="show:lazy" tab="YAML 源码">
                 <CodeEditor v-model="yamlSource" language="yaml" min-height="480px" max-height="640px" />
               </NTabPane>
-              <NTabPane name="yaml-result" :tab="`试跑响应${debugResult ? ` (${debugResult.status})` : ''}`">
+              <NTabPane name="yaml-result" display-directive="show:lazy" :tab="`试跑响应${debugResult ? ` (${debugResult.status})` : ''}`">
                 <ResponseInspector :result="debugResult" :loading="debugging" v-on="inspectorHandlers" />
               </NTabPane>
             </NTabs>
@@ -583,7 +842,7 @@ onBeforeUnmount(() => {
           </div>
 
           <NTabs v-else v-model:value="activeTab" type="line">
-            <NTabPane name="request" :tab="`请求与提取${form.extract.length + form.pre_vars.length + form.post_vars.length > 0 ? ` (前置${form.pre_vars.length} / 后置${form.post_vars.length} / 提取${form.extract.length})` : ''}`">
+            <NTabPane name="request" display-directive="show:lazy" :tab="`请求与提取${form.extract.length + form.pre_vars.length + form.post_vars.length > 0 ? ` (前置${form.pre_vars.length} / 后置${form.post_vars.length} / 提取${form.extract.length})` : ''}`">
               <CaseRequestExtractTab
                 ref="requestTabRef" :form="form" :available-variables="availableVariables"
                 :auth-profile-options="authProfileOptions"
@@ -593,7 +852,7 @@ onBeforeUnmount(() => {
                 @remove-extract="(idx) => form.extract.splice(idx, 1)"
               />
             </NTabPane>
-            <NTabPane name="assertions" :tab="`断言与 DDT${form.assertions.length + form.data_checks.length > 0 ? ` (${form.assertions.length + form.data_checks.length})` : ''}`">
+            <NTabPane name="assertions" display-directive="show:lazy" :tab="`断言与 DDT${form.assertions.length + form.data_checks.length > 0 ? ` (${form.assertions.length + form.data_checks.length})` : ''}`">
               <CaseAssertionsDdtTab
                 :assertions="form.assertions" :data-checks="form.data_checks" :data-source-options="dataSourceOptions"
                 :data-file="form.data_file" :parameters="form.parameters"
@@ -603,12 +862,13 @@ onBeforeUnmount(() => {
                 @update:data-checks="(val) => (form.data_checks = val)"
                 @update:data-file="(val) => (form.data_file = val)"
                 @update:parameters="(val) => (form.parameters = val)"
+                @update:ddt-yaml-dirty="ddtYamlDirty = $event"
               />
             </NTabPane>
-            <NTabPane name="elements" tab="八大要素">
+            <NTabPane name="elements" display-directive="show:lazy" tab="八大要素">
               <CaseElementsTab :form="form" :endpoint-options="endpointOptions" @patch="patchForm" />
             </NTabPane>
-            <NTabPane name="advanced" :tab="`高阶策略${formConflicts.length > 0 ? ' (!)' : activeStrategyCount > 0 ? ` (${activeStrategyCount})` : ''}`">
+            <NTabPane name="advanced" display-directive="show:lazy" :tab="`高阶策略${formConflicts.length > 0 ? ' (!)' : activeStrategyCount > 0 ? ` (${activeStrategyCount})` : ''}`">
               <CaseAdvancedPanel
                 v-model="form.advanced" :has-parameters="form.parameters.length > 0"
                 :has-data-file="Boolean(form.data_file)"
@@ -620,7 +880,7 @@ onBeforeUnmount(() => {
                 :available-variables="availableVariables"
               />
             </NTabPane>
-            <NTabPane v-if="!isWideWorkbench" name="debug-result" :tab="`试跑响应${debugResult ? ` (${debugResult.status})` : ''}`">
+            <NTabPane v-if="!isWideWorkbench" name="debug-result" display-directive="show:lazy" :tab="`试跑响应${debugResult ? ` (${debugResult.status})` : ''}`">
               <ResponseInspector :result="debugResult" :loading="debugging" v-on="inspectorHandlers" />
             </NTabPane>
           </NTabs>

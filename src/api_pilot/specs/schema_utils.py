@@ -5,7 +5,61 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 from typing import Any
+
+_MAX_SAMPLE_STR_LEN = 1024
+_MAX_SAFE_NUM = 1e12
+
+
+def _is_finite_number(value: Any) -> bool:
+    """仅接受非 bool 且有限的 int/float，避免畸形约束触发异常或溢出。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
+
+
+def _clamp_safe_number(value: float) -> float:
+    if value > _MAX_SAFE_NUM:
+        return _MAX_SAFE_NUM
+    if value < -_MAX_SAFE_NUM:
+        return -_MAX_SAFE_NUM
+    return value
+
+
+def _parse_length_bound(value: Any, *, minimum: int) -> int | None:
+    """解析 minLength/maxLength 类约束，排除 bool 并裁剪到安全上限。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        if value < minimum:
+            return None
+        return min(value, _MAX_SAMPLE_STR_LEN)
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < minimum:
+            return None
+        if value >= _MAX_SAMPLE_STR_LEN:
+            return _MAX_SAMPLE_STR_LEN
+        return int(value)
+    return None
+
+
+def _parse_min_items(value: Any) -> int:
+    """将 minItems 安全裁剪到 [1, 5]，非法或畸形输入回退 1。"""
+    if isinstance(value, bool):
+        return 1
+    if isinstance(value, int):
+        return min(max(value, 1), 5)
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 1:
+            return 1
+        if value >= 5:
+            return 5
+        return int(value)
+    return 1
 
 
 def resolve_schema_type(schema: dict[str, Any]) -> str:
@@ -101,39 +155,46 @@ def sample_valid_value(schema: Any, *, field_name: str = "", _depth: int = 0) ->
         minimum = schema.get("minimum")
         exc_min = schema.get("exclusiveMinimum")
         multiple_of = schema.get("multipleOf")
-        if isinstance(exc_min, (int, float)):
-            val = int(exc_min) + 1
-        elif isinstance(minimum, (int, float)):
-            val = max(1, int(minimum))
+        if _is_finite_number(exc_min):
+            val = int(_clamp_safe_number(float(exc_min))) + 1
+        elif _is_finite_number(minimum):
+            val = max(1, int(_clamp_safe_number(float(minimum))))
         else:
             val = 1
-        if isinstance(multiple_of, int) and multiple_of > 1:
-            rem = val % multiple_of
-            if rem != 0:
-                val += multiple_of - rem
+        if _is_finite_number(multiple_of) and isinstance(multiple_of, int):
+            if multiple_of > 1:
+                rem = val % multiple_of
+                if rem != 0:
+                    val += multiple_of - rem
         return val
 
     if schema_type == "number":
         minimum = schema.get("minimum")
         exc_min = schema.get("exclusiveMinimum")
         multiple_of = schema.get("multipleOf")
-        if isinstance(exc_min, (int, float)):
-            fval = float(exc_min) + 1.0
-        elif isinstance(minimum, (int, float)):
-            fval = max(1.0, float(minimum))
+        if _is_finite_number(exc_min):
+            fval = _clamp_safe_number(float(exc_min)) + 1.0
+        elif _is_finite_number(minimum):
+            fval = max(1.0, _clamp_safe_number(float(minimum)))
         else:
             fval = 10.5
-        if isinstance(multiple_of, (int, float)) and multiple_of > 0:
-            steps = max(1, int(round(fval / float(multiple_of))))
-            fval = round(steps * float(multiple_of), 6)
+        if _is_finite_number(multiple_of) and multiple_of > 0:
+            try:
+                ratio = fval / float(multiple_of)
+                if math.isfinite(ratio):
+                    steps = max(1, int(round(ratio)))
+                    candidate = round(steps * float(multiple_of), 6)
+                    if math.isfinite(candidate):
+                        fval = candidate
+            except (OverflowError, ValueError, ZeroDivisionError):
+                pass
         return fval
 
     if schema_type == "boolean":
         return True
 
     if schema_type == "array":
-        min_items = int(schema.get("minItems") or 1)
-        count = max(1, min(min_items, 5))
+        count = _parse_min_items(schema.get("minItems"))
         item_schema = schema.get("items")
         if schema.get("uniqueItems") and count > 1:
             items: list[Any] = []
@@ -168,8 +229,13 @@ def sample_valid_value(schema: Any, *, field_name: str = "", _depth: int = 0) ->
     fmt = str(schema.get("format", "")).lower()
     raw_min_len = schema.get("minLength")
     raw_max_len = schema.get("maxLength")
-    min_len = int(raw_min_len) if isinstance(raw_min_len, int) and raw_min_len > 0 else 1
-    max_len = int(raw_max_len) if isinstance(raw_max_len, int) and raw_max_len >= 0 else None
+    parsed_min_len = _parse_length_bound(raw_min_len, minimum=1)
+    min_len = parsed_min_len if parsed_min_len is not None else 1
+    max_len = _parse_length_bound(raw_max_len, minimum=0)
+    if max_len is not None and min_len > max_len:
+        if max_len == 0:
+            return ""
+        min_len = max(1, max_len)
 
     if fmt == "email" or "email" in lowered:
         if max_len is not None and max_len < 30:
@@ -203,7 +269,9 @@ def sample_valid_value(schema: Any, *, field_name: str = "", _depth: int = 0) ->
         target_len = max(min_len, min(eff_max, 12))
         if target_len <= 256:
             return f"{{{{$random_str({target_len})}}}}"
-        return ("a" * (target_len - 12)) + "{{$random_str(12)}}"
+        placeholder = "{{$random_str(12)}}"
+        pad_len = max(0, target_len - len(placeholder))
+        return ("a" * pad_len) + placeholder
 
     eff_max = max_len if max_len is not None else 64
     prefix = f"{field_name or 'val'}_"
@@ -214,7 +282,9 @@ def sample_valid_value(schema: Any, *, field_name: str = "", _depth: int = 0) ->
         target_len = min(min_len, max(min_len, eff_max))
         if target_len <= 256:
             return f"{{{{$random_str({target_len})}}}}"
-        return ("a" * (target_len - 12)) + "{{$random_str(12)}}"
+        placeholder = "{{$random_str(12)}}"
+        pad_len = max(0, target_len - len(placeholder))
+        return ("a" * pad_len) + placeholder
     if eff_max < 12:
         target_len = max(min_len, min(eff_max, 8))
         return f"{{{{$random_str({max(1, target_len)})}}}}"

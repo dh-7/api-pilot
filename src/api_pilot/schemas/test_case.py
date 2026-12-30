@@ -13,6 +13,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -87,6 +88,79 @@ _PRIORITY_BY_CASE_TYPE: dict[CaseType, CasePriority] = {
     "boundary": "P2",
     "performance": "P2",
 }
+_MAX_ASSERTION_EXPECTED_BYTES = 131_072
+_MAX_REQUEST_MAP_ITEMS = 100
+_MAX_REQUEST_MAP_BYTES = 65_536
+_MAX_REQUEST_BODY_BYTES = 1_048_576
+_MAX_TEXT_LIST_ITEMS = 50
+_MAX_TEXT_LIST_ITEM_CHARS = 1000
+_MAX_EXPECTED_RESULT_CHARS = 4000
+_MAX_CASE_JSON_BYTES = 1_048_576
+_MAX_PARAMETERS_ITEMS = 200
+_MAX_COVERAGE_POINTS = 100
+_MAX_DEPENDS_ON = 100
+_MAX_EXTRACT_RULES = 50
+_MAX_ASSERTIONS = 100
+_MAX_DATA_FILE_ROWS = 500
+_MAX_DATA_FILE_BYTES = 2 * 1024 * 1024
+_MAX_BATCH_REVIEW_CASE_IDS = 200
+_MAX_FLOW_ENDPOINTS = 50
+_MAX_GRAPHQL_VARIABLES_BYTES = 512 * 1024
+
+
+_MAX_JSON_PAYLOAD_DEPTH = 64
+
+
+def _check_json_payload_bytes(value: Any, *, max_bytes: int, field_name: str) -> None:
+    """校验 JSON 载荷嵌套深度与序列化后的 UTF-8 字节数不超过上限并防范递归溢出。"""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            next_depth = depth + 1
+            if next_depth > _MAX_JSON_PAYLOAD_DEPTH:
+                raise ValueError(
+                    f"{field_name} exceeds maximum JSON nesting depth "
+                    f"({_MAX_JSON_PAYLOAD_DEPTH})"
+                )
+            for child in node.values():
+                if isinstance(child, (dict, list, tuple)):
+                    stack.append((child, next_depth))
+        elif isinstance(node, (list, tuple)):
+            next_depth = depth + 1
+            if next_depth > _MAX_JSON_PAYLOAD_DEPTH:
+                raise ValueError(
+                    f"{field_name} exceeds maximum JSON nesting depth "
+                    f"({_MAX_JSON_PAYLOAD_DEPTH})"
+                )
+            for child in node:
+                if isinstance(child, (dict, list, tuple)):
+                    stack.append((child, next_depth))
+    try:
+        serialized = json.dumps(value, ensure_ascii=False, default=str)
+    except (RecursionError, ValueError, TypeError) as exc:
+        raise ValueError(
+            f"{field_name} must be JSON serializable without recursion overflow"
+        ) from exc
+    if len(serialized.encode("utf-8")) > max_bytes:
+        raise ValueError(
+            f"{field_name} exceeds maximum serialized size of {max_bytes} bytes"
+        )
+
+
+def _check_text_list_items(value: list[str], *, field_name: str) -> list[str]:
+    """校验字符串列表的条目数量与单条最大长度。"""
+    if len(value) > _MAX_TEXT_LIST_ITEMS:
+        raise ValueError(
+            f"{field_name} cannot exceed {_MAX_TEXT_LIST_ITEMS} entries"
+        )
+    for idx, item in enumerate(value):
+        if len(item) > _MAX_TEXT_LIST_ITEM_CHARS:
+            raise ValueError(
+                f"{field_name}[{idx}] must be at most "
+                f"{_MAX_TEXT_LIST_ITEM_CHARS} characters"
+            )
+    return value
 
 
 def normalize_module_path(raw: str | None) -> str:
@@ -315,19 +389,43 @@ class RetryPolicy(BaseModel):
     backoff_ms: int = Field(default=200, ge=50, le=10_000)
     backoff_multiplier: float = Field(default=2.0, ge=1.0, le=5.0)
     retry_on_network_error: bool = True
-    retry_on_status_codes: list[int] = Field(default_factory=lambda: [502, 503, 504])
+    retry_on_status_codes: list[int] = Field(
+        default_factory=lambda: [502, 503, 504],
+        max_length=20,
+    )
     allow_non_idempotent: bool = False
+
+    @field_validator("retry_on_status_codes")
+    @classmethod
+    def _validate_status_codes(cls, value: list[int]) -> list[int]:
+        for code in value:
+            if (
+                not isinstance(code, int)
+                or isinstance(code, bool)
+                or not 100 <= code <= 599
+            ):
+                raise ValueError(
+                    "retry_on_status_codes items must be valid HTTP status codes "
+                    "(100-599)"
+                )
+        return value
 
 
 class AssertionRule(BaseModel):
     """Structured response assertion rule."""
 
     type: AssertionType
-    target: str = ""
+    target: str = Field(default="", max_length=500)
     expected: Any = None
 
     @model_validator(mode="after")
     def _validate_assertion_expected(self) -> "AssertionRule":
+        if self.expected is not None:
+            _check_json_payload_bytes(
+                self.expected,
+                max_bytes=_MAX_ASSERTION_EXPECTED_BYTES,
+                field_name="expected",
+            )
         if self.type == "jsonpath_in":
             if not isinstance(self.expected, list) or len(self.expected) == 0:
                 raise ValueError("jsonpath_in requires a non-empty list as expected")
@@ -339,7 +437,7 @@ class PollConfig(BaseModel):
 
     interval_ms: int = Field(default=500, ge=50, le=30_000)
     timeout_ms: int = Field(default=15_000, ge=200, le=300_000)
-    until_assertions: list[AssertionRule] = Field(min_length=1)
+    until_assertions: list[AssertionRule] = Field(min_length=1, max_length=20)
 
 
 class GraphQLRequestSpec(BaseModel):
@@ -366,6 +464,16 @@ class GraphQLRequestSpec(BaseModel):
             return None
         cleaned = value.strip()
         return cleaned or None
+
+    @field_validator("variables")
+    @classmethod
+    def _check_variables_limits(cls, value: dict[str, Any]) -> dict[str, Any]:
+        _check_json_payload_bytes(
+            value,
+            max_bytes=_MAX_GRAPHQL_VARIABLES_BYTES,
+            field_name="variables",
+        )
+        return value
 
 
 _WS_SUBPROTOCOL_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
@@ -395,9 +503,14 @@ class WebSocketStepSpec(BaseModel):
             if "data" not in self.model_fields_set:
                 raise ValueError("send_json requires a data payload")
             try:
-                json.dumps(self.data, ensure_ascii=False, allow_nan=False)
-            except (TypeError, ValueError) as exc:
+                serialized = json.dumps(self.data, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError, RecursionError) as exc:
                 raise ValueError("send_json data must be JSON serializable") from exc
+            if len(serialized.encode("utf-8")) > _MAX_WS_STEP_TEXT_CHARS:
+                raise ValueError(
+                    "send_json data must be at most "
+                    f"{_MAX_WS_STEP_TEXT_CHARS} bytes when serialized"
+                )
         elif self.action == "wait_ms":
             if (
                 not isinstance(self.data, int)
@@ -450,7 +563,7 @@ class RequestSpec(BaseModel):
     json_body: Any = None
     form_body: dict[str, Any] | None = None
     multipart_body: dict[str, Any] | None = None
-    raw_body: str | None = None
+    raw_body: str | None = Field(default=None, max_length=1_048_576)
     graphql: GraphQLRequestSpec | None = None
     timeout_ms: int | None = Field(default=None, ge=100, le=300_000)
     stream_mode: Literal["sse"] | None = None
@@ -479,6 +592,32 @@ class RequestSpec(BaseModel):
         if normalized not in ALLOWED_HTTP_METHODS:
             raise ValueError(f"Unsupported HTTP method: {value}")
         return normalized
+
+    @field_validator("headers", "cookies", "query")
+    @classmethod
+    def _check_request_maps(
+        cls, value: dict[str, Any], info: ValidationInfo
+    ) -> dict[str, Any]:
+        field_name = info.field_name or "field"
+        if len(value) > _MAX_REQUEST_MAP_ITEMS:
+            raise ValueError(
+                f"{field_name} cannot exceed {_MAX_REQUEST_MAP_ITEMS} entries"
+            )
+        _check_json_payload_bytes(
+            value, max_bytes=_MAX_REQUEST_MAP_BYTES, field_name=field_name
+        )
+        return value
+
+    @field_validator("json_body", "form_body", "multipart_body")
+    @classmethod
+    def _check_request_body_sizes(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return value
+        field_name = info.field_name or "field"
+        _check_json_payload_bytes(
+            value, max_bytes=_MAX_REQUEST_BODY_BYTES, field_name=field_name
+        )
+        return value
 
     @model_validator(mode="after")
     def _validate_exclusive_modes(self) -> "RequestSpec":
@@ -727,15 +866,17 @@ class TestCaseSpec(BaseModel):
     case_type: CaseType
     priority: CasePriority | None = None
     phase: CasePhase = "main"
-    preconditions: list[str] = Field(default_factory=list)
-    steps: list[str] = Field(default_factory=list)
+    preconditions: list[str] = Field(default_factory=list, max_length=_MAX_TEXT_LIST_ITEMS)
+    steps: list[str] = Field(default_factory=list, max_length=_MAX_TEXT_LIST_ITEMS)
     test_data: dict[str, Any] = Field(default_factory=dict)
-    expected_result: str = Field(default="")
-    parameters: list[dict[str, Any]] = Field(default_factory=list)
+    expected_result: str = Field(default="", max_length=_MAX_EXPECTED_RESULT_CHARS)
+    parameters: list[dict[str, Any]] = Field(
+        default_factory=list, max_length=_MAX_PARAMETERS_ITEMS
+    )
     data_file: str | None = Field(default=None, max_length=500)
     load_profile: LoadProfile | None = None
-    coverage_points: list[str] = Field(default_factory=list)
-    depends_on: list[str] = Field(default_factory=list)
+    coverage_points: list[str] = Field(default_factory=list, max_length=_MAX_COVERAGE_POINTS)
+    depends_on: list[str] = Field(default_factory=list, max_length=_MAX_DEPENDS_ON)
     skip_if: SkipCondition | None = None
     for_each: ForEachSpec | None = None
     auth_profile: str | None = Field(default=None, max_length=64)
@@ -744,8 +885,8 @@ class TestCaseSpec(BaseModel):
     post_vars: list[PreVarStep] = Field(default_factory=list, max_length=MAX_CASE_POST_VARS)
     contract_key: str | None = Field(default=None, max_length=255)
     request: RequestSpec
-    extract: list[ExtractRule] = Field(default_factory=list)
-    assertions: list[AssertionRule] = Field(default_factory=list)
+    extract: list[ExtractRule] = Field(default_factory=list, max_length=_MAX_EXTRACT_RULES)
+    assertions: list[AssertionRule] = Field(default_factory=list, max_length=_MAX_ASSERTIONS)
 
     @field_validator("pre_vars")
     @classmethod
@@ -774,6 +915,29 @@ class TestCaseSpec(BaseModel):
             return [str(item).strip() for item in value if str(item).strip()]
         raise ValueError("must be a list of strings")
 
+    @field_validator("preconditions", "steps")
+    @classmethod
+    def _check_text_list_limits(cls, value: list[str], info: ValidationInfo) -> list[str]:
+        return _check_text_list_items(value, field_name=info.field_name or "field")
+
+    @field_validator("test_data")
+    @classmethod
+    def _check_test_data_size(cls, value: dict[str, Any]) -> dict[str, Any]:
+        _check_json_payload_bytes(
+            value, max_bytes=_MAX_CASE_JSON_BYTES, field_name="test_data"
+        )
+        return value
+
+    @field_validator("parameters")
+    @classmethod
+    def _check_parameters_size(
+        cls, value: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        _check_json_payload_bytes(
+            value, max_bytes=_MAX_CASE_JSON_BYTES, field_name="parameters"
+        )
+        return value
+
     @model_validator(mode="after")
     def _populate_eight_element_defaults(self) -> "TestCaseSpec":
         cleaned_module = normalize_module_path(self.module)
@@ -789,7 +953,8 @@ class TestCaseSpec(BaseModel):
         if not self.test_data:
             self.test_data = build_default_test_data(self.request)
         if not self.expected_result.strip():
-            self.expected_result = build_default_expected_result(self.assertions)
+            default_expected = build_default_expected_result(self.assertions)
+            self.expected_result = default_expected[:_MAX_EXPECTED_RESULT_CHARS]
         else:
             self.expected_result = self.expected_result.strip()
         self.case_code = self.case_code.strip()
@@ -854,15 +1019,19 @@ class TestCaseUpdate(BaseModel):
     case_type: CaseType | None = None
     priority: CasePriority | None = None
     phase: CasePhase | None = None
-    preconditions: list[str] | None = None
-    steps: list[str] | None = None
+    preconditions: list[str] | None = Field(default=None, max_length=_MAX_TEXT_LIST_ITEMS)
+    steps: list[str] | None = Field(default=None, max_length=_MAX_TEXT_LIST_ITEMS)
     test_data: dict[str, Any] | None = None
-    expected_result: str | None = Field(default=None, min_length=1)
-    parameters: list[dict[str, Any]] | None = None
+    expected_result: str | None = Field(
+        default=None, min_length=1, max_length=_MAX_EXPECTED_RESULT_CHARS
+    )
+    parameters: list[dict[str, Any]] | None = Field(
+        default=None, max_length=_MAX_PARAMETERS_ITEMS
+    )
     data_file: str | None = Field(default=None, max_length=500)
     load_profile: LoadProfile | None = None
-    coverage_points: list[str] | None = None
-    depends_on: list[str] | None = None
+    coverage_points: list[str] | None = Field(default=None, max_length=_MAX_COVERAGE_POINTS)
+    depends_on: list[str] | None = Field(default=None, max_length=_MAX_DEPENDS_ON)
     skip_if: SkipCondition | None = None
     for_each: ForEachSpec | None = None
     auth_profile: str | None = Field(default=None, max_length=64)
@@ -884,8 +1053,42 @@ class TestCaseUpdate(BaseModel):
         if value is None:
             return None
         return validate_case_post_vars(value)
-    extract: list[ExtractRule] | None = None
-    assertions: list[AssertionRule] | None = None
+
+    @field_validator("preconditions", "steps")
+    @classmethod
+    def _check_update_text_list_limits(
+        cls, value: list[str] | None, info: ValidationInfo
+    ) -> list[str] | None:
+        if value is None:
+            return None
+        return _check_text_list_items(value, field_name=info.field_name or "field")
+
+    @field_validator("test_data")
+    @classmethod
+    def _check_update_test_data_size(
+        cls, value: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        _check_json_payload_bytes(
+            value, max_bytes=_MAX_CASE_JSON_BYTES, field_name="test_data"
+        )
+        return value
+
+    @field_validator("parameters")
+    @classmethod
+    def _check_update_parameters_size(
+        cls, value: list[dict[str, Any]] | None
+    ) -> list[dict[str, Any]] | None:
+        if value is None:
+            return None
+        _check_json_payload_bytes(
+            value, max_bytes=_MAX_CASE_JSON_BYTES, field_name="parameters"
+        )
+        return value
+
+    extract: list[ExtractRule] | None = Field(default=None, max_length=_MAX_EXTRACT_RULES)
+    assertions: list[AssertionRule] | None = Field(default=None, max_length=_MAX_ASSERTIONS)
     is_ai_generated: bool | None = None
     review_status: CaseReviewStatus | None = None
     acknowledge_high_risk: bool = False
@@ -901,6 +1104,37 @@ class TestCaseUpdate(BaseModel):
         if value is None:
             return None
         return normalize_module_path(value) or "default"
+
+    @model_validator(mode="after")
+    def _reject_explicit_null_non_nullable(self) -> "TestCaseUpdate":
+        """拒绝将数据库 NOT NULL 列显式更新为 None；可空列保留清空语义。"""
+        non_nullable = (
+            "case_code",
+            "module",
+            "name",
+            "case_type",
+            "priority",
+            "phase",
+            "preconditions",
+            "steps",
+            "test_data",
+            "expected_result",
+            "parameters",
+            "coverage_points",
+            "depends_on",
+            "data_checks",
+            "pre_vars",
+            "post_vars",
+            "request",
+            "extract",
+            "assertions",
+            "is_ai_generated",
+            "review_status",
+        )
+        for field_name in non_nullable:
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"Field '{field_name}' cannot be null")
+        return self
 
 
 class TestCaseRead(BaseModel):
@@ -970,7 +1204,7 @@ class TestCaseBatchReviewRequest(BaseModel):
 
     __test__ = False
 
-    case_ids: list[int] = Field(min_length=1)
+    case_ids: list[int] = Field(min_length=1, max_length=_MAX_BATCH_REVIEW_CASE_IDS)
     review_status: Literal["approved", "rejected"]
     comment: str | None = Field(default=None, max_length=500)
     acknowledge_high_risk: bool = False
@@ -989,7 +1223,17 @@ class TestCaseBatchReviewResponse(BaseModel):
 class DataFileUpsert(BaseModel):
     """Payload to create or replace a project DDT YAML data file."""
 
-    rows: list[dict[str, Any]] = Field(min_length=1)
+    rows: list[dict[str, Any]] = Field(
+        min_length=1, max_length=_MAX_DATA_FILE_ROWS
+    )
+
+    @field_validator("rows")
+    @classmethod
+    def _check_rows_size(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        _check_json_payload_bytes(
+            value, max_bytes=_MAX_DATA_FILE_BYTES, field_name="rows"
+        )
+        return value
 
 
 class DataFileSummary(BaseModel):
@@ -1105,7 +1349,7 @@ class GenerateCasesResponse(BaseModel):
 class GenerateFlowRequest(BaseModel):
     """Request payload for AI-assisted chained multi-endpoint flow generation."""
 
-    endpoint_ids: list[int] = Field(min_length=1)
+    endpoint_ids: list[int] = Field(min_length=1, max_length=_MAX_FLOW_ENDPOINTS)
     scenario: str | None = Field(default=None, max_length=1000)
     flow_mode: FlowMode = "functional"
     auto_order: bool = False
@@ -1153,15 +1397,15 @@ class CaseDebugDraft(BaseModel):
     name: str = Field(default="调试草稿", max_length=255)
     endpoint_id: int | None = None
     request: RequestSpec
-    extract: list[ExtractRule] = Field(default_factory=list)
-    assertions: list[AssertionRule] = Field(default_factory=list)
+    extract: list[ExtractRule] = Field(default_factory=list, max_length=_MAX_EXTRACT_RULES)
+    assertions: list[AssertionRule] = Field(default_factory=list, max_length=_MAX_ASSERTIONS)
     skip_if: SkipCondition | None = None
     for_each: ForEachSpec | None = None
     auth_profile: str | None = Field(default=None, max_length=64)
-    data_checks: list[DataCheckRule] = Field(default_factory=list, max_length=10)
+    data_checks: list[DataCheckRule] = Field(default_factory=list, max_length=20)
     pre_vars: list[PreVarStep] = Field(default_factory=list, max_length=MAX_CASE_PRE_VARS)
     post_vars: list[PreVarStep] = Field(default_factory=list, max_length=MAX_CASE_POST_VARS)
-    parameters: list[dict[str, Any]] = Field(default_factory=list)
+    parameters: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
 
     @field_validator("pre_vars")
     @classmethod
@@ -1172,6 +1416,16 @@ class CaseDebugDraft(BaseModel):
     @classmethod
     def _check_draft_post_vars(cls, value: list[PreVarStep]) -> list[PreVarStep]:
         return validate_case_post_vars(value)
+
+    @field_validator("parameters")
+    @classmethod
+    def _check_draft_parameters_limits(
+        cls, value: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        _check_json_payload_bytes(
+            value, max_bytes=_MAX_CASE_JSON_BYTES, field_name="parameters"
+        )
+        return value
     data_file: str | None = Field(default=None, max_length=500)
     load_profile: LoadProfile | None = None
 

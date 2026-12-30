@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import secrets
 import shutil
 import time
 import zipfile
@@ -14,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
 import pytest
@@ -735,13 +737,35 @@ def test_wp4_manual_backup_returns_409_when_locked(tmp_path: Path) -> None:
         engine.dispose()
 
 
+def _pg_libpq_url(url: str) -> str:
+    """将 SQLAlchemy 风格 PostgreSQL DSN 转为 psycopg/libpq 可直接解析的连接串。"""
+    parts = urlsplit(url)
+    scheme = parts.scheme.split("+", 1)[0]
+    return urlunsplit((scheme, parts.netloc, parts.path, parts.query, parts.fragment))
+
+
+def _pg_replace_database(url: str, database: str) -> str:
+    parts = urlsplit(url)
+    return urlunsplit(
+        (parts.scheme, parts.netloc, f"/{database}", parts.query, parts.fragment)
+    )
+
+
 def test_wp4_real_pg16_dump_and_restore_roundtrip(tmp_path: Path) -> None:
     """在具备真实 PostgreSQL 16 与 pg_dump/pg_restore 的 CI 环境验证备份恢复往返。"""
-    pg_url = os.environ.get("APIPILOT_TEST_PG_URL") or os.environ.get("DATABASE_URL") or ""
-    if not pg_url.lower().startswith("postgresql"):
-        pytest.skip("PostgreSQL URL not configured")
+    pg_url = (os.environ.get("APIPILOT_TEST_PG_URL") or "").strip()
+    if not pg_url:
+        pytest.skip("APIPILOT_TEST_PG_URL not configured")
+    source_parts = urlsplit(pg_url)
+    if source_parts.scheme.split("+", 1)[0] not in {"postgresql", "postgres"}:
+        pytest.skip("APIPILOT_TEST_PG_URL is not a PostgreSQL URL")
     if not (shutil.which("pg_dump") and shutil.which("pg_restore")):
         pytest.skip("pg_dump/pg_restore not installed in PATH")
+    source_db = unquote(source_parts.path.lstrip("/"))
+    assert source_db, "APIPILOT_TEST_PG_URL 缺少数据库名"
+    assert "test" in source_db.lower(), (
+        f"APIPILOT_TEST_PG_URL 源库名必须包含 'test' 防误伤非测试库: {source_db!r}"
+    )
     settings = _make_p24_settings(tmp_path, database_url=pg_url)
     record = create_online_backup(
         database_url=pg_url,
@@ -749,13 +773,80 @@ def test_wp4_real_pg16_dump_and_restore_roundtrip(tmp_path: Path) -> None:
         cases_dir=Path(settings.cases_dir),
         settings=settings,
     )
-    res = restore_from_backup(
-        tmp_path / "pg_rt_backups" / record.filename,
-        database_url=pg_url,
-        cases_dir=tmp_path / "pg_rt_cases",
-        dry_run=False,
-    )
-    assert res["restored"] is True
+    admin_url = _pg_libpq_url(pg_url)
+    tmp_db = f"apipilot_restore_tmp_{secrets.token_hex(4)}"
+    restore_url = _pg_replace_database(pg_url, tmp_db)
+
+    import psycopg
+    from psycopg import sql as pg_sql
+
+    with psycopg.connect(admin_url, autocommit=True) as admin_conn:
+        with admin_conn.cursor() as cur:
+            cur.execute(
+                pg_sql.SQL("CREATE DATABASE {}").format(pg_sql.Identifier(tmp_db))
+            )
+    try:
+        with psycopg.connect(admin_url, autocommit=True) as src_conn:
+            with src_conn.cursor() as cur:
+                cur.execute("SELECT current_database()")
+                row = cur.fetchone()
+                assert row is not None and row[0] == source_db
+                cur.execute(
+                    "SELECT count(*) FROM information_schema.tables "
+                    "WHERE table_schema = 'public'"
+                )
+                count_row = cur.fetchone()
+                assert count_row is not None
+                source_tables_before = int(count_row[0])
+
+        res = restore_from_backup(
+            tmp_path / "pg_rt_backups" / record.filename,
+            database_url=restore_url,
+            cases_dir=tmp_path / "pg_rt_cases",
+            dry_run=False,
+        )
+        assert res["restored"] is True
+
+        with psycopg.connect(
+            _pg_libpq_url(restore_url), autocommit=True
+        ) as dst_conn:
+            with dst_conn.cursor() as cur:
+                cur.execute("SELECT current_database()")
+                row = cur.fetchone()
+                assert row is not None and row[0] == tmp_db
+                cur.execute(
+                    "SELECT count(*) FROM information_schema.tables "
+                    "WHERE table_schema = 'public'"
+                )
+                count_row = cur.fetchone()
+                assert count_row is not None
+                assert int(count_row[0]) == source_tables_before
+
+        with psycopg.connect(admin_url, autocommit=True) as src_conn:
+            with src_conn.cursor() as cur:
+                cur.execute("SELECT current_database()")
+                row = cur.fetchone()
+                assert row is not None and row[0] == source_db
+                cur.execute(
+                    "SELECT count(*) FROM information_schema.tables "
+                    "WHERE table_schema = 'public'"
+                )
+                count_row = cur.fetchone()
+                assert count_row is not None
+                assert int(count_row[0]) == source_tables_before
+    finally:
+        with psycopg.connect(admin_url, autocommit=True) as admin_conn:
+            with admin_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = %s AND pid <> pg_backend_pid()",
+                    (tmp_db,),
+                )
+                cur.execute(
+                    pg_sql.SQL("DROP DATABASE IF EXISTS {}").format(
+                        pg_sql.Identifier(tmp_db)
+                    )
+                )
 
 
 # ---------------------------------------------------------------------------

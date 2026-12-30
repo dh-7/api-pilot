@@ -44,8 +44,6 @@ const STRING_LITERAL_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
   'sse_any_data_contains',
   'sse_concat_contains',
   'ws_any_message_contains',
-  'var_eq',
-  'var_contains',
 ]);
 
 // 混合类型断言：需要保留 string vs number/bool/null/object 差异的断言类型
@@ -58,8 +56,13 @@ const TYPED_VALUE_ASSERTION_TYPES: ReadonlySet<AssertionType> = new Set([
   'jsonpath_in',
   'sse_last_jsonpath_eq',
   'ws_last_jsonpath_eq',
+  'var_eq',
+  'var_contains',
   'var_jsonpath_eq',
 ]);
+
+// JSON 数字字面量：不接纳前导零（如 007 保持为字符串，兼容历史变量断言输入）
+const NUMERIC_LITERAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 
 function looksLikeNonStringLiteral(raw: string): boolean {
   const trimmed = raw.trim();
@@ -82,7 +85,11 @@ function looksLikeNonStringLiteral(raw: string): boolean {
 }
 
 export function formatExpectedForInput(val: unknown, type?: AssertionType): string {
-  if (val === null || val === undefined) return '';
+  if (val === null) {
+    // 混合类型断言用 JSON null 字面量保留原生 null，避免与空字符串 '' 混淆
+    return type && TYPED_VALUE_ASSERTION_TYPES.has(type) ? 'null' : '';
+  }
+  if (val === undefined) return '';
   if (typeof val === 'string') {
     if (type && TYPED_VALUE_ASSERTION_TYPES.has(type) && looksLikeNonStringLiteral(val)) {
       return JSON.stringify(val);
@@ -138,7 +145,7 @@ export function parseExpectedValue(raw: string, type: AssertionType): unknown {
   if (trimmed === 'true') return true;
   if (trimmed === 'false') return false;
   if (trimmed === 'null') return null;
-  if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if (NUMERIC_LITERAL_RE.test(trimmed)) return Number(trimmed);
   if (
     (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
     (trimmed.startsWith('[') && trimmed.endsWith(']'))

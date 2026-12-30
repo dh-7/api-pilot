@@ -15,7 +15,11 @@ import httpx
 from api_pilot.cli.common import EXIT_CONFIG_ERROR, EXIT_SUCCESS
 from api_pilot.context_sync.builder import scan_repo_domain_context
 from api_pilot.context_sync.python_ast_scanner import normalize_route_path
-from api_pilot.core.sec.redact import _redact_inline_secret_text, redact_sensitive_payload
+from api_pilot.core.sec.redact import (
+    _redact_inline_secret_text,
+    bounded_json_loads,
+    redact_sensitive_payload,
+)
 from api_pilot.core.sec.ssrf import SSRFBlockedError, create_ssrf_safe_httpx_client
 from api_pilot.mcp_server.config import McpConfigError, validate_apipilot_server_url
 
@@ -65,12 +69,20 @@ def register_context_subparser(sub: argparse._SubParsersAction[argparse.Argument
     )
 
 
-def _sanitize_output(value: Any, *, secret_values: tuple[str, ...]) -> Any:
+def _sanitize_output(
+    value: Any,
+    *,
+    secret_values: tuple[str, ...],
+    _depth: int = 0,
+    max_depth: int = 64,
+) -> Any:
     """对内存输出/落盘/打印结果统一执行脱敏，绝不回显 Token 或内联凭据。
 
     仅处理字符串值而不按字典键名掩码，避免形如 `GET /auth/token` 的路由键被误判为敏感字段。
     """
 
+    if _depth > max_depth:
+        return "[TRUNCATED_DEPTH]"
     if isinstance(value, str):
         stripped = redact_sensitive_payload(
             value,
@@ -79,10 +91,23 @@ def _sanitize_output(value: Any, *, secret_values: tuple[str, ...]) -> Any:
         )
         return _redact_inline_secret_text(str(stripped))
     if isinstance(value, list):
-        return [_sanitize_output(item, secret_values=secret_values) for item in value]
+        return [
+            _sanitize_output(
+                item,
+                secret_values=secret_values,
+                _depth=_depth + 1,
+                max_depth=max_depth,
+            )
+            for item in value
+        ]
     if isinstance(value, dict):
         return {
-            key: _sanitize_output(item, secret_values=secret_values)
+            key: _sanitize_output(
+                item,
+                secret_values=secret_values,
+                _depth=_depth + 1,
+                max_depth=max_depth,
+            )
             for key, item in value.items()
         }
     return value
@@ -150,9 +175,9 @@ def _check_response(resp: httpx.Response, *, action: str) -> Any:
     if not text or not text.strip():
         return {}
     try:
-        return resp.json()
-    except ValueError as exc:
-        raise RuntimeError(f"{action} 返回非 JSON 响应") from exc
+        return bounded_json_loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise RuntimeError(f"{action} 返回非 JSON 或超深嵌套响应") from exc
 
 
 def sync_context_to_server(

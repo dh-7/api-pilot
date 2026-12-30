@@ -34,9 +34,13 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import ValidationError
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session, sessionmaker
+from test_mcp_server import assert_mcp_directory_boundaries
 
 from api_pilot.cli import main as cli_main
+from api_pilot.cli.context_cmd import _check_response, _sanitize_output
+from api_pilot.context_sync import python_ast_scanner as ast_scanner
 from api_pilot.context_sync.builder import scan_repo_domain_context
+from api_pilot.context_sync.python_ast_scanner import scan_python_repository
 from api_pilot.core.config import Settings
 from api_pilot.core.db import create_db_engine, init_db
 from api_pilot.core.migrations import HEAD_MIGRATION_VERSION
@@ -199,8 +203,9 @@ def post_vars_target() -> Iterator[dict[str, Any]]:
 
 
 def test_v017_alembic_offline_sql_sqlite_and_pg_clean(tmp_path: Path) -> None:
-    """校验 V017 在 SQLite 与 PostgreSQL 离线 --sql 零错误、含 post_vars 且禁假回滚。"""
+    """校验 V017/V018 在 SQLite 与 PostgreSQL 离线 --sql 零错误且禁假回滚。"""
     assert HEAD_MIGRATION_VERSION >= "V017"
+    assert HEAD_MIGRATION_VERSION >= "V018"
     alembic_dir = _PROJECT_ROOT / "alembic"
 
     for dialect_url in (
@@ -222,6 +227,7 @@ def test_v017_alembic_offline_sql_sqlite_and_pg_clean(tmp_path: Path) -> None:
         assert proc.returncode == 0, f"{dialect_url} failed:\n{proc.stderr}"
         sql_out = proc.stdout
         assert "V017" in sql_out
+        assert "V018" in sql_out
         assert "post_vars" in sql_out
         assert "VALUES (NULL" not in sql_out
 
@@ -239,6 +245,7 @@ def test_v017_alembic_offline_sql_sqlite_and_pg_clean(tmp_path: Path) -> None:
                 }
                 assert "post_vars" in case_cols
                 assert "V017" in ledger
+                assert "V018" in ledger
             finally:
                 conn.close()
 
@@ -250,6 +257,88 @@ def test_v017_alembic_offline_sql_sqlite_and_pg_clean(tmp_path: Path) -> None:
     assert mod.revision == "V017"
     with pytest.raises(NotImplementedError):
         mod.downgrade()
+
+
+def test_context_sync_deep_ast_and_json_payloads_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """深层嵌套 AST/JSON 负载必须优雅降级，恶意源文件安全跳过且正常路由可提取。"""
+    repo_dir = tmp_path / "deep_repo"
+    repo_dir.mkdir()
+    (repo_dir / "safe_routes.py").write_text(
+        '''from fastapi import APIRouter
+
+router = APIRouter(prefix="/deep-safe")
+
+
+@router.get("/ping")
+def ping():
+    return {"ok": True}
+''',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo_dir / "malicious_deep.py").write_text(
+        "value = " + "(" * 3000 + "1" + ")" * 3000 + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo_dir / "malicious_recursion.py").write_text(
+        "value = 1\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    real_parse = ast.parse
+
+    class _AstParseProxy:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(ast, name)
+
+        def parse(
+            self,
+            source: Any,
+            filename: str = "<unknown>",
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            if str(filename).endswith("malicious_recursion.py"):
+                raise RecursionError("simulated deep AST")
+            return real_parse(source, filename, *args, **kwargs)
+
+    monkeypatch.setattr(ast_scanner, "ast", _AstParseProxy())
+    scan_result = scan_python_repository(repo_dir)
+    assert scan_result["files_scanned"] == 1
+    assert any(
+        route["method"] == "GET" and route["path"] == "/deep-safe/ping"
+        for route in scan_result["routes"]
+    )
+
+    deep_json = "[" * 200 + "0" + "]" * 200
+    response = httpx.Response(200, text=deep_json)
+    with pytest.raises(RuntimeError) as resp_exc:
+        _check_response(response, action="同步领域上下文")
+    assert not isinstance(resp_exc.value, RecursionError)
+    assert "超深嵌套" in str(resp_exc.value)
+
+    secret = "r1-wp21-deep-secret"
+    nested: Any = {"secret": secret}
+    for index in range(200):
+        nested = [nested] if index % 2 == 0 else {"level": nested}
+    sanitized = _sanitize_output(nested, secret_values=(secret,))
+    assert secret not in json.dumps(sanitized, ensure_ascii=False)
+    cursor: Any = sanitized
+    for _ in range(200):
+        if cursor == "[TRUNCATED_DEPTH]":
+            break
+        if isinstance(cursor, list):
+            cursor = cursor[0]
+        elif isinstance(cursor, dict) and "level" in cursor:
+            cursor = cursor["level"]
+        else:
+            cursor = None
+            break
+    assert cursor == "[TRUNCATED_DEPTH]"
 
 
 # ---------------------------------------------------------------------------
@@ -1440,25 +1529,6 @@ def ship_order(order_id: int, user=Depends(require_role("admin"))):
             )
 
         mcp_dir = _PROJECT_ROOT / "src" / "api_pilot" / "mcp_server"
-        forbidden_prefixes = (
-            "sqlalchemy",
-            "api_pilot.core.db",
-            "api_pilot.models",
-            "api_pilot.services",
-        )
-        py_files = sorted(mcp_dir.glob("*.py"))
-        assert py_files
-        for py_file in py_files:
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        assert not alias.name.startswith(
-                            forbidden_prefixes
-                        ), f"{py_file.name} 违规导入 {alias.name}"
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    assert not node.module.startswith(forbidden_prefixes), (
-                        f"{py_file.name} 违规从 {node.module} 导入"
-                    )
+        assert_mcp_directory_boundaries(mcp_dir)
     finally:
         engine.dispose()

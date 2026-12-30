@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import copy
 import importlib
-import json
 from typing import Any
 from urllib.parse import urlsplit
 
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
 from api_pilot.core.sec.ssrf import SSRFBlockedError, validate_outbound_url
 from api_pilot.specs.schema_utils import compute_contract_hash
 
@@ -23,6 +23,7 @@ GRPC_OPTIONAL_DEPENDENCY_HINT = (
     "GRPC_OPTIONAL_DEPENDENCY_MISSING: 请安装可选依赖 uv pip install -e '.[grpc]'"
 )
 
+_MAX_NESTED_MESSAGE_DEPTH = 32
 _GRPC_ALLOWED_SCHEMES = frozenset({"grpc", "grpcs", "http", "https"})
 _DEFAULT_GRPC_PORTS: dict[str, int] = {
     "grpc": 50051,
@@ -193,8 +194,11 @@ def _register_message(
     package: str,
     parent_prefix: str,
     registry: dict[str, dict[str, Any]],
+    _depth: int = 0,
 ) -> None:
     """递归登记消息描述符（全名、局部名与短名），供字段类型引用解析。"""
+    if _depth > _MAX_NESTED_MESSAGE_DEPTH:
+        raise GrpcDescriptorParseError("gRPC descriptor nestedType 嵌套层级超过安全上限")
     name = str(message.get("name") or "").strip()
     if not name:
         return
@@ -207,7 +211,7 @@ def _register_message(
     if isinstance(nested, list):
         for sub in nested:
             if isinstance(sub, dict):
-                _register_message(sub, package, local_name, registry)
+                _register_message(sub, package, local_name, registry, _depth + 1)
 
 
 def _resolve_message(
@@ -346,7 +350,11 @@ def _resolve_schema_value(
             return {}
         if stripped.startswith("{"):
             try:
-                parsed = json.loads(stripped)
+                parsed = bounded_json_loads(stripped, max_depth=64)
+            except (JsonDepthLimitError, RecursionError) as exc:
+                raise GrpcDescriptorParseError(
+                    "gRPC schema JSON 嵌套深度超过安全上限"
+                ) from exc
             except ValueError:
                 parsed = None
             if isinstance(parsed, dict):
@@ -575,8 +583,8 @@ def parse_grpc_descriptor_json(
 def _load_json_text(text: str) -> Any:
     """解析 UTF-8 JSON 文本并保持结构化错误信息。"""
     try:
-        return json.loads(text)
-    except json.JSONDecodeError as exc:
+        return bounded_json_loads(text, max_depth=64)
+    except (JsonDepthLimitError, ValueError, RecursionError) as exc:
         raise GrpcDescriptorParseError(f"gRPC descriptor JSON 解析失败: {exc}") from exc
 
 

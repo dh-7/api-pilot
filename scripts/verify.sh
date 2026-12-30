@@ -7,15 +7,19 @@ cd "${REPO_ROOT}"
 
 export LLM_MODE="mock"
 FAST_MODE=0
+SKIP_FRONTEND=0
 
 for arg in "$@"; do
   case "$arg" in
     --fast)
       FAST_MODE=1
       ;;
+    --skip-frontend)
+      SKIP_FRONTEND=1
+      ;;
     *)
       echo "Unknown option: $arg" >&2
-      echo "Usage: bash scripts/verify.sh [--fast]" >&2
+      echo "Usage: bash scripts/verify.sh [--fast] [--skip-frontend]" >&2
       exit 2
       ;;
   esac
@@ -34,7 +38,9 @@ else
   uv run pytest tests -v
 fi
 
-if [[ -d "frontend/node_modules" ]]; then
+if [[ "$SKIP_FRONTEND" -eq 1 ]]; then
+  echo "==> [4/4] Frontend checks skipped explicitly via --skip-frontend."
+elif [[ -d "frontend/node_modules" ]]; then
   echo "==> [4/4] Running frontend lint, unit tests, typecheck and build..."
   (
     cd frontend
@@ -43,7 +49,12 @@ if [[ -d "frontend/node_modules" ]]; then
     npm run build
   )
 else
-  echo "==> [4/4] Skipping frontend checks (frontend/node_modules not installed)."
+  echo "ERROR: frontend/node_modules not found. Install dependencies (cd frontend && npm ci) or pass --skip-frontend explicitly." >&2
+  exit 1
 fi
 
-echo "==> All checks passed!"
+if [[ "$SKIP_FRONTEND" -eq 1 ]]; then
+  echo "==> Backend checks passed (frontend skipped via --skip-frontend)."
+else
+  echo "==> All checks passed!"
+fi

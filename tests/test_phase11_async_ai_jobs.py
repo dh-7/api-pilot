@@ -804,7 +804,7 @@ async def test_ai_jobs_rbac_isolation_and_secret_safety(
             ).status_code == 404
             assert (
                 await ac.get(f"/api/v1/projects/{pid_a}/ai-jobs", headers=h_out)
-            ).status_code == 403
+            ).status_code == 404
 
             # viewer 可以查看列表与详情，但取消返回 403
             assert (await ac.get(f"/api/v1/ai-jobs/{jid}", headers=h_viewer)).status_code == 200

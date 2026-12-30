@@ -74,6 +74,15 @@ def register_mcp_subparser(sub: argparse._SubParsersAction[argparse.ArgumentPars
         default=None,
         help="Comma-separated allowed Origin headers for streamable-http DNS rebinding protection",
     )
+    mcp_p.add_argument(
+        "--allowed-hosts",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated allowed Host headers for streamable-http "
+            "(required when binding wildcard host 0.0.0.0/::)"
+        ),
+    )
 
 
 def _cmd_mcp(args: argparse.Namespace) -> int:
@@ -90,6 +99,7 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
             allow_anonymous=bool(getattr(args, "allow_anonymous", False)),
             allow_remote_bind=bool(getattr(args, "allow_remote_bind", False)),
             allowed_origins=getattr(args, "allowed_origins", None),
+            allowed_hosts=getattr(args, "allowed_hosts", None),
         )
     except McpConfigError as exc:
         print(f"Error: {exc}", file=sys.stderr)

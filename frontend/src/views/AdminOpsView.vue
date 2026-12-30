@@ -1,3 +1,92 @@
+<script lang="ts">
+import { extractApiErrorMessage } from '@/api/client';
+import type {
+  AuditLogRead as AuditLogRecord,
+  BackupRecordRead as BackupRecordRecord,
+  MigrationStatusResponse as MigrationStatusRecord,
+  ProjectLLMUsageSummary as ProjectLLMUsageRecord,
+  UserRead as UserRecord,
+} from '@/api/types';
+
+export type AdminOpsSectionKey = 'users' | 'migrations' | 'backups' | 'audits' | 'usage';
+
+export type AdminOpsSectionErrors = Record<AdminOpsSectionKey, string>;
+
+export interface AdminOpsLoadDeps {
+  listUsers: () => Promise<UserRecord[]>;
+  fetchMigrationStatus: () => Promise<MigrationStatusRecord>;
+  listBackups: () => Promise<BackupRecordRecord[]>;
+  listPlatformAuditLogs: (limit?: number) => Promise<AuditLogRecord[]>;
+  fetchPlatformLlmUsage: (days?: number) => Promise<ProjectLLMUsageRecord>;
+}
+
+export interface AdminOpsSectionsResult {
+  users: UserRecord[] | null;
+  migrations: MigrationStatusRecord | null;
+  backups: BackupRecordRecord[] | null;
+  auditLogs: AuditLogRecord[] | null;
+  usage: ProjectLLMUsageRecord | null;
+  errors: AdminOpsSectionErrors;
+}
+
+export function createAdminOpsSectionErrors(): AdminOpsSectionErrors {
+  return { users: '', migrations: '', backups: '', audits: '', usage: '' };
+}
+
+export function readAdminOpsErrorMessage(error: unknown): string {
+  return extractApiErrorMessage(error);
+}
+
+/**
+ * 管理后台 5 个区块独立加载：任一区块（如 worker + 非共享盘下 backups 503）
+ * 失败仅收敛到对应 errors 字段，其余区块照常返回数据。
+ */
+export async function loadAdminOpsSections(deps: AdminOpsLoadDeps): Promise<AdminOpsSectionsResult> {
+  const [usersRes, migrationsRes, backupsRes, auditsRes, usageRes] = await Promise.allSettled([
+    Promise.resolve().then(() => deps.listUsers()),
+    Promise.resolve().then(() => deps.fetchMigrationStatus()),
+    Promise.resolve().then(() => deps.listBackups()),
+    Promise.resolve().then(() => deps.listPlatformAuditLogs(100)),
+    Promise.resolve().then(() => deps.fetchPlatformLlmUsage(30)),
+  ]);
+  const errors = createAdminOpsSectionErrors();
+  const result: AdminOpsSectionsResult = {
+    users: null,
+    migrations: null,
+    backups: null,
+    auditLogs: null,
+    usage: null,
+    errors,
+  };
+  if (usersRes.status === 'fulfilled') {
+    result.users = usersRes.value;
+  } else {
+    errors.users = extractApiErrorMessage(usersRes.reason);
+  }
+  if (migrationsRes.status === 'fulfilled') {
+    result.migrations = migrationsRes.value;
+  } else {
+    errors.migrations = extractApiErrorMessage(migrationsRes.reason);
+  }
+  if (backupsRes.status === 'fulfilled') {
+    result.backups = backupsRes.value;
+  } else {
+    errors.backups = extractApiErrorMessage(backupsRes.reason);
+  }
+  if (auditsRes.status === 'fulfilled') {
+    result.auditLogs = auditsRes.value;
+  } else {
+    errors.audits = extractApiErrorMessage(auditsRes.reason);
+  }
+  if (usageRes.status === 'fulfilled') {
+    result.usage = usageRes.value;
+  } else {
+    errors.usage = extractApiErrorMessage(usageRes.reason);
+  }
+  return result;
+}
+</script>
+
 <script setup lang="ts">
 import { h, onMounted, reactive, ref } from 'vue';
 import {
@@ -58,6 +147,16 @@ const backups = ref<BackupRecordRead[]>([]);
 const auditLogs = ref<AuditLogRead[]>([]);
 const platformUsage = ref<ProjectLLMUsageSummary | null>(null);
 
+const sectionErrors = ref<AdminOpsSectionErrors>(createAdminOpsSectionErrors());
+const sectionLoading = reactive<Record<AdminOpsSectionKey, boolean>>({
+  users: false,
+  migrations: false,
+  backups: false,
+  audits: false,
+  usage: false,
+});
+let loadSeq = 0;
+
 const userModalOpen = ref(false);
 const userForm = reactive({
   username: '',
@@ -73,24 +172,64 @@ const cleanupForm = reactive({
 const backingUp = ref(false);
 const cleaning = ref(false);
 
+const sectionLoaders: Record<AdminOpsSectionKey, () => Promise<void>> = {
+  users: async () => {
+    users.value = await listUsers();
+  },
+  migrations: async () => {
+    migrations.value = await fetchMigrationStatus();
+  },
+  backups: async () => {
+    backups.value = await listBackups();
+  },
+  audits: async () => {
+    auditLogs.value = await listPlatformAuditLogs(100);
+  },
+  usage: async () => {
+    platformUsage.value = await fetchPlatformLlmUsage(30);
+  },
+};
+
 async function loadAll(): Promise<void> {
-  await runAction(
-    async () => {
-      const [uList, mig, bakList, audits, usage] = await Promise.all([
-        listUsers(),
-        fetchMigrationStatus(),
-        listBackups(),
-        listPlatformAuditLogs(100),
-        fetchPlatformLlmUsage(30),
-      ]);
-      users.value = uList;
-      migrations.value = mig;
-      backups.value = bakList;
-      auditLogs.value = audits;
-      platformUsage.value = usage;
-    },
-    { loadingRef: loading },
-  );
+  const seq = ++loadSeq;
+  loading.value = true;
+  try {
+    const result = await loadAdminOpsSections({
+      listUsers,
+      fetchMigrationStatus,
+      listBackups,
+      listPlatformAuditLogs,
+      fetchPlatformLlmUsage,
+    });
+    if (seq !== loadSeq) return;
+    if (result.users !== null) users.value = result.users;
+    if (result.migrations !== null) migrations.value = result.migrations;
+    if (result.backups !== null) backups.value = result.backups;
+    if (result.auditLogs !== null) auditLogs.value = result.auditLogs;
+    if (result.usage !== null) platformUsage.value = result.usage;
+    sectionErrors.value = result.errors;
+  } finally {
+    if (seq === loadSeq) loading.value = false;
+  }
+}
+
+function setSectionError(key: AdminOpsSectionKey, message: string): void {
+  const next: AdminOpsSectionErrors = { ...sectionErrors.value };
+  next[key] = message;
+  sectionErrors.value = next;
+}
+
+async function retrySection(key: AdminOpsSectionKey): Promise<void> {
+  if (sectionLoading[key]) return;
+  sectionLoading[key] = true;
+  try {
+    await sectionLoaders[key]();
+    setSectionError(key, '');
+  } catch (error) {
+    setSectionError(key, readAdminOpsErrorMessage(error));
+  } finally {
+    sectionLoading[key] = false;
+  }
 }
 
 async function handleCreateUser(): Promise<void> {
@@ -260,6 +399,14 @@ onMounted(() => void loadAll());
                 新建用户
               </NButton>
             </NSpace>
+            <NAlert v-if="sectionErrors.users" type="error" :bordered="false">
+              <NSpace justify="space-between" align="center" wrap>
+                <span>用户列表加载失败：{{ sectionErrors.users }}</span>
+                <NButton size="tiny" :loading="sectionLoading.users" @click="retrySection('users')">
+                  重试
+                </NButton>
+              </NSpace>
+            </NAlert>
             <NDataTable :columns="userColumns" :data="users" :bordered="false" :scroll-x="720" size="small" />
           </NSpace>
         </NTabPane>
@@ -269,9 +416,23 @@ onMounted(() => void loadAll());
             <NGrid cols="1 m:3" :x-gap="12" :y-gap="12" responsive="screen">
               <NGi>
                 <NCard size="small" title="数据库 Schema 版本">
-                  <NSpace align="center" justify="space-between">
+                  <NSpace v-if="sectionErrors.migrations" vertical :size="6">
+                    <NAlert type="error" :bordered="false" size="small">
+                      迁移状态加载失败：{{ sectionErrors.migrations }}
+                    </NAlert>
+                    <NSpace justify="end">
+                      <NButton
+                        size="tiny"
+                        :loading="sectionLoading.migrations"
+                        @click="retrySection('migrations')"
+                      >
+                        重试
+                      </NButton>
+                    </NSpace>
+                  </NSpace>
+                  <NSpace v-else align="center" justify="space-between">
                     <NTag :type="migrations?.up_to_date ? 'success' : 'warning'" :bordered="false" class="mono-text">
-                      {{ migrations?.current_version ?? 'N/A' }} / {{ migrations?.head_version ?? 'V014' }}
+                      {{ migrations?.current_version ?? '-' }} / {{ migrations?.head_version ?? '未知' }}
                     </NTag>
                     <NText depth="3">已应用 {{ migrations?.applied_count ?? 0 }} 项迁移</NText>
                   </NSpace>
@@ -310,13 +471,39 @@ onMounted(() => void loadAll());
               恢复命令：<code>uv run api-pilot restore-backup &lt;archive.tar.gz&gt; --dry-run</code>（校验通过后去掉 <code>--dry-run</code> 执行还原）。恢复加密凭据需同时保管好 <code>APIPILOT_ENCRYPTION_KEY</code>（或 <code>APIPILOT_SECRET_KEY</code>）。
             </NAlert>
 
-            <NDataTable :columns="backupColumns" :data="backups" :bordered="false" :scroll-x="720" size="small" />
+            <NAlert v-if="sectionErrors.backups" type="warning" :bordered="false">
+              <template #header>备份列表暂不可用（已降级）</template>
+              <NSpace vertical :size="8">
+                <span>
+                  当前实例可能位于 worker 节点且未启用共享备份存储（BACKUP_STORAGE_SHARED=false），在线备份列表暂不可用；用户、迁移、审计与 LLM 用量区块不受影响。
+                </span>
+                <NText depth="3" style="font-size: 12px">{{ sectionErrors.backups }}</NText>
+                <NSpace>
+                  <NButton
+                    size="tiny"
+                    :loading="sectionLoading.backups"
+                    @click="retrySection('backups')"
+                  >
+                    重试
+                  </NButton>
+                </NSpace>
+              </NSpace>
+            </NAlert>
+            <NDataTable v-else :columns="backupColumns" :data="backups" :bordered="false" :scroll-x="720" size="small" />
           </NSpace>
         </NTabPane>
 
         <NTabPane name="platform-audit" tab="全局审计 & LLM 账单">
           <NSpace vertical :size="16">
-            <div v-if="platformUsage" class="admin-kpi-grid">
+            <NAlert v-if="sectionErrors.usage" type="error" :bordered="false">
+              <NSpace justify="space-between" align="center" wrap>
+                <span>平台 LLM 用量加载失败：{{ sectionErrors.usage }}</span>
+                <NButton size="tiny" :loading="sectionLoading.usage" @click="retrySection('usage')">
+                  重试
+                </NButton>
+              </NSpace>
+            </NAlert>
+            <div v-if="platformUsage && !sectionErrors.usage" class="admin-kpi-grid">
               <div class="ap-kpi-card">
                 <div class="ap-kpi-head"><span>全站 30 天 LLM 调用</span></div>
                 <div class="ap-kpi-value">{{ platformUsage.total_calls }}</div>
@@ -334,6 +521,14 @@ onMounted(() => void loadAll());
                 <div class="ap-kpi-value">{{ platformUsage.avg_latency_ms }}<span class="kpi-unit">ms</span></div>
               </div>
             </div>
+            <NAlert v-if="sectionErrors.audits" type="error" :bordered="false">
+              <NSpace justify="space-between" align="center" wrap>
+                <span>平台审计日志加载失败：{{ sectionErrors.audits }}</span>
+                <NButton size="tiny" :loading="sectionLoading.audits" @click="retrySection('audits')">
+                  重试
+                </NButton>
+              </NSpace>
+            </NAlert>
             <NDataTable :columns="auditColumns" :data="auditLogs" :bordered="false" :scroll-x="860" size="small" :pagination="{ pageSize: 15 }" />
           </NSpace>
         </NTabPane>

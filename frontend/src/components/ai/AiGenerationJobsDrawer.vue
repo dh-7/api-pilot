@@ -1,3 +1,35 @@
+<script lang="ts">
+import type { AiGenerationJobRead as AiGenerationJobRecord } from '@/api/types';
+
+export interface SavePreviewResponse {
+  job_id: number;
+  already_saved: boolean;
+  saved_count: number;
+  saved_case_ids: number[];
+}
+
+/**
+ * 判断预览用例是否已入库：优先信任后端持久化的 preview_saved，
+ * 兼容历史任务（无 preview_specs 但已有 saved_case_ids），本地缓存仅作兜底。
+ */
+export function isPreviewAlreadySaved(
+  job: Pick<AiGenerationJobRecord, 'id' | 'result_summary'>,
+  localSavedMap: Record<number, boolean> = {},
+): boolean {
+  const summary = job.result_summary as
+    | (AiGenerationJobRecord['result_summary'] & Record<string, unknown>)
+    | undefined;
+  const previewSaved = Boolean(summary?.preview_saved);
+  if (previewSaved) return true;
+  const savedCount = summary?.saved_case_ids?.length ?? 0;
+  const previewSpecCount = summary?.preview_specs?.length ?? 0;
+  if (savedCount > 0 && !(previewSpecCount > 0 && !previewSaved)) {
+    return true;
+  }
+  return Boolean(localSavedMap[job.id]);
+}
+</script>
+
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -19,7 +51,7 @@ import {
   useMessage,
 } from 'naive-ui';
 import { Ban, CheckCircle2, ExternalLink, RefreshCw, Sparkles } from 'lucide-vue-next';
-import { createCase } from '@/api/cases';
+import { postJson } from '@/api/client';
 import { useAsyncAction } from '@/composables/useAsyncAction';
 import type {
   AiGenerationJobRead,
@@ -120,25 +152,50 @@ async function handleCancel(job: AiGenerationJobRead): Promise<void> {
   cancellingIds.value[job.id] = false;
 }
 
+function isPreviewSavedForJob(job: AiGenerationJobRead): boolean {
+  return isPreviewAlreadySaved(job, savedPreviewJobIds.value);
+}
+
 async function handleSavePreviewSpecs(job: AiGenerationJobRead): Promise<void> {
-  const specs = job.result_summary?.preview_specs ?? [];
-  if (specs.length === 0) return;
-  const rawEpId = job.request_payload?.endpoint_id;
-  const endpointId = typeof rawEpId === 'number' ? rawEpId : null;
+  if (
+    savingPreviewIds.value[job.id] ||
+    isPreviewAlreadySaved(job, savedPreviewJobIds.value)
+  ) {
+    return;
+  }
+  if ((job.result_summary?.preview_specs?.length ?? 0) === 0) return;
   savingPreviewIds.value[job.id] = true;
-  await runAction(async () => {
-    for (const spec of specs) {
-      await createCase(job.project_id, {
-        ...spec,
-        endpoint_id: endpointId,
-        is_ai_generated: true,
-        review_status: 'draft',
-      });
-    }
-    savedPreviewJobIds.value[job.id] = true;
-    message.success(t('aiJobsDrawer.savedPreview', { count: specs.length }));
-  });
-  savingPreviewIds.value[job.id] = false;
+  try {
+    await runAction(async () => {
+      const res = await postJson<SavePreviewResponse>(
+        `/api/v1/ai-jobs/${job.id}/save-preview`,
+        {},
+      );
+      savedPreviewJobIds.value[job.id] = true;
+      const latestJob = aiJobsStore.jobs.find((item) => item.id === job.id) ?? job;
+      const responseIds = Array.isArray(res.saved_case_ids) ? res.saved_case_ids : [];
+      const savedIds =
+        responseIds.length > 0
+          ? responseIds
+          : (latestJob.result_summary?.saved_case_ids ?? []);
+      const nextSummary = {
+        ...latestJob.result_summary,
+        preview_saved: true,
+        saved_case_ids: savedIds,
+      } as AiGenerationJobRead['result_summary'];
+      aiJobsStore.upsertJob({ ...latestJob, result_summary: nextSummary });
+      void aiJobsStore.refreshJobs();
+      if (res.already_saved) {
+        message.info(`该任务预览用例已保存（共 ${res.saved_count} 条），无需重复入库`);
+      } else {
+        message.success(
+          t('aiJobsDrawer.savedPreview', { count: res.saved_count || savedIds.length }),
+        );
+      }
+    });
+  } finally {
+    savingPreviewIds.value[job.id] = false;
+  }
 }
 
 function goToCases(job: AiGenerationJobRead): void {
@@ -394,11 +451,12 @@ onBeforeUnmount(() => {
                 <NButton
                   v-if="
                     (job.result_summary?.preview_specs?.length ?? 0) > 0 &&
-                    !savedPreviewJobIds[job.id]
+                    !isPreviewSavedForJob(job)
                   "
                   size="tiny"
                   type="success"
                   :loading="Boolean(savingPreviewIds[job.id])"
+                  :disabled="Boolean(savingPreviewIds[job.id])"
                   @click="handleSavePreviewSpecs(job)"
                 >
                   <template #icon><CheckCircle2 :size="12" /></template>
@@ -433,7 +491,8 @@ onBeforeUnmount(() => {
                   v-if="
                     job.job_type !== 'diagnose_run' &&
                     job.job_type !== 'repair_proposal' &&
-                    ((job.result_summary?.saved_case_ids?.length ?? 0) > 0 || savedPreviewJobIds[job.id])
+                    ((job.result_summary?.saved_case_ids?.length ?? 0) > 0 ||
+                      isPreviewSavedForJob(job))
                   "
                   size="tiny"
                   type="primary"

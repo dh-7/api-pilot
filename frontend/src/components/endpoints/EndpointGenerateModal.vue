@@ -1,3 +1,10 @@
+<script lang="ts">
+/** 批量生成时：仅深度覆盖档位默认启用参数化 DDT 矩阵。 */
+export function resolveBatchDdtDefault(level: string): boolean {
+  return level === 'exhaustive';
+}
+</script>
+
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import {
@@ -152,6 +159,7 @@ watch(
   () => batchForm.coverage_level,
   (level) => {
     batchForm.strategies = level === 'exhaustive' ? [...ALL_STRATEGIES] : [...STANDARD_STRATEGIES];
+    batchForm.use_ddt_matrix = resolveBatchDdtDefault(level);
   },
 );
 
@@ -452,6 +460,17 @@ async function handleBatchGenerateCases(): Promise<void> {
           />
         </NFormItem>
       </div>
+      <NFormItem label="自动收拢参数/边界为 DDT 数据文件">
+        <NSpace align="center" :size="10" wrap>
+          <NSwitch
+            v-model:value="batchForm.use_ddt_matrix"
+            :disabled="batchForm.coverage_level !== 'exhaustive'"
+          />
+          <span style="font-size: 12px; color: var(--ap-text-3)">
+            深度覆盖模式下自动合成参数化 DDT 矩阵
+          </span>
+        </NSpace>
+      </NFormItem>
       <div class="gen-grid-2">
         <NFormItem label="接口并行数">
           <NInputNumber v-model:value="batchForm.concurrency" :min="1" :max="4" style="width: 100%" />

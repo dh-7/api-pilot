@@ -7,10 +7,18 @@ export const listDataFiles = (pid: number) =>
 export const getDataFile = (pid: number, filename: string) =>
   getJson<DataFileRead>(`/api/v1/projects/${pid}/data-files/${encodeURIComponent(filename)}`);
 
-export const upsertDataFile = (pid: number, filename: string, payload: DataFileUpsert) =>
+export const upsertDataFile = (
+  pid: number,
+  filename: string,
+  payload: DataFileUpsert,
+  options?: { overwrite?: boolean },
+) =>
   putJson<DataFileRead>(
     `/api/v1/projects/${pid}/data-files/${encodeURIComponent(filename)}`,
     payload,
+    options?.overwrite !== undefined
+      ? { params: { overwrite: options.overwrite } }
+      : undefined,
   );
 
 export const deleteDataFile = (pid: number, filename: string) =>
@@ -21,11 +29,12 @@ export const deleteDataFile = (pid: number, filename: string) =>
 export function importDataFile(
   pid: number,
   file: File,
-  options?: { targetFilename?: string; sheetName?: string },
+  options?: { targetFilename?: string; sheetName?: string; overwrite?: boolean },
 ): Promise<DataFileRead> {
   const params: Record<string, string> = {};
   if (options?.targetFilename?.trim()) params.target_filename = options.targetFilename.trim();
   if (options?.sheetName?.trim()) params.sheet_name = options.sheetName.trim();
+  if (options?.overwrite !== undefined) params.overwrite = String(options.overwrite);
   return postUpload<DataFileRead>(`/api/v1/projects/${pid}/data-files/import`, file, {
     params: Object.keys(params).length > 0 ? params : undefined,
   });

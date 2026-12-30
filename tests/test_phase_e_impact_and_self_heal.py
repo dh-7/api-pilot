@@ -15,7 +15,16 @@ from pydantic import BaseModel
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import sessionmaker
 
-from api_pilot.models import CaseRepairProposal, CaseRevision
+from api_pilot.models import (
+    CaseRepairProposal,
+    CaseResult,
+    CaseRevision,
+    Environment,
+    Project,
+    TestCase,
+    TestRun,
+    TestSuite,
+)
 from api_pilot.schemas.test_case import AssertionRule, RequestSpec, TestCaseSpec
 from api_pilot.services.ai_diagnoser import _normalize_diagnosis_output
 from api_pilot.services.ai_repairer import (
@@ -396,6 +405,7 @@ async def test_contract_impact_and_full_self_healing_with_prereq_replay_and_roll
 @pytest.mark.asyncio
 async def test_repair_route_preserves_llm_dynamic_status_codes(
     client: httpx.AsyncClient,
+    db_engine: Engine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """回归验证：map_domain_errors 按 MRO 最具体子类匹配，避免 LLM 故障被吞为 500。"""
@@ -423,19 +433,45 @@ async def test_repair_route_preserves_llm_dynamic_status_codes(
             raise LLMServiceUnavailableError("circuit breaker open")
     assert exc_503.value.status_code == 503
 
-    # 2. 端到端校验 POST /repair-proposals 遇上游 LLM 异常返回 502 / 503（而非 500）
+    # 2. 端到端校验：不存在 ID 先返回 404，真实记录遇 LLM 异常返回 502/503
+    session_factory = sessionmaker(bind=db_engine, autocommit=False, autoflush=False)
+    with session_factory() as db:
+        proj = Project(name="RepairStatusProj")
+        db.add(proj)
+        db.flush()
+        env = Environment(project_id=proj.id, name="local", base_url="http://127.0.0.1:8000")
+        tc = TestCase(
+            project_id=proj.id,
+            name="OrderCase",
+            request_data={"method": "GET", "path": "/health"},
+        )
+        db.add_all([env, tc])
+        db.flush()
+        suite = TestSuite(project_id=proj.id, name="S1", case_ids=[tc.id])
+        db.add(suite)
+        db.flush()
+        run = TestRun(suite_id=suite.id, env_id=env.id, status="failed", total=1)
+        db.add(run)
+        db.flush()
+        cr = CaseResult(run_id=run.id, case_id=tc.id, case_name=tc.name, status="failed")
+        db.add(cr)
+        db.commit()
+        cr_id = cr.id
+
     async def _raise_502(*_args: Any, **_kwargs: Any) -> Any:
         raise LLMInvocationError("upstream bad gateway")
 
     monkeypatch.setattr(repairs, "generate_repair_proposal", _raise_502)
-    resp_502 = await client.post("/api/v1/case-results/999999/repair-proposals")
+    resp_missing = await client.post("/api/v1/case-results/999999/repair-proposals")
+    assert resp_missing.status_code == 404
+    resp_502 = await client.post(f"/api/v1/case-results/{cr_id}/repair-proposals")
     assert resp_502.status_code == 502
 
     async def _raise_503(*_args: Any, **_kwargs: Any) -> Any:
         raise LLMServiceUnavailableError("llm temporarily unavailable")
 
     monkeypatch.setattr(repairs, "generate_repair_proposal", _raise_503)
-    resp_503 = await client.post("/api/v1/case-results/999999/repair-proposals")
+    resp_503 = await client.post(f"/api/v1/case-results/{cr_id}/repair-proposals")
     assert resp_503.status_code == 503
 
     # 3. 确认共享 _REPAIR_ERRORS 不再吞并意外 RuntimeError

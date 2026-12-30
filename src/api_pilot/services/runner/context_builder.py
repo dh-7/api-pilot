@@ -22,7 +22,11 @@ from api_pilot.models import (
     TestCase,
     TestSuite,
 )
-from api_pilot.services.case_storage import CaseYamlError, load_case_execution_payload
+from api_pilot.services.case_storage import (
+    CaseYamlError,
+    load_case_dataset_rows,
+    load_case_execution_payload,
+)
 from api_pilot.services.runner.finalize import (
     SuiteRunValidationError,
 )
@@ -158,6 +162,59 @@ def expand_suite_execution_cases(
     return [*pre_setup_cases, *main_suite_cases, *pre_teardown_cases], phase_overrides
 
 
+def _select_ordered_cases(
+    ordered_cases: list[TestCase],
+    phase_overrides: dict[int, str],
+    case_id_filter: list[int] | None,
+) -> list[TestCase]:
+    """按显式用例过滤集裁剪有序执行用例，严格区分 None（全量）与空集合（报错）。"""
+    if case_id_filter is None:
+        return ordered_cases
+    filter_set = set(case_id_filter)
+    filtered_cases = [
+        tc
+        for tc in ordered_cases
+        if tc.id in filter_set
+        or phase_overrides.get(tc.id) == "setup"
+        or (tc.phase or "main") == "setup"
+        or phase_overrides.get(tc.id) == "teardown"
+    ]
+    if not any(tc.id in filter_set for tc in filtered_cases):
+        raise SuiteRunValidationError("Selected case filter matches no cases in suite")
+    return filtered_cases
+
+
+def build_run_planned_items(
+    db: Session,
+    suite: TestSuite,
+    *,
+    cases_dir: Path | None = None,
+    allow_draft: bool = True,
+    case_id_filter: list[int] | None = None,
+) -> list[dict[str, Any]]:
+    """零密钥解密的轻量计划项构建：仅读取用例与 DDT 行元数据，供收割/取消/恢复补齐 skipped。"""
+    ordered_cases, phase_overrides = expand_suite_execution_cases(db, suite)
+    if not ordered_cases:
+        raise SuiteRunValidationError("Test suite contains no test cases to run")
+    ordered_cases = _select_ordered_cases(ordered_cases, phase_overrides, case_id_filter)
+
+    lightweight_cases: list[dict[str, Any]] = []
+    for tc in ordered_cases:
+        try:
+            dataset_rows = load_case_dataset_rows(tc, db=db, cases_dir=cases_dir)
+        except CaseYamlError as exc:
+            raise SuiteRunValidationError(str(exc)) from exc
+        lightweight_cases.append(
+            {
+                "case_id": tc.id,
+                "name": tc.name,
+                "coverage_points": list(tc.coverage_points or []),
+                "dataset_rows": dataset_rows,
+            }
+        )
+    return build_planned_items(lightweight_cases)
+
+
 def build_run_execution_context(
     db: Session,
     suite: TestSuite,
@@ -178,19 +235,7 @@ def build_run_execution_context(
     if not ordered_cases:
         raise SuiteRunValidationError("Test suite contains no test cases to run")
 
-    if case_id_filter:
-        filter_set = set(case_id_filter)
-        filtered_cases = [
-            tc
-            for tc in ordered_cases
-            if tc.id in filter_set
-            or phase_overrides.get(tc.id) == "setup"
-            or (tc.phase or "main") == "setup"
-            or phase_overrides.get(tc.id) == "teardown"
-        ]
-        if not any(tc.id in filter_set for tc in filtered_cases):
-            raise SuiteRunValidationError("Selected case filter matches no cases in suite")
-        ordered_cases = filtered_cases
+    ordered_cases = _select_ordered_cases(ordered_cases, phase_overrides, case_id_filter)
 
     endpoint_ids = {tc.endpoint_id for tc in ordered_cases if tc.endpoint_id is not None}
     response_schemas_by_endpoint: dict[int, dict[str, Any]] = {}

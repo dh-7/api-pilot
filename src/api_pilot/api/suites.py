@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import (
     get_current_principal,
     get_current_principal_detached,
-    get_or_404,
+    get_opaque_or_404,
     map_domain_errors,
     require_project_access,
 )
@@ -55,8 +55,8 @@ router = APIRouter(tags=["suites"])
 
 
 def _get_suite_or_404(db: Session, suite_id: int) -> TestSuite:
-    """Fetch a test suite by ID or raise HTTP 404."""
-    return get_or_404(db, TestSuite, suite_id, "Test suite")
+    """Fetch a test suite by ID or raise a uniform anti-enumeration 404."""
+    return get_opaque_or_404(db, TestSuite, suite_id)
 
 
 def _get_env_in_project_or_404(db: Session, project_id: int, env_id: int) -> Environment:
@@ -78,15 +78,10 @@ def _validate_suite_case_ids(db: Session, project_id: int, case_ids: list[int]) 
 
     for cid in case_ids:
         case = cases_by_id.get(cid)
-        if case is None:
+        if case is None or case.project_id != project_id:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Test case {cid} not found",
-            )
-        if case.project_id != project_id:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Test case {cid} does not belong to project {project_id}",
             )
 
 

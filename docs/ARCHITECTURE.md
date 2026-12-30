@@ -28,7 +28,7 @@ flowchart TB
     end
 
     subgraph StateLayer["持久化与协同底座"]
-        PG["PostgreSQL 16 (JSONB / SKIP LOCKED / Alembic V017) 或 SQLite"]
+        PG["PostgreSQL 16 (JSONB / SKIP LOCKED / Alembic V018) 或 SQLite"]
         Redis["Redis 7 (Lua 限流 / 分布式锁 / 取消广播 / Worker 心跳)"]
         LLM["外部 OpenAI 兼容 LLM (或离线 Mock)"]
     end
@@ -66,7 +66,7 @@ flowchart TB
 1. **DB 单一事实源（DB SSOT）**：测试用例与 DDT 数据集统一持久化在关系型数据库中；YAML 与 Bundle v2.0 仅作为 GitOps 无头执行与可移植导入导出载体，避免磁盘与数据库双向覆写漂移。
 2. **PostgreSQL `SKIP LOCKED` + 租约心跳**：`worker` 模式下 API 仅写入 `pending` 任务记录，Worker 通过行锁抢占执行并由独立协程持续刷新租约与健康文件；任何节点崩溃或优雅停机均按 CAS 状态机收口为 `interrupted` 且保留已完成结果。
 3. **NDJSON 字节偏移流式入库**：子进程每完成一条用例即追加写入 NDJSON 行，主控侧按 `"rb"` + `seek()` 字节偏移增量落库，消除大套件 O(N²) 重读与中途取消丢结果问题。
-4. **纯 Alembic 单轨演进至 `V017`**：数据库统一由 Alembic 单轨托管，最新基线 `V017` 在 `test_cases` 引入响应后置变量管道 `post_vars`；PostgreSQL 与 SQLite 双库离线 SQL 导出均保持清洁可重放。
+4. **纯 Alembic 单轨演进至 `V018`**：数据库统一由 Alembic 单轨托管，最新基线 `V018` 补齐列宽对齐、唯一/部分唯一索引与 `JsonVariant(none_as_null=True)` 历史 `'null'` 清洗（前序 `V017` 在 `test_cases` 引入响应后置变量管道 `post_vars`）；PostgreSQL 与 SQLite 双库离线 SQL 导出均保持清洁可重放。
 
 ---
 
@@ -154,7 +154,7 @@ flowchart TD
 
 ```text
 api-pilot/
-├── alembic/                       # 纯 Alembic 单轨迁移脚本 (0001_v007 ~ 0011_v017)
+├── alembic/                       # 纯 Alembic 单轨迁移脚本 (0001_v007 ~ 0012_v018)
 ├── deploy/                        # Caddy/Nginx TLS 模板、K8s 清单与 Grafana 监控大盘
 ├── docs/                          # 架构、规格、ADR 决策账本、CI/CD 与生产运维手册
 ├── frontend/                      # Vue 3 + TypeScript + Naive UI + Pinia 可视化工作台

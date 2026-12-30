@@ -235,6 +235,12 @@ def update_llm_config(
     """Update an LLM configuration while preserving existing encrypted key when blank."""
     cfg = _get_llm_config_or_404(db, cid)
     updates = payload.model_dump(exclude_unset=True)
+    for non_nullable_field in ("name", "provider", "base_url", "model", "is_default"):
+        if non_nullable_field in updates and updates[non_nullable_field] is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Field '{non_nullable_field}' cannot be null",
+            )
     if "base_url" in updates and updates["base_url"] is not None:
         try:
             updates["base_url"] = validate_outbound_url(

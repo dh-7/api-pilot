@@ -1,3 +1,144 @@
+<script lang="ts">
+import { computed as vueComputed, ref as vueRef } from 'vue';
+import { extractApiErrorMessage as extractEndpointDomainErrorMessage } from '@/api/client';
+import type {
+  DomainContextBudgetPreview as DomainContextBudgetPreviewRecord,
+  DomainContextSpec as DomainContextSpecRecord,
+  EndpointDomainContextRead as EndpointDomainContextReadRecord,
+  EndpointRead as EndpointReadRecord,
+} from '@/api/types';
+import {
+  cloneDomainContext as cloneEndpointDomainContext,
+  createEmptyDomainContext as createEmptyEndpointDomainContext,
+  normalizeDomainContext as normalizeEndpointDomainContext,
+  validateDomainContextSpec as validateEndpointDomainContextSpec,
+} from '@/utils/domainContext';
+
+export interface EndpointDomainDrawerNotify {
+  warning?: (message: string) => void;
+  success?: (message: string) => void;
+  error?: (message: string) => void;
+}
+
+export interface EndpointDomainDrawerDeps {
+  getEndpointDomainContext: (endpointId: number) => Promise<EndpointDomainContextReadRecord>;
+  updateEndpointDomainContext: (
+    endpointId: number,
+    payload: DomainContextSpecRecord,
+  ) => Promise<EndpointDomainContextReadRecord>;
+  onEndpointUpdated?: (endpointId: number, domainContext: DomainContextSpecRecord) => void;
+  notify?: EndpointDomainDrawerNotify;
+}
+
+/**
+ * 端点领域规则抽屉守卫：递增序号 + 目标端点 ID 双重校验丢弃迟到响应，
+ * 加载/保存期间禁止保存与关闭，防止旧端点响应覆写新端点草稿。
+ */
+export function createEndpointDomainDrawerGuard(deps: EndpointDomainDrawerDeps) {
+  let domainLoadSeq = 0;
+  const visible = vueRef(false);
+  const target = vueRef<EndpointReadRecord | null>(null);
+  const loading = vueRef(false);
+  const saving = vueRef(false);
+  const draft = vueRef<DomainContextSpecRecord>(createEmptyEndpointDomainContext());
+  const budgetPreview = vueRef<DomainContextBudgetPreviewRecord | null>(null);
+  const locked = vueComputed(() => loading.value || saving.value);
+
+  async function openDrawer(ep: EndpointReadRecord): Promise<void> {
+    const reqSeq = ++domainLoadSeq;
+    const reqId = ep.id;
+    target.value = ep;
+    draft.value = cloneEndpointDomainContext(ep.domain_context);
+    budgetPreview.value = null;
+    visible.value = true;
+    loading.value = true;
+    try {
+      const res = await deps.getEndpointDomainContext(reqId);
+      if (reqSeq !== domainLoadSeq || target.value?.id !== reqId || !visible.value) {
+        return;
+      }
+      draft.value = cloneEndpointDomainContext(res.domain_context);
+      budgetPreview.value = res.budget_preview;
+    } catch (error) {
+      if (reqSeq === domainLoadSeq && target.value?.id === reqId && visible.value) {
+        deps.notify?.error?.(extractEndpointDomainErrorMessage(error));
+      }
+    } finally {
+      if (reqSeq === domainLoadSeq) {
+        loading.value = false;
+      }
+    }
+  }
+
+  async function handleSave(): Promise<boolean> {
+    if (!target.value || loading.value || saving.value) return false;
+    const err = validateEndpointDomainContextSpec(draft.value);
+    if (err) {
+      deps.notify?.warning?.(err);
+      return false;
+    }
+    const targetId = target.value.id;
+    const payload = normalizeEndpointDomainContext(draft.value);
+    saving.value = true;
+    try {
+      const res = await deps.updateEndpointDomainContext(targetId, payload);
+      const nextContext = cloneEndpointDomainContext(res.domain_context);
+      deps.onEndpointUpdated?.(targetId, nextContext);
+      if (target.value?.id === targetId) {
+        draft.value = nextContext;
+        budgetPreview.value = res.budget_preview;
+        visible.value = false;
+      }
+      deps.notify?.success?.('端点级领域业务规则已保存（不影响 OpenAPI 契约哈希）');
+      return true;
+    } catch (error) {
+      if (target.value?.id === targetId) {
+        deps.notify?.error?.(extractEndpointDomainErrorMessage(error));
+      }
+      return false;
+    } finally {
+      saving.value = false;
+    }
+  }
+
+  function requestClose(): boolean {
+    if (locked.value) return false;
+    visible.value = false;
+    return true;
+  }
+
+  function setVisible(nextVisible: boolean): boolean {
+    if (nextVisible) {
+      visible.value = true;
+      return true;
+    }
+    return requestClose();
+  }
+
+  return {
+    visible,
+    target,
+    loading,
+    saving,
+    draft,
+    budgetPreview,
+    locked,
+    openDrawer,
+    handleSave,
+    requestClose,
+    setVisible,
+    endpointDomainDrawerVisible: visible,
+    endpointDomainTarget: target,
+    endpointDomainLoading: loading,
+    endpointDomainSaving: saving,
+    endpointDomainDraft: draft,
+    endpointBudgetPreview: budgetPreview,
+    openEndpointDomainDrawer: openDrawer,
+    handleSaveEndpointDomainContext: handleSave,
+  };
+}
+</script>
+
 <script setup lang="ts">
 import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -45,8 +186,6 @@ import {
 import { listEnvironments } from '@/api/environments';
 import { listLlmConfigs } from '@/api/llmConfigs';
 import type {
-  DomainContextBudgetPreview,
-  DomainContextSpec,
   EndpointCoverageReport,
   EndpointRead,
   EnvironmentRead,
@@ -69,13 +208,7 @@ import { useAsyncAction } from '@/composables/useAsyncAction';
 import { useTablePage } from '@/composables/useTablePage';
 import { useWindowWidth } from '@/composables/useWindowWidth';
 import { useProjectStore } from '@/stores/project';
-import {
-  cloneDomainContext,
-  createEmptyDomainContext,
-  hasDomainContextContent,
-  normalizeDomainContext,
-  validateDomainContextSpec,
-} from '@/utils/domainContext';
+import { hasDomainContextContent } from '@/utils/domainContext';
 import { formatEndpointSummary, formatJsonPretty, formatTagLabel } from '@/utils/format';
 import { buildDraftFromEndpoint } from '@/utils/responsePicker';
 
@@ -109,56 +242,31 @@ const hasActiveFilter = computed(() =>
 const detailDrawerVisible = ref(false);
 const selectedEndpoint = ref<EndpointRead | null>(null);
 
-const endpointDomainDrawerVisible = ref(false);
-const endpointDomainTarget = ref<EndpointRead | null>(null);
-const endpointDomainLoading = ref(false);
-const endpointDomainSaving = ref(false);
-const endpointDomainDraft = ref<DomainContextSpec>(createEmptyDomainContext());
-const endpointBudgetPreview = ref<DomainContextBudgetPreview | null>(null);
-
-async function openEndpointDomainDrawer(ep: EndpointRead): Promise<void> {
-  endpointDomainTarget.value = ep;
-  endpointDomainDraft.value = cloneDomainContext(ep.domain_context);
-  endpointBudgetPreview.value = null;
-  endpointDomainDrawerVisible.value = true;
-  await runAction(
-    async () => {
-      const res = await getEndpointDomainContext(ep.id);
-      endpointDomainDraft.value = cloneDomainContext(res.domain_context);
-      endpointBudgetPreview.value = res.budget_preview;
-    },
-    { loadingRef: endpointDomainLoading },
-  );
-}
-
-async function handleSaveEndpointDomainContext(): Promise<void> {
-  if (!endpointDomainTarget.value) return;
-  const err = validateDomainContextSpec(endpointDomainDraft.value);
-  if (err) {
-    message.warning(err);
-    return;
-  }
-  const targetId = endpointDomainTarget.value.id;
-  const payload = normalizeDomainContext(endpointDomainDraft.value);
-  await runAction(
-    async () => {
-      const res = await updateEndpointDomainContext(targetId, payload);
-      endpointDomainDraft.value = cloneDomainContext(res.domain_context);
-      endpointBudgetPreview.value = res.budget_preview;
-      endpoints.value = endpoints.value.map((item) =>
-        item.id === targetId ? { ...item, domain_context: res.domain_context } : item,
-      );
-      if (selectedEndpoint.value?.id === targetId) {
-        selectedEndpoint.value = { ...selectedEndpoint.value, domain_context: res.domain_context };
-      }
-      endpointDomainDrawerVisible.value = false;
-    },
-    {
-      loadingRef: endpointDomainSaving,
-      successMessage: '端点级领域业务规则已保存（不影响 OpenAPI 契约哈希）',
-    },
-  );
-}
+const {
+  visible: endpointDomainDrawerVisible,
+  target: endpointDomainTarget,
+  loading: endpointDomainLoading,
+  saving: endpointDomainSaving,
+  draft: endpointDomainDraft,
+  budgetPreview: endpointBudgetPreview,
+  locked: endpointDomainLocked,
+  openDrawer: openEndpointDomainDrawer,
+  handleSave: handleSaveEndpointDomainContext,
+  requestClose: closeEndpointDomainDrawer,
+  setVisible: setEndpointDomainDrawerVisible,
+} = createEndpointDomainDrawerGuard({
+  getEndpointDomainContext,
+  updateEndpointDomainContext,
+  notify: message,
+  onEndpointUpdated: (targetId, domainContext) => {
+    endpoints.value = endpoints.value.map((item) =>
+      item.id === targetId ? { ...item, domain_context: domainContext } : item,
+    );
+    if (selectedEndpoint.value?.id === targetId) {
+      selectedEndpoint.value = { ...selectedEndpoint.value, domain_context: domainContext };
+    }
+  },
+});
 
 const quickDebugVisible = ref(false);
 const quickDebugDraft = ref<Partial<TestCaseCreate> | null>(null);
@@ -725,13 +833,21 @@ onBeforeUnmount(() => {
       </NDrawerContent>
     </NDrawer>
 
-    <NDrawer v-model:show="endpointDomainDrawerVisible" width="760" style="max-width: 96vw">
+    <NDrawer
+      :show="endpointDomainDrawerVisible"
+      width="760"
+      style="max-width: 96vw"
+      :mask-closable="!endpointDomainLocked"
+      :close-on-esc="!endpointDomainLocked"
+      @update:show="setEndpointDomainDrawerVisible"
+    >
       <NDrawerContent
         :title="
           endpointDomainTarget
             ? `端点领域规则 · ${endpointDomainTarget.method} ${endpointDomainTarget.path}`
             : '端点领域业务规则'
         "
+        :closable="!endpointDomainLocked"
       >
         <NSpin :show="endpointDomainLoading">
           <DomainContextEditor
@@ -742,10 +858,13 @@ onBeforeUnmount(() => {
         </NSpin>
         <template #footer>
           <NSpace justify="end">
-            <NButton @click="endpointDomainDrawerVisible = false">取消</NButton>
+            <NButton :disabled="endpointDomainLocked" @click="closeEndpointDomainDrawer">
+              取消
+            </NButton>
             <NButton
               type="primary"
               :loading="endpointDomainSaving"
+              :disabled="endpointDomainLoading || endpointDomainSaving"
               @click="handleSaveEndpointDomainContext"
             >
               保存端点规则

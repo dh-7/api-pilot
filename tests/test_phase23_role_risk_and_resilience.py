@@ -1179,7 +1179,7 @@ def test_data_checker_blocks_pg_escape_literals_platform_targets_and_uses_readon
         timeout_ms=1500,
         allow_private_networks=True,
         allowed_target_hosts=(),
-        platform_db_url="postgresql+psycopg://app:pwd@127.0.0.1:5432/apipilot_db",
+        platform_db_url="postgresql+psycopg://app:pwd@127.0.0.1:5433/apipilot_db",
     )
     assert pg_res["row_count"] == 1
     assert captured["read_only"] is True

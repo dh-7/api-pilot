@@ -76,6 +76,24 @@ def _resolve_suite_and_env_db(
     return suite, env
 
 
+def _finalize_run_status(
+    db: Session,
+    run_id: int,
+    status: str,
+    *,
+    rollback: bool = False,
+) -> None:
+    """将已启动的 TestRun 落盘为终态并记录完成时间，杜绝遗留 running 孤儿。"""
+    if rollback:
+        db.rollback()
+    run_row = db.get(TestRun, run_id)
+    if run_row is None:
+        return
+    run_row.status = status
+    run_row.finished_at = utc_now()
+    db.commit()
+
+
 def _cmd_run_db(
     args: argparse.Namespace,
     *,
@@ -133,46 +151,51 @@ def _cmd_run_db(
             db.add(run)
             db.commit()
             db.refresh(run)
-            input_payload["run_id"] = run.id
+            run_id = run.id
+            input_payload["run_id"] = run_id
             try:
                 result_payload = active_exec(
                     input_payload,
                     timeout_seconds=getattr(args, "timeout", None),
                 )
-            except RunTimeoutError as exc:
-                run.status = "timed_out"
+                for item in result_payload["case_results"]:
+                    db.add(
+                        CaseResult(
+                            run_id=run_id,
+                            case_id=item.get("case_id"),
+                            case_name=str(item.get("case_name", "")),
+                            status=str(item.get("status", "error")),
+                            duration_ms=int(item.get("duration_ms", 0)),
+                            actual_request=dict(item.get("actual_request") or {}),
+                            actual_response=dict(item.get("actual_response") or {}),
+                            assertion_results=list(item.get("assertion_results") or []),
+                            coverage_points=list(item.get("coverage_points") or []),
+                            attempts=int(item.get("attempts", 1)),
+                            dataset_row_index=item.get("dataset_row_index"),
+                            error_msg=item.get("error_msg"),
+                        )
+                    )
+
+                run.status = "completed"
+                run.total = int(result_payload["total"])
+                run.passed = int(result_payload["passed"])
+                run.failed = int(result_payload["failed"])
+                run.skipped = int(result_payload.get("skipped", 0))
+                run.duration_ms = int(result_payload["duration_ms"])
                 run.finished_at = utc_now()
                 db.commit()
+                db.refresh(run)
+            except RunTimeoutError as exc:
+                _finalize_run_status(db, run_id, "timed_out")
                 print(f"Error: {exc}", file=sys.stderr)
                 return EXIT_TIMEOUT_OR_CANCELLED
-
-            for item in result_payload["case_results"]:
-                db.add(
-                    CaseResult(
-                        run_id=run.id,
-                        case_id=item.get("case_id"),
-                        case_name=str(item.get("case_name", "")),
-                        status=str(item.get("status", "error")),
-                        duration_ms=int(item.get("duration_ms", 0)),
-                        actual_request=dict(item.get("actual_request") or {}),
-                        actual_response=dict(item.get("actual_response") or {}),
-                        assertion_results=list(item.get("assertion_results") or []),
-                        coverage_points=list(item.get("coverage_points") or []),
-                        attempts=int(item.get("attempts", 1)),
-                        dataset_row_index=item.get("dataset_row_index"),
-                        error_msg=item.get("error_msg"),
-                    )
-                )
-
-            run.status = "completed"
-            run.total = int(result_payload["total"])
-            run.passed = int(result_payload["passed"])
-            run.failed = int(result_payload["failed"])
-            run.skipped = int(result_payload.get("skipped", 0))
-            run.duration_ms = int(result_payload["duration_ms"])
-            run.finished_at = utc_now()
-            db.commit()
-            db.refresh(run)
+            except KeyboardInterrupt:
+                _finalize_run_status(db, run_id, "interrupted", rollback=True)
+                print("Error: Run interrupted by user", file=sys.stderr)
+                return EXIT_TIMEOUT_OR_CANCELLED
+            except Exception:
+                _finalize_run_status(db, run_id, "failed", rollback=True)
+                raise
 
             if args.diagnose_failed and run.failed > 0:
                 asyncio.run(
@@ -189,13 +212,17 @@ def _cmd_run_db(
                 suite_name=suite.name,
                 env_name=env.name,
             )
-            _write_optional_outputs(
-                summary=summary,
-                case_results=report_cases,
-                junit_out=args.junit_out,
-                html_out=args.html_out,
-                json_out=args.json_out,
-            )
+            try:
+                _write_optional_outputs(
+                    summary=summary,
+                    case_results=report_cases,
+                    junit_out=args.junit_out,
+                    html_out=args.html_out,
+                    json_out=args.json_out,
+                )
+            except OSError as exc:
+                print(f"Error: failed to write report output: {exc}", file=sys.stderr)
+                return EXIT_CONFIG_ERROR
             print(
                 f"Run #{run.id} ({suite.name}): total={run.total}, "
                 f"passed={run.passed}, failed={run.failed}, skipped={run.skipped}, "

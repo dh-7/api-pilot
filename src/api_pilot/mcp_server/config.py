@@ -19,6 +19,7 @@ from api_pilot.core.sec.ssrf import (
 McpTransport = Literal["stdio", "streamable-http"]
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_WILDCARD_BIND_HOSTS = frozenset({"0.0.0.0", "::", "[::]", "*"})
 _MAX_PG_INT4 = 2_147_483_647
 _ENV_SECRET_KEYS: tuple[str, ...] = (
     "APIPILOT_API_TOKEN",
@@ -75,6 +76,31 @@ def is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(cleaned).is_loopback
     except ValueError:
         return False
+
+
+def is_wildcard_bind_host(host: str) -> bool:
+    """判断监听主机是否为通配地址（0.0.0.0 / :: / [::] / *）。"""
+    return (host or "").strip().lower() in _WILDCARD_BIND_HOSTS
+
+
+def _validate_allowed_hosts(entries: tuple[str, ...]) -> tuple[str, ...]:
+    """校验 Streamable HTTP Host 白名单项，拒绝通配符与空白/控制字符。"""
+    cleaned_entries: list[str] = []
+    for entry in entries:
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        if cleaned == "*":
+            raise McpConfigError(
+                "allowed_hosts 禁止使用纯通配符 '*'，请显式列出允许访问的 Host 白名单"
+            )
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise McpConfigError(
+                f"allowed_hosts 包含非法空白或控制字符: {cleaned!r}"
+            )
+        if cleaned not in cleaned_entries:
+            cleaned_entries.append(cleaned)
+    return tuple(cleaned_entries)
 
 
 def validate_http_bind_host(host: str, *, allow_remote_bind: bool = False) -> str:
@@ -164,6 +190,7 @@ class McpServerConfig:
     port: int = 8090
     allow_remote_bind: bool = False
     allowed_origins: tuple[str, ...] = ()
+    allowed_hosts: tuple[str, ...] = ()
     extra_redacted_values: tuple[str, ...] = ()
 
 
@@ -203,6 +230,7 @@ def build_mcp_config(
     allow_anonymous: bool = False,
     allow_remote_bind: bool = False,
     allowed_origins: str | None = None,
+    allowed_hosts: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> McpServerConfig:
     """从 CLI 参数与环境变量构建并严格校验 MCP Server 配置。"""
@@ -213,13 +241,13 @@ def build_mcp_config(
         if allow_private_server is not None
         else _parse_bool_env(env_map.get("APIPILOT_MCP_ALLOW_PRIVATE_SERVER"), default=True)
     )
-    allowed_hosts = parse_csv_list(env_map.get("ALLOWED_TARGET_HOSTS"))
+    outbound_allowed_hosts = parse_csv_list(env_map.get("ALLOWED_TARGET_HOSTS"))
 
     raw_server = server if server is not None else env_map.get("APIPILOT_SERVER_URL", "")
     normalized_server = validate_apipilot_server_url(
         raw_server,
         allow_private_networks=effective_allow_private,
-        allowed_hosts=allowed_hosts,
+        allowed_hosts=outbound_allowed_hosts,
     )
 
     raw_token = api_token if api_token is not None else env_map.get("APIPILOT_API_TOKEN", "")
@@ -259,6 +287,22 @@ def build_mcp_config(
         if typed_transport == "streamable-http"
         else raw_host.strip() or "127.0.0.1"
     )
+
+    raw_allowed_hosts = (
+        allowed_hosts
+        if allowed_hosts is not None
+        else env_map.get("APIPILOT_MCP_ALLOWED_HOSTS", "")
+    )
+    parsed_allowed_hosts = _validate_allowed_hosts(parse_csv_list(raw_allowed_hosts))
+    if (
+        typed_transport == "streamable-http"
+        and is_wildcard_bind_host(resolved_host)
+        and not parsed_allowed_hosts
+    ):
+        raise McpConfigError(
+            "使用通配监听地址（0.0.0.0 / ::）启动 Streamable HTTP 时，必须通过 "
+            "--allowed-hosts 或 APIPILOT_MCP_ALLOWED_HOSTS 显式声明允许访问的 Host 白名单"
+        )
 
     raw_port_val = port if port is not None else env_map.get("APIPILOT_MCP_PORT", "8090")
     try:
@@ -300,5 +344,6 @@ def build_mcp_config(
         port=resolved_port,
         allow_remote_bind=allow_remote_bind,
         allowed_origins=parsed_origins,
+        allowed_hosts=parsed_allowed_hosts,
         extra_redacted_values=collect_process_secret_values(token_obj, environ=env_map),
     )

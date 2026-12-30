@@ -18,6 +18,7 @@ from urllib.parse import quote, urljoin
 
 import httpx
 
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
 from api_pilot.core.security import (
     SSRFBlockedError,
     is_same_origin,
@@ -143,13 +144,40 @@ _MAX_MULTIPART_B64_CHARS = 14_000_000
 _MAX_PERSISTED_JSON_CHARS = 512 * 1024
 
 
+_MAX_PERSISTED_JSON_DEPTH = 64
+
+
+def _exceeds_json_depth(value: Any, *, max_depth: int = _MAX_PERSISTED_JSON_DEPTH) -> bool:
+    """迭代判定 Python 容器嵌套深度是否超限，弥补 C _json 放行极深对象的盲区。"""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if isinstance(current, dict):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                return True
+            for child in current.values():
+                if isinstance(child, (dict, list, tuple)):
+                    stack.append((child, next_depth))
+        elif isinstance(current, (list, tuple)):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                return True
+            for child in current:
+                if isinstance(child, (dict, list, tuple)):
+                    stack.append((child, next_depth))
+    return False
+
+
 def _bound_persisted_json(response_json: Any, resp_text_full: str) -> Any:
-    """限制入库 actual_response['json'] 体积，超 512 KiB 时降级为预览摘要以防 DB/OOM 膨胀。"""
+    """限制入库 actual_response['json'] 体积与深度，超限时降级为预览摘要以防 DB/OOM 膨胀。"""
     if response_json is None:
         return None
+    if _exceeds_json_depth(response_json):
+        return {"_truncated": True, "preview": resp_text_full[:4096]}
     try:
         encoded = json.dumps(response_json, ensure_ascii=False)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return {"_truncated": True, "preview": resp_text_full[:4096]}
     if len(encoded) > _MAX_PERSISTED_JSON_CHARS:
         return {"_truncated": True, "preview": resp_text_full[:4096]}
@@ -747,8 +775,8 @@ def _try_parse_sse_json(data_text: str) -> Any:
     if not stripped or stripped[0] not in {"{", "["}:
         return None
     try:
-        return json.loads(stripped)
-    except ValueError:
+        return bounded_json_loads(stripped, max_depth=64)
+    except (JsonDepthLimitError, ValueError, RecursionError):
         return None
 
 

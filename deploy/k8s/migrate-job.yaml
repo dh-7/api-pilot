@@ -18,6 +18,7 @@ spec:
         app.kubernetes.io/component: migrate
     spec:
       serviceAccountName: apipilot-sa
+      automountServiceAccountToken: false
       restartPolicy: OnFailure
       securityContext:
         runAsNonRoot: true
@@ -36,11 +37,32 @@ spec:
               drop: ["ALL"]
             seccompProfile:
               type: RuntimeDefault
-          envFrom:
-            - configMapRef:
-                name: apipilot-config
-            - secretRef:
-                name: apipilot-secrets
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: apipilot-secrets
+                  key: DATABASE_URL
+            - name: APP_ENV
+              valueFrom:
+                configMapKeyRef:
+                  name: apipilot-config
+                  key: APP_ENV
+            - name: DB_CONNECT_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: apipilot-config
+                  key: DB_CONNECT_TIMEOUT_SECONDS
+            - name: DB_STATEMENT_TIMEOUT_MS
+              valueFrom:
+                configMapKeyRef:
+                  name: apipilot-config
+                  key: DB_STATEMENT_TIMEOUT_MS
+            - name: DB_IDLE_IN_TRANSACTION_TIMEOUT_MS
+              valueFrom:
+                configMapKeyRef:
+                  name: apipilot-config
+                  key: DB_IDLE_IN_TRANSACTION_TIMEOUT_MS
           resources:
             requests:
               cpu: "200m"

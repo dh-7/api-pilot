@@ -150,6 +150,7 @@ def _build_unique_string_for_length(
     """Build exact-length string, embedding random token when feasible to prevent collisions."""
     if length <= 0:
         return ""
+    length = min(int(length), _MAX_SAFE_STR_LEN)
     fmt = str((schema or {}).get("format", "")).lower()
     lowered = field_name.lower()
     if fmt == "email" or "email" in lowered:
@@ -696,12 +697,15 @@ def build_baseline_request(
             hschema = hmeta.get("schema", {}) if isinstance(hmeta.get("schema"), dict) else {}
             headers[str(hname)] = str(sample_valid_value(hschema, field_name=str(hname)))
 
+    sec_cookie_names: list[str] = []
     for sec in req_schema.get("security") or []:
         if not isinstance(sec, dict):
             continue
         sec_type = str(sec.get("type", "")).lower()
         sec_scheme = str(sec.get("scheme", "")).lower()
-        if sec_type == "http" and sec_scheme == "bearer":
+        if sec_type in {"oauth2", "openidconnect"} or (
+            sec_type == "http" and sec_scheme == "bearer"
+        ):
             headers.setdefault("Authorization", "Bearer {{auth_token}}")
             break
         if sec_type == "apikey" and str(sec.get("in", "")).lower() == "header":
@@ -709,12 +713,19 @@ def build_baseline_request(
             if isinstance(hname, str) and hname:
                 headers.setdefault(hname, "{{api_key}}")
                 break
+        if sec_type == "apikey" and str(sec.get("in", "")).lower() == "cookie":
+            cname = sec.get("name")
+            if isinstance(cname, str) and cname:
+                sec_cookie_names.append(cname)
+                break
 
     cookies: dict[str, Any] = {}
     for cname, cmeta in cookie_params.items():
         if isinstance(cmeta, dict) and cmeta.get("required"):
             cschema = cmeta.get("schema", {}) if isinstance(cmeta.get("schema"), dict) else {}
             cookies[str(cname)] = str(sample_valid_value(cschema, field_name=str(cname)))
+    for sec_cookie_name in sec_cookie_names:
+        cookies.setdefault(sec_cookie_name, "{{api_key}}")
 
     query: dict[str, Any] = {}
     for qname, qmeta in query_params.items():

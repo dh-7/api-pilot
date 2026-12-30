@@ -1,9 +1,13 @@
 param(
-    [switch]$Fast
+    [switch]$Fast,
+    [switch]$SkipFrontend
 )
 
 $ErrorActionPreference = "Stop"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {
+}
 $env:LLM_MODE = "mock"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Push-Location $RepoRoot
@@ -24,7 +28,9 @@ try {
     }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    if (Test-Path "frontend/node_modules") {
+    if ($SkipFrontend) {
+        Write-Host "==> [4/4] Frontend checks skipped explicitly via -SkipFrontend." -ForegroundColor Yellow
+    } elseif (Test-Path "frontend/node_modules") {
         Write-Host "==> [4/4] Running frontend lint, unit tests, typecheck and build..." -ForegroundColor Cyan
         Push-Location frontend
         try {
@@ -38,10 +44,15 @@ try {
             Pop-Location
         }
     } else {
-        Write-Host "==> [4/4] Skipping frontend checks (frontend/node_modules not installed)." -ForegroundColor Yellow
+        Write-Host "ERROR: frontend/node_modules not found. Install dependencies (cd frontend && npm ci) or pass -SkipFrontend explicitly." -ForegroundColor Red
+        exit 1
     }
 
-    Write-Host "==> All checks passed!" -ForegroundColor Green
+    if ($SkipFrontend) {
+        Write-Host "==> Backend checks passed (frontend skipped via -SkipFrontend)." -ForegroundColor Yellow
+    } else {
+        Write-Host "==> All checks passed!" -ForegroundColor Green
+    }
 } finally {
     Pop-Location
 }

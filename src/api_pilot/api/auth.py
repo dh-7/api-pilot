@@ -46,12 +46,13 @@ from api_pilot.services.auth_service import (
     ROLE_LEVELS,
     AuthPrincipal,
     authenticate_user,
-    count_active_superadmins,
+    bump_user_token_version,
     create_access_token,
     ensure_initial_admin,
     forbid_api_token,
     get_client_ip,
     issue_project_api_token,
+    lock_active_superadmins,
     record_audit_log,
     resolve_bearer_principal,
 )
@@ -384,8 +385,9 @@ def change_password(
             detail="Current password is incorrect",
         )
     user.password_hash = hash_password(payload.new_password)
-    user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
     user.must_change_password = False
+    db.flush()
+    bump_user_token_version(db, user.id)
     db.commit()
     db.refresh(user)
     new_token, ttl_seconds = create_access_token(user, settings=settings)
@@ -419,10 +421,8 @@ def logout(
             detail="JWT authentication required for logout",
         )
     if principal.user_id is not None:
-        user = db.get(User, principal.user_id)
-        if user is not None:
-            user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
-            db.commit()
+        bump_user_token_version(db, principal.user_id)
+        db.commit()
     record_audit_log(
         db,
         action="auth.logout",
@@ -517,11 +517,24 @@ def update_user(
             or updates.get("is_active") is False
         )
     )
-    if will_lose_superadmin and count_active_superadmins(db) <= 1:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot demote or disable the last active superadmin",
-        )
+    if will_lose_superadmin:
+        active_superadmins = lock_active_superadmins(db, target_user_id=uid)
+        refreshed = db.scalars(
+            select(User).where(User.id == uid).execution_options(populate_existing=True)
+        ).first()
+        if refreshed is None:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"User {uid} not found",
+            )
+        user = refreshed
+        if user.is_superadmin and user.is_active and len(active_superadmins) <= 1:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot demote or disable the last active superadmin",
+            )
 
     revoke_tokens = False
     if "password" in updates:
@@ -533,8 +546,9 @@ def update_user(
         revoke_tokens = True
     for field, val in updates.items():
         setattr(user, field, val)
+    db.flush()
     if revoke_tokens:
-        user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
+        bump_user_token_version(db, user.id)
 
     db.commit()
     db.refresh(user)
@@ -564,11 +578,24 @@ def delete_user(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot delete your own currently logged-in account",
         )
-    if user.is_superadmin and user.is_active and count_active_superadmins(db) <= 1:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot delete the last active superadmin",
-        )
+    if user.is_superadmin and user.is_active:
+        active_superadmins = lock_active_superadmins(db, target_user_id=uid)
+        refreshed = db.scalars(
+            select(User).where(User.id == uid).execution_options(populate_existing=True)
+        ).first()
+        if refreshed is None:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"User {uid} not found",
+            )
+        user = refreshed
+        if user.is_superadmin and user.is_active and len(active_superadmins) <= 1:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot delete the last active superadmin",
+            )
     username = user.username
     db.delete(user)
     db.commit()

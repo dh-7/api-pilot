@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
 from api_pilot.core.security import (
     _is_sensitive_key_name,
     create_ssrf_safe_async_httpx_client,
@@ -61,6 +62,8 @@ _SSE_JSON_SECRET_PAIR_RE = re.compile(
 )
 _DEBUG_MAX_EXTRACTED_VARS = 100
 _DEBUG_MAX_EXTRACTED_PREVIEW_CHARS = 4096
+_MAX_PERSISTED_ASSERTION_TOTAL_BYTES = 131_072
+_MAX_PERSISTED_ASSERTION_FIELD_BYTES = 4096
 
 
 def _collect_sensitive_values_from_obj(node: Any, out: list[str]) -> None:
@@ -102,8 +105,8 @@ def _redact_sse_response_fields(
             raw_data = ev.get("data")
             if isinstance(raw_data, str) and raw_data.strip().startswith(("{", "[")):
                 try:
-                    parsed = json.loads(raw_data)
-                except ValueError:
+                    parsed = bounded_json_loads(raw_data, max_depth=64)
+                except (JsonDepthLimitError, ValueError, RecursionError):
                     continue
                 _collect_sensitive_values_from_obj(parsed, local_sens)
     if "last_event_json" in sse_snap:
@@ -124,13 +127,13 @@ def _redact_sse_response_fields(
                     stripped = ev_data.strip()
                     if stripped.startswith(("{", "[")):
                         try:
-                            parsed = json.loads(stripped)
+                            parsed = bounded_json_loads(stripped, max_depth=64)
                             masked_obj = redact_sensitive_payload(
                                 parsed, sens_tuple, mask_sensitive_keys=True
                             )
                             ev["data"] = json.dumps(masked_obj, ensure_ascii=False)
                             continue
-                        except ValueError:
+                        except (JsonDepthLimitError, ValueError, RecursionError):
                             pass
                     ev["data"] = _redact_sse_text_field(ev_data, sens_tuple)
         if isinstance(redacted_sse.get("concat_text"), str):
@@ -168,8 +171,8 @@ def _redact_ws_response_fields(
             raw_data = msg.get("data")
             if isinstance(raw_data, str) and raw_data.strip().startswith(("{", "[")):
                 try:
-                    parsed = json.loads(raw_data)
-                except ValueError:
+                    parsed = bounded_json_loads(raw_data, max_depth=64)
+                except (JsonDepthLimitError, ValueError, RecursionError):
                     continue
                 _collect_sensitive_values_from_obj(parsed, local_sens)
             msg_json = msg.get("json")
@@ -193,13 +196,13 @@ def _redact_ws_response_fields(
                     stripped = msg_data.strip()
                     if stripped.startswith(("{", "[")):
                         try:
-                            parsed = json.loads(stripped)
+                            parsed = bounded_json_loads(stripped, max_depth=64)
                             masked_obj = redact_sensitive_payload(
                                 parsed, sens_tuple, mask_sensitive_keys=True
                             )
                             msg["data"] = json.dumps(masked_obj, ensure_ascii=False)
                             continue
-                        except ValueError:
+                        except (JsonDepthLimitError, ValueError, RecursionError):
                             pass
                     msg["data"] = _redact_ws_text_field(msg_data, sens_tuple)
                 if msg.get("json") is not None:
@@ -280,6 +283,215 @@ def _bound_ws_snapshot(
     if isinstance(ttfb_ms, (int, float)) and not isinstance(ttfb_ms, bool):
         snapshot["ttfb_ms"] = int(ttfb_ms)
     return snapshot
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _truncated_persisted_field(
+    value: Any,
+    *,
+    serialized_text: str,
+    approx_bytes: int | None,
+    max_bytes: int,
+) -> Any:
+    """构造不超过 max_bytes 的截断摘要，避免单条断言字段膨胀。"""
+    preview = serialized_text[:1024]
+    summary: dict[str, Any] = {
+        "_truncated": True,
+        "type": type(value).__name__,
+        "approx_bytes": approx_bytes,
+        "preview": preview,
+    }
+    while _serialized_json_bytes(summary) > max_bytes:
+        if not preview:
+            summary["type"] = str(summary["type"])[:16]
+            summary.pop("approx_bytes", None)
+            break
+        preview = preview[: max(0, len(preview) // 2)]
+        summary["preview"] = preview
+    return summary
+
+
+def _serialized_json_bytes(value: Any) -> int:
+    try:
+        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+    except (TypeError, ValueError, RecursionError):
+        return 1 << 30
+
+
+def _compact_persisted_assertion_field(value: Any, *, max_bytes: int) -> Any:
+    """将断言 actual/expected 压缩到字节上限内；小值保持原样兼容既有测试。"""
+    if (
+        isinstance(value, dict)
+        and value.get("_truncated") is True
+        and isinstance(value.get("preview"), str)
+    ):
+        compressed = dict(value)
+        preview = str(compressed["preview"])
+        while _serialized_json_bytes(compressed) > max_bytes and preview:
+            preview = preview[: max(0, len(preview) // 2)]
+            compressed["preview"] = preview
+        if _serialized_json_bytes(compressed) <= max_bytes:
+            return compressed
+    try:
+        serialized = json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError, RecursionError):
+        try:
+            fallback = str(value)
+        except RecursionError:
+            fallback = f"<unserializable {type(value).__name__}>"
+        return _truncated_persisted_field(
+            value,
+            serialized_text=fallback,
+            approx_bytes=None,
+            max_bytes=max_bytes,
+        )
+    encoded_len = len(serialized.encode("utf-8"))
+    if encoded_len <= max_bytes:
+        return value
+    return _truncated_persisted_field(
+        value,
+        serialized_text=serialized,
+        approx_bytes=encoded_len,
+        max_bytes=max_bytes,
+    )
+
+
+def _bound_persisted_assertion_results(
+    results: list[dict[str, Any]],
+    *,
+    max_total_bytes: int = _MAX_PERSISTED_ASSERTION_TOTAL_BYTES,
+    max_field_bytes: int = _MAX_PERSISTED_ASSERTION_FIELD_BYTES,
+) -> list[dict[str, Any]]:
+    """双重裁剪持久化断言结果：单字段摘要上限 + 总序列化体积上限。"""
+
+    def _size(items: Any) -> int:
+        return _serialized_json_bytes(items)
+
+    staged: list[dict[str, Any]] = []
+    for item in results:
+        if not isinstance(item, dict):
+            staged.append(item)
+            continue
+        row = dict(item)
+        for field in ("actual", "expected"):
+            if field in row:
+                row[field] = _compact_persisted_assertion_field(
+                    row[field], max_bytes=max_field_bytes
+                )
+        if isinstance(row.get("error"), str):
+            row["error"] = _truncate_utf8(row["error"], max_field_bytes)
+        if isinstance(row.get("target"), str):
+            row["target"] = _truncate_utf8(row["target"], max_field_bytes)
+        staged.append(row)
+    if _size(staged) <= max_total_bytes:
+        return staged
+
+    compact: list[dict[str, Any]] = []
+    for item in staged:
+        if not isinstance(item, dict):
+            compact.append(item)
+            continue
+        row = dict(item)
+        for field in ("actual", "expected"):
+            if field in row:
+                row[field] = _compact_persisted_assertion_field(
+                    row[field], max_bytes=512
+                )
+        if isinstance(row.get("error"), str):
+            row["error"] = _truncate_utf8(row["error"], 512)
+        if isinstance(row.get("target"), str):
+            row["target"] = _truncate_utf8(row["target"], 512)
+        compact.append(row)
+    if _size(compact) <= max_total_bytes:
+        return compact
+
+    minimal: list[dict[str, Any]] = []
+    for item in compact:
+        if not isinstance(item, dict):
+            minimal.append(
+                {
+                    "type": type(item).__name__,
+                    "target": None,
+                    "passed": False,
+                    "error": _truncate_utf8(str(item), 256),
+                }
+            )
+            continue
+        minimal_row: dict[str, Any] = {
+            "type": item.get("type"),
+            "target": item.get("target"),
+            "passed": item.get("passed"),
+            "error": item.get("error"),
+        }
+        if "expected" in item:
+            minimal_row["expected"] = _compact_persisted_assertion_field(
+                item["expected"], max_bytes=256
+            )
+        if "actual" in item:
+            minimal_row["actual"] = _compact_persisted_assertion_field(
+                item["actual"], max_bytes=256
+            )
+        minimal.append(minimal_row)
+    if _size(minimal) <= max_total_bytes:
+        return minimal
+
+    kept: list[dict[str, Any]] = []
+    total_count = len(minimal)
+    for row in minimal:
+        narrow: dict[str, Any] = {
+            "type": str(row.get("type") or "")[:64],
+            "target": str(row.get("target") or "")[:128],
+            "passed": bool(row.get("passed")),
+            "error": (
+                str(row.get("error"))[:256] if row.get("error") is not None else None
+            ),
+        }
+        omitted = total_count - len(kept) - 1
+        candidate = [*kept, narrow]
+        if omitted > 0:
+            candidate.append(
+                {
+                    "type": "assertion_results",
+                    "target": "truncated",
+                    "expected": None,
+                    "actual": f"{omitted} assertion result(s) omitted",
+                    "passed": True,
+                    "error": None,
+                }
+            )
+        if _size(candidate) > max_total_bytes:
+            break
+        kept.append(narrow)
+    omitted = total_count - len(kept)
+    if omitted > 0:
+        kept.append(
+            {
+                "type": "assertion_results",
+                "target": "truncated",
+                "expected": None,
+                "actual": f"{omitted} assertion result(s) omitted",
+                "passed": True,
+                "error": None,
+            }
+        )
+    if _size(kept) > max_total_bytes:
+        return [
+            {
+                "type": "assertion_results",
+                "target": "truncated",
+                "expected": None,
+                "actual": f"{total_count} assertion result(s) omitted",
+                "passed": True,
+                "error": None,
+            }
+        ]
+    return kept
 
 
 def _finalize_case_outcome(
@@ -761,8 +973,12 @@ def _build_case_response_result(
             resp_json = sse_runtime["last_event_json"]
         else:
             try:
-                resp_json = resp_obj.json()
-            except ValueError:
+                resp_json = (
+                    bounded_json_loads(resp_text_full, max_depth=64)
+                    if resp_text_full
+                    else None
+                )
+            except (JsonDepthLimitError, ValueError, RecursionError):
                 resp_json = None
 
     post_var_computed_meta: dict[str, dict[str, Any]] = {}
@@ -789,11 +1005,12 @@ def _build_case_response_result(
             ),
             secret_keys=secret_keys,
         )
-        for pv_name, pv_info in post_var_computed_meta.items():
-            if pv_name in effective_context:
-                extract_context_vars[pv_name] = effective_context[pv_name]
-            else:
-                extract_context_vars[pv_name] = pv_info.get("value")
+        if post_var_err is None:
+            for pv_name, pv_info in post_var_computed_meta.items():
+                if pv_name in effective_context:
+                    extract_context_vars[pv_name] = effective_context[pv_name]
+                else:
+                    extract_context_vars[pv_name] = pv_info.get("value")
 
     extraction_errors: list[str] = []
     local_sens: list[str] = []
@@ -914,8 +1131,10 @@ def _build_case_response_result(
         "actual_response": (
             redact_sensitive_payload(actual_resp, snap_sens) if snap_sens else actual_resp
         ),
-        "assertion_results": (
-            redact_sensitive_payload(assert_results, snap_sens) if snap_sens else assert_results
+        "assertion_results": _bound_persisted_assertion_results(
+            redact_sensitive_payload(assert_results, snap_sens)
+            if snap_sens
+            else assert_results
         ),
         "coverage_points": cov_points,
         "attempts": attempts,

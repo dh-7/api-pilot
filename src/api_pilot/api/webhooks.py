@@ -139,6 +139,12 @@ def _resolve_suite(
     suite: TestSuite | None = None
     if payload.suite_id is not None:
         suite = db.get(TestSuite, payload.suite_id)
+        if (
+            suite is not None
+            and payload.project_id is not None
+            and suite.project_id != payload.project_id
+        ):
+            suite = None
     elif payload.project_id is not None and payload.suite_name is not None:
         suite = db.scalars(
             select(TestSuite).where(
@@ -155,7 +161,7 @@ def _resolve_suite(
     if suite is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Target test suite not found",
+            detail="Not found",
         )
     return suite
 

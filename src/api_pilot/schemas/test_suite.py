@@ -3,9 +3,10 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 SetupFailurePolicy = Literal["fail_fast", "dependents_only"]
+_MAX_SUITE_CASE_IDS = 500
 
 
 class TestSuiteCreate(BaseModel):
@@ -14,7 +15,7 @@ class TestSuiteCreate(BaseModel):
     __test__ = False
 
     name: str = Field(min_length=1, max_length=200)
-    case_ids: list[int] = Field(default_factory=list)
+    case_ids: list[int] = Field(default_factory=list, max_length=_MAX_SUITE_CASE_IDS)
     parallelism: int = Field(default=1, ge=1, le=20)
     timeout_seconds: int | None = Field(default=None, ge=10, le=86400)
     setup_suite_id: int | None = None
@@ -28,12 +29,27 @@ class TestSuiteUpdate(BaseModel):
     __test__ = False
 
     name: str | None = Field(default=None, min_length=1, max_length=200)
-    case_ids: list[int] | None = None
+    case_ids: list[int] | None = Field(default=None, max_length=_MAX_SUITE_CASE_IDS)
     parallelism: int | None = Field(default=None, ge=1, le=20)
     timeout_seconds: int | None = Field(default=None, ge=10, le=86400)
     setup_suite_id: int | None = None
     persist_cookies: bool | None = None
     setup_failure_policy: SetupFailurePolicy | None = None
+
+    @model_validator(mode="after")
+    def _reject_explicit_null_non_nullable(self) -> "TestSuiteUpdate":
+        """拒绝将数据库 NOT NULL 列显式更新为 None；可空列保留清空语义。"""
+        non_nullable = (
+            "name",
+            "case_ids",
+            "parallelism",
+            "persist_cookies",
+            "setup_failure_policy",
+        )
+        for field_name in non_nullable:
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"Field '{field_name}' cannot be null")
+        return self
 
 
 class TestSuiteRead(BaseModel):

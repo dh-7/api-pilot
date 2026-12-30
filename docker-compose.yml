@@ -4,8 +4,11 @@ services:
     image: postgres:16-alpine
     container_name: apipilot-postgres
     restart: unless-stopped
-    env_file:
-      - .env.production
+    stop_grace_period: 30s
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-apipilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-apipilot}
     volumes:
       - apipilot_pgdata:/var/lib/postgresql/data
     mem_limit: 1g
@@ -21,8 +24,9 @@ services:
     image: redis:7-alpine
     container_name: apipilot-redis
     restart: unless-stopped
-    env_file:
-      - .env.production
+    stop_grace_period: 30s
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
     command:
       - sh
       - -c
@@ -68,6 +72,7 @@ services:
     ports:
       # 默认绑定回环，通过前置 Caddy/Nginx 提供 HTTPS（见 deploy/）
       - "${APIPILOT_BIND_HOST:-127.0.0.1}:${APIPILOT_PORT:-8000}:8000"
+    stop_grace_period: 100s
     env_file:
       - .env.production
     environment:
@@ -114,6 +119,7 @@ services:
       dockerfile: Dockerfile
     image: ${APIPILOT_IMAGE:-apipilot:1.1.0}
     restart: unless-stopped
+    stop_grace_period: 60s
     env_file:
       - .env.production
     environment:

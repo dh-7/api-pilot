@@ -13,7 +13,12 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, ToolAnnotations
 
 from api_pilot.mcp_server.client import ApiPilotHttpClient
-from api_pilot.mcp_server.config import McpServerConfig, is_loopback_host
+from api_pilot.mcp_server.config import (
+    McpConfigError,
+    McpServerConfig,
+    is_loopback_host,
+    is_wildcard_bind_host,
+)
 from api_pilot.mcp_server.schemas import (
     DebugCaseInput,
     DiagnoseCaseResultInput,
@@ -62,11 +67,11 @@ def configure_mcp_stderr_logging(level: str = "WARNING") -> None:
 
 
 def build_transport_security_settings(config: McpServerConfig) -> TransportSecuritySettings:
-    """为可选 Streamable HTTP 传输构建 DNS Rebinding 防护配置。"""
+    """为可选 Streamable HTTP 传输构建 DNS Rebinding 与 fail-closed Origin 防护配置。"""
     host = config.host
     port = config.port
-    allowed_hosts: list[str] = []
     allowed_origins: list[str] = list(config.allowed_origins)
+    extra_allowed_hosts = list(config.allowed_hosts)
 
     if is_loopback_host(host):
         allowed_hosts = [
@@ -76,6 +81,7 @@ def build_transport_security_settings(config: McpServerConfig) -> TransportSecur
             "127.0.0.1",
             "localhost",
             "[::1]",
+            *extra_allowed_hosts,
         ]
         if not allowed_origins:
             allowed_origins = [
@@ -83,15 +89,22 @@ def build_transport_security_settings(config: McpServerConfig) -> TransportSecur
                 f"http://localhost:{port}",
                 f"http://[::1]:{port}",
             ]
+    elif is_wildcard_bind_host(host):
+        if not extra_allowed_hosts:
+            raise McpConfigError(
+                "使用通配监听地址（0.0.0.0 / ::）启动 Streamable HTTP 时，必须通过 "
+                "--allowed-hosts 或 APIPILOT_MCP_ALLOWED_HOSTS 显式声明允许访问的 Host 白名单"
+            )
+        allowed_hosts = extra_allowed_hosts
     else:
-        allowed_hosts = [f"{host}:{port}", host]
+        allowed_hosts = [f"{host}:{port}", host, *extra_allowed_hosts]
 
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
-        allowed_hosts=allowed_hosts,
+        allowed_hosts=list(dict.fromkeys(allowed_hosts)),
         allowed_origins=allowed_origins,
         validate_host=True,
-        validate_origin=bool(allowed_origins),
+        validate_origin=True,
     )
 
 

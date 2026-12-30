@@ -85,7 +85,7 @@ def _get_environment_or_404(
     if env is None or env.project_id != project_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Environment {env_id} not found in project {project_id}",
+            detail="Not found",
         )
     return env
 
@@ -296,8 +296,9 @@ def _encrypt_helper_hooks_for_storage(
     *,
     existing_hooks: dict[str, Any] | None = None,
     existing_hooks_masked: dict[str, Any] | None = None,
+    incoming_fields_set: dict[str, set[str]] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """对 helper_hooks.*.secret_headers 强制 AES-GCM 加密，更新时保留掩码占位对应库内密文。"""
+    """对 helper_hooks.*.secret_headers 强制 AES-GCM 加密，更新时按基线合并保留既有密文。"""
     existing_map = existing_hooks if isinstance(existing_hooks, dict) else {}
     masked_map = existing_hooks_masked if isinstance(existing_hooks_masked, dict) else {}
     result: dict[str, dict[str, Any]] = {}
@@ -317,8 +318,14 @@ def _encrypt_helper_hooks_for_storage(
             and isinstance(prev_masked_cfg.get("secret_headers_masked"), dict)
             else {}
         )
-        next_sec: dict[str, str] = {}
-        if isinstance(incoming_sec, dict):
+        next_sec: dict[str, str] = dict(prev_sec)
+        fields_set = (
+            incoming_fields_set.get(str(hook_name))
+            if isinstance(incoming_fields_set, dict)
+            else None
+        )
+        secret_headers_omitted = fields_set is not None and "secret_headers" not in fields_set
+        if not secret_headers_omitted and isinstance(incoming_sec, dict):
             for hk, hv in incoming_sec.items():
                 hk_s = str(hk).strip()
                 if not hk_s or hv is None:
@@ -538,8 +545,12 @@ def update_environment(
             k: dump_pre_var_preset_config(v) for k, v in payload.pre_var_presets.items()
         }
     raw_update_hooks: dict[str, dict[str, Any]] | None = None
+    hook_fields_set: dict[str, set[str]] | None = None
     if "helper_hooks" in updates and payload.helper_hooks is not None:
         raw_update_hooks = {k: v.model_dump() for k, v in payload.helper_hooks.items()}
+        hook_fields_set = {
+            str(k): set(v.model_fields_set) for k, v in payload.helper_hooks.items()
+        }
     clean_base, clean_services = _validate_env_urls_payload(
         base_url=str(updates["base_url"]) if updates.get("base_url") is not None else None,
         service_urls=(
@@ -564,31 +575,37 @@ def update_environment(
             raw_update_hooks,
             existing_hooks=env.helper_hooks,
             existing_hooks_masked=env.helper_hooks_masked,
+            incoming_fields_set=hook_fields_set,
         )
     if clean_base is not None:
         updates["base_url"] = clean_base
     if clean_services is not None:
         updates["service_urls"] = clean_services
     if "secret_vars" in updates:
-        incoming_secrets = updates.pop("secret_vars") or {}
-        existing_secrets = dict(env.secret_vars or {})
-        existing_masked = env.secret_vars_masked
-        next_secrets: dict[str, str] = {}
-        for k, v in incoming_secrets.items():
-            key_str = str(k).strip()
-            if not key_str:
-                continue
-            val_str = str(v)
-            # Preserve existing encrypted value when client echoes blank or masked placeholder
-            if val_str in {"", "***", "****"} or (
-                key_str in existing_masked and val_str == existing_masked[key_str]
-            ):
-                if key_str in existing_secrets:
-                    next_secrets[key_str] = existing_secrets[key_str]
-            else:
-                # 外部明文写入强制加密，防止伪造 enc:v1:/enc:v2: 前缀绕过加密破坏全平台密钥轮转
-                next_secrets[key_str] = encrypt_secret_value(val_str, force=True)
-        env.secret_vars = next_secrets
+        incoming_secrets_raw = updates.pop("secret_vars")
+        # 路由层纵深兜底：显式 None 绝不静默清空既有密文（Schema 已先行拒 422）
+        if incoming_secrets_raw is not None:
+            incoming_secrets = (
+                incoming_secrets_raw if isinstance(incoming_secrets_raw, dict) else {}
+            )
+            existing_secrets = dict(env.secret_vars or {})
+            existing_masked = env.secret_vars_masked
+            next_secrets: dict[str, str] = {}
+            for k, v in incoming_secrets.items():
+                key_str = str(k).strip()
+                if not key_str:
+                    continue
+                val_str = str(v)
+                # Preserve existing encrypted value when client echoes blank or masked placeholder
+                if val_str in {"", "***", "****"} or (
+                    key_str in existing_masked and val_str == existing_masked[key_str]
+                ):
+                    if key_str in existing_secrets:
+                        next_secrets[key_str] = existing_secrets[key_str]
+                else:
+                    # 外部明文写入强制加密，防止伪造 enc:v1:/enc:v2: 前缀绕过加密破坏全平台密钥轮转
+                    next_secrets[key_str] = encrypt_secret_value(val_str, force=True)
+            env.secret_vars = next_secrets
 
     for field, value in updates.items():
         setattr(env, field, value)

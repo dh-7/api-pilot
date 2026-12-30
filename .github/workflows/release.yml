@@ -18,12 +18,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "20"
           cache: npm
@@ -89,7 +91,7 @@ jobs:
       - name: Dependency security audit (Python & Frontend)
         run: |
           uv export --frozen --no-dev --no-hashes --no-emit-project -o /tmp/apipilot-prod-req.txt
-          uvx pip-audit -r /tmp/apipilot-prod-req.txt
+          uvx --from pip-audit==2.10.1 pip-audit -r /tmp/apipilot-prod-req.txt
           npm --prefix frontend audit --omit=dev --audit-level=high
       - name: Build Python distribution & smoke-test wheel
         run: |
@@ -102,18 +104,18 @@ jobs:
             /tmp/apipilot-release-wheel-smoke/bin/api-pilot --version
             /tmp/apipilot-release-wheel-smoke/bin/api-pilot --help >/dev/null
             /tmp/apipilot-release-wheel-smoke/bin/api-pilot migrate --no-backup --database-url sqlite:////tmp/apipilot-release-wheel-smoke/smoke.db >/tmp/apipilot-release-wheel-smoke/migrate.json
-            /tmp/apipilot-release-wheel-smoke/bin/python -c 'import json; d = json.load(open("/tmp/apipilot-release-wheel-smoke/migrate.json", encoding="utf-8")); assert d["migrated"] is True and d["up_to_date"] is True and d["alembic_version"] == "V017", d'
+            /tmp/apipilot-release-wheel-smoke/bin/python -c 'import json; d = json.load(open("/tmp/apipilot-release-wheel-smoke/migrate.json", encoding="utf-8")); assert d["migrated"] is True and d["up_to_date"] is True and d["alembic_version"] == "V018", d'
             /tmp/apipilot-release-wheel-smoke/bin/api-pilot migrate --status --database-url sqlite:////tmp/apipilot-release-wheel-smoke/smoke.db >/dev/null
           )
       - name: Upload Python distribution artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: python-dist
           path: dist/
           retention-days: 7
 
   release-security-and-smoke:
-    name: Pre-Release PG16+Redis7 Integration, Trivy & Container Smoke
+    name: Pre-Release PG16+Redis7 Integration Gate
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs: [verify-before-release]
@@ -141,7 +143,9 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
@@ -166,93 +170,191 @@ jobs:
             tests/test_v110_prod_and_oss_readiness.py \
             tests/test_audit_remediation_regressions.py \
             -q
-      - name: Build single-arch release candidate image
-        run: docker build -t apipilot:release-rc .
-      - name: Trivy image vulnerability scan (CRITICAL/HIGH)
+
+  build-and-verify-multiarch:
+    name: Multi-Arch Candidate Build, Per-Platform Trivy & Container Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: [verify-before-release, release-security-and-smoke]
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push single multi-arch candidate image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ghcr.io/${{ github.repository }}:rc-${{ github.run_id }}-${{ github.run_attempt }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Resolve per-platform child digests from candidate manifest list
+        id: digests
+        env:
+          IMAGE_REPO: ghcr.io/${{ github.repository }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          raw_manifest="$(docker buildx imagetools inspect --raw "${IMAGE_REPO}@${IMAGE_DIGEST}")"
+          export RAW_MANIFEST="${raw_manifest}"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+
+          manifest = json.loads(os.environ["RAW_MANIFEST"])
+          digests = {}
+          for entry in manifest.get("manifests", []):
+              platform = entry.get("platform") or {}
+              if platform.get("os") == "linux" and platform.get("architecture") in {"amd64", "arm64"}:
+                  digests[platform["architecture"]] = entry["digest"]
+          for arch in ("amd64", "arm64"):
+              if arch not in digests:
+                  raise SystemExit(f"Missing linux/{arch} manifest in candidate image digest")
+              print(f"{arch}_digest={digests[arch]}")
+          PY
+      - name: Trivy scan linux/amd64 candidate image (CRITICAL/HIGH)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: apipilot:release-rc
+          image-ref: ghcr.io/${{ github.repository }}@${{ steps.digests.outputs.amd64_digest }}
           format: table
           exit-code: "1"
           ignore-unfixed: true
           vuln-type: os,library
           severity: CRITICAL,HIGH
-      - name: Container runtime smoke (read-only rootfs + auth guards)
+      - name: Trivy scan linux/arm64 candidate image (CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ghcr.io/${{ github.repository }}@${{ steps.digests.outputs.arm64_digest }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+      - name: Read-only container smoke on both architectures by immutable digest
+        env:
+          IMAGE_REPO: ghcr.io/${{ github.repository }}
+          AMD64_DIGEST: ${{ steps.digests.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ steps.digests.outputs.arm64_digest }}
         run: |
-          docker run -d --name apipilot-release-smoke --read-only \
-            --tmpfs /tmp:rw,noexec,nosuid \
-            --tmpfs /data/db:rw,noexec,nosuid,uid=1000,gid=1000 \
-            --tmpfs /data/runs:rw,noexec,nosuid,uid=1000,gid=1000 \
-            --tmpfs /data/cases:rw,noexec,nosuid,uid=1000,gid=1000 \
-            --tmpfs /data/backups:rw,noexec,nosuid,uid=1000,gid=1000 \
-            -p 18000:8000 \
-            -e DATABASE_URL=sqlite:////data/db/apipilot_smoke.db \
-            -e APP_ENV=prod \
-            -e AUTH_ENABLED=true \
-            -e APIPILOT_SECRET_KEY=ci-random-secret-key-at-least-32-bytes-long \
-            -e APIPILOT_ENCRYPTION_KEY=ci-random-encryption-key-at-least-32-bytes \
-            -e INITIAL_ADMIN_PASSWORD=CiStrongAdminPass!2026 \
-            -e METRICS_AUTH_TOKEN=ci-metrics-token-secret \
-            -e ALLOW_PRIVATE_NETWORK_URLS=false \
-            apipilot:release-rc
-          trap "docker rm -f apipilot-release-smoke || true" EXIT
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:18000/health/ready; then
-              break
-            fi
-            sleep 1
-          done
-          curl -fsS http://127.0.0.1:18000/health/ready
-          test "$(docker exec apipilot-release-smoke id -u)" = "1000"
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/api/v1/projects)" = "401"
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/docs)" = "404"
+          set -euo pipefail
+          cleanup() {
+            docker rm -f apipilot-smoke-amd64 apipilot-smoke-arm64 >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
 
-  build-and-push:
-    name: Multi-Arch Image Build & Push (GHCR)
+          run_smoke() {
+            local platform="$1"
+            local digest="$2"
+            local port="$3"
+            local name="$4"
+            docker rm -f "${name}" >/dev/null 2>&1 || true
+            docker run -d --name "${name}" --platform "${platform}" --read-only \
+              --tmpfs /tmp:rw,noexec,nosuid \
+              --tmpfs /data/db:rw,noexec,nosuid,uid=1000,gid=1000 \
+              --tmpfs /data/runs:rw,noexec,nosuid,uid=1000,gid=1000 \
+              --tmpfs /data/cases:rw,noexec,nosuid,uid=1000,gid=1000 \
+              --tmpfs /data/backups:rw,noexec,nosuid,uid=1000,gid=1000 \
+              -p "127.0.0.1:${port}:8000" \
+              -e DATABASE_URL=sqlite:////data/db/apipilot_smoke.db \
+              -e APP_ENV=prod \
+              -e AUTH_ENABLED=true \
+              -e APIPILOT_SECRET_KEY=ci-random-secret-key-at-least-32-bytes-long \
+              -e APIPILOT_ENCRYPTION_KEY=ci-random-encryption-key-at-least-32-bytes \
+              -e INITIAL_ADMIN_PASSWORD=CiStrongAdminPass!2026 \
+              -e METRICS_AUTH_TOKEN=ci-metrics-token-secret \
+              -e ALLOW_PRIVATE_NETWORK_URLS=false \
+              "${IMAGE_REPO}@${digest}"
+            for i in $(seq 1 60); do
+              if curl -fsS "http://127.0.0.1:${port}/health/ready"; then
+                echo "${platform} readiness OK"
+                break
+              fi
+              sleep 2
+            done
+            curl -fsS "http://127.0.0.1:${port}/health/ready"
+            test "$(docker exec "${name}" id -u)" = "1000"
+            test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/")" = "200"
+            test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/api/v1/projects")" = "401"
+            test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/metrics")" = "401"
+            test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer ci-metrics-token-secret' "http://127.0.0.1:${port}/metrics")" = "200"
+            test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/docs")" = "404"
+            docker exec "${name}" api-pilot worker-health --skip-heartbeat-file
+            echo "${platform} container smoke passed"
+          }
+
+          run_smoke linux/amd64 "${AMD64_DIGEST}" 18000 apipilot-smoke-amd64
+          run_smoke linux/arm64 "${ARM64_DIGEST}" 18001 apipilot-smoke-arm64
+
+  promote-and-release:
+    name: Promote Verified Digest & Create GitHub Release (GHCR)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    needs: [verify-before-release, release-security-and-smoke]
+    timeout-minutes: 20
+    needs: [verify-before-release, build-and-verify-multiarch]
     permissions:
       contents: write
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Download Python distribution artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: python-dist
           path: dist/
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
-      - name: Build and push multi-arch image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          sbom: true
-          provenance: mode=max
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Promote verified candidate digest to release tags (no rebuild)
+        env:
+          IMAGE_REPO: ghcr.io/${{ github.repository }}
+          IMAGE_DIGEST: ${{ needs.build-and-verify-multiarch.outputs.image_digest }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          if [ -z "${IMAGE_DIGEST}" ]; then
+            echo "ERROR: verified candidate image digest is empty" >&2
+            exit 1
+          fi
+          SOURCE="${IMAGE_REPO}@${IMAGE_DIGEST}"
+          echo "Promoting verified digest ${SOURCE}"
+          while IFS= read -r tag; do
+            if [ -n "${tag}" ]; then
+              docker buildx imagetools create -t "${tag}" "${SOURCE}"
+            fi
+          done <<< "${IMAGE_TAGS}"
       - name: Create GitHub Release with Changelog & Wheel/Sdist Artifacts
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -297,7 +399,7 @@ jobs:
     name: Publish to PyPI (OIDC Trusted Publishing)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    needs: [verify-before-release, release-security-and-smoke]
+    needs: [verify-before-release, release-security-and-smoke, build-and-verify-multiarch]
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && vars.PUBLISH_PYPI == 'true'
     environment:
       name: pypi
@@ -306,11 +408,11 @@ jobs:
       id-token: write
     steps:
       - name: Download Python distribution artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: python-dist
           path: dist/
       - name: Publish distributions to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist/

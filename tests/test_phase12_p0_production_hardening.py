@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import time
 from collections.abc import Iterator
@@ -94,6 +95,41 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
 
 
 _temp_http_server = start_uvicorn_server
+
+
+def _process_is_alive(pid: int) -> bool:
+    """跨平台探测 PID 是否存活（Windows 使用 OpenProcess 避免 os.kill(pid, 0) 语义差异）。"""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return bool(exit_code.value == 259)
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 async def _login_user(
@@ -341,13 +377,37 @@ def test_p0_a5_redis_coordinator_graceful_fallback_on_redis_error() -> None:
 @pytest.mark.asyncio
 async def test_p0_a6_worker_shutdown_terminates_subprocess_and_marks_interrupted(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """P0-A6: Worker 优雅停机取消协程时彻底杀灭子进程并标为 interrupted（非 cancelled）。"""
+    from api_pilot.services.runner import (
+        background as runner_background,
+        subprocess_exec as runner_subprocess_exec,
+    )
+
+    terminated_targets: list[Any] = []
+    real_terminate = runner_subprocess_exec._terminate_subprocess_tree
+
+    def _spy_terminate_subprocess_tree(proc: Any) -> None:
+        terminated_targets.append(proc)
+        real_terminate(proc)
+
+    monkeypatch.setattr(
+        runner_subprocess_exec,
+        "_terminate_subprocess_tree",
+        _spy_terminate_subprocess_tree,
+    )
+    monkeypatch.setattr(
+        runner_background,
+        "_terminate_subprocess_tree",
+        _spy_terminate_subprocess_tree,
+    )
+
     slow_app = FastAPI()
 
     @slow_app.get("/slow")
     async def _slow() -> dict[str, str]:
-        await asyncio.sleep(5.0)
+        await asyncio.sleep(30.0)
         return {"ok": "late"}
 
     settings = _make_settings(tmp_path, run_dispatch_mode="worker")
@@ -366,7 +426,7 @@ async def test_p0_a6_worker_shutdown_terminates_subprocess_and_marks_interrupted
                 tc = TestCase(
                     project_id=proj.id,
                     name="Slow Case",
-                    request_data={"method": "GET", "path": "/slow", "timeout_ms": 10000},
+                    request_data={"method": "GET", "path": "/slow", "timeout_ms": 35000},
                     assertions=[{"type": "status_code", "target": "", "expected": 200}],
                 )
                 db.add(tc)
@@ -398,7 +458,7 @@ async def test_p0_a6_worker_shutdown_terminates_subprocess_and_marks_interrupted
                         "case_id": tc.id,
                         "case_code": "TC_SLOW_1",
                         "name": "Slow Case",
-                        "request": {"method": "GET", "path": "/slow", "timeout_ms": 10000},
+                        "request": {"method": "GET", "path": "/slow", "timeout_ms": 35000},
                         "assertions": [{"type": "status_code", "target": "", "expected": 200}],
                     }
                 ],
@@ -412,7 +472,7 @@ async def test_p0_a6_worker_shutdown_terminates_subprocess_and_marks_interrupted
                     output_path=out_path,
                     session_factory=factory,
                     handle=handle,
-                    timeout_seconds=30.0,
+                    timeout_seconds=40.0,
                     stdin_payload_json=json.dumps(payload),
                     stream_path=stream_path,
                     planned_items=[
@@ -428,10 +488,38 @@ async def test_p0_a6_worker_shutdown_terminates_subprocess_and_marks_interrupted
                     settings=settings,
                 )
             )
-            await asyncio.sleep(0.5)
+            proc: asyncio.subprocess.Process | None = None
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                current_proc = handle.async_proc
+                if current_proc is not None and current_proc.pid is not None:
+                    proc = current_proc
+                    break
+                assert not bg_task.done(), "后台任务在子进程拉起前已异常结束"
+                await asyncio.sleep(0.02)
+            assert proc is not None, "真实 pytest 子进程未在 10 秒内拉起"
+            pid = int(proc.pid)
+            t_cancel = time.perf_counter()
             handle.request_shutdown()
             bg_task.cancel()
             await asyncio.gather(bg_task, return_exceptions=True)
+
+            if proc.returncode is None:
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+            elapsed = time.perf_counter() - t_cancel
+            assert proc.returncode is not None, "子进程未真实退出"
+            assert proc.returncode != 0, f"子进程疑似自然退出（returncode={proc.returncode}）"
+            assert elapsed < 8.0, (
+                f"强杀子进程耗时 {elapsed:.2f}s 超出 8s，疑似未真实终止 30s 慢响应子进程"
+            )
+            assert any(target is proc for target in terminated_targets), (
+                f"未通过 _terminate_subprocess_tree 终止子进程 PID={pid}"
+            )
+            alive_deadline = time.monotonic() + 5.0
+            while _process_is_alive(pid) and time.monotonic() < alive_deadline:
+                await asyncio.sleep(0.05)
+            assert not _process_is_alive(pid), f"子进程 PID={pid} 仍存活"
+            assert handle.async_proc is None
 
             with factory() as db:
                 row = db.get(TestRun, rid)

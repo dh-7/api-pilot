@@ -38,6 +38,7 @@ from api_pilot.services.runner_service import (
     _execute_run_in_background,
     _mark_run_failed,
     build_run_execution_context,
+    build_run_planned_items,
     finalize_incomplete_run,
 )
 from api_pilot.services.scheduler_service import (
@@ -251,20 +252,23 @@ async def reap_expired_leases(
                 )
                 for run in runs:
                     planned: list[dict[str, Any]] | None = None
-                    suite = db.get(TestSuite, run.suite_id)
-                    env = db.get(Environment, run.env_id) if run.env_id is not None else None
-                    if suite is not None and env is not None:
-                        with suppress(SuiteRunValidationError):
-                            _inp, _san, planned, _sk = build_run_execution_context(
+                    try:
+                        suite = db.get(TestSuite, run.suite_id)
+                        if suite is not None:
+                            planned = build_run_planned_items(
                                 db,
                                 suite,
-                                env,
-                                run_id=run.id,
                                 cases_dir=active_cases_dir,
                                 allow_draft=bool(run.allow_draft),
                                 case_id_filter=run.case_id_filter,
-                                settings=active_settings,
                             )
+                    except Exception as exc:
+                        logger.warning(
+                            "Reaper failed to build planned items for run %s: %s",
+                            run.id,
+                            exc,
+                        )
+                        planned = None
                     expired_items.append((run.id, planned, run.callback_url, run.callback_meta))
             return expired_items
 
@@ -444,14 +448,27 @@ async def run_worker_loop(
         if active_settings.enable_scheduler:
             schedule_task = asyncio.create_task(_schedule_loop())
 
+        consecutive_errors = 0
         while stop_event is None or not stop_event.is_set():
             while len(in_flight) < max_slots:
-                claimed_id = await asyncio.to_thread(
-                    claim_next_pending_run,
-                    session_factory,
-                    worker_id=wid,
-                    lease_seconds=active_settings.worker_lease_seconds,
-                )
+                try:
+                    claimed_id = await asyncio.to_thread(
+                        claim_next_pending_run,
+                        session_factory,
+                        worker_id=wid,
+                        lease_seconds=active_settings.worker_lease_seconds,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    consecutive_errors += 1
+                    logger.warning(
+                        "Worker claim_next_pending_run failed (consecutive_errors=%d): %s",
+                        consecutive_errors,
+                        exc,
+                    )
+                    break
+                consecutive_errors = 0
                 if claimed_id is None:
                     break
                 claimed_run_ids.add(claimed_id)
@@ -472,12 +489,24 @@ async def run_worker_loop(
                 task.add_done_callback(_discard_claimed)
 
             while len(ai_in_flight) < max_ai_slots:
-                claimed_ai_id = await asyncio.to_thread(
-                    claim_next_pending_ai_job,
-                    session_factory,
-                    worker_id=wid,
-                    lease_seconds=active_settings.ai_job_lease_seconds,
-                )
+                try:
+                    claimed_ai_id = await asyncio.to_thread(
+                        claim_next_pending_ai_job,
+                        session_factory,
+                        worker_id=wid,
+                        lease_seconds=active_settings.ai_job_lease_seconds,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    consecutive_errors += 1
+                    logger.warning(
+                        "Worker claim_next_pending_ai_job failed (consecutive_errors=%d): %s",
+                        consecutive_errors,
+                        exc,
+                    )
+                    break
+                consecutive_errors = 0
                 if claimed_ai_id is None:
                     break
                 claimed_ai_job_ids.add(claimed_ai_id)
@@ -501,7 +530,11 @@ async def run_worker_loop(
 
                 ai_task.add_done_callback(_discard_claimed_ai)
 
-            await asyncio.sleep(poll_s)
+            if consecutive_errors > 0:
+                sleep_seconds = min(5.0, poll_s * (2 ** min(consecutive_errors, 4)))
+            else:
+                sleep_seconds = poll_s
+            await asyncio.sleep(sleep_seconds)
     finally:
         # 停机序：先停巡检与调度派发 → 保持心跳存活期间排干在途任务 → 最后收尾维护与心跳
         bg_stop_tasks = [

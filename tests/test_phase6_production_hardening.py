@@ -158,11 +158,11 @@ async def test_t27_auth_rbac_project_isolation_api_tokens_and_audit(
     ] == []
     assert (
         await auth_client.get(f"/api/v1/projects/{p_a}", headers=outsider_hdr)
-    ).status_code == 403
+    ).status_code == 404
     assert [
         p["id"] for p in (await auth_client.get("/api/v1/projects", headers=viewer_hdr)).json()
     ] == [p_a]
-    assert (await auth_client.get(f"/api/v1/projects/{p_b}", headers=viewer_hdr)).status_code == 403
+    assert (await auth_client.get(f"/api/v1/projects/{p_b}", headers=viewer_hdr)).status_code == 404
 
     # 7. Viewer can read Project A but cannot mutate (403)
     assert (
@@ -248,7 +248,7 @@ async def test_t27_auth_rbac_project_isolation_api_tokens_and_audit(
     ).status_code == 200
     assert (
         await auth_client.get(f"/api/v1/projects/{p_b}/suites", headers=pat_hdr)
-    ).status_code == 403
+    ).status_code == 404
 
     # Trigger webhook using PAT (wait=False returns 202)
     wh_resp = await auth_client.post(

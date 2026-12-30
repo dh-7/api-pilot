@@ -12,11 +12,20 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
 from api_pilot.specs.openapi_parser import ParsedEndpoint
 from api_pilot.specs.schema_utils import compute_contract_hash
 
 _MAX_GRAPHQL_BYTES = 10 * 1024 * 1024
 _MAX_GRAPHQL_OPERATIONS = 500
+_MAX_GRAPHQL_TYPES = 1000
+_MAX_FIELDS_PER_TYPE = 500
+_MAX_ARGS_PER_FIELD = 100
+_MAX_ENUM_VALUES = 500
+_MAX_TOTAL_SCHEMA_NODES = 10_000
+_MAX_TOTAL_SERIALIZED_BYTES = 20 * 1024 * 1024
+_MAX_INTROSPECTION_DEPTH = 64
+_MAX_INTROSPECTION_NODES = 100_000
 _MAX_SDL_TOKENS = 200_000
 _MAX_SCHEMA_DEPTH = 6
 _MAX_SELECTION_DEPTH = 3
@@ -233,6 +242,10 @@ def _parse_introspection_schema(doc: dict[str, Any]) -> _GqlSchema:
         t_kind = str(raw_t.get("kind") or "").upper()
         if not t_name or t_name.startswith("__"):
             continue
+        if t_name not in types_map and len(types_map) >= _MAX_GRAPHQL_TYPES:
+            raise GraphQLParseError(
+                f"GraphQL schema exceeds max type count ({_MAX_GRAPHQL_TYPES})"
+            )
         t_def = _GqlTypeDef(
             name=t_name,
             kind=t_kind or "OBJECT",
@@ -240,14 +253,26 @@ def _parse_introspection_schema(doc: dict[str, Any]) -> _GqlSchema:
         )
         raw_fields = raw_t.get("fields")
         if isinstance(raw_fields, list):
+            if len(raw_fields) > _MAX_FIELDS_PER_TYPE:
+                raise GraphQLParseError(
+                    f"GraphQL type '{t_name}' exceeds max field count "
+                    f"({_MAX_FIELDS_PER_TYPE})"
+                )
             for raw_f in raw_fields:
                 if not isinstance(raw_f, dict):
                     continue
                 fname = str(raw_f.get("name") or "").strip()
                 if not fname or fname.startswith("__"):
                     continue
+                raw_args = raw_f.get("args")
+                if isinstance(raw_args, list) and len(raw_args) > _MAX_ARGS_PER_FIELD:
+                    raise GraphQLParseError(
+                        f"GraphQL field '{t_name}.{fname}' exceeds max argument count "
+                        f"({_MAX_ARGS_PER_FIELD})"
+                    )
+                arg_entries = raw_args if isinstance(raw_args, list) else []
                 args: list[_GqlInputValue] = []
-                for raw_arg in raw_f.get("args") or []:
+                for raw_arg in arg_entries:
                     if not isinstance(raw_arg, dict) or not raw_arg.get("name"):
                         continue
                     args.append(
@@ -274,6 +299,11 @@ def _parse_introspection_schema(doc: dict[str, Any]) -> _GqlSchema:
 
         raw_in_fields = raw_t.get("inputFields")
         if isinstance(raw_in_fields, list):
+            if len(raw_in_fields) > _MAX_FIELDS_PER_TYPE:
+                raise GraphQLParseError(
+                    f"GraphQL input type '{t_name}' exceeds max input field count "
+                    f"({_MAX_FIELDS_PER_TYPE})"
+                )
             for raw_in in raw_in_fields:
                 if not isinstance(raw_in, dict) or not raw_in.get("name"):
                     continue
@@ -292,6 +322,11 @@ def _parse_introspection_schema(doc: dict[str, Any]) -> _GqlSchema:
 
         raw_enums = raw_t.get("enumValues")
         if isinstance(raw_enums, list):
+            if len(raw_enums) > _MAX_ENUM_VALUES:
+                raise GraphQLParseError(
+                    f"GraphQL enum '{t_name}' exceeds max enum value count "
+                    f"({_MAX_ENUM_VALUES})"
+                )
             for raw_ev in raw_enums:
                 if isinstance(raw_ev, dict) and raw_ev.get("name"):
                     t_def.enum_values.append(str(raw_ev["name"]).strip())
@@ -508,12 +543,22 @@ class _SdlParser:
             ref = _GqlTypeRef(kind="NON_NULL", of_type=ref)
         return ref
 
-    def _parse_input_values(self, open_ch: str, close_ch: str) -> list[_GqlInputValue]:
+    def _parse_input_values(
+        self,
+        open_ch: str,
+        close_ch: str,
+        *,
+        limit: int = _MAX_ARGS_PER_FIELD,
+    ) -> list[_GqlInputValue]:
         self._expect_punct(open_ch)
         values: list[_GqlInputValue] = []
         while self._peek().kind != "EOF" and not (
             self._peek().kind == "PUNCT" and self._peek().value == close_ch
         ):
+            if len(values) >= limit:
+                raise GraphQLParseError(
+                    f"GraphQL SDL argument/input field count exceeds limit ({limit})"
+                )
             desc: str | None = None
             if self._peek().kind == "STRING":
                 desc = _clean_desc(self._next().value)
@@ -542,6 +587,10 @@ class _SdlParser:
         while self._peek().kind != "EOF" and not (
             self._peek().kind == "PUNCT" and self._peek().value == "}"
         ):
+            if len(fields) >= _MAX_FIELDS_PER_TYPE:
+                raise GraphQLParseError(
+                    f"GraphQL SDL type exceeds max field count ({_MAX_FIELDS_PER_TYPE})"
+                )
             desc: str | None = None
             if self._peek().kind == "STRING":
                 desc = _clean_desc(self._next().value)
@@ -563,6 +612,13 @@ class _SdlParser:
             )
         self._expect_punct("}")
         return fields
+
+    @staticmethod
+    def _ensure_type_budget(schema: _GqlSchema, t_name: str) -> None:
+        if t_name not in schema.types and len(schema.types) >= _MAX_GRAPHQL_TYPES:
+            raise GraphQLParseError(
+                f"GraphQL schema exceeds max type count ({_MAX_GRAPHQL_TYPES})"
+            )
 
     def parse(self) -> _GqlSchema:
         schema = _GqlSchema()
@@ -611,8 +667,17 @@ class _SdlParser:
                 )
                 existing = schema.types.get(t_name)
                 if is_extend and existing is not None:
+                    if (
+                        len(existing.fields) + len(parsed_fields)
+                        > _MAX_FIELDS_PER_TYPE
+                    ):
+                        raise GraphQLParseError(
+                            f"GraphQL SDL type exceeds max field count "
+                            f"({_MAX_FIELDS_PER_TYPE})"
+                        )
                     existing.fields.extend(parsed_fields)
                 else:
+                    self._ensure_type_budget(schema, t_name)
                     schema.types[t_name] = _GqlTypeDef(
                         name=t_name,
                         kind="OBJECT" if kw == "type" else "INTERFACE",
@@ -623,14 +688,23 @@ class _SdlParser:
                 t_name = self._expect_name()
                 self._consume_directives()
                 in_fields = (
-                    self._parse_input_values("{", "}")
+                    self._parse_input_values("{", "}", limit=_MAX_FIELDS_PER_TYPE)
                     if self._peek().kind == "PUNCT" and self._peek().value == "{"
                     else []
                 )
                 existing = schema.types.get(t_name)
                 if is_extend and existing is not None:
+                    if (
+                        len(existing.input_fields) + len(in_fields)
+                        > _MAX_FIELDS_PER_TYPE
+                    ):
+                        raise GraphQLParseError(
+                            f"GraphQL SDL input type exceeds max input field count "
+                            f"({_MAX_FIELDS_PER_TYPE})"
+                        )
                     existing.input_fields.extend(in_fields)
                 else:
+                    self._ensure_type_budget(schema, t_name)
                     schema.types[t_name] = _GqlTypeDef(
                         name=t_name,
                         kind="INPUT_OBJECT",
@@ -646,6 +720,11 @@ class _SdlParser:
                     while self._peek().kind != "EOF" and not (
                         self._peek().kind == "PUNCT" and self._peek().value == "}"
                     ):
+                        if len(vals) >= _MAX_ENUM_VALUES:
+                            raise GraphQLParseError(
+                                f"GraphQL SDL enum exceeds max value count "
+                                f"({_MAX_ENUM_VALUES})"
+                            )
                         if self._peek().kind == "STRING":
                             self._next()
                         vals.append(self._expect_name())
@@ -653,8 +732,13 @@ class _SdlParser:
                     self._expect_punct("}")
                 existing = schema.types.get(t_name)
                 if is_extend and existing is not None:
+                    if len(existing.enum_values) + len(vals) > _MAX_ENUM_VALUES:
+                        raise GraphQLParseError(
+                            f"GraphQL SDL enum exceeds max value count ({_MAX_ENUM_VALUES})"
+                        )
                     existing.enum_values.extend(vals)
                 else:
+                    self._ensure_type_budget(schema, t_name)
                     schema.types[t_name] = _GqlTypeDef(
                         name=t_name,
                         kind="ENUM",
@@ -664,6 +748,7 @@ class _SdlParser:
             elif kw == "scalar":
                 t_name = self._expect_name()
                 self._consume_directives()
+                self._ensure_type_budget(schema, t_name)
                 schema.types.setdefault(
                     t_name,
                     _GqlTypeDef(name=t_name, kind="SCALAR", description=desc),
@@ -679,6 +764,7 @@ class _SdlParser:
                     while self._peek().kind == "PUNCT" and self._peek().value == "|":
                         self._next()
                         self._expect_name()
+                self._ensure_type_budget(schema, t_name)
                 schema.types.setdefault(
                     t_name,
                     _GqlTypeDef(name=t_name, kind="UNION", description=desc),
@@ -725,6 +811,203 @@ _BUILTIN_SCALAR_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
+@dataclass(slots=True)
+class _SchemaBudget:
+    """跨操作累计的 GraphQL Schema 展开节点与序列化字节预算。"""
+
+    nodes: int = 0
+    serialized_bytes: int = 0
+
+    def charge(self, *, nodes: int = 0, byte_count: int = 0) -> None:
+        self.nodes += nodes
+        if self.nodes > _MAX_TOTAL_SCHEMA_NODES:
+            raise GraphQLParseError(
+                "GraphQL schema expansion exceeds max node budget "
+                f"({_MAX_TOTAL_SCHEMA_NODES})"
+            )
+        self.serialized_bytes += byte_count
+        if self.serialized_bytes > _MAX_TOTAL_SERIALIZED_BYTES:
+            raise GraphQLParseError(
+                "GraphQL schema expansion exceeds max serialized size "
+                f"({_MAX_TOTAL_SERIALIZED_BYTES} bytes)"
+            )
+
+
+_TypeCacheKey = tuple[str, bool, int]
+
+
+def _measure_schema_cost(schema: dict[str, Any]) -> tuple[int, int]:
+    """估算单个缓存 Schema 子树的节点数与序列化字节数，用于缓存复用计费。"""
+    nodes = 0
+    stack: list[Any] = [schema]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        nodes += 1
+        props = node.get("properties")
+        if isinstance(props, dict):
+            nodes += len(props)
+            stack.extend(props.values())
+        items = node.get("items")
+        if isinstance(items, dict):
+            stack.append(items)
+    rendered = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    return nodes, len(rendered.encode("utf-8"))
+
+
+def _store_schema_cache(
+    key: _TypeCacheKey,
+    schema: dict[str, Any],
+    cache: dict[_TypeCacheKey, dict[str, Any]],
+    cache_cost: dict[_TypeCacheKey, tuple[int, int]],
+) -> None:
+    cache[key] = schema
+    cache_cost[key] = _measure_schema_cost(schema)
+
+
+def _build_type_schema(
+    ref: _GqlTypeRef,
+    types: dict[str, _GqlTypeDef],
+    *,
+    is_input: bool,
+    depth: int,
+    visited: frozenset[str],
+    budget: _SchemaBudget,
+    cache: dict[_TypeCacheKey, dict[str, Any]],
+    cache_cost: dict[_TypeCacheKey, tuple[int, int]],
+) -> tuple[dict[str, Any], bool]:
+    """构建类型引用对应的 JSON Schema，并返回是否因环引用截断（决定可否缓存）。"""
+    if ref.kind == "NON_NULL" and ref.of_type is not None:
+        return _build_type_schema(
+            ref.of_type,
+            types,
+            is_input=is_input,
+            depth=depth,
+            visited=visited,
+            budget=budget,
+            cache=cache,
+            cache_cost=cache_cost,
+        )
+    if ref.kind == "LIST" and ref.of_type is not None:
+        item_schema, cyclic = _build_type_schema(
+            ref.of_type,
+            types,
+            is_input=is_input,
+            depth=depth + 1,
+            visited=visited,
+            budget=budget,
+            cache=cache,
+            cache_cost=cache_cost,
+        )
+        budget.charge(nodes=1, byte_count=16)
+        return {"type": "array", "items": item_schema}, cyclic
+
+    name = ref.name or "String"
+    if name in _BUILTIN_SCALAR_SCHEMAS:
+        budget.charge(nodes=1, byte_count=24)
+        return dict(_BUILTIN_SCALAR_SCHEMAS[name]), False
+
+    t_def = types.get(name)
+    if t_def is None or t_def.kind == "SCALAR":
+        budget.charge(nodes=1, byte_count=24)
+        return {"type": "string"}, False
+    if t_def.kind == "ENUM":
+        budget.charge(nodes=1, byte_count=24)
+        if t_def.enum_values:
+            budget.charge(
+                nodes=len(t_def.enum_values),
+                byte_count=sum(len(v) for v in t_def.enum_values),
+            )
+            return {"type": "string", "enum": list(t_def.enum_values)}, False
+        return {"type": "string"}, False
+    if depth >= _MAX_SCHEMA_DEPTH or name in visited:
+        budget.charge(nodes=1, byte_count=16)
+        return {"type": "object"}, name in visited
+
+    cache_key = (name, is_input, depth)
+    cached = cache.get(cache_key)
+    if cached is not None:
+        cost = cache_cost.get(cache_key)
+        if cost is None:
+            cost = _measure_schema_cost(cached)
+            cache_cost[cache_key] = cost
+        budget.charge(nodes=cost[0], byte_count=cost[1])
+        return dict(cached), False
+
+    next_visited = visited | {name}
+    if t_def.kind == "INPUT_OBJECT" or is_input:
+        budget.charge(nodes=1, byte_count=24)
+        props: dict[str, Any] = {}
+        required: list[str] = []
+        has_cycle = False
+        for fld in t_def.input_fields:
+            f_schema, child_cyclic = _build_type_schema(
+                fld.type_ref,
+                types,
+                is_input=True,
+                depth=depth + 1,
+                visited=next_visited,
+                budget=budget,
+                cache=cache,
+                cache_cost=cache_cost,
+            )
+            has_cycle = has_cycle or child_cyclic
+            if fld.description:
+                f_schema = {**f_schema, "description": fld.description}
+            budget.charge(
+                nodes=1,
+                byte_count=12 + len(fld.name) + len(fld.description or ""),
+            )
+            props[fld.name] = f_schema
+            if fld.type_ref.is_non_null() and fld.default_value is None:
+                required.append(fld.name)
+        out: dict[str, Any] = {"type": "object", "properties": props}
+        if required:
+            out["required"] = required
+        if not has_cycle:
+            _store_schema_cache(cache_key, out, cache, cache_cost)
+        return out, has_cycle
+
+    if t_def.kind in {"OBJECT", "INTERFACE"}:
+        budget.charge(nodes=1, byte_count=24)
+        props = {}
+        required = []
+        has_cycle = False
+        for obj_f in t_def.fields:
+            f_schema, child_cyclic = _build_type_schema(
+                obj_f.type_ref,
+                types,
+                is_input=False,
+                depth=depth + 1,
+                visited=next_visited,
+                budget=budget,
+                cache=cache,
+                cache_cost=cache_cost,
+            )
+            has_cycle = has_cycle or child_cyclic
+            if obj_f.description:
+                f_schema = {**f_schema, "description": obj_f.description}
+            budget.charge(
+                nodes=1,
+                byte_count=12 + len(obj_f.name) + len(obj_f.description or ""),
+            )
+            props[obj_f.name] = f_schema
+            if obj_f.type_ref.is_non_null():
+                required.append(obj_f.name)
+        out = {"type": "object", "properties": props}
+        if required:
+            out["required"] = required
+        if not has_cycle:
+            _store_schema_cache(cache_key, out, cache, cache_cost)
+        return out, has_cycle
+
+    budget.charge(nodes=1, byte_count=16)
+    out = {"type": "object"}
+    _store_schema_cache(cache_key, out, cache, cache_cost)
+    return out, False
+
+
 def _type_ref_to_json_schema(
     ref: _GqlTypeRef,
     types: dict[str, _GqlTypeDef],
@@ -732,75 +1015,28 @@ def _type_ref_to_json_schema(
     is_input: bool,
     depth: int = 0,
     visited: frozenset[str] = frozenset(),
+    budget: _SchemaBudget | None = None,
+    cache: dict[_TypeCacheKey, dict[str, Any]] | None = None,
+    cache_cost: dict[_TypeCacheKey, tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
-    if ref.kind == "NON_NULL" and ref.of_type is not None:
-        return _type_ref_to_json_schema(
-            ref.of_type, types, is_input=is_input, depth=depth, visited=visited
-        )
-    if ref.kind == "LIST" and ref.of_type is not None:
-        item_schema = _type_ref_to_json_schema(
-            ref.of_type, types, is_input=is_input, depth=depth + 1, visited=visited
-        )
-        return {"type": "array", "items": item_schema}
-
-    name = ref.name or "String"
-    if name in _BUILTIN_SCALAR_SCHEMAS:
-        return dict(_BUILTIN_SCALAR_SCHEMAS[name])
-
-    t_def = types.get(name)
-    if t_def is None or t_def.kind == "SCALAR":
-        return {"type": "string"}
-    if t_def.kind == "ENUM":
-        if t_def.enum_values:
-            return {"type": "string", "enum": list(t_def.enum_values)}
-        return {"type": "string"}
-    if depth >= _MAX_SCHEMA_DEPTH or name in visited:
-        return {"type": "object"}
-
-    next_visited = visited | {name}
-    if t_def.kind == "INPUT_OBJECT" or is_input:
-        props: dict[str, Any] = {}
-        required: list[str] = []
-        for fld in t_def.input_fields:
-            f_schema = _type_ref_to_json_schema(
-                fld.type_ref,
-                types,
-                is_input=True,
-                depth=depth + 1,
-                visited=next_visited,
-            )
-            if fld.description:
-                f_schema["description"] = fld.description
-            props[fld.name] = f_schema
-            if fld.type_ref.is_non_null() and fld.default_value is None:
-                required.append(fld.name)
-        out: dict[str, Any] = {"type": "object", "properties": props}
-        if required:
-            out["required"] = required
-        return out
-
-    if t_def.kind in {"OBJECT", "INTERFACE"}:
-        props = {}
-        required = []
-        for obj_f in t_def.fields:
-            f_schema = _type_ref_to_json_schema(
-                obj_f.type_ref,
-                types,
-                is_input=False,
-                depth=depth + 1,
-                visited=next_visited,
-            )
-            if obj_f.description:
-                f_schema["description"] = obj_f.description
-            props[obj_f.name] = f_schema
-            if obj_f.type_ref.is_non_null():
-                required.append(obj_f.name)
-        out = {"type": "object", "properties": props}
-        if required:
-            out["required"] = required
-        return out
-
-    return {"type": "object"}
+    active_budget: _SchemaBudget = budget if budget is not None else _SchemaBudget()
+    active_cache: dict[_TypeCacheKey, dict[str, Any]] = (
+        cache if cache is not None else {}
+    )
+    active_cache_cost: dict[_TypeCacheKey, tuple[int, int]] = (
+        cache_cost if cache_cost is not None else {}
+    )
+    schema, _cyclic = _build_type_schema(
+        ref,
+        types,
+        is_input=is_input,
+        depth=depth,
+        visited=visited,
+        budget=active_budget,
+        cache=active_cache,
+        cache_cost=active_cache_cost,
+    )
+    return schema
 
 
 def _build_selection_set(
@@ -883,6 +1119,9 @@ def _schema_to_parsed_endpoints(
 ) -> list[ParsedEndpoint]:
     clean_path = normalize_graphql_endpoint_path(endpoint_path)
     endpoints: list[ParsedEndpoint] = []
+    budget = _SchemaBudget()
+    type_cache: dict[_TypeCacheKey, dict[str, Any]] = {}
+    cache_cost: dict[_TypeCacheKey, tuple[int, int]] = {}
 
     root_specs: list[tuple[str, str | None]] = [
         ("query", schema.query_type),
@@ -904,10 +1143,16 @@ def _schema_to_parsed_endpoints(
             args_meta: dict[str, Any] = {}
             for arg in fld.args:
                 arg_schema = _type_ref_to_json_schema(
-                    arg.type_ref, schema.types, is_input=True, depth=0
+                    arg.type_ref,
+                    schema.types,
+                    is_input=True,
+                    depth=0,
+                    budget=budget,
+                    cache=type_cache,
+                    cache_cost=cache_cost,
                 )
                 if arg.description:
-                    arg_schema["description"] = arg.description
+                    arg_schema = {**arg_schema, "description": arg.description}
                 var_props[arg.name] = arg_schema
                 is_req = arg.type_ref.is_non_null() and arg.default_value is None
                 if is_req:
@@ -953,7 +1198,13 @@ def _schema_to_parsed_endpoints(
             }
 
             return_schema = _type_ref_to_json_schema(
-                fld.type_ref, schema.types, is_input=False, depth=0
+                fld.type_ref,
+                schema.types,
+                is_input=False,
+                depth=0,
+                budget=budget,
+                cache=type_cache,
+                cache_cost=cache_cost,
             )
             envelope_schema: dict[str, Any] = {
                 "type": "object",
@@ -987,6 +1238,17 @@ def _schema_to_parsed_endpoints(
                 },
             }
 
+            serialized_payload = json.dumps(
+                {"request_schema": request_schema, "response_schema": response_schema},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            budget.charge(
+                nodes=1,
+                byte_count=len(serialized_payload.encode("utf-8")),
+            )
+
             ep_path = f"{clean_path}#{op_type}.{fld.name}"
             summary = f"GraphQL {op_type.capitalize()} {fld.name}"
             if fld.description:
@@ -1016,6 +1278,62 @@ def _schema_to_parsed_endpoints(
     return endpoints
 
 
+def _validate_introspection_document(document: Any) -> None:
+    """显式栈预算遍历：拦截绕过字节限额的超深或超大 Introspection dict。"""
+    stack: list[tuple[Any, int]] = [(document, 0)]
+    discovered = 1
+    string_bytes = 0
+
+    def _account_string(text: str) -> None:
+        nonlocal string_bytes
+        if len(text) > _MAX_GRAPHQL_BYTES - string_bytes:
+            raise GraphQLParseError(
+                f"GraphQL schema exceeds maximum size of {_MAX_GRAPHQL_BYTES} bytes"
+            )
+        string_bytes += len(text.encode("utf-8", errors="ignore"))
+        if string_bytes > _MAX_GRAPHQL_BYTES:
+            raise GraphQLParseError(
+                f"GraphQL schema exceeds maximum size of {_MAX_GRAPHQL_BYTES} bytes"
+            )
+
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, str):
+            _account_string(value)
+            continue
+        if isinstance(value, dict):
+            if depth >= _MAX_INTROSPECTION_DEPTH:
+                raise GraphQLParseError(
+                    "GraphQL Introspection JSON nesting depth exceeds limit "
+                    f"({_MAX_INTROSPECTION_DEPTH})"
+                )
+            if discovered + len(value) > _MAX_INTROSPECTION_NODES:
+                raise GraphQLParseError(
+                    "GraphQL Introspection document exceeds node budget "
+                    f"({_MAX_INTROSPECTION_NODES})"
+                )
+            discovered += len(value)
+            for key, child in value.items():
+                if isinstance(key, str):
+                    _account_string(key)
+                stack.append((child, depth + 1))
+            continue
+        if isinstance(value, list):
+            if depth >= _MAX_INTROSPECTION_DEPTH:
+                raise GraphQLParseError(
+                    "GraphQL Introspection JSON nesting depth exceeds limit "
+                    f"({_MAX_INTROSPECTION_DEPTH})"
+                )
+            if discovered + len(value) > _MAX_INTROSPECTION_NODES:
+                raise GraphQLParseError(
+                    "GraphQL Introspection document exceeds node budget "
+                    f"({_MAX_INTROSPECTION_NODES})"
+                )
+            discovered += len(value)
+            for item in value:
+                stack.append((item, depth + 1))
+
+
 def parse_graphql_introspection_dict(
     document: dict[str, Any],
     *,
@@ -1024,6 +1342,7 @@ def parse_graphql_introspection_dict(
     """解析标准 GraphQL Introspection JSON 对象为标准化 ParsedEndpoint 列表。"""
     if not isinstance(document, dict):
         raise GraphQLParseError("GraphQL Introspection document must be a JSON object")
+    _validate_introspection_document(document)
     schema = _parse_introspection_schema(document)
     return _schema_to_parsed_endpoints(schema, endpoint_path=endpoint_path)
 
@@ -1060,9 +1379,15 @@ def parse_graphql_text(
     stripped = raw_text.lstrip()
     if stripped.startswith("{"):
         try:
-            doc = json.loads(stripped)
-        except json.JSONDecodeError as exc:
-            raise GraphQLParseError(f"Invalid GraphQL Introspection JSON: {exc.msg}") from exc
+            doc = bounded_json_loads(
+                stripped,
+                max_depth=64,
+                max_bytes=_MAX_GRAPHQL_BYTES,
+            )
+        except (JsonDepthLimitError, ValueError, RecursionError) as exc:
+            raise GraphQLParseError(
+                f"Invalid GraphQL Introspection JSON: {exc}"
+            ) from exc
         if not isinstance(doc, dict):
             raise GraphQLParseError("GraphQL Introspection JSON root must be an object")
         return parse_graphql_introspection_dict(doc, endpoint_path=endpoint_path)

@@ -19,6 +19,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
 from api_pilot.core.security import (
     SSRFBlockedError,
     _is_sensitive_key_name,
@@ -442,10 +443,11 @@ def _invoke_single_helper_hook(
         )
 
     resp_json: Any = None
-    try:
-        resp_json = resp.json()
-    except ValueError:
-        resp_json = None
+    if resp.text:
+        try:
+            resp_json = bounded_json_loads(resp.text, max_depth=64)
+        except (JsonDepthLimitError, ValueError, RecursionError):
+            resp_json = None
 
     effective_rules: list[dict[str, Any]] = []
     for raw_rule in extract_rules:

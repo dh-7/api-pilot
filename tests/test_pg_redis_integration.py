@@ -6,6 +6,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import pytest
 from fastapi import HTTPException
@@ -43,6 +44,12 @@ from api_pilot.services.worker_service import claim_next_pending_run, reap_expir
 
 _PG_URL = os.environ.get("APIPILOT_TEST_PG_URL", "").strip()
 _REDIS_URL = os.environ.get("APIPILOT_TEST_REDIS_URL", "").strip()
+
+
+def _replace_url_path(url: str, new_path: str) -> str:
+    parts = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc, new_path, parts.query, parts.fragment))
+
 
 pytestmark = pytest.mark.skipif(
     not (_PG_URL and _REDIS_URL),
@@ -423,7 +430,68 @@ def test_pg_redis_data_checker_readonly_and_batch_delete_for_update() -> None:
         assert redis_blocked[0]["passed"] is False
         assert len(redis_blocked_err) == 1
 
-        # 4. PostgreSQL FOR UPDATE 行锁清理套件失效用例引用（与 batch-delete 同构）
+        # 4. 同 (host, port) 不同 dbname / db index 的平台实例同样被拦截
+        pg_platform_db = urlsplit(_PG_URL).path.lstrip("/") or "postgres"
+        other_pg_db = "other_db" if pg_platform_db != "other_db" else "other_db_2"
+        pg_other_dsn = _replace_url_path(_PG_URL, f"/{other_pg_db}")
+        pg_self_results, pg_self_errors = run_data_checks(
+            [
+                {
+                    "name": "self_pg_other_db",
+                    "source": "pg_src",
+                    "sql": "SELECT 1",
+                    "params": {},
+                }
+            ],
+            {
+                "pg_src": {
+                    "type": "postgresql",
+                    "dsn": pg_other_dsn,
+                    "timeout_seconds": 3.0,
+                }
+            },
+            context_vars={},
+            global_vars={},
+            allow_private_networks=True,
+            platform_db_path=_PG_URL,
+        )
+        assert pg_self_errors and pg_self_results[0]["passed"] is False
+        assert "platform database" in pg_self_errors[0]
+
+        redis_parts = urlsplit(_REDIS_URL)
+        platform_redis_db = redis_parts.path.lstrip("/")
+        if not platform_redis_db:
+            for qk, qv in parse_qsl(redis_parts.query):
+                if qk.lower() == "db" and qv.isdigit():
+                    platform_redis_db = qv
+                    break
+        other_redis_db = "2" if platform_redis_db != "2" else "3"
+        redis_other_dsn = _replace_url_path(_REDIS_URL, f"/{other_redis_db}")
+        redis_self_results, redis_self_errors = run_data_checks(
+            [
+                {
+                    "name": "self_redis_other_db",
+                    "source": "redis_src",
+                    "redis_cmd": "GET",
+                    "redis_args": [redis_key],
+                }
+            ],
+            {
+                "redis_src": {
+                    "type": "redis",
+                    "dsn": redis_other_dsn,
+                    "timeout_seconds": 3.0,
+                }
+            },
+            context_vars={},
+            global_vars={},
+            allow_private_networks=True,
+            platform_redis_url=_REDIS_URL,
+        )
+        assert redis_self_errors and redis_self_results[0]["passed"] is False
+        assert "platform Redis" in redis_self_errors[0]
+
+        # 5. PostgreSQL FOR UPDATE 行锁清理套件失效用例引用（与 batch-delete 同构）
         with factory() as db:
             locked_suites = db.scalars(
                 select(TestSuite)

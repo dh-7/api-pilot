@@ -6,7 +6,12 @@ import json
 import time
 from typing import Any
 
-from api_pilot.core.sec.redact import _is_sensitive_key_name, redact_sensitive_payload
+from api_pilot.core.sec.redact import (
+    JsonDepthLimitError,
+    _is_sensitive_key_name,
+    bounded_json_loads,
+    redact_sensitive_payload,
+)
 from api_pilot.core.sec.ssrf import SSRFBlockedError, validate_outbound_url
 from api_pilot.specs import grpc_reflection as _grpc_reflection
 from api_pilot.specs.grpc_reflection import (
@@ -43,8 +48,11 @@ def _encode_grpc_payload(payload: Any) -> bytes:
             allow_nan=False,
             separators=(",", ":"),
         ).encode("utf-8")
-    except (TypeError, ValueError):
-        return str(payload).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        try:
+            return str(payload).encode("utf-8")
+        except RecursionError:
+            return b""
 
 
 def _decode_grpc_response(raw: bytes) -> tuple[str, Any]:
@@ -54,8 +62,8 @@ def _decode_grpc_response(raw: bytes) -> tuple[str, Any]:
     stripped = text.strip()
     if stripped:
         try:
-            parsed = json.loads(stripped)
-        except ValueError:
+            parsed = bounded_json_loads(stripped, max_depth=64)
+        except (JsonDepthLimitError, ValueError, RecursionError):
             parsed = None
     return text, parsed
 

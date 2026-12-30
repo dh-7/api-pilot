@@ -61,6 +61,10 @@ return 0
 """
 
 
+class CoordinatorUnavailableError(RuntimeError):
+    """协调器后端（如 Redis）连接/超时故障，用于区分锁竞争与协调器不可用。"""
+
+
 class CoordinatorBackend(Protocol):
     """分布式协同接口：限流、互斥锁、跨节点取消广播、临时状态与 Worker 心跳。"""
 
@@ -85,7 +89,15 @@ class CoordinatorBackend(Protocol):
         window_seconds: float = 60.0,
     ) -> None: ...
 
-    def acquire_lock(self, lock_key: str, *, ttl_seconds: int = 30) -> str | None: ...
+    def acquire_lock(
+        self,
+        lock_key: str,
+        *,
+        ttl_seconds: int = 30,
+        raise_on_error: bool = False,
+    ) -> str | None: ...
+
+    def is_lock_held(self, lock_key: str, token: str) -> bool: ...
 
     def renew_lock(self, lock_key: str, token: str, *, ttl_seconds: int = 30) -> bool: ...
 
@@ -222,7 +234,15 @@ class InMemoryCoordinator:
                     detail=f"Rate limit exceeded for {scope} (limit={limit_per_minute}/min)",
                 )
 
-    def acquire_lock(self, lock_key: str, *, ttl_seconds: int = 30) -> str | None:
+    def acquire_lock(
+        self,
+        lock_key: str,
+        *,
+        ttl_seconds: int = 30,
+        raise_on_error: bool = False,
+    ) -> str | None:
+        # 内存实现无网络故障可能，raise_on_error 仅为与 Redis 实现保持签名兼容
+        _ = raise_on_error
         now = time.monotonic()
         token = secrets.token_hex(12)
         with self._lock:
@@ -232,6 +252,12 @@ class InMemoryCoordinator:
             self._evict_expiring_map(self._locks, now, exp_getter=lambda v: v[1])
             self._locks[lock_key] = (token, now + max(1, int(ttl_seconds)))
             return token
+
+    def is_lock_held(self, lock_key: str, token: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            existing = self._locks.get(lock_key)
+            return existing is not None and existing[0] == token and existing[1] > now
 
     def renew_lock(self, lock_key: str, token: str, *, ttl_seconds: int = 30) -> bool:
         now = time.monotonic()
@@ -460,7 +486,13 @@ class RedisCoordinator:
                 detail=f"Rate limit exceeded for {scope} (limit={limit_per_minute}/min)",
             )
 
-    def acquire_lock(self, lock_key: str, *, ttl_seconds: int = 30) -> str | None:
+    def acquire_lock(
+        self,
+        lock_key: str,
+        *,
+        ttl_seconds: int = 30,
+        raise_on_error: bool = False,
+    ) -> str | None:
         token = secrets.token_hex(12)
         try:
             ok = self._client.set(
@@ -471,8 +503,22 @@ class RedisCoordinator:
             )
         except self._redis_error_cls as exc:
             self._log_redis_error("acquire_lock", exc)
+            if raise_on_error:
+                raise CoordinatorUnavailableError(
+                    f"Redis unavailable while acquiring lock {lock_key}"
+                ) from exc
             return None
         return token if ok else None
+
+    def is_lock_held(self, lock_key: str, token: str) -> bool:
+        try:
+            raw = self._client.get(f"apipilot:lock:{lock_key}")
+        except self._redis_error_cls as exc:
+            self._log_redis_error("is_lock_held", exc)
+            return False
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        return bool(raw) and str(raw) == token
 
     def renew_lock(self, lock_key: str, token: str, *, ttl_seconds: int = 30) -> bool:
         ttl_ms = max(1, int(ttl_seconds)) * 1000

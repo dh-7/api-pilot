@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import secrets
 import threading
@@ -21,7 +20,11 @@ from sqlalchemy.orm import Session
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import db_utc_datetime
 from api_pilot.core.redis_coord import get_coordinator
-from api_pilot.core.sec.redact import redact_sensitive_payload
+from api_pilot.core.sec.redact import (
+    bounded_json_loads,
+    redact_inline_secret_text,
+    redact_sensitive_payload,
+)
 from api_pilot.engine.functions import TemplateFunctionError, evaluate_dynamic_function
 from api_pilot.models import ApiEndpoint, MockStub, Project, ProjectMockToken
 from api_pilot.models.base import utc_now
@@ -348,8 +351,8 @@ def delete_mock_stub(db: Session, project_id: int, stub_id: int) -> None:
 def _decode_raw_har_entries(raw_bytes: bytes) -> list[dict[str, Any]]:
     """提取原始 HAR log.entries 以便读取响应头与响应体（parse_har_bytes 已完成格式校验）。"""
     try:
-        document = json.loads(raw_bytes.decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        document = bounded_json_loads(raw_bytes.decode("utf-8-sig"), max_depth=64)
+    except (UnicodeDecodeError, ValueError):
         return []
     if not isinstance(document, dict):
         return []
@@ -429,14 +432,15 @@ def _sanitize_har_mock_body(content: Any, response_headers: dict[str, str]) -> A
     stripped = raw_text.strip()
     if "json" in mime or stripped.startswith(("{", "[")):
         try:
-            parsed_body = json.loads(stripped)
-        except json.JSONDecodeError:
+            parsed_body = bounded_json_loads(stripped, max_depth=64)
+        except ValueError:
             parsed_body = None
         if parsed_body is not None:
             sanitized = redact_sensitive_payload(parsed_body, mask_sensitive_keys=True)
             return sanitized
     redacted = redact_sensitive_payload(raw_text, mask_sensitive_keys=True)
-    return redacted if isinstance(redacted, str) else raw_text
+    redacted_text = redacted if isinstance(redacted, str) else raw_text
+    return redact_inline_secret_text(redacted_text)
 
 
 def import_har_to_mock_stubs(db: Session, project_id: int, raw_bytes: bytes) -> dict[str, Any]:

@@ -394,6 +394,15 @@
   4. **无 RWX 存储防分裂闭环与 `api-pilot backup` CLI**: 新增 `BACKUP_STORAGE_SHARED`（`worker + false` 时 `/api/v1/admin/backups*` 显式返 `503` 防分裂）、每 Worker 独立周期执行 `prune_local_orphan_run_dirs` 清理本机 `/data/runs`、新增第 17 个 CLI 子命令 `api-pilot backup` 与 K8s 独立 RWO PVC 备份模板 `deploy/k8s/backup-cronjob.example.yaml`。
   5. **K8s 生产修补与可安装 Wheel 分发**: 移除 `ingress.yaml` `configuration-snippet` 拆为标准 `/metrics` 隔离 Ingress；补齐 `migrate-job` `activeDeadlineSeconds`、`emptyDir.sizeLimit`、Worker `topologySpreadConstraints`、`HPA` 缩容稳定窗与 `migrate`/`backup` `NetworkPolicy`；`pyproject.toml` 通过 `hatch.build.targets.wheel.force-include` 随包分发 `alembic.ini` 与 `alembic/` 至 `_alembic_assets/`（同时在源码环境保持 `T17-0` Fail-Fast 契约不变），并在 `Dockerfile` Stage 2 与 CI/Release 流水线补齐 Wheel 干净虚拟环境安装冒烟、PG16 全量回归与 SBOM/Provenance 供应链证明。
 
+## ADR-050: v1.1.0 审计加固前向迁移 V018（列宽对齐、唯一/部分唯一索引与 JsonVariant NULL 语义统一）
+- **状态**: Accepted（2026-12-30）
+- **背景**: v1.1.0 生产审计发现历史 Schema 与协议/运行时存在断层：`audit_logs.resource_id`（64）、`llm_configs.api_key`（500）与 `test_runs.callback_url`（1000）列宽小于上层 Schema 允许值；`case_revisions(case_id, version)`、同项目非空 `test_cases.case_code` 与 `llm_configs` 单默认配置缺少数据库级唯一性兜底；SQLAlchemy JSON 列默认将 Python `None` 序列化为文本 `'null'`，导致可空列无法落真正 SQL `NULL`、非空 JSON 列语义失真，且存量库可能已存在重复版本、重复用例编号、多条默认配置与 `'null'` 脏数据。
+- **决策**:
+  1. **前向单轨 `V018` 与双库幂等扩列**: 新增 `0012_v018_audit_remediation_hardening.py`（`down_revision="V017"`，前向不可假回滚），将 `audit_logs.resource_id` 扩宽至 `VARCHAR(512)`、`llm_configs.api_key` 扩宽至 `VARCHAR(1024)`、`test_runs.callback_url` 扩宽至 `VARCHAR(2000)`；PostgreSQL 通过 `ALTER TABLE ... ALTER COLUMN ... TYPE` 在线/离线执行，SQLite 因动态类型不强制列宽而跳过 `ALTER COLUMN`，保证双库离线 `--sql` 可执行。索引创建统一经 `_ensure_index` 先探测再建（离线模式直接输出 DDL），索引名与 ORM、`0001_v007_baseline.py` 的 `_POST_V007_INDEXES` 逐字一致。
+  2. **唯一与部分唯一索引**: 采用 `Index(..., unique=True)`（禁用 `UniqueConstraint`）建立 `uq_case_revisions_case_id_version`（`case_revisions(case_id, version)`）、`uq_test_cases_project_case_code`（`test_cases(project_id, case_code)`，部分唯一，SQLite/PostgreSQL 均豁免 `case_code = ''`）与 `uq_llm_configs_single_default`（`llm_configs(is_default)`，SQLite `is_default = 1` / PostgreSQL `is_default IS TRUE`）。
+  3. **三类脏库在线去重策略**: 在线升级创建唯一索引前先执行幂等去重：① 同项目重复非空 `case_code` 保留一条，其余按 `__dup_{id}` 后缀截断至 64 字符并规避二次碰撞；② `case_revisions` 同 `(case_id, version)` 仅保留最大 `id`；③ `llm_configs` 多条 `is_default` 仅最大 `id` 保持默认，其余置为否；离线模式不执行数据回填，仅输出 DDL。
+  4. **`JsonVariant(none_as_null=True)` 全模型启用与脏数据清洗**: `JsonVariant` 统一开启 `none_as_null=True`（PostgreSQL `JSONB` 同步），使 Python `None` 写入真正 SQL `NULL`；`V018` 在线将存量文本 `'null'` 清洗为语义正确的值：非空 dict 列回填 `'{}'`、非空 list 列回填 `'[]'`、可空列（如 `environments.auth_config`）置 SQL `NULL`；`case_storage` 同步在落库/同步前预去重并分配唯一 `case_code`，避免应用层并发写入触发新唯一索引冲突。
+
 
 
 

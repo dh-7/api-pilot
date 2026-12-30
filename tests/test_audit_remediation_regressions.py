@@ -994,7 +994,7 @@ async def test_p1_10_viewer_masks_global_vars_and_p1_11_webhook_auth_order(
                     "callback_url": "http://internal.corp.lan/hook",
                 },
             )
-            assert wh_resp.status_code == 403
+            assert wh_resp.status_code == 404
             assert dns_called is False
             assert f"project {pid}" not in wh_resp.text.lower()
     finally:

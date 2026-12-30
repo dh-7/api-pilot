@@ -22,7 +22,7 @@ from api_pilot.api.deps import (
     enforce_llm_rate_limit_async,
     get_current_principal,
     get_llm_client,
-    get_or_404,
+    get_opaque_or_404,
     map_domain_errors,
     require_project_access,
 )
@@ -606,7 +606,7 @@ def get_endpoint_domain_context(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> EndpointDomainContextRead:
     """获取端点级持久化领域业务上下文及与项目级合并后的 Prompt 预算预览（viewer+）。"""
-    endpoint = get_or_404(db, ApiEndpoint, eid, "Endpoint")
+    endpoint = get_opaque_or_404(db, ApiEndpoint, eid)
     project = require_project_access(db, principal, endpoint.project_id, min_role="viewer")
     spec = parse_domain_context(getattr(endpoint, "domain_context", None))
     return EndpointDomainContextRead(
@@ -633,7 +633,7 @@ def update_endpoint_domain_context(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> EndpointDomainContextRead:
     """更新端点级持久化领域业务上下文（maintainer+，不修改 contract_hash，写审计日志）。"""
-    endpoint = get_or_404(db, ApiEndpoint, eid, "Endpoint")
+    endpoint = get_opaque_or_404(db, ApiEndpoint, eid)
     project = require_project_access(db, principal, endpoint.project_id, min_role="maintainer")
     endpoint.domain_context = dump_domain_context_for_storage(payload)
     db.commit()
@@ -678,12 +678,7 @@ def get_endpoint_coverage_preview(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> EndpointCoverageReport:
     """Preview derived test points and current coverage gaps for a single endpoint."""
-    endpoint = db.get(ApiEndpoint, eid)
-    if endpoint is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Endpoint {eid} not found",
-        )
+    endpoint = get_opaque_or_404(db, ApiEndpoint, eid)
     require_project_access(db, principal, endpoint.project_id, min_role="viewer")
     return evaluate_endpoint_coverage(db, endpoint, cases_dir=resolve_cases_dir(settings))
 
@@ -702,7 +697,7 @@ async def generate_cases_for_endpoint(
     payload: Annotated[GenerateCasesRequest | None, Body()] = None,
 ) -> GenerateCasesResponse:
     """Generate TestCaseSpec test cases for an endpoint with AI self-repair and optional save."""
-    endpoint = get_or_404(db, ApiEndpoint, eid, "Endpoint")
+    endpoint = get_opaque_or_404(db, ApiEndpoint, eid)
     require_project_access(db, principal, endpoint.project_id, min_role="maintainer")
     req = payload or GenerateCasesRequest()
     env_row: Environment | None = None

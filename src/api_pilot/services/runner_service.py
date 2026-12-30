@@ -18,6 +18,7 @@ from api_pilot.core.db import session_factory_from_db
 from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.models import Environment, TestRun, TestSuite
 from api_pilot.models.base import utc_now
+from api_pilot.services.case_storage import resolve_cases_dir
 from api_pilot.services.runner.background import (
     _SUBPROCESS_TIMEOUT_SECONDS as _SUBPROCESS_TIMEOUT_SECONDS,
     EXECUTOR_PATH as EXECUTOR_PATH,
@@ -29,12 +30,14 @@ from api_pilot.services.runner.background import (
 from api_pilot.services.runner.context_builder import (
     build_planned_items as build_planned_items,
     build_run_execution_context as build_run_execution_context,
+    build_run_planned_items as build_run_planned_items,
     expand_suite_execution_cases as expand_suite_execution_cases,
 )
 from api_pilot.services.runner.finalize import (
     InvalidRunCancelStateError as InvalidRunCancelStateError,
     SuiteRunValidationError as SuiteRunValidationError,
     TestRunNotFoundError as TestRunNotFoundError,
+    _backfill_missing_skipped_and_recompute as _backfill_missing_skipped_and_recompute,
     _db_time as _db_time,
     _finalize_streamed_run as _finalize_streamed_run,
     _ingest_stream_items as _ingest_stream_items,
@@ -43,6 +46,7 @@ from api_pilot.services.runner.finalize import (
     _mark_run_running as _mark_run_running,
     _persist_run_result as _persist_run_result,
     _renew_run_lease as _renew_run_lease,
+    backfill_cancelled_run_skipped as backfill_cancelled_run_skipped,
     finalize_incomplete_run as finalize_incomplete_run,
 )
 from api_pilot.services.runner.stream_reader import (
@@ -95,9 +99,10 @@ def cancel_suite_run(
     *,
     settings: Settings | None = None,
 ) -> TestRun:
-    """原子 CAS 取消在途测试批次，仅在抢占成功时广播跨节点取消信号。"""
+    """原子 CAS 取消在途测试批次，并在同一事务内补齐未执行项为 skipped 后广播取消信号。"""
     from sqlalchemy import func, update
 
+    active_settings = settings or get_settings()
     now = _db_time(db, utc_now())
     stmt = (
         update(TestRun)
@@ -111,9 +116,8 @@ def cancel_suite_run(
         .execution_options(synchronize_session=False)
     )
     result = db.execute(stmt)
-    db.commit()
-
     if int(getattr(result, "rowcount", 0) or 0) == 0:
+        db.rollback()
         db.expire_all()
         existing = db.get(TestRun, run_id)
         if existing is None:
@@ -121,6 +125,30 @@ def cancel_suite_run(
         raise InvalidRunCancelStateError(
             f"Test run {run_id} is already in terminal state '{existing.status}'"
         )
+
+    db.expire_all()
+    run = db.get(TestRun, run_id)
+    if run is not None:
+        suite = db.get(TestSuite, run.suite_id)
+        if suite is not None:
+            try:
+                planned_items = build_run_planned_items(
+                    db,
+                    suite,
+                    cases_dir=resolve_cases_dir(active_settings),
+                    allow_draft=bool(run.allow_draft),
+                    case_id_filter=run.case_id_filter,
+                )
+            except Exception as exc:
+                logger.warning("Cancel planned item build skipped for run %s: %s", run_id, exc)
+            else:
+                _backfill_missing_skipped_and_recompute(
+                    db,
+                    run,
+                    planned_items,
+                    skip_reason_msg="Skipped: run cancelled",
+                )
+    db.commit()
 
     get_coordinator(settings).publish_run_cancel(run_id)
     handle = _active_runs.get(run_id)
@@ -194,7 +222,7 @@ def _prepare_pending_suite_run(
         schedule_id=schedule_id,
         timeout_seconds=effective_timeout,
         allow_draft=allow_draft,
-        case_id_filter=list(case_id_filter) if case_id_filter else None,
+        case_id_filter=list(case_id_filter) if case_id_filter is not None else None,
         parent_run_id=parent_run_id,
         callback_url=callback_url,
         callback_meta=callback_meta,
@@ -530,6 +558,7 @@ def recover_interrupted_runs(
         return 0
 
     active_factory = session_factory or SessionLocal
+    active_cases_dir = resolve_cases_dir(active_settings)
     now = utc_now()
     with active_factory() as session:
         interrupted = list(
@@ -541,11 +570,35 @@ def recover_interrupted_runs(
             return 0
         db_now = _db_time(session, now)
         for run in interrupted:
+            planned_items: list[dict[str, Any]] | None = None
+            try:
+                suite = session.get(TestSuite, run.suite_id)
+                if suite is not None:
+                    planned_items = build_run_planned_items(
+                        session,
+                        suite,
+                        cases_dir=active_cases_dir,
+                        allow_draft=bool(run.allow_draft),
+                        case_id_filter=run.case_id_filter,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Recovery skipped planned item build for run %s: %s",
+                    run.id,
+                    exc,
+                )
+                planned_items = None
             if run.started_at is None:
                 run.started_at = db_now
             run.status = "failed"
             run.lease_expires_at = None
             run.finished_at = db_now
+            _backfill_missing_skipped_and_recompute(
+                session,
+                run,
+                planned_items,
+                skip_reason_msg="Skipped: execution interrupted (startup recovery)",
+            )
         session.commit()
         logger.warning(
             "Recovered %d interrupted test run(s) left in pending/running state",

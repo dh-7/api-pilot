@@ -237,7 +237,7 @@ def test_t17_1_run_detail_pagination_and_case_result_idor(tmp_path: Path) -> Non
             assert detail_ok.json()["actual_response"]["status_code"] == 200
 
             detail_idor = client.get(f"/api/v1/case-results/{cr1_id}", headers=hdr_b)
-            assert detail_idor.status_code == 403
+            assert detail_idor.status_code == 404
     finally:
         app.dependency_overrides.clear()
         engine.dispose()

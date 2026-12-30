@@ -38,6 +38,7 @@ _CROSS_ORIGIN_STRIP_HEADERS = frozenset(
 )
 _ALWAYS_BLOCKED_NETWORKS = (
     ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
     ipaddress.ip_network("100.100.100.200/32"),
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("fd00:ec2::254/128"),

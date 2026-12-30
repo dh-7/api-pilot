@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api_pilot.core.db import Base
@@ -19,6 +19,16 @@ class TestCase(Base):
 
     __test__ = False
     __tablename__ = "test_cases"
+    __table_args__ = (
+        Index(
+            "uq_test_cases_project_case_code",
+            "project_id",
+            "case_code",
+            unique=True,
+            sqlite_where=text("case_code != ''"),
+            postgresql_where=text("case_code != ''"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     project_id: Mapped[int] = mapped_column(

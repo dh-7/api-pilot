@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from api_pilot.core.db import Base
@@ -14,6 +14,14 @@ class CaseRevision(Base):
     """测试用例历史版本快照，用于审计追踪与一键回滚。"""
 
     __tablename__ = "case_revisions"
+    __table_args__ = (
+        Index(
+            "uq_case_revisions_case_id_version",
+            "case_id",
+            "version",
+            unique=True,
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     case_id: Mapped[int] = mapped_column(

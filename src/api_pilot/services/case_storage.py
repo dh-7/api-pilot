@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -32,6 +33,9 @@ from api_pilot.schemas.test_case import (
 )
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_MAX_DATASET_ROWS = 500
+_MAX_DATASET_BYTES = 2 * 1024 * 1024
+_MAX_DATASET_DEPTH = 64
 logger = logging.getLogger(__name__)
 
 
@@ -212,11 +216,13 @@ def _ensure_unique_case_code(
         stmt = select(TestCase.case_code).where(TestCase.project_id == case.project_id)
         if case.id is not None:
             stmt = stmt.where(TestCase.id != case.id)
-        existing_codes = {
-            code.strip()
-            for code in db.scalars(stmt).all()
-            if isinstance(code, str) and code.strip()
-        }
+        # 禁止查询触发 autoflush，避免待消歧的新记录提前 INSERT 撞唯一索引
+        with db.no_autoflush:
+            existing_codes = {
+                code.strip()
+                for code in db.scalars(stmt).all()
+                if isinstance(code, str) and code.strip()
+            }
     else:
         existing_codes = reserved_codes
 
@@ -265,16 +271,53 @@ def save_case_yaml(
     *,
     cases_dir: Path | None = None,
     write_yaml_mirror: bool | None = None,
-) -> Path:
-    """将用例持久化到数据库（唯一事实源），并按配置同步写入本地 YAML 镜像。"""
-    if case.id is None:
-        db.flush()
+    commit: bool = True,
+) -> Path | tuple[Path, str, Path | None]:
+    """将用例持久化到数据库（唯一事实源），并按配置同步写入本地 YAML 镜像。
 
-    case.case_code = _ensure_unique_case_code(db, case)
+    commit=False 时仅 flush 不提交，并返回延迟落盘元组，由调用方在事务提交后统一写入。
+    """
+    raw_code = (case.case_code or "").strip()
+    if case.id is None and raw_code:
+        # 非空码必须在首次 INSERT 前消歧，避免撞 V018 部分唯一索引
+        case.case_code = _ensure_unique_case_code(db, case)
+        db.add(case)
+        db.flush()
+    elif case.id is None:
+        # 空码受部分唯一索引豁免，先落库拿到自增 id 再生成 TC_{id:03d}
+        case.case_code = ""
+        db.add(case)
+        db.flush()
+        case.case_code = _ensure_unique_case_code(db, case)
+    else:
+        case.case_code = _ensure_unique_case_code(db, case)
+
     root_dir = cases_dir or resolve_cases_dir()
     mirror_enabled = (
         get_settings().yaml_mirror_enabled if write_yaml_mirror is None else write_yaml_mirror
     )
+    if not commit:
+        # 延迟提交模式下 write_yaml_mirror=False 表示“延迟写盘”，仍按全局配置返回待写元组
+        mirror_enabled = (
+            get_settings().yaml_mirror_enabled
+            if write_yaml_mirror in (None, False)
+            else bool(write_yaml_mirror)
+        )
+        safe_code = _sanitize_slug(case.case_code, fallback=f"CASE_{case.id}")
+        target_path = root_dir / f"project_{case.project_id}" / f"{safe_code}_{case.id}.yaml"
+        old_path = Path(case.yaml_path) if case.yaml_path else None
+        if mirror_enabled:
+            case.yaml_path = target_path.as_posix()
+            content = dump_case_yaml(case)
+        else:
+            case.yaml_path = None
+            content = ""
+        db.add(case)
+        db.flush()
+        if mirror_enabled:
+            return target_path, content, old_path
+        return target_path
+
     if mirror_enabled:
         target_path = _write_case_yaml_file(case, root_dir=root_dir)
     else:
@@ -301,24 +344,27 @@ def prepare_cases_yaml_batch(
     *,
     cases_dir: Path | None = None,
     write_yaml_mirror: bool | None = None,
+    commit: bool = True,
 ) -> tuple[list[Path], list[tuple[Path, str, Path | None]]]:
-    """在一个事务内批量持久化用例到数据库，并返回待落盘的纯路径/内容清单。"""
+    """在一个事务内批量持久化用例到数据库，并返回待落盘的纯路径/内容清单。
+
+    commit=False 时仅 flush 分配主键并保留当前事务，由调用方完成锁校验后统一提交。
+    """
     if not cases:
         return [], []
-    db.add_all(cases)
-    db.flush()
-    batch_ids = {c.id for c in cases if c.id is not None}
     project_ids = {c.project_id for c in cases}
+    existing_batch_ids = {c.id for c in cases if c.id is not None}
     reserved_by_project: dict[int, set[str]] = {}
-    for pid in project_ids:
-        stmt = select(TestCase.case_code).where(TestCase.project_id == pid)
-        if batch_ids:
-            stmt = stmt.where(TestCase.id.not_in(batch_ids))
-        reserved_by_project[pid] = {
-            code.strip()
-            for code in db.scalars(stmt).all()
-            if isinstance(code, str) and code.strip()
-        }
+    with db.no_autoflush:
+        for pid in project_ids:
+            stmt = select(TestCase.case_code).where(TestCase.project_id == pid)
+            if existing_batch_ids:
+                stmt = stmt.where(TestCase.id.not_in(existing_batch_ids))
+            reserved_by_project[pid] = {
+                code.strip()
+                for code in db.scalars(stmt).all()
+                if isinstance(code, str) and code.strip()
+            }
 
     root_dir = cases_dir or resolve_cases_dir()
     mirror_enabled = (
@@ -328,17 +374,34 @@ def prepare_cases_yaml_batch(
     pending_writes: list[tuple[Path, str, Path | None]] = []
     renamed_by_project: dict[int, dict[str, str]] = {pid: {} for pid in project_ids}
 
-    # 第一遍：为整批用例分配项目内唯一 case_code，并记录撞码改名映射
+    # 第一遍：在 flush 前为所有非空 case_code 预分配项目内与批次内唯一码并记录改名映射
+    empty_code_cases: list[TestCase] = []
     for case in cases:
         old_code = (case.case_code or "").strip()
+        if not old_code:
+            case.case_code = ""
+            empty_code_cases.append(case)
+            continue
         new_code = _ensure_unique_case_code(
             db,
             case,
             reserved_codes=reserved_by_project[case.project_id],
         )
         case.case_code = new_code
-        if old_code and old_code != new_code:
+        if old_code != new_code:
             renamed_by_project[case.project_id].setdefault(old_code, new_code)
+
+    db.add_all(cases)
+    db.flush()
+
+    # 空码用例受部分唯一索引豁免，flush 拿到自增 id 后再生成唯一 TC_{id:03d}
+    for case in empty_code_cases:
+        new_code = _ensure_unique_case_code(
+            db,
+            case,
+            reserved_codes=reserved_by_project[case.project_id],
+        )
+        case.case_code = new_code
 
     # 第二遍：同步改写同批用例 depends_on 中的撞码引用，再序列化 YAML 镜像
     for case in cases:
@@ -357,9 +420,12 @@ def prepare_cases_yaml_batch(
         else:
             case.yaml_path = None
         paths.append(target_path)
-    db.commit()
-    for case in cases:
-        db.refresh(case)
+    if commit:
+        db.commit()
+        for case in cases:
+            db.refresh(case)
+    else:
+        db.flush()
     return paths, pending_writes
 
 
@@ -436,6 +502,37 @@ def resolve_project_data_file_path(
     return normalized, candidate
 
 
+def _validate_dataset_payload_limits(
+    rows: list[dict[str, Any]], *, source_label: str
+) -> None:
+    """校验数据集 JSON 深度与序列化字节上限，封堵导入/写入旁路。"""
+    stack: list[tuple[Any, int]] = [(rows, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, (dict, list, tuple)):
+            next_depth = depth + 1
+            if next_depth > _MAX_DATASET_DEPTH:
+                raise CaseYamlError(
+                    f"Dataset '{source_label}' JSON nesting depth exceeds "
+                    f"maximum limit of {_MAX_DATASET_DEPTH}"
+                )
+            children = node.values() if isinstance(node, dict) else node
+            for child in children:
+                if isinstance(child, (dict, list, tuple)):
+                    stack.append((child, next_depth))
+    try:
+        serialized = json.dumps(rows, ensure_ascii=False, default=str)
+    except (RecursionError, ValueError, TypeError) as exc:
+        raise CaseYamlError(
+            f"Dataset '{source_label}' must be JSON serializable without recursion overflow"
+        ) from exc
+    if len(serialized.encode("utf-8")) > _MAX_DATASET_BYTES:
+        raise CaseYamlError(
+            f"Dataset '{source_label}' serialized size exceeds maximum limit of "
+            f"{_MAX_DATASET_BYTES} bytes"
+        )
+
+
 def _parse_dataset_rows(loaded: Any, *, source_label: str) -> list[dict[str, Any]]:
     """Normalize loaded YAML dataset content into a non-empty list of dict rows."""
     raw_rows: Any
@@ -450,6 +547,8 @@ def _parse_dataset_rows(loaded: Any, *, source_label: str) -> list[dict[str, Any
 
     if not isinstance(raw_rows, list) or not raw_rows:
         raise CaseYamlError(f"Dataset '{source_label}' must contain at least one row")
+    if len(raw_rows) > _MAX_DATASET_ROWS:
+        raise CaseYamlError("Dataset rows exceed maximum limit of 500")
     rows: list[dict[str, Any]] = []
     for idx, item in enumerate(raw_rows):
         if not isinstance(item, dict):
@@ -457,6 +556,7 @@ def _parse_dataset_rows(loaded: Any, *, source_label: str) -> list[dict[str, Any
                 f"Dataset '{source_label}' row[{idx}] must be a key-value mapping"
             )
         rows.append(dict(item))
+    _validate_dataset_payload_limits(rows, source_label=source_label)
     return rows
 
 
@@ -543,8 +643,12 @@ def prepare_project_data_file_write(
     db: Session | None = None,
     cases_dir: Path | None = None,
     write_yaml_mirror: bool | None = None,
+    commit: bool = True,
 ) -> tuple[dict[str, Any], tuple[Path, str, Path | None] | None]:
-    """保存 DDT 数据集到数据库并返回可选的待写磁盘镜像元组。"""
+    """保存 DDT 数据集到数据库并返回可选的待写磁盘镜像元组。
+
+    commit=False 时仅 flush 留在当前事务中，磁盘镜像由调用方在提交成功后统一写入。
+    """
     normalized_rows = _parse_dataset_rows(list(rows), source_label=filename_or_relpath)
     filename, path = resolve_project_data_file_path(
         project_id,
@@ -567,21 +671,24 @@ def prepare_project_data_file_write(
             db.add(record)
         else:
             record.rows_json = normalized_rows
-        try:
-            db.commit()
-        except IntegrityError:
-            # 并发双 Worker 首次写同名数据文件撞唯一键时回滚并转为更新
-            db.rollback()
-            existing_rec = db.scalars(
-                select(ProjectDataFile).where(
-                    ProjectDataFile.project_id == project_id,
-                    ProjectDataFile.filename == filename,
-                )
-            ).first()
-            if existing_rec is None:
-                raise
-            existing_rec.rows_json = normalized_rows
-            db.commit()
+        if commit:
+            try:
+                db.commit()
+            except IntegrityError:
+                # 并发双 Worker 首次写同名数据文件撞唯一键时回滚并转为更新
+                db.rollback()
+                existing_rec = db.scalars(
+                    select(ProjectDataFile).where(
+                        ProjectDataFile.project_id == project_id,
+                        ProjectDataFile.filename == filename,
+                    )
+                ).first()
+                if existing_rec is None:
+                    raise
+                existing_rec.rows_json = normalized_rows
+                db.commit()
+        else:
+            db.flush()
 
     mirror_enabled = (
         get_settings().yaml_mirror_enabled if write_yaml_mirror is None else write_yaml_mirror
@@ -617,6 +724,7 @@ def save_project_data_file(
     db: Session | None = None,
     cases_dir: Path | None = None,
     write_yaml_mirror: bool | None = None,
+    commit: bool = True,
 ) -> dict[str, Any]:
     """校验并保存 DDT 数据集到数据库，同时按配置镜像写入本地 YAML 文件。"""
     summary, pending_write = prepare_project_data_file_write(
@@ -626,8 +734,9 @@ def save_project_data_file(
         db=db,
         cases_dir=cases_dir,
         write_yaml_mirror=write_yaml_mirror,
+        commit=commit,
     )
-    if pending_write is not None:
+    if commit and pending_write is not None:
         write_yaml_mirrors_sync([pending_write])
     return summary
 

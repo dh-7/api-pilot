@@ -29,7 +29,7 @@ from openai import (
     PermissionDeniedError,
     UnprocessableEntityError,
 )
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from api_pilot import __version__
@@ -147,6 +147,12 @@ _OPENCODE_DEFAULT_USER_AGENT = f"ApiPilot/{__version__}"
 _OPENCODE_SESSION_ID = f"ses_apipilot_{uuid.uuid4().hex[:16]}"
 _quota_lock = threading.Lock()
 _PENDING_QUOTA_STALE_MIN_SECONDS = 600
+# 配额锁 TTL 需覆盖默认 statement_timeout=30000ms，并在持锁期间每 1/3 TTL 后台续租
+_QUOTA_LOCK_TTL_SECONDS = 30
+_QUOTA_LOCK_RENEW_INTERVAL_SECONDS = _QUOTA_LOCK_TTL_SECONDS / 3.0
+_QUOTA_LOCK_DEADLINE_SECONDS = 5.0
+_QUOTA_LOCK_INITIAL_BACKOFF_SECONDS = 0.03
+_QUOTA_LOCK_MAX_BACKOFF_SECONDS = 0.25
 _MAX_RETRY_AFTER_SECONDS = 30.0
 _MAX_CLIENT_POOL_SIZE = 16
 _SK_SECRET_RE = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
@@ -578,6 +584,27 @@ def _abandon_stale_pending_quota_rows(
     return int(getattr(res, "rowcount", 0) or 0)
 
 
+def _quota_lock_key(project_id: int | None) -> str:
+    return f"llm_quota:{project_id or 'global'}"
+
+
+def _quota_advisory_lock_key(lock_key: str) -> int:
+    digest = hashlib.sha256(lock_key.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+def _acquire_pg_advisory_xact_lock(db: Session, lock_key: str) -> None:
+    """PostgreSQL 事务级咨询锁作为分布式锁之外的第二道 DB 侧配额防线。"""
+    bind = db.get_bind()
+    dialect = getattr(bind, "dialect", None)
+    if getattr(dialect, "name", "") != "postgresql":
+        return
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(:lock_key)"),
+        {"lock_key": _quota_advisory_lock_key(lock_key)},
+    )
+
+
 def _create_pending_quota_reservation(
     db: Session,
     *,
@@ -587,8 +614,11 @@ def _create_pending_quota_reservation(
     user_id: int | None,
     estimated_prompt_tokens: int,
     settings: Settings,
+    verify_lock_fn: Callable[[], bool] | None = None,
 ) -> LLMUsageLog:
+    lock_key = _quota_lock_key(project_id)
     with _quota_lock:
+        _acquire_pg_advisory_xact_lock(db, lock_key)
         _abandon_stale_pending_quota_rows(db, project_id=project_id, settings=settings)
         check_daily_token_quota(db, project_id=project_id, settings=settings)
         reserved = LLMUsageLog(
@@ -606,6 +636,17 @@ def _create_pending_quota_reservation(
             error_msg=None,
         )
         db.add(reserved)
+        if verify_lock_fn is not None:
+            lock_valid = False
+            try:
+                lock_valid = bool(verify_lock_fn())
+            except Exception:
+                lock_valid = False
+            if not lock_valid:
+                db.rollback()
+                raise LLMServiceUnavailableError(
+                    "LLM quota lock lost before commit, please retry"
+                )
         db.commit()
         db.refresh(reserved)
         return reserved
@@ -620,6 +661,7 @@ def _create_pending_quota_reservation_in_factory(
     user_id: int | None,
     estimated_prompt_tokens: int,
     settings: Settings,
+    verify_lock_fn: Callable[[], bool] | None = None,
 ) -> int:
     with factory() as sub_db:
         row = _create_pending_quota_reservation(
@@ -630,6 +672,7 @@ def _create_pending_quota_reservation_in_factory(
             user_id=user_id,
             estimated_prompt_tokens=estimated_prompt_tokens,
             settings=settings,
+            verify_lock_fn=verify_lock_fn,
         )
         return int(row.id)
 
@@ -648,22 +691,66 @@ async def _reserve_quota_if_needed_async(
     quota = int(settings.llm_daily_token_quota or 0)
     if quota <= 0:
         return None
-    from api_pilot.core.redis_coord import get_coordinator
-
-    coord = get_coordinator(settings)
-    lock_key = f"llm_quota:{project_id or 'global'}"
-    dist_token: str | None = None
-    for _ in range(25):
-        dist_token = await asyncio.to_thread(coord.acquire_lock, lock_key, ttl_seconds=8)
-        if dist_token is not None:
-            break
-        await asyncio.sleep(0.03 + random.uniform(0.0, 0.02))
-    if dist_token is None:
-        raise LLMServiceUnavailableError("LLM quota lock contention, please retry")
-    factory = session_factory_from_db(db)
-    # 仅在主线程为无脏改动的隐式只读事务时回滚释放读锁，严禁提前 commit() 破坏调用方事务边界
+    # 抢锁前立即释放在主线程开启的无脏改动只读隐式事务，避免带着活动连接等待分布式锁
     if db.in_transaction() and not db.new and not db.dirty and not db.deleted:
         db.rollback()
+    from api_pilot.core.redis_coord import CoordinatorUnavailableError, get_coordinator
+
+    coord = get_coordinator(settings)
+    lock_key = _quota_lock_key(project_id)
+    ttl_seconds = _QUOTA_LOCK_TTL_SECONDS
+    deadline = time.monotonic() + _QUOTA_LOCK_DEADLINE_SECONDS
+    backoff = _QUOTA_LOCK_INITIAL_BACKOFF_SECONDS
+    dist_token: str | None = None
+    while True:
+        try:
+            dist_token = await asyncio.to_thread(
+                coord.acquire_lock,
+                lock_key,
+                ttl_seconds=ttl_seconds,
+                raise_on_error=True,
+            )
+        except CoordinatorUnavailableError as exc:
+            raise LLMServiceUnavailableError(
+                "Distributed quota coordinator unavailable, please retry"
+            ) from exc
+        if dist_token is not None:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise LLMServiceUnavailableError("LLM quota lock contention, please retry")
+        await asyncio.sleep(min(backoff + random.uniform(0.0, 0.01), remaining))
+        backoff = min(backoff * 2, _QUOTA_LOCK_MAX_BACKOFF_SECONDS)
+    assert dist_token is not None
+    token = dist_token
+    lock_lost = threading.Event()
+
+    async def _renew_loop() -> None:
+        try:
+            while True:
+                await asyncio.sleep(_QUOTA_LOCK_RENEW_INTERVAL_SECONDS)
+                renewed = await asyncio.to_thread(
+                    coord.renew_lock,
+                    lock_key,
+                    token,
+                    ttl_seconds=ttl_seconds,
+                )
+                if not renewed:
+                    lock_lost.set()
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            lock_lost.set()
+            return
+
+    def _verify_lock() -> bool:
+        if lock_lost.is_set():
+            return False
+        return bool(coord.is_lock_held(lock_key, token))
+
+    factory = session_factory_from_db(db)
+    renew_task = asyncio.create_task(_renew_loop())
     try:
         return await asyncio.to_thread(
             _create_pending_quota_reservation_in_factory,
@@ -674,9 +761,13 @@ async def _reserve_quota_if_needed_async(
             user_id=user_id,
             estimated_prompt_tokens=estimated_prompt_tokens,
             settings=settings,
+            verify_lock_fn=_verify_lock,
         )
     finally:
-        await asyncio.to_thread(coord.release_lock, lock_key, dist_token)
+        renew_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await renew_task
+        await asyncio.to_thread(coord.release_lock, lock_key, token)
 
 
 def check_daily_token_quota(

@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,8 @@ import httpx
 import pytest
 import uvicorn
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from helpers import start_uvicorn_server
 from httpx import ASGITransport
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -62,6 +65,13 @@ def _start_slow_echo_server() -> tuple[str, uvicorn.Server, threading.Thread]:
         with state_lock:
             return dict(state)
 
+    @srv_app.post("/reset-stats")
+    def reset_stats() -> dict[str, bool]:
+        with state_lock:
+            state["active"] = 0
+            state["peak"] = 0
+        return {"ok": True}
+
     @srv_app.get("/fail")
     def fail_ep() -> dict[str, Any]:
         return {"code": 500, "msg": "boom"}
@@ -84,6 +94,92 @@ def _start_slow_echo_server() -> tuple[str, uvicorn.Server, threading.Thread]:
         except httpx.HTTPError:
             time.sleep(0.05)
     return base_url, server, thread
+
+
+@contextmanager
+def _running_probe_server() -> Iterator[str]:
+    """启动独立探测服务，记录并发峰值、路由命中计数与请求时间线事件。"""
+    srv_app = FastAPI()
+    state_lock = threading.Lock()
+    barriers: dict[int, threading.Barrier] = {}
+    state: dict[str, Any] = {
+        "active": 0,
+        "peak": 0,
+        "hits": {},
+        "group_active": {},
+        "group_peak": {},
+        "events": [],
+    }
+
+    @srv_app.post("/probe/reset")
+    def reset_probe() -> dict[str, bool]:
+        with state_lock:
+            state["active"] = 0
+            state["peak"] = 0
+            state["hits"].clear()
+            state["group_active"].clear()
+            state["group_peak"].clear()
+            state["events"].clear()
+        return {"ok": True}
+
+    @srv_app.get("/probe/stats")
+    def probe_stats() -> dict[str, Any]:
+        with state_lock:
+            events: list[tuple[str, float]] = state["events"]
+            return {
+                "active": state["active"],
+                "peak": state["peak"],
+                "hits": dict(state["hits"]),
+                "group_peak": dict(state["group_peak"]),
+                "events": [[key, ts] for key, ts in events],
+            }
+
+    @srv_app.get("/slow")
+    def slow_probe(
+        delay_ms: int = 120,
+        label: str = "/slow",
+        group: str = "",
+        barrier: int = 0,
+        status: int = 200,
+    ) -> Any:
+        with state_lock:
+            state["active"] += 1
+            if state["active"] > state["peak"]:
+                state["peak"] = state["active"]
+            hits: dict[str, int] = state["hits"]
+            hits[label] = hits.get(label, 0) + 1
+            group_active: dict[str, int] = state["group_active"]
+            if group:
+                group_now = group_active.get(group, 0) + 1
+                group_active[group] = group_now
+                group_peak: dict[str, int] = state["group_peak"]
+                if group_now > group_peak.get(group, 0):
+                    group_peak[group] = group_now
+            shared_barrier: threading.Barrier | None = None
+            if barrier > 1:
+                shared_barrier = barriers.get(barrier)
+                if shared_barrier is None:
+                    shared_barrier = threading.Barrier(barrier)
+                    barriers[barrier] = shared_barrier
+            events: list[tuple[str, float]] = state["events"]
+            events.append((f"start:{label}", time.perf_counter()))
+        try:
+            if shared_barrier is not None:
+                shared_barrier.wait(timeout=5.0)
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
+            if status != 200:
+                return JSONResponse(status_code=status, content={"code": status})
+            return {"code": 0, "label": label}
+        finally:
+            with state_lock:
+                state["active"] -= 1
+                if group:
+                    group_active[group] -= 1
+                events.append((f"end:{label}", time.perf_counter()))
+
+    with start_uvicorn_server(srv_app) as base_url:
+        yield base_url
 
 
 @pytest.fixture(scope="module")
@@ -404,68 +500,160 @@ def test_cross_node_cancel_signal_and_safe_parallelism(
         cancel_suite_run(db, run_row.id, settings=settings)
         assert get_coordinator(settings).is_cancel_signaled(run_row.id) is True
 
-    # 验证批次内安全并发（4 条独立 200ms 请求在 parallelism=4 下显著快于串行 800ms，且依赖链保序）
-    stream_file = tmp_path / "parallel_stream.ndjson"
-    cases = [
-        {
-            "case_id": 1,
-            "case_code": "TC_SEED",
-            "name": "Seed",
-            "phase": "main",
-            "request": {"method": "GET", "path": "/fast?idx=77"},
-            "extract": [{"var_name": "seed_idx", "jsonpath": "$.idx"}],
-            "assertions": [{"type": "status_code", "expected": 200}],
-        },
-        *[
+    # 独立探测服务隔离统计：验证 4 路并发峰值与纯 depends_on 下游拓扑保序
+    with _running_probe_server() as probe_url:
+        stream_file = tmp_path / "parallel_stream.ndjson"
+        cases = [
+            *[
+                {
+                    "case_id": i + 10,
+                    "case_code": f"TC_PAR_{i}",
+                    "name": f"Parallel-{i}",
+                    "phase": "main",
+                    "request": {
+                        "method": "GET",
+                        "path": f"/slow?delay_ms=200&label=par_{i}&group=par&barrier=4",
+                    },
+                    "extract": [],
+                    "assertions": [{"type": "status_code", "expected": 200}],
+                }
+                for i in range(4)
+            ],
             {
-                "case_id": i + 10,
-                "case_code": f"TC_PAR_{i}",
-                "name": f"Parallel-{i}",
+                "case_id": 90,
+                "case_code": "TC_UPSTREAM",
+                "name": "Upstream",
                 "phase": "main",
-                "request": {"method": "GET", "path": "/slow?delay_ms=500"},
+                "request": {"method": "GET", "path": "/slow?delay_ms=500&label=upstream"},
                 "extract": [],
                 "assertions": [{"type": "status_code", "expected": 200}],
-            }
-            for i in range(4)
-        ],
-        {
-            "case_id": 99,
-            "case_code": "TC_DEP",
-            "name": "Dependent",
-            "phase": "main",
-            "depends_on": ["TC_SEED"],
-            "request": {"method": "GET", "path": "/fast?idx={{seed_idx}}"},
-            "extract": [],
-            "assertions": [{"type": "jsonpath_eq", "target": "$.idx", "expected": 77}],
-        },
-    ]
-    t0 = time.perf_counter()
-    res = execute_run(
-        {
-            "run_id": 999,
-            "base_url": slow_server_url,
-            "global_vars": {},
-            "parallelism": 4,
-            "cases": cases,
-        },
-        stream_path=stream_file,
-    )
-    elapsed = time.perf_counter() - t0
-    assert res["passed"] == 6
-    assert res["failed"] == 0
-    stats = httpx.get(f"{slow_server_url}/slow-stats", timeout=2.0).json()
-    assert stats["peak"] >= 3
-    assert elapsed < 1.8
-    assert [c["case_name"] for c in res["case_results"]] == [
-        "Seed",
-        "Parallel-0",
-        "Parallel-1",
-        "Parallel-2",
-        "Parallel-3",
-        "Dependent",
-    ]
-    streamed_lines = [line for line in stream_file.read_text(encoding="utf-8").splitlines() if line]
-    assert len(streamed_lines) == 6
+            },
+            {
+                "case_id": 99,
+                "case_code": "TC_DEP_PURE",
+                "name": "PureDependent",
+                "phase": "main",
+                "depends_on": ["TC_UPSTREAM"],
+                "request": {"method": "GET", "path": "/slow?delay_ms=10&label=dep_pure"},
+                "extract": [],
+                "assertions": [{"type": "status_code", "expected": 200}],
+            },
+        ]
+        res = execute_run(
+            {
+                "run_id": 999,
+                "base_url": probe_url,
+                "global_vars": {},
+                "parallelism": 4,
+                "cases": cases,
+            },
+            stream_path=stream_file,
+        )
+        assert res["passed"] == 6
+        assert res["failed"] == 0
+        assert res["skipped"] == 0
+        stats = httpx.get(f"{probe_url}/probe/stats", timeout=5.0).json()
+        assert stats["group_peak"]["par"] == 4
+        assert stats["peak"] >= 4
+        assert stats["hits"] == {
+            "par_0": 1,
+            "par_1": 1,
+            "par_2": 1,
+            "par_3": 1,
+            "upstream": 1,
+            "dep_pure": 1,
+        }
+        event_keys = [key for key, _ts in stats["events"]]
+        event_ts = {key: ts for key, ts in stats["events"]}
+        assert event_keys.index("end:upstream") < event_keys.index("start:dep_pure")
+        assert event_ts["start:dep_pure"] >= event_ts["end:upstream"]
+        assert [c["case_name"] for c in res["case_results"]] == [
+            "Parallel-0",
+            "Parallel-1",
+            "Parallel-2",
+            "Parallel-3",
+            "Upstream",
+            "PureDependent",
+        ]
+        streamed_lines = [
+            line
+            for line in stream_file.read_text(encoding="utf-8").splitlines()
+            if line
+        ]
+        assert len(streamed_lines) == 6
+
+
+def test_parallel_pure_depends_on_failure_skips_downstream(tmp_path: Path) -> None:
+    """上游失败时，未引用变量的纯 depends_on 下游在并行模式下必须跳过且零请求。"""
+    with _running_probe_server() as probe_url:
+        stream_file = tmp_path / "parallel_dep_fail.ndjson"
+        cases = [
+            *[
+                {
+                    "case_id": i + 10,
+                    "case_code": f"TC_PAR_{i}",
+                    "name": f"Parallel-{i}",
+                    "phase": "main",
+                    "request": {
+                        "method": "GET",
+                        "path": f"/slow?delay_ms=50&label=par_b_{i}",
+                    },
+                    "extract": [],
+                    "assertions": [{"type": "status_code", "expected": 200}],
+                }
+                for i in range(4)
+            ],
+            {
+                "case_id": 90,
+                "case_code": "TC_UPSTREAM",
+                "name": "Upstream",
+                "phase": "main",
+                "request": {
+                    "method": "GET",
+                    "path": "/slow?delay_ms=100&label=upstream_b&status=500",
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "expected": 200}],
+            },
+            {
+                "case_id": 99,
+                "case_code": "TC_DEP_PURE",
+                "name": "PureDependent",
+                "phase": "main",
+                "depends_on": ["TC_UPSTREAM"],
+                "request": {
+                    "method": "GET",
+                    "path": "/slow?delay_ms=10&label=dep_pure_b",
+                },
+                "extract": [],
+                "assertions": [{"type": "status_code", "expected": 200}],
+            },
+        ]
+        res = execute_run(
+            {
+                "run_id": 1000,
+                "base_url": probe_url,
+                "global_vars": {},
+                "parallelism": 4,
+                "cases": cases,
+            },
+            stream_path=stream_file,
+        )
+        status_by_name = {c["case_name"]: c for c in res["case_results"]}
+        assert res["passed"] == 4
+        assert res["failed"] == 1
+        assert res["skipped"] == 1
+        assert status_by_name["Upstream"]["status"] == "failed"
+        skipped = status_by_name["PureDependent"]
+        assert skipped["status"] == "skipped"
+        assert "TC_UPSTREAM" in str(skipped.get("error_msg") or "")
+        stats = httpx.get(f"{probe_url}/probe/stats", timeout=5.0).json()
+        assert stats["hits"].get("dep_pure_b", 0) == 0
+        assert stats["hits"].get("upstream_b", 0) == 1
+        for i in range(4):
+            assert stats["hits"].get(f"par_b_{i}", 0) == 1
+        event_keys = {key for key, _ts in stats["events"]}
+        assert not any("dep_pure_b" in key for key in event_keys)
 
 
 async def test_rerun_incomplete_works_in_embedded_mode(

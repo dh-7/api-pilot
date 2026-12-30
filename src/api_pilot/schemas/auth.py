@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ProjectRole = Literal["admin", "maintainer", "viewer"]
 
@@ -107,6 +107,14 @@ class UserUpdate(BaseModel):
         if value is None:
             return None
         return _validate_password_strength(value)
+
+    @model_validator(mode="after")
+    def _reject_explicit_null_non_nullable(self) -> "UserUpdate":
+        """拒绝将数据库 NOT NULL 列显式更新为 None；email/password 允许显式 null。"""
+        for field_name in ("is_superadmin", "is_active"):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"Field '{field_name}' cannot be null")
+        return self
 
 
 class ProjectMemberCreate(BaseModel):

@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
 from api_pilot.core.security import redact_sensitive_payload
 from api_pilot.engine.extractor import (
     extract_variables,
@@ -246,7 +247,12 @@ class _EnvAuthManager:
                     raise RuntimeError(
                         f"OAuth2 token endpoint returned HTTP {resp.status_code}"
                     )
-                body = resp.json()
+                try:
+                    body = bounded_json_loads(resp.text, max_depth=64)
+                except (JsonDepthLimitError, ValueError, RecursionError) as exc:
+                    raise RuntimeError(
+                        "OAuth2 token endpoint returned invalid or excessively nested JSON"
+                    ) from exc
                 if not isinstance(body, dict) or not body.get("access_token"):
                     raise RuntimeError("OAuth2 token response missing 'access_token'")
                 token_val = str(body["access_token"])
@@ -290,10 +296,12 @@ class _EnvAuthManager:
                     raise RuntimeError(
                         f"http_login endpoint returned HTTP {resp.status_code}"
                     )
-                try:
-                    resp_json = resp.json()
-                except ValueError:
-                    resp_json = None
+                resp_json: Any = None
+                if resp.text:
+                    try:
+                        resp_json = bounded_json_loads(resp.text, max_depth=64)
+                    except (JsonDepthLimitError, ValueError, RecursionError):
+                        resp_json = None
                 tmp_ctx: dict[str, Any] = {}
                 extract_errs: list[str] = []
                 local_sens: list[str] = []

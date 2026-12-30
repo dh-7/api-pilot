@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import io
 import json
+import re
 import zipfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -235,6 +236,64 @@ def _build_test_suite_py(func_entries: list[tuple[str, int, bool]]) -> str:
     return source
 
 
+_DYNAMIC_FUNCTION_REF_RE = re.compile(r"\$\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\(")
+_CRYPTO_DYNAMIC_FUNCTIONS = frozenset(
+    {
+        "aes_gcm_encrypt",
+        "aes_gcm_decrypt",
+        "aes_cbc_encrypt",
+        "aes_cbc_decrypt",
+        "rsa_oaep_encrypt",
+        "rsa_pss_sign",
+        "rsa_pkcs1_sign",
+        # RS/ES JWT 签名运行期依赖 cryptography，需与 PyJWT 一并声明
+        "jwt_sign",
+    }
+)
+
+
+def _collect_dynamic_function_refs(node: Any, out: set[str]) -> None:
+    if isinstance(node, str):
+        out.update(_DYNAMIC_FUNCTION_REF_RE.findall(node))
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(key, str):
+                out.update(_DYNAMIC_FUNCTION_REF_RE.findall(key))
+            _collect_dynamic_function_refs(value, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_dynamic_function_refs(item, out)
+
+
+def _contains_json_schema_assertion(node: Any) -> bool:
+    if isinstance(node, dict):
+        if node.get("type") == "json_schema":
+            return True
+        return any(
+            _contains_json_schema_assertion(value) for value in node.values()
+        )
+    if isinstance(node, list):
+        return any(_contains_json_schema_assertion(item) for item in node)
+    return False
+
+
+def _build_requirements_txt(
+    exported_cases: list[dict[str, Any]],
+    config_payload: dict[str, Any],
+) -> str:
+    func_names: set[str] = set()
+    _collect_dynamic_function_refs(exported_cases, func_names)
+    _collect_dynamic_function_refs(config_payload, func_names)
+    lines = ["pytest>=8.3.0", "httpx>=0.27.2", "jsonpath-ng>=1.6.1"]
+    if _contains_json_schema_assertion(exported_cases):
+        lines.append("jsonschema>=4.23.0")
+    if func_names & _CRYPTO_DYNAMIC_FUNCTIONS:
+        lines.append("cryptography>=42.0.0")
+    if "jwt_sign" in func_names:
+        lines.append("PyJWT>=2.9.0")
+    return "\n".join(lines) + "\n"
+
+
 def export_cases_as_pytest_zip(
     db: Session,
     cases: Sequence[TestCase],
@@ -365,7 +424,7 @@ def export_cases_as_pytest_zip(
     for key in all_secret_keys:
         env_example_lines.append(f"{key}=")
 
-    requirements_txt = "pytest>=8.3.0\nhttpx>=0.27.2\njsonpath-ng>=1.6.1\n"
+    requirements_txt = _build_requirements_txt(exported_cases, config_payload)
     readme_md = (
         f"# {bundle_name}\n\n"
         "由 ApiPilot 导出的独立可执行 `pytest + httpx` 测试包（纯数据驱动，防代码注入）。\n\n"

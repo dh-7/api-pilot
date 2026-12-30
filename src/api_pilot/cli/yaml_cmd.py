@@ -36,6 +36,42 @@ from api_pilot.services.case_storage import (
 _NON_CASE_YAML_FILES = frozenset({"environments.yaml", "suites.yaml", "contracts.yaml"})
 _TEMPLATE_VAR_RE = re.compile(r"\{\{[^{}]+\}\}")
 _PATH_PARAM_RE = re.compile(r"\{[^{}]+\}")
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{idx}" for idx in range(1, 10)}
+    | {f"LPT{idx}" for idx in range(1, 10)}
+)
+
+
+def _has_control_char(value: str) -> bool:
+    """判断字符串是否包含 ASCII 控制字符（含 NUL、换行与 DEL）。"""
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _validate_bundle_data_filename(raw_name: Any) -> str:
+    """仅允许 bundle 的 data_files[].filename 为 data/ 下平铺的 .yaml/.yml 相对文件名。"""
+    if not isinstance(raw_name, str):
+        raise ValueError(f"Invalid data_file filename in bundle: {raw_name!r}")
+    fname = raw_name.strip()
+    if not fname:
+        raise ValueError("Invalid data_file filename in bundle: filename must not be empty")
+    if (
+        "/" in fname
+        or "\\" in fname
+        or ".." in fname
+        or ":" in fname
+        or fname.startswith(".")
+        or _has_control_char(fname)
+    ):
+        raise ValueError(f"Invalid data_file filename in bundle: {raw_name!r}")
+    if Path(fname).suffix.lower() not in {".yaml", ".yml"}:
+        raise ValueError(
+            f"data_file filename in bundle must end with .yaml or .yml: {raw_name!r}"
+        )
+    reserved_stem = fname.split(".", 1)[0].strip().upper()
+    if reserved_stem in _WINDOWS_RESERVED_STEMS:
+        raise ValueError(f"Reserved Windows device name in data_file filename: {raw_name!r}")
+    return fname
 
 
 def _load_yaml_mapping(path: Path) -> dict[str, Any]:
@@ -50,7 +86,7 @@ def _load_yaml_mapping(path: Path) -> dict[str, Any]:
 
 def _load_dataset_from_project_dir(project_dir: Path, data_file: str) -> list[dict[str, Any]]:
     raw = data_file.strip()
-    if not raw or "\\" in raw or ":" in raw or raw.startswith("/"):
+    if not raw or "\\" in raw or ":" in raw or raw.startswith("/") or _has_control_char(raw):
         raise CaseYamlError(f"Invalid data_file path: {data_file!r}")
     normalized = raw[5:] if raw.startswith("data/") else raw
     if not normalized or "/" in normalized:
@@ -519,22 +555,21 @@ def _cmd_run_bundle(
                 )
             raw_data_files = bundle_doc.get("data_files") or []
             if isinstance(raw_data_files, list) and raw_data_files:
-                data_dir = work_dir / "data"
+                data_dir = (work_dir / "data").resolve()
                 data_dir.mkdir(parents=True, exist_ok=True)
                 for df_item in raw_data_files:
                     if not isinstance(df_item, dict):
                         continue
-                    fname = str(df_item.get("filename") or "").strip()
+                    fname = _validate_bundle_data_filename(df_item.get("filename"))
                     rows = df_item.get("rows")
-                    if (
-                        not fname
-                        or "/" in fname
-                        or "\\" in fname
-                        or ".." in fname
-                        or not isinstance(rows, list)
-                    ):
+                    if not isinstance(rows, list):
                         raise ValueError(f"Invalid data_file entry in bundle: {fname!r}")
-                    (data_dir / fname).write_text(
+                    target = (data_dir / fname).resolve()
+                    if not target.is_relative_to(data_dir) or target.parent != data_dir:
+                        raise ValueError(
+                            f"Bundle data_file escapes data directory: {fname!r}"
+                        )
+                    target.write_text(
                         yaml.safe_dump({"rows": rows}, allow_unicode=True, sort_keys=False),
                         encoding="utf-8",
                     )

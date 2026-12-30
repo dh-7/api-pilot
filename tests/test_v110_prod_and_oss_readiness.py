@@ -893,7 +893,7 @@ def test_open_source_governance_packaging_and_doc_hygiene() -> None:
     assert "apipilot_queued_runs" in soak_text
     assert 'payload.get("run_id")' in soak_text
 
-    # 7. P0 防回潮：Dockerfile 含 README_EN、PEP 639 无互斥 classifier、download-artifact@v8
+    # 7. P0 防回潮：Dockerfile、PEP 639、全量供应链 SHA 锁定与 digest promote
     dockerfile_text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "README_EN.md" in dockerfile_text
     assert any("hatchling>=1.27" in req for req in pyproject["build-system"]["requires"])
@@ -901,10 +901,14 @@ def test_open_source_governance_packaging_and_doc_hygiene() -> None:
         str(c).startswith("License ::") for c in pyproject["project"].get("classifiers", [])
     )
 
-    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    release_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    workflow_dir = REPO_ROOT / ".github" / "workflows"
+    ci_text = (workflow_dir / "ci.yml").read_text(encoding="utf-8")
+    release_text = (workflow_dir / "release.yml").read_text(encoding="utf-8")
     assert "actions/download-artifact@v7" not in release_text
-    assert "actions/download-artifact@v8" in release_text
+    assert "actions/download-artifact@v8" not in release_text
+    assert (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333" in release_text
+    )
     assert "--no-emit-project" in ci_text
     assert "--no-emit-project" in release_text
     assert "aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25" in ci_text
@@ -913,6 +917,143 @@ def test_open_source_governance_packaging_and_doc_hygiene() -> None:
     assert "api-pilot migrate --no-backup" in release_text
     verify_sh_text = (REPO_ROOT / "scripts" / "verify.sh").read_text(encoding="utf-8")
     assert 'export LLM_MODE="mock"' in verify_sh_text
+
+    # 7.1 全量 workflow 供应链：所有 uses 锁定 40 位 SHA、checkout 禁凭证持久化、pip-audit 锁版
+    workflow_docs = {
+        wf_name: yaml.safe_load((workflow_dir / wf_name).read_text(encoding="utf-8"))
+        for wf_name in ("ci.yml", "llm-eval.yml", "release.yml")
+    }
+    pinned_uses_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
+    for wf_name, wf_doc in workflow_docs.items():
+        for job_name, job_cfg in wf_doc["jobs"].items():
+            for step in job_cfg.get("steps", []):
+                uses = step.get("uses")
+                if uses is not None:
+                    assert isinstance(uses, str) and pinned_uses_re.match(uses), (
+                        f"Unpinned workflow action {uses!r} in {wf_name}:{job_name}"
+                    )
+                    if uses.startswith("actions/checkout@"):
+                        assert (step.get("with") or {}).get("persist-credentials") is False, (
+                            f"actions/checkout must set persist-credentials: false in "
+                            f"{wf_name}:{job_name}"
+                        )
+                run_cmd = step.get("run") or ""
+                if "pip-audit" in run_cmd:
+                    assert "pip-audit==" in run_cmd, (
+                        f"pip-audit must be version-pinned in {wf_name}:{job_name}"
+                    )
+
+    # 7.2 ci/release 轮子冒烟同步到 V018 迁移版本
+    for wf_text in (ci_text, release_text):
+        assert 'd["alembic_version"] == "V018"' in wf_text
+        assert 'd["alembic_version"] == "V017"' not in wf_text
+
+    # 7.3 release 单次构建多架构候选镜像，逐平台 Trivy + 只读容器冒烟后再按 digest promote
+    release_wf_doc = workflow_docs["release.yml"]
+    assert release_wf_doc["permissions"] == {"contents": "read"}
+    release_jobs = release_wf_doc["jobs"]
+    build_job_cfg = release_jobs["build-and-verify-multiarch"]
+    promote_job_cfg = release_jobs["promote-and-release"]
+    assert set(build_job_cfg["needs"]) == {
+        "verify-before-release",
+        "release-security-and-smoke",
+    }
+    assert build_job_cfg["permissions"] == {"contents": "read", "packages": "write"}
+    assert (
+        build_job_cfg["outputs"]["image_digest"]
+        == "${{ steps.build.outputs.digest }}"
+    )
+    assert set(promote_job_cfg["needs"]) == {
+        "verify-before-release",
+        "build-and-verify-multiarch",
+    }
+    assert promote_job_cfg["permissions"] == {"contents": "write", "packages": "write"}
+    assert set(release_jobs["publish-pypi"]["needs"]) == {
+        "verify-before-release",
+        "release-security-and-smoke",
+        "build-and-verify-multiarch",
+    }
+    assert "apipilot:release-rc" not in release_text
+
+    build_steps = build_job_cfg["steps"]
+    build_push_steps = [
+        s
+        for s in build_steps
+        if str(s.get("uses", "")).startswith("docker/build-push-action@")
+    ]
+    assert len(build_push_steps) == 1
+    build_push_step = build_push_steps[0]
+    assert build_push_step["id"] == "build"
+    assert build_push_step["with"]["platforms"] == "linux/amd64,linux/arm64"
+    assert build_push_step["with"]["push"] is True
+    assert (
+        build_push_step["with"]["tags"]
+        == "ghcr.io/${{ github.repository }}:rc-${{ github.run_id }}-${{ github.run_attempt }}"
+    )
+    all_release_build_push = [
+        s
+        for job_cfg in release_jobs.values()
+        for s in job_cfg.get("steps", [])
+        if str(s.get("uses", "")).startswith("docker/build-push-action@")
+    ]
+    assert len(all_release_build_push) == 1
+
+    promote_steps = promote_job_cfg["steps"]
+    assert not any(
+        str(s.get("uses", "")).startswith("docker/build-push-action@") for s in promote_steps
+    )
+    promote_step = next(
+        s
+        for s in promote_steps
+        if s.get("name") == "Promote verified candidate digest to release tags (no rebuild)"
+    )
+    assert (
+        promote_step["env"]["IMAGE_DIGEST"]
+        == "${{ needs.build-and-verify-multiarch.outputs.image_digest }}"
+    )
+    assert "docker buildx imagetools create" in promote_step["run"]
+    assert "docker build " not in promote_step["run"]
+    assert any(
+        s.get("name") == "Create GitHub Release with Changelog & Wheel/Sdist Artifacts"
+        for s in promote_steps
+    )
+
+    trivy_steps = [
+        s
+        for s in build_steps
+        if str(s.get("uses", "")).startswith("aquasecurity/trivy-action@")
+    ]
+    assert len(trivy_steps) == 2
+    trivy_refs = "\n".join(str(s["with"]["image-ref"]) for s in trivy_steps)
+    assert "steps.digests.outputs.amd64_digest" in trivy_refs
+    assert "steps.digests.outputs.arm64_digest" in trivy_refs
+    for trivy_step in trivy_steps:
+        assert trivy_step["with"]["severity"] == "CRITICAL,HIGH"
+        assert trivy_step["with"]["exit-code"] == "1"
+        assert trivy_step["with"]["ignore-unfixed"] is True
+        assert trivy_step["with"]["vuln-type"] == "os,library"
+
+    smoke_step = next(
+        s
+        for s in build_steps
+        if s.get("name")
+        == "Read-only container smoke on both architectures by immutable digest"
+    )
+    smoke_run = smoke_step["run"]
+    assert smoke_step["env"]["AMD64_DIGEST"] == "${{ steps.digests.outputs.amd64_digest }}"
+    assert smoke_step["env"]["ARM64_DIGEST"] == "${{ steps.digests.outputs.arm64_digest }}"
+    assert "run_smoke linux/amd64" in smoke_run
+    assert "run_smoke linux/arm64" in smoke_run
+    for required_fragment in (
+        "--read-only",
+        "/health/ready",
+        "id -u",
+        "/api/v1/projects",
+        "/metrics",
+        "worker-health --skip-heartbeat-file",
+        "/docs",
+    ):
+        assert required_fragment in smoke_run
 
 
 def test_p1_remediation_guards_dsn_auth_yaml_mirror_and_pythonpath(

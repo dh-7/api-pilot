@@ -1,3 +1,32 @@
+<script lang="ts">
+export interface QuickDebugSendGuard {
+  readonly inFlight: boolean;
+  tryStart(): boolean;
+  finish(): void;
+}
+
+/**
+ * 快速调试发包在途锁：同一时刻仅允许 1 个 debugCase 请求在途，
+ * 拦截回车键与快捷连点导致的重复发包；请求结束或切换项目后显式释放。
+ */
+export function createQuickDebugSendGuard(): QuickDebugSendGuard {
+  let inFlight = false;
+  return {
+    get inFlight() {
+      return inFlight;
+    },
+    tryStart(): boolean {
+      if (inFlight) return false;
+      inFlight = true;
+      return true;
+    },
+    finish(): void {
+      inFlight = false;
+    },
+  };
+}
+</script>
+
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
@@ -60,6 +89,7 @@ const tabs = ref<QuickDebugTabDraft[]>([]);
 const activeTabId = ref('');
 const history = ref<QuickDebugHistoryEntry[]>([]);
 const running = ref(false);
+const sendGuard = createQuickDebugSendGuard();
 const resultsByTab = ref<Record<string, CaseDebugResponse | null>>({});
 let sendSeq = 0;
 
@@ -158,9 +188,10 @@ const availableVariables = computed(() =>
 
 function loadState(): void {
   if (!Number.isInteger(pid.value) || pid.value <= 0) return;
-  // 切项目立即作废上一项目的在途发包序号并复位 loading，避免按钮在目标项目永久卡死
+  // 切项目立即作废上一项目的在途发包序号、释放发包锁并复位 loading，避免按钮在目标项目永久卡死
   sendSeq += 1;
   running.value = false;
+  sendGuard.finish();
   const loadedTabs = loadQuickDebugTabs(pid.value);
   if (loadedTabs.length > 0) {
     tabs.value = loadedTabs;
@@ -296,6 +327,7 @@ function handleToggleWebSocket(tab: QuickDebugTabDraft, enabled: boolean): void 
 }
 
 async function handleSend(): Promise<void> {
+  if (running.value) return;
   const tab = activeTab.value;
   if (!tab) return;
   const envId = projectStore.activeEnvId;
@@ -310,16 +342,17 @@ async function handleSend(): Promise<void> {
     message.error(err instanceof Error ? err.message : '请求体语法有误，请修正后重试');
     return;
   }
+  if (!sendGuard.tryStart()) return;
+  running.value = true;
   const requestPid = pid.value;
   const requestTabId = tab.id;
   const requestMethod = tab.method;
   const requestAuthProfile = tab.authProfile;
   const reqSeq = ++sendSeq;
-  const draftSnapshot = JSON.parse(JSON.stringify(tab)) as QuickDebugTabDraft;
-  tab.title = `${tab.method} ${req.path.slice(0, 16)}`;
-  persistTabs();
-  running.value = true;
   try {
+    const draftSnapshot = JSON.parse(JSON.stringify(tab)) as QuickDebugTabDraft;
+    tab.title = `${tab.method} ${req.path.slice(0, 16)}`;
+    persistTabs();
     const checks = tab.dataChecks ?? [];
     const preVars = tab.preVars ?? [];
     const postVars = tab.postVars ?? [];
@@ -365,6 +398,7 @@ async function handleSend(): Promise<void> {
   } finally {
     if (reqSeq === sendSeq && pid.value === requestPid) {
       running.value = false;
+      sendGuard.finish();
     }
   }
 }

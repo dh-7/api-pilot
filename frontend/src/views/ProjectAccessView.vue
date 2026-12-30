@@ -1,3 +1,143 @@
+<script lang="ts">
+import { ref as vueRef } from 'vue';
+import { extractApiErrorMessage } from '@/api/client';
+import type {
+  ApiTokenRead as ApiTokenRecord,
+  AuditLogRead as AuditLogRecord,
+  ProjectLLMUsageSummary as ProjectLLMUsageSummaryRecord,
+  ProjectMemberRead as ProjectMemberRecord,
+  ProjectRole as ProjectRoleValue,
+} from '@/api/types';
+
+export interface ProjectAccessNotify {
+  success?: (message: string) => void;
+  error?: (message: string) => void;
+}
+
+export interface ProjectAccessControllerDeps {
+  getPid: () => number;
+  listMembers: (pid: number) => Promise<ProjectMemberRecord[]>;
+  listAuditLogs: (pid: number, limit: number) => Promise<AuditLogRecord[]>;
+  fetchLlmUsage: (pid: number, days: number) => Promise<ProjectLLMUsageSummaryRecord>;
+  listTokens: (pid: number) => Promise<ApiTokenRecord[]>;
+  updateMemberRole: (pid: number, userId: number, role: ProjectRoleValue) => Promise<unknown>;
+  removeMember: (pid: number, userId: number) => Promise<unknown>;
+  notify?: ProjectAccessNotify;
+}
+
+/**
+ * 协作与安全审计视图控制器：切换项目立即清空旧列表并递增 loadSeq，
+ * 迟到的跨项目响应一律丢弃；成员改角色/移除均绑定行 project_id 与当前 pid。
+ */
+export function createProjectAccessController(deps: ProjectAccessControllerDeps) {
+  let loadSeq = 0;
+  const loading = vueRef(false);
+  const members = vueRef<ProjectMemberRecord[]>([]);
+  const tokens = vueRef<ApiTokenRecord[]>([]);
+  const auditLogs = vueRef<AuditLogRecord[]>([]);
+  const llmUsage = vueRef<ProjectLLMUsageSummaryRecord | null>(null);
+  const newlyIssuedToken = vueRef('');
+
+  function resetForProjectChange(): void {
+    loadSeq += 1;
+    loading.value = false;
+    members.value = [];
+    tokens.value = [];
+    auditLogs.value = [];
+    llmUsage.value = null;
+    newlyIssuedToken.value = '';
+  }
+
+  async function loadAll(): Promise<void> {
+    const reqPid = deps.getPid();
+    if (!Number.isInteger(reqPid) || reqPid <= 0) return;
+    const seq = ++loadSeq;
+    const isStale = (): boolean => seq !== loadSeq || deps.getPid() !== reqPid;
+    loading.value = true;
+    try {
+      const [mRes, aRes, uRes] = await Promise.all([
+        deps.listMembers(reqPid),
+        deps.listAuditLogs(reqPid, 100),
+        deps.fetchLlmUsage(reqPid, 30),
+      ]);
+      if (isStale()) return;
+      members.value = mRes;
+      auditLogs.value = aRes;
+      llmUsage.value = uRes;
+      try {
+        const tokenList = await deps.listTokens(reqPid);
+        if (isStale()) return;
+        tokens.value = tokenList;
+      } catch {
+        if (!isStale()) tokens.value = [];
+      }
+    } catch (error) {
+      if (!isStale()) deps.notify?.error?.(extractApiErrorMessage(error));
+    } finally {
+      if (seq === loadSeq) loading.value = false;
+    }
+  }
+
+  function handleProjectChange(): Promise<void> {
+    resetForProjectChange();
+    return loadAll();
+  }
+
+  async function handleChangeMemberRole(
+    row: ProjectMemberRecord,
+    role: ProjectRoleValue,
+  ): Promise<boolean> {
+    const currentPid = deps.getPid();
+    if (loading.value || row.project_id !== currentPid) return false;
+    loading.value = true;
+    try {
+      await deps.updateMemberRole(currentPid, row.user_id, role);
+      if (deps.getPid() !== currentPid) return false;
+      deps.notify?.success?.('角色已更新');
+      await loadAll();
+      return deps.getPid() === currentPid;
+    } catch (error) {
+      if (deps.getPid() === currentPid) deps.notify?.error?.(extractApiErrorMessage(error));
+      return false;
+    } finally {
+      if (deps.getPid() === currentPid) loading.value = false;
+    }
+  }
+
+  async function handleRemoveMember(row: ProjectMemberRecord): Promise<boolean> {
+    const currentPid = deps.getPid();
+    if (loading.value || row.project_id !== currentPid) return false;
+    loading.value = true;
+    try {
+      await deps.removeMember(currentPid, row.user_id);
+      if (deps.getPid() !== currentPid) return false;
+      deps.notify?.success?.('已移除项目成员');
+      await loadAll();
+      return deps.getPid() === currentPid;
+    } catch (error) {
+      if (deps.getPid() === currentPid) deps.notify?.error?.(extractApiErrorMessage(error));
+      return false;
+    } finally {
+      if (deps.getPid() === currentPid) loading.value = false;
+    }
+  }
+
+  return {
+    loading,
+    members,
+    tokens,
+    auditLogs,
+    llmUsage,
+    newlyIssuedToken,
+    loadAll,
+    resetForProjectChange,
+    handleProjectChange,
+    handleChangeMemberRole,
+    handleRemoveMember,
+  };
+}
+</script>
+
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
@@ -38,7 +178,6 @@ import type {
   ApiTokenRead,
   AuditLogRead,
   LLMUsageLogRead,
-  ProjectLLMUsageSummary,
   ProjectMemberRead,
   ProjectRole,
 } from '@/api/types';
@@ -46,16 +185,35 @@ import { formatDateTime } from '@/utils/format';
 
 const route = useRoute();
 const message = useMessage();
-const loading = ref(false);
 const { runAction } = useAsyncAction(message);
 
 const pid = computed(() => Number(route.params.pid));
 const activeTab = ref('members');
 
-const members = ref<ProjectMemberRead[]>([]);
-const tokens = ref<ApiTokenRead[]>([]);
-const auditLogs = ref<AuditLogRead[]>([]);
-const llmUsage = ref<ProjectLLMUsageSummary | null>(null);
+const {
+  loading,
+  members,
+  tokens,
+  auditLogs,
+  llmUsage,
+  newlyIssuedToken,
+  loadAll,
+  handleProjectChange,
+  handleChangeMemberRole,
+  handleRemoveMember,
+} = createProjectAccessController({
+  getPid: () => pid.value,
+  listMembers: listProjectMembers,
+  listAuditLogs: listProjectAuditLogs,
+  fetchLlmUsage: fetchProjectLlmUsage,
+  listTokens: listProjectTokens,
+  updateMemberRole: updateProjectMemberRole,
+  removeMember: removeProjectMember,
+  notify: {
+    success: (msg) => message.success(msg),
+    error: (msg) => message.error(msg),
+  },
+});
 
 const memberModalOpen = ref(false);
 const memberForm = reactive<{ username: string; role: ProjectRole }>({
@@ -69,7 +227,6 @@ const tokenForm = reactive<{ name: string; role: ProjectRole; expires_in_days: n
   role: 'maintainer',
   expires_in_days: 90,
 });
-const newlyIssuedToken = ref('');
 
 const roleOptions = [
   { label: 'Admin（项目管理员）', value: 'admin' },
@@ -81,28 +238,6 @@ function roleTagType(role: string): 'error' | 'info' | 'default' {
   if (role === 'admin') return 'error';
   if (role === 'maintainer') return 'info';
   return 'default';
-}
-
-async function loadAll(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
-  await runAction(
-    async () => {
-      const [mRes, aRes, uRes] = await Promise.all([
-        listProjectMembers(pid.value),
-        listProjectAuditLogs(pid.value, 100),
-        fetchProjectLlmUsage(pid.value, 30),
-      ]);
-      members.value = mRes;
-      auditLogs.value = aRes;
-      llmUsage.value = uRes;
-      try {
-        tokens.value = await listProjectTokens(pid.value);
-      } catch {
-        tokens.value = [];
-      }
-    },
-    { loadingRef: loading },
-  );
 }
 
 async function handleAddMember(): Promise<void> {
@@ -121,26 +256,6 @@ async function handleAddMember(): Promise<void> {
       await loadAll();
     },
     { successMessage: '成员权限已更新' },
-  );
-}
-
-async function handleChangeMemberRole(userId: number, role: ProjectRole): Promise<void> {
-  await runAction(
-    async () => {
-      await updateProjectMemberRole(pid.value, userId, role);
-      await loadAll();
-    },
-    { successMessage: '角色已更新' },
-  );
-}
-
-async function handleRemoveMember(userId: number): Promise<void> {
-  await runAction(
-    async () => {
-      await removeProjectMember(pid.value, userId);
-      await loadAll();
-    },
-    { successMessage: '已移除项目成员' },
   );
 }
 
@@ -198,7 +313,7 @@ const memberColumns: DataTableColumns<ProjectMemberRead> = [
         options: roleOptions,
         style: { width: '190px' },
         onUpdateValue: (val: ProjectRole) => {
-          void handleChangeMemberRole(row.user_id, val);
+          void handleChangeMemberRole(row, val);
         },
       }),
   },
@@ -214,7 +329,7 @@ const memberColumns: DataTableColumns<ProjectMemberRead> = [
     render: (row) =>
       h(
         NPopconfirm,
-        { onPositiveClick: () => void handleRemoveMember(row.user_id) },
+        { onPositiveClick: () => void handleRemoveMember(row) },
         {
           default: () => `确认将 ${row.username} 移出本项目？`,
           trigger: () =>
@@ -284,8 +399,7 @@ const usageLogColumns: DataTableColumns<LLMUsageLogRead> = [
 
 onMounted(() => void loadAll());
 watch(pid, () => {
-  newlyIssuedToken.value = '';
-  void loadAll();
+  void handleProjectChange();
 });
 </script>
 

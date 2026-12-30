@@ -18,7 +18,11 @@ from api_pilot.core.sec.redact import (
     mask_url_userinfo,
     redact_inline_secret_text,
 )
-from api_pilot.models import Environment, ProjectDataFile, TestCase
+from api_pilot.engine.extraction.templates import (
+    _MAX_REGEX_EXPRESSION_LEN,
+    _is_unsafe_regex_pattern,
+)
+from api_pilot.models import ApiEndpoint, Environment, ProjectDataFile, TestCase
 from api_pilot.services.case_storage import read_project_data_file
 from api_pilot.services.portable_yaml import (
     _mask_assertions_for_export,
@@ -198,6 +202,146 @@ def _sanitize_websocket_config(websocket: dict[str, Any]) -> dict[str, Any]:
     return ws_copy
 
 
+_MAX_EXPORT_SCHEMA_DEPTH = 32
+_MAX_EXPORT_SCHEMA_NODES = 2000
+_SCHEMA_DROP = object()
+
+
+def _sanitize_schema_literal(value: Any, *, sensitive: bool) -> Any:
+    if sensitive:
+        if isinstance(value, list):
+            return ["***" for _ in value]
+        return "***"
+    if isinstance(value, str):
+        return redact_inline_secret_text(value)
+    if isinstance(value, (dict, list)):
+        return _mask_sensitive_mapping(value, mask_secrets=True)
+    return value
+
+
+def _sanitize_endpoint_response_schema(schema: Any) -> dict[str, Any] | None:
+    """安全裁剪并脱敏 endpoint response_schema，限制深度/节点并剔除外部 $ref。"""
+    if not isinstance(schema, dict) or not schema:
+        return None
+    budget = [_MAX_EXPORT_SCHEMA_NODES]
+
+    def _walk(node: Any, depth: int, sensitive: bool) -> Any:
+        if depth > _MAX_EXPORT_SCHEMA_DEPTH or budget[0] <= 0:
+            return _SCHEMA_DROP
+        budget[0] -= 1
+        if isinstance(node, dict):
+            out: dict[str, Any] = {}
+            for raw_key, raw_val in node.items():
+                key = str(raw_key)
+                if key in {"example", "examples"}:
+                    continue
+                if key in {"$ref", "$dynamicRef"}:
+                    if (
+                        isinstance(raw_val, str)
+                        and raw_val.strip().startswith("#")
+                        and "://" not in raw_val
+                    ):
+                        out[key] = raw_val
+                    continue
+                if key in {"default", "const", "enum"}:
+                    out[key] = _sanitize_schema_literal(
+                        raw_val, sensitive=sensitive
+                    )
+                    continue
+                if key in {
+                    "description",
+                    "title",
+                    "summary",
+                    "$comment",
+                } and isinstance(raw_val, str):
+                    out[key] = (
+                        "***"
+                        if sensitive
+                        else redact_inline_secret_text(raw_val)
+                    )
+                    continue
+                if key == "pattern" and isinstance(raw_val, str):
+                    if (
+                        len(raw_val) <= _MAX_REGEX_EXPRESSION_LEN
+                        and not _is_unsafe_regex_pattern(raw_val)
+                    ):
+                        out[key] = raw_val
+                    continue
+                if key == "patternProperties" and isinstance(raw_val, dict):
+                    safe_props: dict[str, Any] = {}
+                    for pat_key, pat_val in raw_val.items():
+                        pat_text = str(pat_key)
+                        if (
+                            len(pat_text) > _MAX_REGEX_EXPRESSION_LEN
+                            or _is_unsafe_regex_pattern(pat_text)
+                        ):
+                            continue
+                        child = _walk(pat_val, depth + 1, sensitive)
+                        if child is not _SCHEMA_DROP:
+                            safe_props[pat_text] = child
+                    if safe_props:
+                        out[key] = safe_props
+                    continue
+                if key == "properties" and isinstance(raw_val, dict):
+                    props: dict[str, Any] = {}
+                    for prop_name, prop_schema in raw_val.items():
+                        prop_text = str(prop_name)
+                        child = _walk(
+                            prop_schema,
+                            depth + 1,
+                            sensitive or is_sensitive_key_name(prop_text),
+                        )
+                        if child is not _SCHEMA_DROP:
+                            props[prop_text] = child
+                    if props:
+                        out[key] = props
+                    continue
+                child = _walk(raw_val, depth + 1, sensitive)
+                if child is not _SCHEMA_DROP:
+                    out[key] = child
+            return out
+        if isinstance(node, list):
+            items: list[Any] = []
+            for item in node:
+                child = _walk(item, depth + 1, sensitive)
+                if child is not _SCHEMA_DROP:
+                    items.append(child)
+            return items
+        if isinstance(node, str):
+            return redact_inline_secret_text(node)
+        return node
+
+    sanitized = _walk(schema, 0, False)
+    if isinstance(sanitized, dict) and sanitized:
+        return {str(k): v for k, v in sanitized.items()}
+    return None
+
+
+def _contains_json_schema_rule(assertions: Any) -> bool:
+    if not isinstance(assertions, list):
+        return False
+    return any(
+        isinstance(rule, dict) and rule.get("type") == "json_schema"
+        for rule in assertions
+    )
+
+
+def _case_needs_endpoint_schema(case: TestCase, req: dict[str, Any]) -> bool:
+    if _contains_json_schema_rule(getattr(case, "assertions", None)):
+        return True
+    for dc_rule in getattr(case, "data_checks", None) or []:
+        if isinstance(dc_rule, dict) and _contains_json_schema_rule(
+            dc_rule.get("assertions")
+        ):
+            return True
+    poll_cfg = req.get("poll_until")
+    if isinstance(poll_cfg, dict) and _contains_json_schema_rule(
+        poll_cfg.get("until_assertions")
+    ):
+        return True
+    return False
+
+
 def _case_to_export_dict(
     case: TestCase,
     db: Session,
@@ -276,7 +420,7 @@ def _case_to_export_dict(
         mask_secrets=True,
     )
 
-    return {
+    exported: dict[str, Any] = {
         "case_id": case.id,
         "case_code": case.case_code,
         "name": case.name,
@@ -293,3 +437,13 @@ def _case_to_export_dict(
         "dataset_rows": sanitized_dataset_rows,
         "data_checks": sanitized_checks,
     }
+    endpoint_id = getattr(case, "endpoint_id", None)
+    if endpoint_id and _case_needs_endpoint_schema(case, req):
+        endpoint = db.get(ApiEndpoint, endpoint_id)
+        if endpoint is not None and endpoint.project_id == case.project_id:
+            schema = _sanitize_endpoint_response_schema(
+                getattr(endpoint, "response_schema", None)
+            )
+            if schema is not None:
+                exported["endpoint_response_schema"] = schema
+    return exported

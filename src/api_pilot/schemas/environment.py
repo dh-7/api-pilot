@@ -1,5 +1,6 @@
 """Pydantic schemas for environment resources and automatic auth configuration."""
 
+import json
 import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
@@ -23,6 +24,9 @@ _SERVICE_ALIAS_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}$")
 _RESERVED_AUTH_PROFILES: frozenset[str] = frozenset({"default", "none"})
 _MAX_AUTH_PROFILES = 20
 _MAX_DATA_SOURCES = 20
+_MAX_SERVICE_URLS = 50
+_MAX_ENV_MAPPING_KEYS = 200
+_MAX_ENV_MAPPING_BYTES = 262_144
 _ALLOWED_PG_DSN_PARAMS: frozenset[str] = frozenset({"sslmode", "connect_timeout"})
 _SECRET_FIELD_KEY_RE = re.compile(
     r"(password|passwd|secret|api_key|apikey|authorization|token|cookie|credential)",
@@ -107,17 +111,46 @@ def _assert_no_plaintext_secret_in_headers(headers: dict[str, Any]) -> dict[str,
     return headers
 
 
+def _validate_env_mapping_limits(mapping: dict[str, Any], *, location: str) -> dict[str, Any]:
+    """限制环境级映射字段的键数量与 JSON 序列化体积，防止超大载荷耗尽内存。"""
+    if len(mapping) > _MAX_ENV_MAPPING_KEYS:
+        raise ValueError(f"{location} cannot exceed {_MAX_ENV_MAPPING_KEYS} entries")
+    try:
+        serialized = json.dumps(mapping, ensure_ascii=False, default=str)
+    except (RecursionError, ValueError, TypeError) as exc:
+        raise ValueError(
+            f"{location} must be JSON serializable without recursion overflow"
+        ) from exc
+    if len(serialized.encode("utf-8")) > _MAX_ENV_MAPPING_BYTES:
+        raise ValueError(
+            f"{location} exceeds maximum serialized size of {_MAX_ENV_MAPPING_BYTES} bytes"
+        )
+    return mapping
+
+
 def _assert_no_plaintext_secret_in_url(raw_url: str, *, location: str) -> None:
-    """校验 URL userinfo 密码与敏感 query 参数不得存放明文凭据。"""
+    """校验 URL userinfo 密码/裸 token 与敏感 query 参数不得存放明文凭据。"""
     parsed = urlsplit(raw_url.strip())
     password = parsed.password
-    if password and not (
-        is_pure_placeholder(password) or is_pure_placeholder(unquote(password))
-    ):
-        raise ValueError(
-            f"{location} must reference a secret variable placeholder "
-            "(e.g. '{{secret_key}}') instead of storing plaintext credentials"
-        )
+    if password:
+        if not (
+            is_pure_placeholder(password) or is_pure_placeholder(unquote(password))
+        ):
+            raise ValueError(
+                f"{location} must reference a secret variable placeholder "
+                "(e.g. '{{secret_key}}') instead of storing plaintext credentials"
+            )
+    elif parsed.username and password is None:
+        # 裸 token userinfo（如 https://token@host）同样视为明文凭据；
+        # 同时存在 username 与占位符 password 时走上方放行分支以保障 YAML 往返。
+        username = parsed.username
+        if not (
+            is_pure_placeholder(username) or is_pure_placeholder(unquote(username))
+        ):
+            raise ValueError(
+                f"{location} must reference a secret variable placeholder "
+                "(e.g. '{{secret_key}}') instead of storing plaintext credentials"
+            )
     for query_key, query_value in parse_qsl(parsed.query, keep_blank_values=False):
         if not query_value:
             continue
@@ -190,6 +223,8 @@ EnvironmentAuthConfig = Annotated[
 
 
 def _validate_service_urls_map(value: dict[str, Any]) -> dict[str, str]:
+    if len(value) > _MAX_SERVICE_URLS:
+        raise ValueError(f"service_urls cannot exceed {_MAX_SERVICE_URLS} entries")
     normalized: dict[str, str] = {}
     for raw_key, raw_url in value.items():
         key = str(raw_key).strip()
@@ -200,6 +235,7 @@ def _validate_service_urls_map(value: dict[str, Any]) -> dict[str, str]:
         url_str = str(raw_url).strip()
         if not url_str.startswith(("http://", "https://")):
             raise ValueError(f"service_urls.{key} must start with http:// or https://")
+        _assert_no_plaintext_secret_in_url(url_str, location=f"service_urls.{key}")
         normalized[key] = url_str
     return normalized
 
@@ -308,6 +344,17 @@ class EnvironmentCreate(BaseModel):
     pre_var_presets: dict[str, PreVarPresetConfig] = Field(default_factory=dict)
     helper_hooks: dict[str, HelperHookConfig] = Field(default_factory=dict)
 
+    @field_validator("base_url")
+    @classmethod
+    def _check_base_url(cls, value: str) -> str:
+        _assert_no_plaintext_secret_in_url(value, location="base_url")
+        return value
+
+    @field_validator("global_vars", "secret_vars")
+    @classmethod
+    def _check_var_map_limits(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_env_mapping_limits(value, location="environment vars")
+
     @field_validator("service_urls")
     @classmethod
     def _check_service_urls(cls, value: dict[str, Any]) -> dict[str, str]:
@@ -316,7 +363,8 @@ class EnvironmentCreate(BaseModel):
     @field_validator("default_headers")
     @classmethod
     def _check_default_headers(cls, value: dict[str, Any]) -> dict[str, Any]:
-        return _assert_no_plaintext_secret_in_headers(value)
+        checked = _assert_no_plaintext_secret_in_headers(value)
+        return _validate_env_mapping_limits(checked, location="default_headers")
 
     @field_validator("auth_profiles")
     @classmethod
@@ -367,6 +415,21 @@ class EnvironmentUpdate(BaseModel):
     pre_var_presets: dict[str, PreVarPresetConfig] | None = None
     helper_hooks: dict[str, HelperHookConfig] | None = None
 
+    @field_validator("base_url")
+    @classmethod
+    def _check_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        _assert_no_plaintext_secret_in_url(value, location="base_url")
+        return value
+
+    @field_validator("global_vars", "secret_vars")
+    @classmethod
+    def _check_var_map_limits(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        return _validate_env_mapping_limits(value, location="environment vars")
+
     @field_validator("service_urls")
     @classmethod
     def _check_service_urls(cls, value: dict[str, Any] | None) -> dict[str, str] | None:
@@ -379,7 +442,8 @@ class EnvironmentUpdate(BaseModel):
     def _check_default_headers(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
         if value is None:
             return None
-        return _assert_no_plaintext_secret_in_headers(value)
+        checked = _assert_no_plaintext_secret_in_headers(value)
+        return _validate_env_mapping_limits(checked, location="default_headers")
 
     @field_validator("auth_profiles")
     @classmethod
@@ -420,6 +484,27 @@ class EnvironmentUpdate(BaseModel):
         if value is None:
             return None
         return validate_helper_hooks_map(value)
+
+    @model_validator(mode="after")
+    def _reject_explicit_null_non_nullable(self) -> "EnvironmentUpdate":
+        """拒绝将数据库 NOT NULL 列显式更新为 None，仅 auth_config 允许清空。"""
+        non_nullable = (
+            "name",
+            "base_url",
+            "global_vars",
+            "secret_vars",
+            "default_headers",
+            "verify_tls",
+            "service_urls",
+            "auth_profiles",
+            "data_sources",
+            "pre_var_presets",
+            "helper_hooks",
+        )
+        for field_name in non_nullable:
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"Field '{field_name}' cannot be null")
+        return self
 
 
 class EnvironmentRead(BaseModel):
@@ -485,6 +570,14 @@ class EnvironmentAuthTestRequest(BaseModel):
     secret_vars: dict[str, str] | None = None
     auth_config: EnvironmentAuthConfig | None = None
     profile_name: str | None = Field(default=None, max_length=64)
+
+    @field_validator("base_url")
+    @classmethod
+    def _check_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        _assert_no_plaintext_secret_in_url(value, location="base_url")
+        return value
 
     @field_validator("service_urls")
     @classmethod

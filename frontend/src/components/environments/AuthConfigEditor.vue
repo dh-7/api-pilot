@@ -1,3 +1,132 @@
+<script lang="ts">
+import type { EnvironmentAuthConfig as EnvironmentAuthConfigRecord } from '@/api/types';
+
+export type AuthEditorMode = 'none' | 'oauth2_client_credentials' | 'http_login' | 'json';
+
+export const AUTH_JSON_PARSE_ERROR = 'auth_config JSON 语法格式有误，请修正后再测试或保存';
+export const AUTH_JSON_OBJECT_ERROR = 'auth_config JSON 必须是对象，不能是数组或基础值';
+
+export interface AuthModeSwitchDecision {
+  allowed: boolean;
+  mode: AuthEditorMode;
+  parsed: EnvironmentAuthConfigRecord | null;
+  hydrate: boolean;
+  emit: boolean;
+  rawJsonError: string;
+  notice: string;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 结构化/JSON 模式切换决策：
+ * - JSON 源码非空时，语法错误或非对象直接阻止切换并保持 json 模式；
+ * - 跨类型（parsed.type !== nextMode）阻止静默 hydrate 覆写父级；
+ * - 仅类型匹配才允许 hydrate 切换；切往 none 视为明确清空。
+ */
+export function evaluateAuthModeSwitch(
+  currentMode: AuthEditorMode,
+  nextMode: AuthEditorMode,
+  jsonRaw: string,
+): AuthModeSwitchDecision {
+  if (nextMode === currentMode) {
+    return {
+      allowed: false,
+      mode: currentMode,
+      parsed: null,
+      hydrate: false,
+      emit: false,
+      rawJsonError: '',
+      notice: '',
+    };
+  }
+  if (currentMode !== 'json' || nextMode === 'json') {
+    return {
+      allowed: true,
+      mode: nextMode,
+      parsed: null,
+      hydrate: false,
+      emit: true,
+      rawJsonError: '',
+      notice: '',
+    };
+  }
+  const trimmed = jsonRaw.trim();
+  if (!trimmed) {
+    return {
+      allowed: true,
+      mode: nextMode,
+      parsed: null,
+      hydrate: false,
+      emit: true,
+      rawJsonError: '',
+      notice: '',
+    };
+  }
+  let parsedUnknown: unknown;
+  try {
+    parsedUnknown = JSON.parse(trimmed);
+  } catch {
+    return {
+      allowed: false,
+      mode: 'json',
+      parsed: null,
+      hydrate: false,
+      emit: false,
+      rawJsonError: AUTH_JSON_PARSE_ERROR,
+      notice: 'JSON 源码存在语法错误，已保留当前草稿并阻止切换模式',
+    };
+  }
+  if (!isPlainObject(parsedUnknown)) {
+    return {
+      allowed: false,
+      mode: 'json',
+      parsed: null,
+      hydrate: false,
+      emit: false,
+      rawJsonError: AUTH_JSON_OBJECT_ERROR,
+      notice: 'auth_config JSON 必须是对象，已保留当前草稿并阻止切换模式',
+    };
+  }
+  if (nextMode === 'none') {
+    return {
+      allowed: true,
+      mode: 'none',
+      parsed: null,
+      hydrate: false,
+      emit: true,
+      rawJsonError: '',
+      notice: '',
+    };
+  }
+  const parsedType = parsedUnknown.type;
+  if (parsedType !== nextMode) {
+    const actualType =
+      typeof parsedType === 'string' && parsedType.trim() ? parsedType : '未指定';
+    return {
+      allowed: false,
+      mode: 'json',
+      parsed: null,
+      hydrate: false,
+      emit: false,
+      rawJsonError: '',
+      notice: `当前 JSON 的 type 为 ${actualType}，与目标模式 ${nextMode} 不一致，请先修正 type 或清空后再切换`,
+    };
+  }
+  return {
+    allowed: true,
+    mode: nextMode,
+    parsed: parsedUnknown as unknown as EnvironmentAuthConfigRecord,
+    hydrate: true,
+    emit: true,
+    rawJsonError: '',
+    notice: '',
+  };
+}
+</script>
+
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import {
@@ -33,8 +162,6 @@ import {
   type AvailableVariableItem,
   type NaiveInputLike,
 } from '@/utils/templateCatalog';
-
-type AuthEditorMode = 'none' | 'oauth2_client_credentials' | 'http_login' | 'json';
 
 interface Props {
   modelValue: EnvironmentAuthConfig | null;
@@ -272,23 +399,22 @@ function emitUpdate(): void {
 }
 
 function handleModeChange(nextMode: AuthEditorMode): void {
+  const decision = evaluateAuthModeSwitch(mode.value, nextMode, jsonRaw.value);
+  if (!decision.allowed) {
+    if (decision.rawJsonError) rawJsonError.value = decision.rawJsonError;
+    if (decision.notice) message.warning(decision.notice);
+    return;
+  }
   httpLoginJsonError.value = '';
   rawJsonError.value = '';
-  if (nextMode === 'json') {
+  if (decision.hydrate && decision.parsed) {
+    hydrateFromProps(decision.parsed);
+  } else if (nextMode === 'json') {
     const current = buildCurrentValue();
     jsonRaw.value = current ? JSON.stringify(current, null, 2) : '';
-  } else if (mode.value === 'json' && jsonRaw.value.trim()) {
-    try {
-      const parsed = JSON.parse(jsonRaw.value) as EnvironmentAuthConfig;
-      if (parsed && (parsed.type === nextMode || nextMode !== 'none')) {
-        hydrateFromProps(parsed);
-      }
-    } catch {
-      message.warning('JSON 源码存在语法错误，切回结构化模式已保留原草稿');
-    }
   }
-  mode.value = nextMode;
-  emitUpdate();
+  mode.value = decision.mode;
+  if (decision.emit) emitUpdate();
 }
 
 function handleJsonRawInput(raw: string): void {

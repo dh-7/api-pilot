@@ -12,7 +12,7 @@ from api_pilot.api.deps import (
     enforce_notify_test_rate_limit_async,
     get_current_principal,
     get_current_principal_detached,
-    get_or_404,
+    get_opaque_or_404,
     map_domain_errors,
     require_project_access,
 )
@@ -245,9 +245,8 @@ def update_project_schedule(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> RegressionSchedule:
     """更新定时回归配置（maintainer+）。"""
-    existing = db.get(RegressionSchedule, sid)
-    if existing is not None:
-        require_project_access(db, principal, existing.project_id, min_role="maintainer")
+    existing = get_opaque_or_404(db, RegressionSchedule, sid)
+    require_project_access(db, principal, existing.project_id, min_role="maintainer")
     fields_set = payload.model_fields_set
     with map_domain_errors({
         ScheduleNotFoundError: status.HTTP_404_NOT_FOUND,
@@ -269,7 +268,7 @@ def delete_project_schedule(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> DeleteResponse:
     """删除定时回归任务（maintainer+）。"""
-    sched = get_or_404(db, RegressionSchedule, sid, "Regression schedule")
+    sched = get_opaque_or_404(db, RegressionSchedule, sid)
     require_project_access(db, principal, sched.project_id, min_role="maintainer")
     project_id = sched.project_id
     sched_name = sched.name
@@ -301,9 +300,8 @@ async def trigger_schedule_immediately(
 ) -> TestSuiteRunResponse:
     """立即手工触发一次定时回归任务（maintainer+）。"""
     def _prepare(db: Session) -> tuple[TestSuiteRunResponse, Callable[[], None] | None]:
-        sched = db.get(RegressionSchedule, sid)
-        if sched is not None:
-            require_project_access(db, principal, sched.project_id, min_role="maintainer")
+        sched = get_opaque_or_404(db, RegressionSchedule, sid)
+        require_project_access(db, principal, sched.project_id, min_role="maintainer")
         with map_domain_errors({
             ScheduleNotFoundError: status.HTTP_404_NOT_FOUND,
             ScheduleValidationError: status.HTTP_400_BAD_REQUEST,

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
-from collections.abc import Callable, Sequence
-from contextlib import suppress
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
@@ -65,6 +68,121 @@ _LEVEL_LABELS: dict[str, str] = {
     "exhaustive": "全维度生成",
 }
 
+_SUBMIT_LOCK_TTL_SECONDS = 35
+_SUBMIT_LOCK_WAIT_SECONDS = 2.0
+_SUBMIT_LOCK_BACKOFF_START_SECONDS = 0.05
+_SUBMIT_LOCK_BACKOFF_MAX_SECONDS = 0.25
+
+
+def _assert_project_active_job_limit(
+    db: Session,
+    *,
+    project_id: int,
+    settings: Settings,
+) -> None:
+    """在项目提交锁内校验活跃任务上限，防止并发提交击穿上限。"""
+    active_count = int(
+        db.scalar(
+            select(func.count(AiGenerationJob.id)).where(
+                AiGenerationJob.project_id == project_id,
+                AiGenerationJob.status.in_(_ACTIVE_AI_JOB_STATUSES),
+            )
+        )
+        or 0
+    )
+    max_active = max(1, int(settings.ai_project_max_active_jobs))
+    if active_count >= max_active:
+        raise AiJobActiveLimitError(
+            f"Project {project_id} already has {active_count} active AI generation job(s) "
+            f"(limit={max_active}); please wait or cancel existing jobs"
+        )
+
+
+def _submit_advisory_lock_key(project_id: int) -> str:
+    return f"apipilot:ai_job_submit:{project_id}"
+
+
+def _acquire_pg_submit_xact_lock(db: Session, project_id: int) -> None:
+    """PostgreSQL 方言下获取事务级提交咨询锁，兜底分布式锁过期后的跨节点互斥。"""
+    get_bind = getattr(db, "get_bind", None)
+    bind = get_bind() if callable(get_bind) else getattr(db, "bind", None)
+    dialect = getattr(bind, "dialect", None)
+    if getattr(dialect, "name", "") != "postgresql":
+        return
+    digest = hashlib.sha256(_submit_advisory_lock_key(project_id).encode("utf-8")).digest()
+    lock_id = int.from_bytes(digest[:8], "big", signed=True)
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(:lock_id)"),
+        {"lock_id": lock_id},
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _SubmitLockGuard:
+    """持有中的提交锁令牌，供持久化提交前复核协调器租约仍有效。"""
+
+    coord: Any
+    lock_key: str
+    token: str
+
+    def verify(self) -> bool:
+        try:
+            return bool(self.coord.is_lock_held(self.lock_key, self.token))
+        except Exception:
+            return False
+
+
+@contextmanager
+def _project_submit_lock(
+    project_id: int,
+    settings: Settings,
+    db: Session | None = None,
+) -> Iterator[_SubmitLockGuard]:
+    """项目级提交互斥锁：串行化活跃上限检查、去重查询与持久化提交。"""
+    coord = get_coordinator(settings)
+    lock_key = f"ai_job:submit:project:{project_id}"
+    deadline = time.monotonic() + _SUBMIT_LOCK_WAIT_SECONDS
+    backoff = _SUBMIT_LOCK_BACKOFF_START_SECONDS
+    token: str | None = None
+    while token is None:
+        try:
+            token = coord.acquire_lock(
+                lock_key,
+                ttl_seconds=_SUBMIT_LOCK_TTL_SECONDS,
+                raise_on_error=True,
+            )
+        except Exception as exc:
+            raise AiJobConflictError(
+                f"Project {project_id} submission lock unavailable; please retry later"
+            ) from exc
+        if token is not None:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AiJobConflictError(
+                f"Timed out waiting for project {project_id} submission lock"
+            )
+        time.sleep(min(backoff, remaining))
+        backoff = min(backoff * 2, _SUBMIT_LOCK_BACKOFF_MAX_SECONDS)
+    if token is None:  # pragma: no cover - 循环退出条件保证非空，供类型收窄
+        raise AiJobConflictError(f"Project {project_id} submission lock unavailable")
+    guard = _SubmitLockGuard(coord=coord, lock_key=lock_key, token=token)
+    try:
+        if db is not None:
+            _acquire_pg_submit_xact_lock(db, project_id)
+        yield guard
+    except BaseException:
+        if db is not None:
+            in_tx = getattr(db, "in_transaction", None)
+            if callable(in_tx):
+                with suppress(Exception):
+                    if in_tx():
+                        db.rollback()
+        raise
+    finally:
+        with suppress(Exception):
+            coord.release_lock(lock_key, token)
+
 
 def _validate_common_submit_preconditions(
     db: Session,
@@ -94,21 +212,7 @@ def _validate_common_submit_preconditions(
         if cfg_row is None:
             raise LLMConfigNotFoundError(f"LLM config {llm_config_id} not found")
 
-    active_count = int(
-        db.scalar(
-            select(func.count(AiGenerationJob.id)).where(
-                AiGenerationJob.project_id == project_id,
-                AiGenerationJob.status.in_(_ACTIVE_AI_JOB_STATUSES),
-            )
-        )
-        or 0
-    )
-    max_active = max(1, int(settings.ai_project_max_active_jobs))
-    if active_count >= max_active:
-        raise AiJobActiveLimitError(
-            f"Project {project_id} already has {active_count} active AI generation job(s) "
-            f"(limit={max_active}); please wait or cancel existing jobs"
-        )
+    _assert_project_active_job_limit(db, project_id=project_id, settings=settings)
 
     check_daily_token_quota(db, project_id=project_id, settings=settings)
 
@@ -196,6 +300,7 @@ def _persist_and_schedule_job(
     progress_total: int = 1,
     result_summary: dict[str, Any] | None = None,
     auto_schedule: bool = True,
+    verify_lock: Callable[[], bool] | None = None,
 ) -> AiGenerationJob:
     job = AiGenerationJob(
         project_id=project_id,
@@ -211,6 +316,17 @@ def _persist_and_schedule_job(
         result_summary={} if result_summary is None else result_summary,
     )
     db.add(job)
+    if verify_lock is not None:
+        lock_valid = False
+        try:
+            lock_valid = bool(verify_lock())
+        except Exception:
+            lock_valid = False
+        if not lock_valid:
+            db.rollback()
+            raise AiJobConflictError(
+                f"Project {project_id} submission lock lost before commit; please retry"
+            )
     db.commit()
     db.refresh(job)
     if auto_schedule:
@@ -236,33 +352,41 @@ def submit_endpoint_generation_job(
         default_auth_profile=req.default_auth_profile,
     )
     level_label = _LEVEL_LABELS.get(req.coverage_level, req.coverage_level)
-    return _persist_and_schedule_job(
-        db,
-        project_id=endpoint.project_id,
-        created_by=created_by,
-        job_type="endpoint",
-        title=f"{endpoint.method.upper()} {endpoint.path}（{level_label}）",
-        request_payload={
-            "endpoint_id": endpoint.id,
-            "strategies": _resolve_job_strategies(req),
-            "available_vars": list(req.available_vars),
-            "coverage_level": req.coverage_level,
-            "max_cases": req.max_cases,
-            "use_ddt_matrix": req.use_ddt_matrix,
-            "load_profile": req.load_profile.model_dump() if req.load_profile else None,
-            "business_rules": list(req.business_rules),
-            "role_matrix": list(req.role_matrix),
-            "env_id": req.env_id,
-            "default_auth_profile": req.default_auth_profile,
-            "probe": req.probe,
-            "probe_unsafe_methods": req.probe_unsafe_methods,
-            "llm_config_id": req.llm_config_id,
-            "save": req.save,
-        },
-        settings=active_settings,
-        llm_client=llm_client,
-        auto_schedule=auto_schedule,
-    )
+    with _project_submit_lock(endpoint.project_id, active_settings, db) as submit_lock:
+        _assert_project_active_job_limit(
+            db, project_id=endpoint.project_id, settings=active_settings
+        )
+        job = _persist_and_schedule_job(
+            db,
+            project_id=endpoint.project_id,
+            created_by=created_by,
+            job_type="endpoint",
+            title=f"{endpoint.method.upper()} {endpoint.path}（{level_label}）",
+            request_payload={
+                "endpoint_id": endpoint.id,
+                "strategies": _resolve_job_strategies(req),
+                "available_vars": list(req.available_vars),
+                "coverage_level": req.coverage_level,
+                "max_cases": req.max_cases,
+                "use_ddt_matrix": req.use_ddt_matrix,
+                "load_profile": req.load_profile.model_dump() if req.load_profile else None,
+                "business_rules": list(req.business_rules),
+                "role_matrix": list(req.role_matrix),
+                "env_id": req.env_id,
+                "default_auth_profile": req.default_auth_profile,
+                "probe": req.probe,
+                "probe_unsafe_methods": req.probe_unsafe_methods,
+                "llm_config_id": req.llm_config_id,
+                "save": req.save,
+            },
+            settings=active_settings,
+            llm_client=llm_client,
+            auto_schedule=False,
+            verify_lock=submit_lock.verify,
+        )
+    if auto_schedule:
+        _schedule_embedded_job(db, job, settings=active_settings, llm_client=llm_client)
+    return job
 
 
 def submit_flow_generation_job(
@@ -282,33 +406,41 @@ def submit_flow_generation_job(
         llm_config_id=req.llm_config_id, settings=active_settings,
     )
     _assert_project_endpoints(db, project_id, req.endpoint_ids)
-    return _persist_and_schedule_job(
-        db,
-        project_id=project_id,
-        created_by=created_by,
-        job_type="flow",
-        title=f"串联流生成（{req.flow_mode} · {len(req.endpoint_ids)} 个步骤）",
-        request_payload={
-            "endpoint_ids": list(req.endpoint_ids),
-            "scenario": req.scenario,
-            "flow_mode": req.flow_mode,
-            "auto_order": req.auto_order,
-            "include_defect_probes": req.include_defect_probes,
-            "max_cases": req.max_cases,
-            "business_rules": list(req.business_rules),
-            "role_matrix": list(req.role_matrix),
-            "env_id": req.env_id,
-            "probe": req.probe,
-            "probe_unsafe_methods": req.probe_unsafe_methods,
-            "llm_config_id": req.llm_config_id,
-            "save": req.save,
-            "create_suite": req.create_suite,
-            "suite_name": req.suite_name,
-        },
-        settings=active_settings,
-        llm_client=llm_client,
-        auto_schedule=auto_schedule,
-    )
+    with _project_submit_lock(project_id, active_settings, db) as submit_lock:
+        _assert_project_active_job_limit(
+            db, project_id=project_id, settings=active_settings
+        )
+        job = _persist_and_schedule_job(
+            db,
+            project_id=project_id,
+            created_by=created_by,
+            job_type="flow",
+            title=f"串联流生成（{req.flow_mode} · {len(req.endpoint_ids)} 个步骤）",
+            request_payload={
+                "endpoint_ids": list(req.endpoint_ids),
+                "scenario": req.scenario,
+                "flow_mode": req.flow_mode,
+                "auto_order": req.auto_order,
+                "include_defect_probes": req.include_defect_probes,
+                "max_cases": req.max_cases,
+                "business_rules": list(req.business_rules),
+                "role_matrix": list(req.role_matrix),
+                "env_id": req.env_id,
+                "probe": req.probe,
+                "probe_unsafe_methods": req.probe_unsafe_methods,
+                "llm_config_id": req.llm_config_id,
+                "save": req.save,
+                "create_suite": req.create_suite,
+                "suite_name": req.suite_name,
+            },
+            settings=active_settings,
+            llm_client=llm_client,
+            auto_schedule=False,
+            verify_lock=submit_lock.verify,
+        )
+    if auto_schedule:
+        _schedule_embedded_job(db, job, settings=active_settings, llm_client=llm_client)
+    return job
 
 
 def submit_batch_endpoints_generation_job(
@@ -340,40 +472,48 @@ def submit_batch_endpoints_generation_job(
     cap_conc = max(1, int(active_settings.ai_batch_endpoint_concurrency))
     effective_concurrency = min(req.concurrency or cap_conc, cap_conc)
     level_label = _LEVEL_LABELS.get(req.coverage_level, req.coverage_level)
-    return _persist_and_schedule_job(
-        db,
-        project_id=project_id,
-        created_by=created_by,
-        job_type="batch_endpoints",
-        title=f"批量生成 {len(deduped_ids)} 个接口（{level_label}）",
-        stage_message=(
-            f"排队等待执行（共 {len(deduped_ids)} 个接口，并发上限 {effective_concurrency}）"
-        ),
-        progress_total=len(deduped_ids),
-        request_payload={
-            "endpoint_ids": deduped_ids,
-            "strategies": _resolve_job_strategies(req),
-            "available_vars": list(req.available_vars),
-            "coverage_level": req.coverage_level,
-            "max_cases": req.max_cases,
-            "use_ddt_matrix": req.use_ddt_matrix,
-            "load_profile": req.load_profile.model_dump() if req.load_profile else None,
-            "business_rules": list(req.business_rules),
-            "role_matrix": list(req.role_matrix),
-            "env_id": req.env_id,
-            "default_auth_profile": req.default_auth_profile,
-            "probe": req.probe,
-            "probe_unsafe_methods": req.probe_unsafe_methods,
-            "llm_config_id": req.llm_config_id,
-            "save": req.save,
-            "concurrency": effective_concurrency,
-            "create_suite": req.create_suite,
-            "suite_name": req.suite_name,
-        },
-        settings=active_settings,
-        llm_client=llm_client,
-        auto_schedule=auto_schedule,
-    )
+    with _project_submit_lock(project_id, active_settings, db) as submit_lock:
+        _assert_project_active_job_limit(
+            db, project_id=project_id, settings=active_settings
+        )
+        job = _persist_and_schedule_job(
+            db,
+            project_id=project_id,
+            created_by=created_by,
+            job_type="batch_endpoints",
+            title=f"批量生成 {len(deduped_ids)} 个接口（{level_label}）",
+            stage_message=(
+                f"排队等待执行（共 {len(deduped_ids)} 个接口，并发上限 {effective_concurrency}）"
+            ),
+            progress_total=len(deduped_ids),
+            request_payload={
+                "endpoint_ids": deduped_ids,
+                "strategies": _resolve_job_strategies(req),
+                "available_vars": list(req.available_vars),
+                "coverage_level": req.coverage_level,
+                "max_cases": req.max_cases,
+                "use_ddt_matrix": req.use_ddt_matrix,
+                "load_profile": req.load_profile.model_dump() if req.load_profile else None,
+                "business_rules": list(req.business_rules),
+                "role_matrix": list(req.role_matrix),
+                "env_id": req.env_id,
+                "default_auth_profile": req.default_auth_profile,
+                "probe": req.probe,
+                "probe_unsafe_methods": req.probe_unsafe_methods,
+                "llm_config_id": req.llm_config_id,
+                "save": req.save,
+                "concurrency": effective_concurrency,
+                "create_suite": req.create_suite,
+                "suite_name": req.suite_name,
+            },
+            settings=active_settings,
+            llm_client=llm_client,
+            auto_schedule=False,
+            verify_lock=submit_lock.verify,
+        )
+    if auto_schedule:
+        _schedule_embedded_job(db, job, settings=active_settings, llm_client=llm_client)
+    return job
 
 
 def submit_repair_proposal_job(
@@ -431,14 +571,10 @@ def submit_repair_proposal_job(
         settings=active_settings,
     )
 
-    coord = get_coordinator(active_settings)
-    dedup_lock_key = f"ai_job:submit:repair:{case_result_id}"
-    lock_token = coord.acquire_lock(dedup_lock_key, ttl_seconds=5)
-    if lock_token is None:
-        raise AiJobConflictError(
-            f"Case result {case_result_id} repair proposal submission is already in progress"
+    with _project_submit_lock(project_id, active_settings, db) as submit_lock:
+        _assert_project_active_job_limit(
+            db, project_id=project_id, settings=active_settings
         )
-    try:
         existing_active = db.scalars(
             select(AiGenerationJob).where(
                 AiGenerationJob.project_id == project_id,
@@ -455,7 +591,7 @@ def submit_repair_proposal_job(
                 )
 
         case_label = (test_case.case_code or f"#{test_case.id}").strip()
-        return _persist_and_schedule_job(
+        job = _persist_and_schedule_job(
             db,
             project_id=project_id,
             created_by=created_by,
@@ -478,11 +614,12 @@ def submit_repair_proposal_job(
             },
             settings=active_settings,
             llm_client=llm_client,
-            auto_schedule=auto_schedule,
+            auto_schedule=False,
+            verify_lock=submit_lock.verify,
         )
-    finally:
-        with suppress(Exception):
-            coord.release_lock(dedup_lock_key, lock_token)
+    if auto_schedule:
+        _schedule_embedded_job(db, job, settings=active_settings, llm_client=llm_client)
+    return job
 
 
 def submit_diagnose_run_job(
@@ -515,56 +652,64 @@ def submit_diagnose_run_job(
         settings=active_settings,
     )
 
-    existing_active = db.scalars(
-        select(AiGenerationJob).where(
-            AiGenerationJob.project_id == project_id,
-            AiGenerationJob.job_type == "diagnose_run",
-            AiGenerationJob.status.in_(_ACTIVE_AI_JOB_STATUSES),
+    with _project_submit_lock(project_id, active_settings, db) as submit_lock:
+        _assert_project_active_job_limit(
+            db, project_id=project_id, settings=active_settings
         )
-    ).all()
-    for active_job in existing_active:
-        req_payload = active_job.request_payload or {}
-        if int(req_payload.get("run_id") or 0) == int(run_id):
-            raise AiJobConflictError(
-                f"Run {run_id} already has an active diagnose_run job #{active_job.id}"
+        existing_active = db.scalars(
+            select(AiGenerationJob).where(
+                AiGenerationJob.project_id == project_id,
+                AiGenerationJob.job_type == "diagnose_run",
+                AiGenerationJob.status.in_(_ACTIVE_AI_JOB_STATUSES),
+            )
+        ).all()
+        for active_job in existing_active:
+            req_payload = active_job.request_payload or {}
+            if int(req_payload.get("run_id") or 0) == int(run_id):
+                raise AiJobConflictError(
+                    f"Run {run_id} already has an active diagnose_run job #{active_job.id}"
+                )
+
+        failed_stmt = select(CaseResult.id, CaseResult.ai_diagnosis).where(
+            CaseResult.run_id == run_id,
+            CaseResult.status.in_(("failed", "error")),
+        )
+        failed_rows = db.execute(failed_stmt).all()
+        if force:
+            target_ids = [int(r[0]) for r in failed_rows]
+        else:
+            target_ids = [int(r[0]) for r in failed_rows if not (r[1] and str(r[1]).strip())]
+        if not target_ids:
+            raise AiJobValidationError(
+                f"Test run {run_id} has no failed/error case results pending diagnosis"
             )
 
-    failed_stmt = select(CaseResult.id, CaseResult.ai_diagnosis).where(
-        CaseResult.run_id == run_id,
-        CaseResult.status.in_(("failed", "error")),
-    )
-    failed_rows = db.execute(failed_stmt).all()
-    if force:
-        target_ids = [int(r[0]) for r in failed_rows]
-    else:
-        target_ids = [int(r[0]) for r in failed_rows if not (r[1] and str(r[1]).strip())]
-    if not target_ids:
-        raise AiJobValidationError(
-            f"Test run {run_id} has no failed/error case results pending diagnosis"
+        job = _persist_and_schedule_job(
+            db,
+            project_id=project_id,
+            created_by=created_by,
+            job_type="diagnose_run",
+            title=f"批量诊断 Run #{run_id}（{len(target_ids)} 条失败用例）",
+            stage_message="排队等待执行批量根因诊断",
+            progress_total=len(target_ids),
+            request_payload={
+                "run_id": int(run_id),
+                "llm_config_id": llm_config_id,
+                "force": bool(force),
+                "target_case_result_ids": target_ids,
+                "user_id": created_by,
+            },
+            result_summary={
+                "run_id": int(run_id),
+                "diagnosed_count": 0,
+                "failed_count": 0,
+                "items": [],
+            },
+            settings=active_settings,
+            llm_client=llm_client,
+            auto_schedule=False,
+            verify_lock=submit_lock.verify,
         )
-
-    return _persist_and_schedule_job(
-        db,
-        project_id=project_id,
-        created_by=created_by,
-        job_type="diagnose_run",
-        title=f"批量诊断 Run #{run_id}（{len(target_ids)} 条失败用例）",
-        stage_message="排队等待执行批量根因诊断",
-        progress_total=len(target_ids),
-        request_payload={
-            "run_id": int(run_id),
-            "llm_config_id": llm_config_id,
-            "force": bool(force),
-            "target_case_result_ids": target_ids,
-            "user_id": created_by,
-        },
-        result_summary={
-            "run_id": int(run_id),
-            "diagnosed_count": 0,
-            "failed_count": 0,
-            "items": [],
-        },
-        settings=active_settings,
-        llm_client=llm_client,
-        auto_schedule=auto_schedule,
-    )
+    if auto_schedule:
+        _schedule_embedded_job(db, job, settings=active_settings, llm_client=llm_client)
+    return job

@@ -63,17 +63,20 @@ _HELPERS_PY = '''"""自包含 HTTP 测试执行辅助库（零平台依赖，自
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import random
 import re
 import string
 import time
 import uuid
-from typing import Any
+from datetime import datetime, timedelta, timezone
+from typing import Any, NamedTuple
 from urllib.parse import (
     parse_qsl,
     quote,
@@ -95,6 +98,116 @@ except ImportError:
 _FUNC_RE = re.compile(r"^\\$([a-zA-Z_][a-zA-Z0-9_]*)(?:\\((.*)\\))?$", re.DOTALL)
 _MAX_HELPER_TIMEOUT_SECONDS = 10.0
 _MAX_HELPER_RESPONSE_BYTES = 262_144
+_MAX_ARG_LEN = 1_048_576
+_MAX_CALC_EXPR_LEN = 500
+_MAX_CALC_AST_NODES = 64
+_MAX_REGEX_EXPRESSION_LEN = 500
+_MAX_REGEX_INPUT_CHARS = 65_536
+_MAX_STRICT_DEEP_EQUAL_DEPTH = 64
+_MAX_MULTIPART_B64_CHARS = 14_000_000
+_MAX_JSON_DEPTH = 64
+_MAX_SCHEMA_NORMALIZE_DEPTH = 32
+_MAX_SCHEMA_DEPTH = 32
+_MAX_SCHEMA_NODES = 2000
+_JWT_ALLOWED_ALGS = frozenset(
+    {
+        "HS256",
+        "HS384",
+        "HS512",
+        "RS256",
+        "RS384",
+        "RS512",
+        "ES256",
+        "ES384",
+        "ES512",
+    }
+)
+_ALLOWED_STRFTIME_CODES = frozenset("aAwdbBmyYHIpMSfZzjUWcxXGuV")
+_ALLOWED_KWARGS: dict[str, frozenset[str]] = {
+    "random_str": frozenset({"length"}),
+    "random_int": frozenset({"min", "max"}),
+    "random_date": frozenset({"fmt"}),
+    "date_offset": frozenset({"days", "hours", "fmt"}),
+    "hmac_sha1": frozenset({"key", "msg"}),
+    "hmac_sha256": frozenset({"key", "msg"}),
+    "hmac_sha512": frozenset({"key", "msg"}),
+    "hmac_sha256_b64": frozenset({"secret", "message", "key", "msg"}),
+    "hmac_sha512_b64": frozenset({"secret", "message", "key", "msg"}),
+    "json_dumps": frozenset({"value"}),
+    "aes_gcm_encrypt": frozenset({"key", "plaintext"}),
+    "aes_gcm_decrypt": frozenset(
+        {"key", "nonce_b64", "cipher_b64", "ciphertext", "aad"}
+    ),
+    "aes_cbc_encrypt": frozenset({"key", "plaintext", "iv"}),
+    "aes_cbc_decrypt": frozenset({"key", "ciphertext", "iv", "cipher_b64"}),
+    "sm4_cbc_encrypt": frozenset({"key", "plaintext", "iv"}),
+    "sm4_cbc_decrypt": frozenset(
+        {
+            "key",
+            "ciphertext",
+            "cipher_b64",
+            "iv",
+            "key_hex",
+            "iv_hex",
+            "cipher_hex",
+        }
+    ),
+    "rsa_oaep_encrypt": frozenset({"public_key_pem", "plaintext"}),
+    "rsa_pss_sign": frozenset({"private_key_pem", "message"}),
+    "rsa_pkcs1_sign": frozenset({"private_key_pem", "message"}),
+    "jwt_sign": frozenset({"payload_json", "secret_or_key", "alg"}),
+    "json_get": frozenset({"json_str", "path", "default"}),
+    "substr": frozenset({"text", "start", "end"}),
+}
+_SUPPORTED_DYNAMIC_FUNCTIONS = frozenset(
+    {
+        "calc",
+        "canonical_query",
+        "canonical_json",
+        "random_phone",
+        "random_email",
+        "random_str",
+        "timestamp",
+        "timestamp_ms",
+        "uuid",
+        "random_int",
+        "random_date",
+        "date_offset",
+        "md5",
+        "sha256",
+        "sm3",
+        "hmac_sha1",
+        "hmac_sha256",
+        "hmac_sha512",
+        "hmac_sha256_b64",
+        "hmac_sha512_b64",
+        "url_encode",
+        "url_decode",
+        "base64_encode",
+        "base64_decode",
+        "b64_decode",
+        "b64_encode",
+        "json_dumps",
+        "regex_extract",
+        "aes_gcm_encrypt",
+        "aes_gcm_decrypt",
+        "aes_cbc_encrypt",
+        "aes_cbc_decrypt",
+        "sm4_cbc_encrypt",
+        "sm4_cbc_decrypt",
+        "rsa_oaep_encrypt",
+        "rsa_pss_sign",
+        "rsa_pkcs1_sign",
+        "jwt_sign",
+        "json_get",
+        "join",
+        "lower",
+        "upper",
+        "substr",
+        "hex_to_base64",
+    }
+)
+SUPPORTED_DYNAMIC_FUNCTIONS = _SUPPORTED_DYNAMIC_FUNCTIONS
 
 
 def _split_func_args(raw: str) -> list[str]:
@@ -169,6 +282,591 @@ def _split_func_args(raw: str) -> list[str]:
     return out
 
 
+def _split_args(
+    raw: str,
+    *,
+    allowed_kwargs: frozenset[str] = frozenset(),
+) -> tuple[list[str], dict[str, str]]:
+    text = raw.strip()
+    if not text:
+        return [], {}
+
+    tokens: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    quote_char: str | None = None
+    escaped = False
+    seen_eq = False
+    key_quoted = False
+    brace_depth = 0
+    bracket_depth = 0
+
+    for ch in text:
+        nested = brace_depth > 0 or bracket_depth > 0
+        if escaped:
+            if nested:
+                buf.append("\\\\")
+                buf.append(ch)
+            elif ch == "n":
+                buf.append("\\n")
+            elif ch == "r":
+                buf.append("\\r")
+            elif ch == "t":
+                buf.append("\\t")
+            elif ch in {"\\\\", "'", '"'}:
+                buf.append(ch)
+            else:
+                buf.append("\\\\")
+                buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\\\" and quote_char is not None:
+            escaped = True
+            continue
+        if quote_char is not None:
+            if ch == quote_char:
+                quote_char = None
+                if nested:
+                    buf.append(ch)
+            else:
+                buf.append(ch)
+            continue
+        if ch in {"'", '"'}:
+            quote_char = ch
+            if nested:
+                buf.append(ch)
+            elif not seen_eq:
+                key_quoted = True
+            continue
+        if ch == "{":
+            brace_depth += 1
+            buf.append(ch)
+            continue
+        if ch == "}":
+            if brace_depth > 0:
+                brace_depth -= 1
+            buf.append(ch)
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            buf.append(ch)
+            continue
+        if ch == "]":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+            buf.append(ch)
+            continue
+        if ch == "=" and not seen_eq and not nested:
+            seen_eq = True
+            buf.append(ch)
+            continue
+        if ch == "," and not nested:
+            tokens.append(("".join(buf).strip(), key_quoted))
+            buf = []
+            seen_eq = False
+            key_quoted = False
+            continue
+        buf.append(ch)
+
+    if quote_char is not None:
+        raise ValueError("Unterminated string literal in function arguments")
+    if brace_depth != 0 or bracket_depth != 0:
+        raise ValueError("Unbalanced braces or brackets in function arguments")
+    tokens.append(("".join(buf).strip(), key_quoted))
+
+    pos_args: list[str] = []
+    kw_args: dict[str, str] = {}
+    for tok, tok_key_quoted in tokens:
+        if not tok_key_quoted and allowed_kwargs and "=" in tok:
+            key, val = tok.split("=", 1)
+            k_clean = key.strip()
+            if k_clean in allowed_kwargs:
+                kw_args[k_clean] = val.strip()
+                continue
+        pos_args.append(tok)
+    return pos_args, kw_args
+
+
+def _quantifier_bounds(pattern: str, idx: int) -> tuple[int, bool, int, int | None] | None:
+    if idx >= len(pattern):
+        return None
+    ch = pattern[idx]
+    if ch == "+":
+        extra = 1 if idx + 1 < len(pattern) and pattern[idx + 1] in {"?", "+"} else 0
+        return 1 + extra, True, 1, None
+    if ch == "*":
+        extra = 1 if idx + 1 < len(pattern) and pattern[idx + 1] in {"?", "+"} else 0
+        return 1 + extra, True, 0, None
+    if ch == "?":
+        extra = 1 if idx + 1 < len(pattern) and pattern[idx + 1] in {"?", "+"} else 0
+        return 1 + extra, False, 0, 1
+    if ch == "{":
+        close = pattern.find("}", idx + 1)
+        if close != -1:
+            body = pattern[idx + 1 : close]
+            if body and all(c.isdigit() or c == "," for c in body):
+                is_unbounded = False
+                min_repeat = 0
+                max_repeat: int | None = 1
+                if "," in body:
+                    min_part, max_part = body.split(",", 1)
+                    if min_part.isdigit():
+                        min_repeat = int(min_part)
+                    if min_part.isdigit() and max_part == "":
+                        is_unbounded = True
+                        max_repeat = None
+                    elif max_part.isdigit():
+                        max_repeat = int(max_part)
+                elif body.isdigit():
+                    min_repeat = int(body)
+                    max_repeat = int(body)
+                extra = 1 if close + 1 < len(pattern) and pattern[close + 1] in {"?", "+"} else 0
+                return (close - idx + 1) + extra, is_unbounded, min_repeat, max_repeat
+    return None
+
+
+_ASCII_ORDINALS = frozenset(range(128))
+_DIGIT_ORDS = frozenset(range(ord("0"), ord("9") + 1))
+_UPPER_ORDS = frozenset(range(ord("A"), ord("Z") + 1))
+_LOWER_ORDS = frozenset(range(ord("a"), ord("z") + 1))
+_WORD_ORDS = _DIGIT_ORDS | _UPPER_ORDS | _LOWER_ORDS | frozenset({ord("_")})
+_SPACE_ORDS = frozenset({9, 10, 11, 12, 13, 32})
+
+
+class _CharBucket(NamedTuple):
+    wildcard: bool
+    ascii_ords: frozenset[int]
+    non_ascii: bool
+    shorthand: str | None = None
+
+
+_WILDCARD_BUCKET = _CharBucket(True, frozenset(), False)
+_DISJOINT_SHORTHAND_PAIRS = frozenset(
+    {
+        frozenset({r"\\d", r"\\s"}),
+        frozenset({r"\\d", r"\\W"}),
+        frozenset({r"\\w", r"\\s"}),
+        frozenset({r"\\w", r"\\W"}),
+        frozenset({r"\\s", r"\\S"}),
+        frozenset({r"\\d", r"\\D"}),
+    }
+)
+
+
+def _shorthand_bucket(atom: str) -> _CharBucket:
+    if atom == r"\\d":
+        return _CharBucket(False, _DIGIT_ORDS, True, atom)
+    if atom == r"\\D":
+        return _CharBucket(False, _ASCII_ORDINALS - _DIGIT_ORDS, True, atom)
+    if atom == r"\\w":
+        return _CharBucket(False, _WORD_ORDS, True, atom)
+    if atom == r"\\W":
+        return _CharBucket(False, _ASCII_ORDINALS - _WORD_ORDS, True, atom)
+    if atom == r"\\s":
+        return _CharBucket(False, _SPACE_ORDS, True, atom)
+    if atom == r"\\S":
+        return _CharBucket(False, _ASCII_ORDINALS - _SPACE_ORDS, True, atom)
+    return _WILDCARD_BUCKET
+
+
+def _read_class_element(inner: str, idx: int) -> tuple[str, Any, int] | None:
+    ch = inner[idx]
+    if ch != "\\\\":
+        code = ord(ch)
+        if code > 127:
+            return None
+        return ("char", code, idx + 1)
+    if idx + 1 >= len(inner):
+        return None
+    nxt = inner[idx + 1]
+    if nxt in {"d", "D", "w", "W", "s", "S"}:
+        return ("set", _shorthand_bucket(f"\\\\{nxt}"), idx + 2)
+    simple_escapes = {"n": 10, "r": 13, "t": 9, "f": 12, "v": 11, "0": 0}
+    if nxt in simple_escapes:
+        return ("char", simple_escapes[nxt], idx + 2)
+    if nxt in {"\\\\", "]", "-", "^", "[", "/", "."}:
+        return ("char", ord(nxt), idx + 2)
+    if nxt == "x" and idx + 3 < len(inner):
+        hex_part = inner[idx + 2 : idx + 4]
+        if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+            val = int(hex_part, 16)
+            if val <= 127:
+                return ("char", val, idx + 4)
+    return None
+
+
+def _parse_char_class_bucket(raw: str) -> _CharBucket:
+    inner = raw[1:-1]
+    if not inner:
+        return _WILDCARD_BUCKET
+    idx = 0
+    negated = False
+    if inner[0] == "^":
+        negated = True
+        idx = 1
+    if idx >= len(inner):
+        return _WILDCARD_BUCKET
+    included: set[int] = set()
+    non_ascii = False
+    while idx < len(inner):
+        parsed = _read_class_element(inner, idx)
+        if parsed is None:
+            return _WILDCARD_BUCKET
+        kind, value, next_idx = parsed
+        if kind == "set":
+            bucket: _CharBucket = value
+            included.update(bucket.ascii_ords)
+            non_ascii = non_ascii or bucket.non_ascii
+            idx = next_idx
+            continue
+        start_ord = int(value)
+        if next_idx < len(inner) and inner[next_idx] == "-":
+            if next_idx + 1 < len(inner):
+                end_parsed = _read_class_element(inner, next_idx + 1)
+                if end_parsed is None:
+                    return _WILDCARD_BUCKET
+                end_kind, end_value, after_end = end_parsed
+                if end_kind != "char":
+                    return _WILDCARD_BUCKET
+                end_ord = int(end_value)
+                if start_ord > end_ord:
+                    return _WILDCARD_BUCKET
+                included.update(range(start_ord, end_ord + 1))
+                idx = after_end
+                continue
+        included.add(start_ord)
+        idx = next_idx
+    if negated:
+        return _CharBucket(False, _ASCII_ORDINALS - frozenset(included), True)
+    return _CharBucket(False, frozenset(included), non_ascii)
+
+
+def _atom_char_bucket(atom: str) -> _CharBucket:
+    if atom == ".":
+        return _WILDCARD_BUCKET
+    if atom in {r"\\w", r"\\W", r"\\s", r"\\S", r"\\d", r"\\D"}:
+        return _shorthand_bucket(atom)
+    if atom.startswith("[") and atom.endswith("]"):
+        return _parse_char_class_bucket(atom)
+    if atom.startswith(r"\\1") or atom.startswith(r"\\2") or atom.startswith(r"\\3"):
+        return _WILDCARD_BUCKET
+    if len(atom) == 2 and atom.startswith("\\\\"):
+        escaped = {"n": 10, "r": 13, "t": 9, "f": 12, "v": 11}.get(atom[1])
+        if escaped is not None:
+            return _CharBucket(False, frozenset({escaped}), False)
+        code = ord(atom[1])
+        if code > 127:
+            return _WILDCARD_BUCKET
+        return _CharBucket(False, frozenset({code}), False)
+    if len(atom) == 1:
+        code = ord(atom)
+        if code > 127:
+            return _WILDCARD_BUCKET
+        return _CharBucket(False, frozenset({code}), False)
+    return _WILDCARD_BUCKET
+
+
+def _buckets_can_overlap(b1: _CharBucket, b2: _CharBucket) -> bool:
+    if b1.wildcard or b2.wildcard:
+        return True
+    if (
+        b1.shorthand is not None
+        and b2.shorthand is not None
+        and frozenset({b1.shorthand, b2.shorthand}) in _DISJOINT_SHORTHAND_PAIRS
+    ):
+        return False
+    if b1.ascii_ords & b2.ascii_ords:
+        return True
+    return bool(b1.non_ascii and b2.non_ascii)
+
+
+def _matches_prev_unbounded(prev_bucket: _CharBucket | None, bucket: _CharBucket) -> bool:
+    return prev_bucket is not None and _buckets_can_overlap(prev_bucket, bucket)
+
+
+def _record_frame_atom(stack: list[dict[str, Any]], bucket: _CharBucket) -> None:
+    if not stack:
+        return
+    frame = stack[-1]
+    if frame["first_bucket"] is None:
+        frame["first_bucket"] = bucket
+    frame["last_bucket"] = bucket
+
+
+def _is_unsafe_regex_pattern(pattern: str) -> bool:
+    stack: list[dict[str, Any]] = []
+    in_char_class = False
+    class_start = -1
+    prev_unbounded_bucket: _CharBucket | None = None
+    i = 0
+    n = len(pattern)
+
+    while i < n:
+        ch = pattern[i]
+        if in_char_class:
+            if ch == "\\\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "]":
+                in_char_class = False
+                atom_tok = pattern[class_start : i + 1]
+                bucket = _atom_char_bucket(atom_tok)
+                _record_frame_atom(stack, bucket)
+                q = _quantifier_bounds(pattern, i + 1)
+                if q is not None:
+                    q_len, unbounded, min_repeat, max_repeat = q
+                    if stack:
+                        if unbounded:
+                            stack[-1]["has_unbounded"] = True
+                        stack[-1]["has_quantifier"] = True
+                        if unbounded or max_repeat is None or min_repeat != max_repeat:
+                            stack[-1]["has_variable_quantifier"] = True
+                        if max_repeat is None or max_repeat >= 2:
+                            stack[-1]["has_multi_quantifier"] = True
+                    if unbounded:
+                        if _matches_prev_unbounded(prev_unbounded_bucket, bucket):
+                            return True
+                        prev_unbounded_bucket = bucket
+                    else:
+                        prev_unbounded_bucket = None
+                    i += 1 + q_len
+                    continue
+                prev_unbounded_bucket = None
+            i += 1
+            continue
+
+        if ch == "[":
+            in_char_class = True
+            class_start = i
+            i += 1
+            continue
+
+        if ch == "(":
+            if pattern[i : i + 4] == "(?P=":
+                prev_unbounded_bucket = None
+                close = pattern.find(")", i + 4)
+                if close != -1:
+                    q = _quantifier_bounds(pattern, close + 1)
+                    if q is not None and (q[1] or (q[3] is not None and q[3] >= 2)):
+                        return True
+                    if stack:
+                        stack[-1]["has_backref"] = True
+                    i = close + 1 + (q[0] if q is not None else 0)
+                    continue
+            stack.append(
+                {
+                    "has_quantifier": False,
+                    "has_variable_quantifier": False,
+                    "has_multi_quantifier": False,
+                    "has_unbounded": False,
+                    "has_alt": False,
+                    "has_backref": False,
+                    "nested_repeat_product": 1,
+                    "outer_prev_bucket": prev_unbounded_bucket,
+                    "branch_trailing": [],
+                    "first_bucket": None,
+                    "last_bucket": None,
+                }
+            )
+            if i + 1 < n and pattern[i + 1] == "?":
+                if pattern[i : i + 3] in {"(?:", "(?=", "(?!"}:
+                    i += 3
+                    continue
+                if pattern[i : i + 4] in {"(?<=", "(?<!"}:
+                    i += 4
+                    continue
+                if pattern[i : i + 4] == "(?P<":
+                    gt = pattern.find(">", i + 4)
+                    if gt != -1:
+                        i = gt + 1
+                        continue
+            i += 1
+            continue
+
+        if ch == ")":
+            if stack:
+                frame = stack.pop()
+                q = _quantifier_bounds(pattern, i + 1)
+                is_unbounded = q is not None and q[1]
+                min_repeat = q[2] if q is not None else 1
+                max_repeat = q[3] if q is not None else 1
+                is_group_variable = is_unbounded or (min_repeat != max_repeat)
+                is_multi_bounded = q is not None and not is_unbounded and (
+                    max_repeat is None or max_repeat >= 2
+                )
+                outer_prev = frame["outer_prev_bucket"]
+                group_product = (
+                    frame["nested_repeat_product"] * max_repeat
+                    if (is_multi_bounded and max_repeat is not None)
+                    else frame["nested_repeat_product"]
+                )
+                if is_unbounded and (
+                    frame["has_unbounded"]
+                    or frame["has_quantifier"]
+                    or frame["has_alt"]
+                    or frame["has_backref"]
+                ):
+                    return True
+                if is_multi_bounded and (
+                    frame["has_unbounded"]
+                    or frame["has_backref"]
+                    or (
+                        max_repeat is not None
+                        and max_repeat >= 5
+                        and (
+                            frame["has_variable_quantifier"]
+                            or frame["has_multi_quantifier"]
+                            or frame["has_alt"]
+                        )
+                    )
+                    or (frame["nested_repeat_product"] >= 2 and group_product >= 8)
+                ):
+                    return True
+                if stack:
+                    stack[-1]["has_unbounded"] = (
+                        stack[-1]["has_unbounded"] or frame["has_unbounded"] or is_unbounded
+                    )
+                    stack[-1]["has_quantifier"] = (
+                        stack[-1]["has_quantifier"] or frame["has_quantifier"] or (q is not None)
+                    )
+                    stack[-1]["has_variable_quantifier"] = (
+                        stack[-1]["has_variable_quantifier"]
+                        or frame["has_variable_quantifier"]
+                        or is_group_variable
+                    )
+                    stack[-1]["has_multi_quantifier"] = (
+                        stack[-1]["has_multi_quantifier"]
+                        or frame["has_multi_quantifier"]
+                        or is_unbounded
+                        or is_multi_bounded
+                    )
+                    stack[-1]["has_alt"] = stack[-1]["has_alt"] or frame["has_alt"]
+                    stack[-1]["has_backref"] = stack[-1]["has_backref"] or frame["has_backref"]
+                    if is_multi_bounded and (
+                        frame["has_variable_quantifier"]
+                        or frame["has_multi_quantifier"]
+                        or frame["has_alt"]
+                        or frame["nested_repeat_product"] >= 2
+                        or is_group_variable
+                    ):
+                        stack[-1]["nested_repeat_product"] = max(
+                            stack[-1]["nested_repeat_product"], group_product
+                        )
+                    else:
+                        stack[-1]["nested_repeat_product"] = max(
+                            stack[-1]["nested_repeat_product"], frame["nested_repeat_product"]
+                        )
+                    if frame["first_bucket"] is not None:
+                        if stack[-1]["first_bucket"] is None:
+                            stack[-1]["first_bucket"] = frame["first_bucket"]
+                        if frame["last_bucket"] is not None:
+                            stack[-1]["last_bucket"] = frame["last_bucket"]
+                outcomes = [*frame["branch_trailing"], prev_unbounded_bucket]
+                distinct = {bucket for bucket in outcomes if bucket is not None}
+                if not distinct:
+                    group_trailing: _CharBucket | None = None
+                elif len(distinct) == 1:
+                    group_trailing = next(iter(distinct))
+                else:
+                    group_trailing = _WILDCARD_BUCKET
+                if is_unbounded:
+                    leading_bucket = frame["first_bucket"]
+                    if (
+                        leading_bucket is not None
+                        and outer_prev is not None
+                        and _buckets_can_overlap(outer_prev, leading_bucket)
+                    ):
+                        return True
+                    if frame["last_bucket"] is not None:
+                        group_trailing = frame["last_bucket"]
+                if q is not None and min_repeat == 0 and outer_prev is not None:
+                    if group_trailing is None:
+                        group_trailing = outer_prev
+                    elif group_trailing != outer_prev:
+                        group_trailing = _WILDCARD_BUCKET
+                prev_unbounded_bucket = group_trailing
+                i += 1 + (q[0] if q is not None else 0)
+                continue
+            prev_unbounded_bucket = None
+            i += 1
+            continue
+
+        if ch == "|":
+            if stack:
+                stack[-1]["branch_trailing"].append(prev_unbounded_bucket)
+                stack[-1]["has_alt"] = True
+                prev_unbounded_bucket = stack[-1]["outer_prev_bucket"]
+            else:
+                prev_unbounded_bucket = None
+            i += 1
+            continue
+
+        if ch in {"^", "$"}:
+            prev_unbounded_bucket = None
+            i += 1
+            continue
+
+        if ch == "\\\\" and i + 1 < n:
+            next_ch = pattern[i + 1]
+            atom_tok = pattern[i : i + 2]
+            is_backref = next_ch.isdigit() and next_ch != "0"
+            if is_backref and stack:
+                stack[-1]["has_backref"] = True
+            bucket = _atom_char_bucket(atom_tok)
+            _record_frame_atom(stack, bucket)
+            q = _quantifier_bounds(pattern, i + 2)
+            if q is not None:
+                q_len, unbounded, min_repeat, max_repeat = q
+                if is_backref and (unbounded or (max_repeat is not None and max_repeat >= 2)):
+                    return True
+                if stack:
+                    if unbounded:
+                        stack[-1]["has_unbounded"] = True
+                    stack[-1]["has_quantifier"] = True
+                    if unbounded or max_repeat is None or min_repeat != max_repeat:
+                        stack[-1]["has_variable_quantifier"] = True
+                    if max_repeat is None or max_repeat >= 2:
+                        stack[-1]["has_multi_quantifier"] = True
+                if unbounded:
+                    if _matches_prev_unbounded(prev_unbounded_bucket, bucket):
+                        return True
+                    prev_unbounded_bucket = bucket
+                else:
+                    prev_unbounded_bucket = None
+                i += 2 + q_len
+                continue
+            prev_unbounded_bucket = None
+            i += 2
+            continue
+
+        atom_tok = ch
+        bucket = _atom_char_bucket(atom_tok)
+        _record_frame_atom(stack, bucket)
+        q = _quantifier_bounds(pattern, i + 1)
+        if q is not None:
+            q_len, unbounded, min_repeat, max_repeat = q
+            if stack:
+                if unbounded:
+                    stack[-1]["has_unbounded"] = True
+                stack[-1]["has_quantifier"] = True
+                if unbounded or max_repeat is None or min_repeat != max_repeat:
+                    stack[-1]["has_variable_quantifier"] = True
+                if max_repeat is None or max_repeat >= 2:
+                    stack[-1]["has_multi_quantifier"] = True
+            if unbounded:
+                if _matches_prev_unbounded(prev_unbounded_bucket, bucket):
+                    return True
+                prev_unbounded_bucket = bucket
+            else:
+                prev_unbounded_bucket = None
+            i += 1 + q_len
+            continue
+
+        prev_unbounded_bucket = None
+        i += 1
+
+    return False
+
+
 def _canonicalize_obj(val: Any) -> Any:
     if isinstance(val, dict):
         return {
@@ -180,23 +878,1008 @@ def _canonicalize_obj(val: Any) -> Any:
     return val
 
 
+def _safe_json_loads(raw: str) -> Any:
+    try:
+        loaded = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid JSON input") from exc
+    stack: list[tuple[Any, int]] = [(loaded, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > _MAX_JSON_DEPTH:
+            raise ValueError("JSON nesting depth exceeds maximum limit")
+        if isinstance(node, dict):
+            for child in node.values():
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+        elif isinstance(node, list):
+            for child in node:
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+    return loaded
+
+
+def _check_len(raw: str, name: str) -> str:
+    if len(raw) > _MAX_ARG_LEN:
+        raise ValueError(f"Argument '{name}' exceeds maximum length {_MAX_ARG_LEN}")
+    return raw
+
+
+def _parse_int_arg(
+    raw: str, name: str, lo: int = -10**9, hi: int = 10**9
+) -> int:
+    try:
+        val = int(raw.strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Argument '{name}' must be an integer") from exc
+    if val < lo or val > hi:
+        raise ValueError(f"Argument '{name}' out of allowed range [{lo}, {hi}]")
+    return val
+
+
+def _pair_args(
+    pos: list[str],
+    kw: dict[str, str],
+    k1: str,
+    k2: str,
+    func_name: str,
+) -> tuple[str, str]:
+    if len(pos) == 2 and not kw:
+        return pos[0], pos[1]
+    if not pos and k1 in kw and k2 in kw and len(kw) == 2:
+        return kw[k1], kw[k2]
+    raise ValueError(f"${func_name} requires ({k1}, {k2})")
+
+
+def _cbc_args(
+    pos: list[str],
+    kw: dict[str, str],
+    data_kw: str,
+    func_name: str,
+) -> tuple[str, str, str | None]:
+    if len(pos) == 2 and not kw:
+        return pos[0], pos[1], None
+    if len(pos) == 3 and not kw:
+        return pos[0], pos[1], pos[2]
+    if not pos and "key" in kw and data_kw in kw:
+        return kw["key"], kw[data_kw], kw.get("iv")
+    raise ValueError(f"${func_name} requires (key, {data_kw}[, iv])")
+
+
+def _validate_strftime_format(fmt: str, func_name: str) -> None:
+    i = 0
+    length = len(fmt)
+    while i < length:
+        if fmt[i] != "%":
+            i += 1
+            continue
+        if i + 1 >= length:
+            raise ValueError(f"${func_name} invalid format: trailing '%'")
+        nxt = fmt[i + 1]
+        if nxt == "%":
+            i += 2
+            continue
+        if nxt == ":" and i + 2 < length and fmt[i + 2] == "z":
+            i += 3
+            continue
+        if nxt not in _ALLOWED_STRFTIME_CODES:
+            raise ValueError(f"${func_name} invalid format: unsupported directive")
+        i += 2
+
+
+_SAFE_CALC_BINOPS = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b,
+    ast.FloorDiv: lambda a, b: a // b,
+    ast.Mod: lambda a, b: a % b,
+}
+
+
+def _eval_calc(expr: str) -> str:
+    clean = expr.strip()
+    if not clean:
+        raise ValueError("$calc requires a non-empty arithmetic expression")
+    if len(clean) > _MAX_CALC_EXPR_LEN:
+        raise ValueError(
+            f"$calc expression exceeds max length ({_MAX_CALC_EXPR_LEN})"
+        )
+    try:
+        tree = ast.parse(clean, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError("$calc invalid arithmetic syntax") from exc
+
+    node_count = sum(1 for _ in ast.walk(tree))
+    if node_count > _MAX_CALC_AST_NODES:
+        raise ValueError(
+            f"$calc expression exceeds max AST nodes ({_MAX_CALC_AST_NODES})"
+        )
+
+    def _visit(node: ast.AST) -> int | float:
+        if isinstance(node, ast.Expression):
+            return _visit(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError("$calc only supports numeric literals")
+            if isinstance(node.value, float) and not math.isfinite(node.value):
+                raise ValueError("$calc numeric literal must be finite")
+            return node.value
+        if isinstance(node, ast.UnaryOp):
+            operand = _visit(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return +operand
+            if isinstance(node.op, ast.USub):
+                return -operand
+            raise ValueError("$calc unsupported unary operator")
+        if isinstance(node, ast.BinOp):
+            op_fn = _SAFE_CALC_BINOPS.get(type(node.op))
+            if op_fn is None:
+                raise ValueError(
+                    f"$calc unsupported operator: {type(node.op).__name__}"
+                )
+            left = _visit(node.left)
+            right = _visit(node.right)
+            try:
+                res = op_fn(left, right)
+            except ZeroDivisionError as exc:
+                raise ValueError("$calc division by zero") from exc
+            except OverflowError as exc:
+                raise ValueError("$calc numeric overflow") from exc
+            if isinstance(res, float) and not math.isfinite(res):
+                raise ValueError("$calc result is not finite")
+            return int(res) if isinstance(res, int) and not isinstance(res, bool) else float(res)
+        if isinstance(node, ast.Call):
+            if (
+                not isinstance(node.func, ast.Name)
+                or node.func.id != "round"
+                or node.keywords
+                or not (1 <= len(node.args) <= 2)
+            ):
+                raise ValueError("$calc only allows round(x[, ndigits]) calls")
+            val = _visit(node.args[0])
+            if len(node.args) == 1:
+                return int(round(val))
+            digits = _visit(node.args[1])
+            if isinstance(digits, float) and not digits.is_integer():
+                raise ValueError("$calc round ndigits must be an integer")
+            ndigits = int(digits)
+            if ndigits < -10 or ndigits > 12:
+                raise ValueError("$calc round ndigits out of range [-10, 12]")
+            return round(val, ndigits)
+        raise ValueError(f"$calc disallowed AST node: {type(node).__name__}")
+
+    result = _visit(tree)
+    if isinstance(result, int) and not isinstance(result, bool):
+        try:
+            return str(result)
+        except ValueError as exc:
+            raise ValueError("$calc integer formatting failed") from exc
+    cleaned = round(float(result), 10)
+    if cleaned == 0:
+        return "0"
+    if cleaned.is_integer():
+        return str(int(cleaned))
+    return f"{cleaned:.10f}".rstrip("0").rstrip(".")
+
+
+def _decode_symmetric_key(
+    raw_key: str,
+    *,
+    allowed_sizes: set[int],
+    func_name: str,
+    allow_hex: bool = False,
+) -> bytes:
+    _check_len(raw_key, "key")
+    cleaned = raw_key.strip()
+    if allow_hex and len(cleaned) % 2 == 0 and cleaned:
+        try:
+            decoded_hex = bytes.fromhex(cleaned)
+            if len(decoded_hex) in allowed_sizes:
+                return decoded_hex
+        except ValueError:
+            pass
+    try:
+        decoded = base64.b64decode(cleaned.encode("ascii"), validate=True)
+        if len(decoded) in allowed_sizes:
+            return decoded
+    except Exception:
+        pass
+    raw_bytes = raw_key.encode("utf-8")
+    if len(raw_bytes) in allowed_sizes:
+        return raw_bytes
+    sizes_text = "/".join(str(s) for s in sorted(allowed_sizes))
+    raise ValueError(f"${func_name} key must be {sizes_text} bytes (base64 or utf-8)")
+
+
+def _decode_iv(raw_iv: str, *, func_name: str, allow_hex: bool = False) -> bytes:
+    _check_len(raw_iv, "iv")
+    cleaned = raw_iv.strip()
+    if allow_hex and len(cleaned) == 32:
+        try:
+            decoded_hex = bytes.fromhex(cleaned)
+            if len(decoded_hex) == 16:
+                return decoded_hex
+        except ValueError:
+            pass
+    try:
+        decoded = base64.b64decode(cleaned.encode("ascii"), validate=True)
+        if len(decoded) == 16:
+            return decoded
+    except Exception:
+        pass
+    raw_bytes = raw_iv.encode("utf-8")
+    if len(raw_bytes) == 16:
+        return raw_bytes
+    raise ValueError(f"${func_name} iv must be 16 bytes (base64 or utf-8)")
+
+
+def _normalize_pem(raw_pem: str) -> bytes:
+    cleaned = raw_pem.replace("\\\\n", "\\n").strip()
+    return cleaned.encode("utf-8")
+
+
+def _sm3_rotl(value: int, bits: int) -> int:
+    bits %= 32
+    if bits == 0:
+        return value & 0xFFFFFFFF
+    return ((value << bits) | (value >> (32 - bits))) & 0xFFFFFFFF
+
+
+def _sm3_hex(text: str) -> str:
+    data = text.encode("utf-8")
+    bit_len = len(data) * 8
+    padded = bytearray(data)
+    padded.append(0x80)
+    while len(padded) % 64 != 56:
+        padded.append(0)
+    padded.extend(bit_len.to_bytes(8, "big"))
+    v = [
+        0x7380166F,
+        0x4914B2B9,
+        0x172442D7,
+        0xDA8A0600,
+        0xA96F30BC,
+        0x163138AA,
+        0xE38DEE4D,
+        0xB0FB0E4E,
+    ]
+    mask = 0xFFFFFFFF
+    for offset in range(0, len(padded), 64):
+        block = padded[offset : offset + 64]
+        w = [
+            int.from_bytes(block[i * 4 : i * 4 + 4], "big")
+            for i in range(16)
+        ]
+        for j in range(16, 68):
+            t = (w[j - 16] ^ w[j - 9] ^ _sm3_rotl(w[j - 3], 15)) & mask
+            p1 = (t ^ _sm3_rotl(t, 15) ^ _sm3_rotl(t, 23)) & mask
+            w.append(
+                (p1 ^ _sm3_rotl(w[j - 13], 7) ^ w[j - 6]) & mask
+            )
+        w1 = [(w[j] ^ w[j + 4]) & mask for j in range(64)]
+        a, b, c, d, e, f, g, h = v
+        for j in range(64):
+            if j < 16:
+                t_j = 0x79CC4519
+                ff = a ^ b ^ c
+                gg = e ^ f ^ g
+            else:
+                t_j = 0x7A879D8A
+                ff = (a & b) | (a & c) | (b & c)
+                gg = (e & f) | ((~e & mask) & g)
+            ss1 = _sm3_rotl(
+                (_sm3_rotl(a, 12) + e + _sm3_rotl(t_j, j)) & mask, 7
+            )
+            ss2 = ss1 ^ _sm3_rotl(a, 12)
+            tt1 = (ff + d + ss2 + w1[j]) & mask
+            tt2 = (gg + h + ss1 + w[j]) & mask
+            d = c
+            c = _sm3_rotl(b, 9)
+            b = a
+            a = tt1
+            h = g
+            g = _sm3_rotl(f, 19)
+            f = e
+            e = (tt2 ^ _sm3_rotl(tt2, 9) ^ _sm3_rotl(tt2, 17)) & mask
+        v = [
+            v[0] ^ a,
+            v[1] ^ b,
+            v[2] ^ c,
+            v[3] ^ d,
+            v[4] ^ e,
+            v[5] ^ f,
+            v[6] ^ g,
+            v[7] ^ h,
+        ]
+    return "".join(f"{word:08x}" for word in v)
+
+
+def _is_hex_string(
+    raw: str, *, exact_bytes: int | None = None, min_bytes: int = 1
+) -> bool:
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) % 2 != 0:
+        return False
+    if any(ch not in "0123456789abcdefABCDEF" for ch in cleaned):
+        return False
+    byte_len = len(cleaned) // 2
+    if exact_bytes is not None and byte_len != exact_bytes:
+        return False
+    return byte_len >= min_bytes
+
+
+_SM4_SBOX = (
+    0xD6, 0x90, 0xE9, 0xFE, 0xCC, 0xE1, 0x3D, 0xB7, 0x16, 0xB6, 0x14, 0xC2, 0x28, 0xFB, 0x2C,
+    0x05, 0x2B, 0x67, 0x9A, 0x76, 0x2A, 0xBE, 0x04, 0xC3, 0xAA, 0x44, 0x13, 0x26, 0x49, 0x86,
+    0x06, 0x99, 0x9C, 0x42, 0x50, 0xF4, 0x91, 0xEF, 0x98, 0x7A, 0x33, 0x54, 0x0B, 0x43, 0xED,
+    0xCF, 0xAC, 0x62, 0xE4, 0xB3, 0x1C, 0xA9, 0xC9, 0x08, 0xE8, 0x95, 0x80, 0xDF, 0x94, 0xFA,
+    0x75, 0x8F, 0x3F, 0xA6, 0x47, 0x07, 0xA7, 0xFC, 0xF3, 0x73, 0x17, 0xBA, 0x83, 0x59, 0x3C,
+    0x19, 0xE6, 0x85, 0x4F, 0xA8, 0x68, 0x6B, 0x81, 0xB2, 0x71, 0x64, 0xDA, 0x8B, 0xF8, 0xEB,
+    0x0F, 0x4B, 0x70, 0x56, 0x9D, 0x35, 0x1E, 0x24, 0x0E, 0x5E, 0x63, 0x58, 0xD1, 0xA2, 0x25,
+    0x22, 0x7C, 0x3B, 0x01, 0x21, 0x78, 0x87, 0xD4, 0x00, 0x46, 0x57, 0x9F, 0xD3, 0x27, 0x52,
+    0x4C, 0x36, 0x02, 0xE7, 0xA0, 0xC4, 0xC8, 0x9E, 0xEA, 0xBF, 0x8A, 0xD2, 0x40, 0xC7, 0x38,
+    0xB5, 0xA3, 0xF7, 0xF2, 0xCE, 0xF9, 0x61, 0x15, 0xA1, 0xE0, 0xAE, 0x5D, 0xA4, 0x9B, 0x34,
+    0x1A, 0x55, 0xAD, 0x93, 0x32, 0x30, 0xF5, 0x8C, 0xB1, 0xE3, 0x1D, 0xF6, 0xE2, 0x2E, 0x82,
+    0x66, 0xCA, 0x60, 0xC0, 0x29, 0x23, 0xAB, 0x0D, 0x53, 0x4E, 0x6F, 0xD5, 0xDB, 0x37, 0x45,
+    0xDE, 0xFD, 0x8E, 0x2F, 0x03, 0xFF, 0x6A, 0x72, 0x6D, 0x6C, 0x5B, 0x51, 0x8D, 0x1B, 0xAF,
+    0x92, 0xBB, 0xDD, 0xBC, 0x7F, 0x11, 0xD9, 0x5C, 0x41, 0x1F, 0x10, 0x5A, 0xD8, 0x0A, 0xC1,
+    0x31, 0x88, 0xA5, 0xCD, 0x7B, 0xBD, 0x2D, 0x74, 0xD0, 0x12, 0xB8, 0xE5, 0xB4, 0xB0, 0x89,
+    0x69, 0x97, 0x4A, 0x0C, 0x96, 0x77, 0x7E, 0x65, 0xB9, 0xF1, 0x09, 0xC5, 0x6E, 0xC6, 0x84,
+    0x18, 0xF0, 0x7D, 0xEC, 0x3A, 0xDC, 0x4D, 0x20, 0x79, 0xEE, 0x5F, 0x3E, 0xD7, 0xCB, 0x39,
+    0x48,
+)
+_SM4_FK = (0xA3B1BAC6, 0x56AA3350, 0x677D9197, 0xB27022DC)
+
+
+def _build_sm4_ck() -> tuple[int, ...]:
+    out: list[int] = []
+    for i in range(32):
+        word = 0
+        for j in range(4):
+            word = (word << 8) | (((i * 4 + j) * 7) & 0xFF)
+        out.append(word)
+    return tuple(out)
+
+
+_SM4_CK = _build_sm4_ck()
+
+
+def _sm4_rotl(value: int, bits: int) -> int:
+    return ((value << bits) | (value >> (32 - bits))) & 0xFFFFFFFF
+
+
+def _sm4_tau(value: int) -> int:
+    return (
+        (_SM4_SBOX[(value >> 24) & 0xFF] << 24)
+        | (_SM4_SBOX[(value >> 16) & 0xFF] << 16)
+        | (_SM4_SBOX[(value >> 8) & 0xFF] << 8)
+        | _SM4_SBOX[value & 0xFF]
+    )
+
+
+def _sm4_round_keys(key: bytes) -> list[int]:
+    if len(key) != 16:
+        raise ValueError("SM4 key must be 16 bytes")
+    mk = [int.from_bytes(key[i : i + 4], "big") for i in range(0, 16, 4)]
+    k = [mk[i] ^ _SM4_FK[i] for i in range(4)]
+    round_keys: list[int] = []
+    for i in range(32):
+        t = k[i + 1] ^ k[i + 2] ^ k[i + 3] ^ _SM4_CK[i]
+        t = _sm4_tau(t)
+        t = t ^ _sm4_rotl(t, 13) ^ _sm4_rotl(t, 23)
+        k_next = k[i] ^ t
+        k.append(k_next)
+        round_keys.append(k_next)
+    return round_keys
+
+
+def _sm4_crypt_block(block: bytes, round_keys: list[int]) -> bytes:
+    if len(block) != 16:
+        raise ValueError("SM4 block must be 16 bytes")
+    x = [int.from_bytes(block[i : i + 4], "big") for i in range(0, 16, 4)]
+    for i in range(32):
+        t = x[i + 1] ^ x[i + 2] ^ x[i + 3] ^ round_keys[i]
+        t = _sm4_tau(t)
+        t = (
+            t
+            ^ _sm4_rotl(t, 2)
+            ^ _sm4_rotl(t, 10)
+            ^ _sm4_rotl(t, 18)
+            ^ _sm4_rotl(t, 24)
+        )
+        x.append(x[i] ^ t)
+    return b"".join(v.to_bytes(4, "big") for v in (x[35], x[34], x[33], x[32]))
+
+
+def _sm4_cbc_encrypt_bytes(key: bytes, iv: bytes, plaintext: bytes) -> bytes:
+    if len(key) != 16 or len(iv) != 16:
+        raise ValueError("SM4 key/iv must be 16 bytes")
+    pad_len = 16 - (len(plaintext) % 16)
+    padded = plaintext + bytes([pad_len]) * pad_len
+    round_keys = _sm4_round_keys(key)
+    prev = iv
+    out = bytearray()
+    for offset in range(0, len(padded), 16):
+        block = padded[offset : offset + 16]
+        xored = bytes(a ^ b for a, b in zip(block, prev, strict=True))
+        encrypted = _sm4_crypt_block(xored, round_keys)
+        out.extend(encrypted)
+        prev = encrypted
+    return bytes(out)
+
+
+def _sm4_cbc_decrypt_bytes(key: bytes, iv: bytes, cipher: bytes) -> str:
+    if len(key) != 16 or len(iv) != 16:
+        raise ValueError("SM4 key/iv must be 16 bytes")
+    if not cipher or len(cipher) % 16 != 0:
+        raise ValueError(
+            "SM4 ciphertext length must be a positive multiple of 16"
+        )
+    round_keys = list(reversed(_sm4_round_keys(key)))
+    prev = iv
+    plain = bytearray()
+    for offset in range(0, len(cipher), 16):
+        block = cipher[offset : offset + 16]
+        decrypted = _sm4_crypt_block(block, round_keys)
+        plain.extend(a ^ b for a, b in zip(decrypted, prev, strict=True))
+        prev = block
+    pad_len = plain[-1]
+    if pad_len < 1 or pad_len > 16:
+        raise ValueError("invalid PKCS7 padding")
+    if any(byte != pad_len for byte in plain[-pad_len:]):
+        raise ValueError("invalid PKCS7 padding")
+    return bytes(plain[:-pad_len]).decode("utf-8")
+
+
+def _aes_cbc_encrypt_fn(pos: list[str], kw: dict[str, str]) -> str:
+    key_raw, plaintext, iv_raw = _cbc_args(
+        pos, kw, "plaintext", "aes_cbc_encrypt"
+    )
+    key_bytes = _decode_symmetric_key(
+        key_raw,
+        allowed_sizes={16, 24, 32},
+        func_name="aes_cbc_encrypt",
+    )
+    _check_len(plaintext, "plaintext")
+    from cryptography.hazmat.primitives import padding as _padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    if iv_raw is not None and iv_raw != "":
+        iv_bytes = _decode_iv(iv_raw, func_name="aes_cbc_encrypt")
+    else:
+        iv_bytes = os.urandom(16)
+    padder = _padding.PKCS7(128).padder()
+    padded = padder.update(plaintext.encode("utf-8")) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(key_bytes), modes.CBC(iv_bytes)).encryptor()
+    ciphertext = encryptor.update(padded) + encryptor.finalize()
+    if iv_raw is not None and iv_raw != "":
+        return base64.b64encode(ciphertext).decode("ascii")
+    return base64.b64encode(iv_bytes + ciphertext).decode("ascii")
+
+
+def _aes_cbc_decrypt_core(
+    key_bytes: bytes,
+    cipher_raw: str,
+    explicit_iv: str | None,
+    func_name: str,
+) -> str:
+    _check_len(cipher_raw, "ciphertext_b64")
+    from cryptography.hazmat.primitives import padding as _padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    try:
+        raw_blob = base64.b64decode(cipher_raw.strip().encode("ascii"), validate=True)
+    except Exception as exc:
+        raise ValueError(f"${func_name} invalid base64 ciphertext") from exc
+    if explicit_iv is not None and explicit_iv != "":
+        iv_bytes = _decode_iv(explicit_iv, func_name=func_name, allow_hex=True)
+        ct_bytes = raw_blob
+    else:
+        if len(raw_blob) <= 16:
+            raise ValueError(f"${func_name} ciphertext payload too short")
+        iv_bytes, ct_bytes = raw_blob[:16], raw_blob[16:]
+    if not ct_bytes or len(ct_bytes) % 16 != 0:
+        raise ValueError(f"${func_name} invalid ciphertext block length")
+    try:
+        decryptor = Cipher(algorithms.AES(key_bytes), modes.CBC(iv_bytes)).decryptor()
+        padded = decryptor.update(ct_bytes) + decryptor.finalize()
+        unpadder = _padding.PKCS7(128).unpadder()
+        plain = unpadder.update(padded) + unpadder.finalize()
+        return plain.decode("utf-8")
+    except Exception as exc:
+        raise ValueError(f"${func_name} decryption failed") from exc
+
+
+def _aes_cbc_decrypt_fn(pos: list[str], kw: dict[str, str]) -> str:
+    func_name = "aes_cbc_decrypt"
+    key_raw = ""
+    cipher_raw = ""
+    iv_raw: str | None = None
+    if len(pos) == 2 and not kw:
+        key_raw, cipher_raw = pos
+    elif len(pos) == 2 and not (set(kw) - {"iv"}):
+        key_raw, cipher_raw = pos
+        iv_raw = kw.get("iv")
+    elif len(pos) == 3 and not kw:
+        key_raw, first_arg, second_arg = pos
+        key_bytes = _decode_symmetric_key(
+            key_raw,
+            allowed_sizes={16, 24, 32},
+            func_name=func_name,
+            allow_hex=True,
+        )
+        first_err: ValueError | None = None
+        try:
+            return _aes_cbc_decrypt_core(
+                key_bytes, second_arg, first_arg, func_name
+            )
+        except ValueError as exc:
+            first_err = exc
+        try:
+            return _aes_cbc_decrypt_core(
+                key_bytes, first_arg, second_arg, func_name
+            )
+        except ValueError:
+            if first_err is not None:
+                raise first_err from None
+            raise
+    elif not pos and "key" in kw:
+        key_raw = kw["key"]
+        if "iv" in kw and "cipher_b64" in kw:
+            iv_raw = kw["iv"]
+            cipher_raw = kw["cipher_b64"]
+        elif "iv" in kw and "ciphertext" in kw:
+            iv_raw = kw["iv"]
+            cipher_raw = kw["ciphertext"]
+        elif "ciphertext" in kw:
+            iv_raw = kw.get("iv")
+            cipher_raw = kw["ciphertext"]
+        elif "cipher_b64" in kw:
+            iv_raw = kw.get("iv")
+            cipher_raw = kw["cipher_b64"]
+        else:
+            raise ValueError(
+                f"${func_name} requires key and ciphertext/cipher_b64"
+            )
+    else:
+        raise ValueError(
+            f"${func_name} requires (key, ciphertext_b64[, iv]) or "
+            "(key, iv, cipher_b64)"
+        )
+    key_bytes = _decode_symmetric_key(
+        key_raw,
+        allowed_sizes={16, 24, 32},
+        func_name=func_name,
+        allow_hex=True,
+    )
+    return _aes_cbc_decrypt_core(key_bytes, cipher_raw, iv_raw, func_name)
+
+
+def _aes_gcm_encrypt_fn(pos: list[str], kw: dict[str, str]) -> str:
+    key_raw, plaintext = _pair_args(
+        pos, kw, "key", "plaintext", "aes_gcm_encrypt"
+    )
+    _check_len(key_raw, "key")
+    _check_len(plaintext, "plaintext")
+    try:
+        key_bytes = base64.b64decode(key_raw.encode("ascii"), validate=True)
+    except Exception as exc:
+        raise ValueError("$aes_gcm_encrypt invalid base64 key") from exc
+    if len(key_bytes) not in {16, 24, 32}:
+        raise ValueError(
+            "$aes_gcm_encrypt key must decode to 16, 24, or 32 bytes"
+        )
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    nonce = os.urandom(12)
+    cipher = AESGCM(key_bytes).encrypt(nonce, plaintext.encode("utf-8"), None)
+    return base64.b64encode(nonce + cipher).decode("ascii")
+
+
+def _aes_gcm_decrypt_fn(pos: list[str], kw: dict[str, str]) -> str:
+    func_name = "aes_gcm_decrypt"
+    aad_raw: Any = ""
+    key_raw = ""
+    blob_raw = ""
+    nonce_raw: str | None = None
+    if not pos and "key" in kw:
+        key_raw = kw["key"]
+        if "nonce_b64" in kw and "cipher_b64" in kw:
+            nonce_raw = _check_len(kw["nonce_b64"], "nonce_b64").strip()
+            blob_raw = _check_len(kw["cipher_b64"], "cipher_b64").strip()
+        elif "ciphertext" in kw or "cipher_b64" in kw:
+            nonce_raw = None
+            raw_blob = kw.get("ciphertext", kw.get("cipher_b64", ""))
+            blob_raw = _check_len(raw_blob, "cipher_b64").strip()
+        else:
+            raise ValueError(f"${func_name} requires ciphertext/cipher_b64")
+        aad_raw = kw.get("aad", "")
+    elif len(pos) == 4 and not kw:
+        key_raw = pos[0]
+        nonce_raw = _check_len(pos[1], "nonce_b64").strip()
+        blob_raw = _check_len(pos[2], "cipher_b64").strip()
+        aad_raw = pos[3]
+    elif len(pos) == 3 and not (set(kw) - {"aad"}):
+        key_raw = pos[0]
+        nonce_raw = _check_len(pos[1], "nonce_b64").strip()
+        blob_raw = _check_len(pos[2], "cipher_b64").strip()
+        aad_raw = kw.get("aad", "")
+    elif len(pos) == 2 and not kw:
+        key_raw = pos[0]
+        nonce_raw = None
+        blob_raw = _check_len(pos[1], "cipher_b64").strip()
+    else:
+        raise ValueError(
+            f"${func_name} requires (key, ciphertext_b64) or "
+            "(key, nonce_b64, cipher_b64[, aad])"
+        )
+    key_bytes = _decode_symmetric_key(
+        key_raw,
+        allowed_sizes={16, 24, 32},
+        func_name=func_name,
+        allow_hex=True,
+    )
+    try:
+        blob = base64.b64decode(blob_raw.encode("ascii"), validate=True)
+    except Exception as exc:
+        raise ValueError(f"${func_name} invalid base64 input") from exc
+    if nonce_raw is None:
+        if len(blob) <= 12:
+            raise ValueError(f"${func_name} ciphertext payload too short")
+        nonce, cipher_bytes = blob[:12], blob[12:]
+    else:
+        try:
+            nonce = base64.b64decode(nonce_raw.encode("ascii"), validate=True)
+        except Exception as exc:
+            raise ValueError(f"${func_name} invalid nonce") from exc
+        if not nonce:
+            raise ValueError(f"${func_name} nonce must not be empty")
+        cipher_bytes = blob
+    if not cipher_bytes:
+        raise ValueError(f"${func_name} ciphertext must not be empty")
+    aad_bytes = None if aad_raw == "" else str(aad_raw).encode("utf-8")
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    try:
+        plain = AESGCM(key_bytes).decrypt(nonce, cipher_bytes, aad_bytes)
+        return plain.decode("utf-8")
+    except Exception as exc:
+        raise ValueError(f"${func_name} decryption failed") from exc
+
+
+def _sm4_cbc_encrypt_fn(pos: list[str], kw: dict[str, str]) -> str:
+    key_raw, plaintext, iv_raw = _cbc_args(
+        pos, kw, "plaintext", "sm4_cbc_encrypt"
+    )
+    key_bytes = _decode_symmetric_key(
+        key_raw, allowed_sizes={16}, func_name="sm4_cbc_encrypt"
+    )
+    _check_len(plaintext, "plaintext")
+    if iv_raw is not None and iv_raw != "":
+        iv_bytes = _decode_iv(iv_raw, func_name="sm4_cbc_encrypt")
+    else:
+        iv_bytes = os.urandom(16)
+    ciphertext = _sm4_cbc_encrypt_bytes(
+        key_bytes, iv_bytes, plaintext.encode("utf-8")
+    )
+    if iv_raw is not None and iv_raw != "":
+        return base64.b64encode(ciphertext).decode("ascii")
+    return base64.b64encode(iv_bytes + ciphertext).decode("ascii")
+
+
+def _sm4_cbc_decrypt_from_b64(
+    key_bytes: bytes,
+    cipher_raw: str,
+    explicit_iv: str | None,
+    func_name: str,
+) -> str:
+    _check_len(cipher_raw, "ciphertext_b64")
+    try:
+        raw_blob = base64.b64decode(cipher_raw.strip().encode("ascii"), validate=True)
+    except Exception as exc:
+        raise ValueError(f"${func_name} invalid base64 ciphertext") from exc
+    if explicit_iv is not None and explicit_iv != "":
+        iv_bytes = _decode_iv(explicit_iv, func_name=func_name)
+        ct_bytes = raw_blob
+    else:
+        if len(raw_blob) <= 16:
+            raise ValueError(f"${func_name} ciphertext payload too short")
+        iv_bytes, ct_bytes = raw_blob[:16], raw_blob[16:]
+    if not ct_bytes or len(ct_bytes) % 16 != 0:
+        raise ValueError(f"${func_name} invalid ciphertext block length")
+    try:
+        return _sm4_cbc_decrypt_bytes(key_bytes, iv_bytes, ct_bytes)
+    except Exception as exc:
+        raise ValueError(f"${func_name} decryption failed") from exc
+
+
+def _sm4_cbc_decrypt_fn(pos: list[str], kw: dict[str, str]) -> str:
+    func_name = "sm4_cbc_decrypt"
+    if len(pos) == 2 and not kw:
+        key_raw, cipher_raw = pos
+        key_bytes = _decode_symmetric_key(
+            key_raw,
+            allowed_sizes={16},
+            func_name=func_name,
+            allow_hex=True,
+        )
+        return _sm4_cbc_decrypt_from_b64(
+            key_bytes, cipher_raw, None, func_name
+        )
+    if len(pos) == 2 and not (set(kw) - {"iv"}):
+        key_raw, cipher_raw = pos
+        key_bytes = _decode_symmetric_key(
+            key_raw,
+            allowed_sizes={16},
+            func_name=func_name,
+            allow_hex=True,
+        )
+        return _sm4_cbc_decrypt_from_b64(
+            key_bytes, cipher_raw, kw.get("iv"), func_name
+        )
+    if len(pos) == 3 and not kw:
+        key_raw, arg1, arg2 = pos
+        if (
+            _is_hex_string(key_raw, exact_bytes=16)
+            and _is_hex_string(arg1, exact_bytes=16)
+            and _is_hex_string(arg2, min_bytes=16)
+        ):
+            try:
+                return _sm4_cbc_decrypt_bytes(
+                    bytes.fromhex(key_raw.strip()),
+                    bytes.fromhex(arg1.strip()),
+                    bytes.fromhex(arg2.strip()),
+                )
+            except Exception as exc:
+                raise ValueError(f"${func_name} decryption failed") from exc
+        key_bytes = _decode_symmetric_key(
+            key_raw,
+            allowed_sizes={16},
+            func_name=func_name,
+            allow_hex=True,
+        )
+        first_err: ValueError | None = None
+        try:
+            return _sm4_cbc_decrypt_from_b64(
+                key_bytes, arg2, arg1, func_name
+            )
+        except ValueError as exc:
+            first_err = exc
+        try:
+            return _sm4_cbc_decrypt_from_b64(
+                key_bytes, arg1, arg2, func_name
+            )
+        except ValueError:
+            if first_err is not None:
+                raise first_err from None
+            raise
+    if not pos and kw:
+        if "key_hex" in kw and "iv_hex" in kw and "cipher_hex" in kw:
+            try:
+                return _sm4_cbc_decrypt_bytes(
+                    bytes.fromhex(kw["key_hex"].strip()),
+                    bytes.fromhex(kw["iv_hex"].strip()),
+                    bytes.fromhex(kw["cipher_hex"].strip()),
+                )
+            except Exception as exc:
+                raise ValueError(f"${func_name} decryption failed") from exc
+        kw_key = kw.get("key")
+        kw_cipher = kw.get("ciphertext")
+        if kw_cipher is None:
+            kw_cipher = kw.get("cipher_b64")
+        kw_iv = kw.get("iv")
+        if kw_key is None or kw_cipher is None:
+            raise ValueError(
+                f"${func_name} requires key/ciphertext or "
+                "key_hex/iv_hex/cipher_hex"
+            )
+        key_bytes = _decode_symmetric_key(
+            kw_key,
+            allowed_sizes={16},
+            func_name=func_name,
+            allow_hex=True,
+        )
+        return _sm4_cbc_decrypt_from_b64(
+            key_bytes, kw_cipher, kw_iv, func_name
+        )
+    raise ValueError(
+        f"${func_name} requires (key, ciphertext_b64[, iv]) or "
+        "(key_hex, iv_hex, cipher_hex)"
+    )
+
+
+def _rsa_load_public_key(pem_raw: str, func_name: str) -> Any:
+    _check_len(pem_raw, "public_key_pem")
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    try:
+        pub = serialization.load_pem_public_key(_normalize_pem(pem_raw))
+    except Exception as exc:
+        raise ValueError(f"${func_name} invalid RSA public key") from exc
+    if not isinstance(pub, rsa.RSAPublicKey):
+        raise ValueError(f"${func_name} requires an RSA public key")
+    return pub
+
+
+def _rsa_load_private_key(pem_raw: str, func_name: str) -> Any:
+    _check_len(pem_raw, "private_key_pem")
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    try:
+        priv = serialization.load_pem_private_key(
+            _normalize_pem(pem_raw), password=None
+        )
+    except Exception as exc:
+        raise ValueError(f"${func_name} invalid RSA private key") from exc
+    if not isinstance(priv, rsa.RSAPrivateKey):
+        raise ValueError(f"${func_name} requires an RSA private key")
+    return priv
+
+
+def _rsa_oaep_encrypt_fn(pos: list[str], kw: dict[str, str]) -> str:
+    pem_raw, plaintext = _pair_args(
+        pos, kw, "public_key_pem", "plaintext", "rsa_oaep_encrypt"
+    )
+    _check_len(plaintext, "plaintext")
+    pub = _rsa_load_public_key(pem_raw, "rsa_oaep_encrypt")
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+    try:
+        cipher = pub.encrypt(
+            plaintext.encode("utf-8"),
+            asym_padding.OAEP(
+                mgf=asym_padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(),
+                label=None,
+            ),
+        )
+        return base64.b64encode(cipher).decode("ascii")
+    except Exception as exc:
+        raise ValueError("$rsa_oaep_encrypt encryption failed") from exc
+
+
+def _rsa_pss_sign_fn(pos: list[str], kw: dict[str, str]) -> str:
+    pem_raw, message = _pair_args(
+        pos, kw, "private_key_pem", "message", "rsa_pss_sign"
+    )
+    _check_len(message, "message")
+    priv = _rsa_load_private_key(pem_raw, "rsa_pss_sign")
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+    try:
+        sig = priv.sign(
+            message.encode("utf-8"),
+            asym_padding.PSS(
+                mgf=asym_padding.MGF1(hashes.SHA256()),
+                salt_length=asym_padding.PSS.MAX_LENGTH,
+            ),
+            hashes.SHA256(),
+        )
+        return base64.b64encode(sig).decode("ascii")
+    except Exception as exc:
+        raise ValueError("$rsa_pss_sign signing failed") from exc
+
+
+def _rsa_pkcs1_sign_fn(pos: list[str], kw: dict[str, str]) -> str:
+    pem_raw, message = _pair_args(
+        pos, kw, "private_key_pem", "message", "rsa_pkcs1_sign"
+    )
+    _check_len(message, "message")
+    priv = _rsa_load_private_key(pem_raw, "rsa_pkcs1_sign")
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+    try:
+        sig = priv.sign(
+            message.encode("utf-8"),
+            asym_padding.PKCS1v15(),
+            hashes.SHA256(),
+        )
+        return base64.b64encode(sig).decode("ascii")
+    except Exception as exc:
+        raise ValueError("$rsa_pkcs1_sign signing failed") from exc
+
+
+def _jwt_sign_fn(pos: list[str], kw: dict[str, str]) -> str:
+    if len(pos) in {2, 3} and not kw:
+        payload_raw = pos[0]
+        secret_or_key = pos[1]
+        alg = (pos[2] if len(pos) == 3 else "HS256").strip().upper()
+    elif not pos and "payload_json" in kw and "secret_or_key" in kw:
+        payload_raw = kw["payload_json"]
+        secret_or_key = kw["secret_or_key"]
+        alg = kw.get("alg", "HS256").strip().upper()
+    else:
+        raise ValueError(
+            "$jwt_sign requires (payload_json, secret_or_key[, alg])"
+        )
+    if alg not in _JWT_ALLOWED_ALGS:
+        raise ValueError("$jwt_sign unsupported or disallowed algorithm")
+    _check_len(payload_raw, "payload_json")
+    _check_len(secret_or_key, "secret_or_key")
+    try:
+        claims = _safe_json_loads(payload_raw)
+    except ValueError as exc:
+        raise ValueError("$jwt_sign payload must be valid JSON object") from exc
+    if not isinstance(claims, dict):
+        raise ValueError("$jwt_sign payload must be a JSON object")
+    signing_key: Any = secret_or_key
+    if alg.startswith(("RS", "ES")):
+        signing_key = secret_or_key.replace("\\\\n", "\\n")
+    import jwt
+    try:
+        token = jwt.encode(claims, signing_key, algorithm=alg)
+    except Exception as exc:
+        raise ValueError("$jwt_sign signing failed") from exc
+    return token if isinstance(token, str) else token.decode("utf-8")
+
+
+def _b64_decode_text(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    normalized = cleaned.replace("-", "+").replace("_", "/")
+    remainder = len(normalized) % 4
+    if remainder == 1:
+        raise ValueError("invalid base64 length")
+    if remainder:
+        normalized = normalized + "=" * (4 - remainder)
+    try:
+        decoded = base64.b64decode(normalized.encode("ascii"), validate=True)
+        return decoded.decode("utf-8")
+    except Exception as exc:
+        raise ValueError("$b64_decode failed: invalid base64 or UTF-8 input") from exc
+
+
+def _parse_literal_ast(node: ast.AST, _depth: int = 0) -> Any:
+    if _depth > 64:
+        raise ValueError("literal nesting depth exceeds maximum limit")
+    if isinstance(node, ast.Constant):
+        if node.value is None or isinstance(node.value, (str, int, float, bool)):
+            return node.value
+        raise ValueError("unsupported literal constant")
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        operand = _parse_literal_ast(node.operand, _depth=_depth + 1)
+        if isinstance(operand, (int, float)) and not isinstance(operand, bool):
+            return -operand if isinstance(node.op, ast.USub) else +operand
+        raise ValueError("unsupported unary literal")
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [_parse_literal_ast(elt, _depth=_depth + 1) for elt in node.elts]
+    if isinstance(node, ast.Dict):
+        mapping: dict[str, Any] = {}
+        for key_node, val_node in zip(node.keys, node.values, strict=True):
+            if key_node is None:
+                raise ValueError("unsupported dict unpacking")
+            key_val = _parse_literal_ast(key_node, _depth=_depth + 1)
+            if not isinstance(key_val, str):
+                raise ValueError("literal dict keys must be strings")
+            mapping[key_val] = _parse_literal_ast(val_node, _depth=_depth + 1)
+        return mapping
+    raise ValueError("unsupported literal node")
+
+
 def _eval_func(token: str) -> str:
     m = _FUNC_RE.match(token.strip())
     if not m:
         raise ValueError(f"Unsupported function syntax: {token}")
     name = m.group(1)
     raw = (m.group(2) or "").strip()
+    if name == "calc":
+        if not raw:
+            raise ValueError("$calc requires arguments")
+        return _eval_calc(raw)
     if name == "canonical_json":
-        obj = _canonicalize_obj(json.loads(raw))
+        if not raw:
+            raise ValueError("$canonical_json requires a JSON argument")
+        obj = _canonicalize_obj(_safe_json_loads(raw))
         return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
     if name == "canonical_query":
         pairs: list[tuple[str, str]] = []
         if raw.startswith("{"):
-            for k, v in json.loads(raw).items():
+            loaded_query = _safe_json_loads(raw)
+            if not isinstance(loaded_query, dict):
+                raise ValueError("$canonical_query JSON input must be an object")
+            for k, v in loaded_query.items():
                 if v is not None:
                     pairs.append((str(k), str(v)))
         else:
-            for tok in _split_func_args(raw):
+            for tok in _split_args(raw)[0]:
                 if "=" in tok:
                     k, v = tok.split("=", 1)
                     if k.strip():
@@ -204,42 +1887,112 @@ def _eval_func(token: str) -> str:
         pairs.sort(key=lambda item: item[0])
         return "&".join(f"{k}={v}" for k, v in pairs)
 
-    args = _split_func_args(raw) if raw else []
+    allowed_kw = _ALLOWED_KWARGS.get(name, frozenset())
+    pos_args, kw_args = (
+        _split_args(raw, allowed_kwargs=allowed_kw) if raw else ([], {})
+    )
+    args = pos_args
     if _user_hooks is not None and hasattr(_user_hooks, "register_custom_functions"):
         custom_map = _user_hooks.register_custom_functions() or {}
         if name in custom_map and callable(custom_map[name]):
+            if kw_args:
+                return str(custom_map[name](*args, **kw_args))
             return str(custom_map[name](*args))
 
     if name == "timestamp":
+        if pos_args or kw_args:
+            raise ValueError("$timestamp takes no arguments")
         return str(int(time.time()))
     if name == "timestamp_ms":
+        if pos_args or kw_args:
+            raise ValueError("$timestamp_ms takes no arguments")
         return str(int(time.time() * 1000))
     if name == "uuid":
+        if pos_args or kw_args:
+            raise ValueError("$uuid takes no arguments")
         return str(uuid.uuid4())
     if name == "random_str":
-        length = int(args[0]) if args else 10
-        return "".join(random.choices(string.ascii_letters + string.digits, k=max(1, length)))
+        length_raw = (
+            pos_args[0]
+            if pos_args
+            else kw_args.get("length", str(random.randint(8, 12)))
+        )
+        length = _parse_int_arg(length_raw, "length", 1, 256)
+        return "".join(
+            random.choices(string.ascii_letters + string.digits, k=length)
+        )
     if name == "random_int":
-        lo = int(args[0]) if len(args) >= 1 else 1
-        hi = int(args[1]) if len(args) >= 2 else 1000
+        min_raw = pos_args[0] if len(pos_args) >= 1 else kw_args.get("min", "1")
+        max_raw = pos_args[1] if len(pos_args) >= 2 else kw_args.get("max", "1000")
+        lo = _parse_int_arg(min_raw, "min")
+        hi = _parse_int_arg(max_raw, "max")
+        if lo > hi:
+            raise ValueError("$random_int requires min <= max")
         return str(random.randint(lo, hi))
+    if name == "random_date":
+        fmt = pos_args[0] if pos_args else kw_args.get("fmt", "%Y-%m-%d")
+        _check_len(fmt, "fmt")
+        _validate_strftime_format(fmt, "random_date")
+        now = datetime.now(timezone.utc)
+        start = now - timedelta(days=5 * 365)
+        end = now + timedelta(days=365)
+        span = max(0, int((end - start).total_seconds()))
+        dt = start + timedelta(seconds=random.randint(0, span))
+        try:
+            return dt.strftime(fmt)
+        except ValueError as exc:
+            raise ValueError("$random_date invalid format") from exc
+    if name == "date_offset":
+        days_raw = (
+            pos_args[0] if len(pos_args) >= 1 else kw_args.get("days", "0")
+        )
+        hours_raw = (
+            pos_args[1] if len(pos_args) >= 2 else kw_args.get("hours", "0")
+        )
+        fmt = (
+            pos_args[2]
+            if len(pos_args) >= 3
+            else kw_args.get("fmt", "%Y-%m-%d")
+        )
+        days = _parse_int_arg(days_raw, "days", -36500, 36500)
+        hours = _parse_int_arg(hours_raw, "hours", -876000, 876000)
+        _check_len(fmt, "fmt")
+        _validate_strftime_format(fmt, "date_offset")
+        target = datetime.now(timezone.utc) + timedelta(days=days, hours=hours)
+        try:
+            return target.strftime(fmt)
+        except ValueError as exc:
+            raise ValueError("$date_offset invalid format") from exc
     if name == "random_email":
+        if pos_args or kw_args:
+            raise ValueError("$random_email takes no arguments")
         return f"qa_{uuid.uuid4().hex[:8]}@example.com"
     if name == "random_phone":
+        if pos_args or kw_args:
+            raise ValueError("$random_phone takes no arguments")
         return "138" + "".join(random.choices(string.digits, k=8))
-    if name == "md5" and len(args) == 1:
-        return hashlib.md5(args[0].encode("utf-8")).hexdigest()
-    if name == "sha256" and len(args) == 1:
-        return hashlib.sha256(args[0].encode("utf-8")).hexdigest()
-    if name == "hmac_sha1" and len(args) == 2:
-        return hmac.new(args[0].encode("utf-8"), args[1].encode("utf-8"), hashlib.sha1).hexdigest()
-    if name == "hmac_sha256" and len(args) == 2:
+    if name in {"md5", "sha256", "sm3"}:
+        if len(pos_args) != 1 or kw_args:
+            raise ValueError(f"${name} requires exactly 1 argument")
+        payload = _check_len(pos_args[0], "text")
+        if name == "md5":
+            return hashlib.md5(payload.encode("utf-8")).hexdigest()
+        if name == "sha256":
+            return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return _sm3_hex(payload)
+    if name in {"hmac_sha1", "hmac_sha256", "hmac_sha512"}:
+        key_raw, msg_raw = _pair_args(
+            pos_args, kw_args, "key", "msg", name
+        )
+        _check_len(key_raw, "key")
+        _check_len(msg_raw, "message")
+        digest_mod = {
+            "hmac_sha1": hashlib.sha1,
+            "hmac_sha256": hashlib.sha256,
+            "hmac_sha512": hashlib.sha512,
+        }[name]
         return hmac.new(
-            args[0].encode("utf-8"), args[1].encode("utf-8"), hashlib.sha256
-        ).hexdigest()
-    if name == "hmac_sha512" and len(args) == 2:
-        return hmac.new(
-            args[0].encode("utf-8"), args[1].encode("utf-8"), hashlib.sha512
+            key_raw.encode("utf-8"), msg_raw.encode("utf-8"), digest_mod
         ).hexdigest()
     if name == "url_encode" and len(args) == 1:
         return quote(args[0], safe="")
@@ -247,28 +2000,76 @@ def _eval_func(token: str) -> str:
         return unquote(args[0])
     if name == "base64_encode" and len(args) == 1:
         return base64.b64encode(args[0].encode("utf-8")).decode("ascii")
-    if name == "base64_decode" and len(args) == 1:
-        return base64.b64decode(args[0].encode("ascii")).decode("utf-8")
+    if name == "base64_decode":
+        if len(pos_args) != 1 or kw_args:
+            raise ValueError("$base64_decode requires exactly 1 argument")
+        payload = _check_len(pos_args[0], "text")
+        try:
+            return base64.b64decode(
+                payload.encode("ascii"), validate=True
+            ).decode("utf-8")
+        except Exception as exc:
+            raise ValueError("$base64_decode failed") from exc
     if name == "lower" and len(args) == 1:
         return args[0].lower()
     if name == "upper" and len(args) == 1:
         return args[0].upper()
     if name == "hex_to_base64" and len(args) == 1:
         return base64.b64encode(bytes.fromhex("".join(args[0].split()))).decode("ascii")
-    if name == "join" and len(args) >= 2:
-        return args[0].join(args[1:])
-    if name == "substr" and len(args) in {2, 3}:
-        start = int(args[1])
-        end = int(args[2]) if len(args) == 3 and args[2] != "" else None
-        return args[0][start:end]
-    if name == "json_get" and len(args) in {2, 3}:
-        loaded = json.loads(args[0])
-        expr = args[1] if args[1].startswith("$") else f"$.{args[1]}"
+    if name == "join":
+        if kw_args or len(pos_args) < 2:
+            raise ValueError("$join requires (sep, item1[, item2, ...])")
+        if len(pos_args) > 65:
+            raise ValueError("$join accepts at most 64 items")
+        sep = _check_len(pos_args[0], "sep")
+        parts = [_check_len(item, "item") for item in pos_args[1:]]
+        result = sep.join(parts)
+        if len(result) > _MAX_ARG_LEN:
+            raise ValueError(f"$join output exceeds maximum length {_MAX_ARG_LEN}")
+        return result
+    if name == "substr":
+        if len(pos_args) in {2, 3} and not kw_args:
+            text = pos_args[0]
+            start_raw = pos_args[1]
+            end_raw: str | None = pos_args[2] if len(pos_args) == 3 else None
+        elif not pos_args and "text" in kw_args and "start" in kw_args:
+            text = kw_args["text"]
+            start_raw = kw_args["start"]
+            end_raw = kw_args.get("end")
+        else:
+            raise ValueError("$substr requires (text, start[, end])")
+        _check_len(text, "text")
+        start = _parse_int_arg(start_raw, "start", -_MAX_ARG_LEN, _MAX_ARG_LEN)
+        if end_raw is not None and end_raw != "":
+            end = _parse_int_arg(end_raw, "end", -_MAX_ARG_LEN, _MAX_ARG_LEN)
+            return text[start:end]
+        return text[start:]
+    if name == "json_get":
+        if len(pos_args) in {2, 3} and not kw_args:
+            raw_json = pos_args[0]
+            raw_path = pos_args[1]
+            has_default = len(pos_args) == 3
+            default_val = pos_args[2] if has_default else ""
+        elif not pos_args and "json_str" in kw_args and "path" in kw_args:
+            raw_json = kw_args["json_str"]
+            raw_path = kw_args["path"]
+            has_default = "default" in kw_args
+            default_val = kw_args.get("default", "")
+        else:
+            raise ValueError("$json_get requires (json_str, path[, default])")
+        _check_len(raw_json, "json_str")
+        if not raw_path.strip() or len(raw_path) > 256:
+            raise ValueError("$json_get path must be 1..256 characters")
+        try:
+            loaded = _safe_json_loads(raw_json)
+        except ValueError as exc:
+            raise ValueError("$json_get invalid JSON input") from exc
+        expr = raw_path if raw_path.strip().startswith("$") else f"$.{raw_path}"
         vals = _jsonpath_values(loaded, expr)
         if not vals:
-            if len(args) == 3:
-                return args[2]
-            raise ValueError(f"$json_get path not found: {args[1]}")
+            if has_default:
+                return default_val
+            raise ValueError("$json_get path not found")
         v = vals[0]
         if v is None:
             return ""
@@ -276,178 +2077,125 @@ def _eval_func(token: str) -> str:
             return "true" if v else "false"
         if isinstance(v, (int, float, str)):
             return str(v)
-        return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
-    if name == "b64_decode" and len(args) == 1:
-        raw = str(args[0]).strip()
-        padded = raw + "=" * (-len(raw) % 4)
-        return base64.b64decode(
-            padded.encode("ascii"), altchars=b"-_", validate=True
-        ).decode("utf-8")
-    if name == "b64_encode" and len(args) == 1:
-        return base64.b64encode(str(args[0]).encode("utf-8")).decode("ascii")
-    if name == "json_dumps" and len(args) == 1:
-        raw = str(args[0])
+        encoded = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded) > _MAX_ARG_LEN:
+            raise ValueError(f"$json_get output exceeds maximum length {_MAX_ARG_LEN}")
+        return encoded
+    if name == "b64_decode":
+        if len(pos_args) != 1 or kw_args:
+            raise ValueError("$b64_decode requires exactly 1 argument")
+        return _b64_decode_text(str(pos_args[0]))
+    if name == "b64_encode":
+        if len(pos_args) != 1 or kw_args:
+            raise ValueError("$b64_encode requires exactly 1 argument")
+        return base64.b64encode(str(pos_args[0]).encode("utf-8")).decode("ascii")
+    if name == "json_dumps":
+        if len(pos_args) == 1 and not kw_args:
+            raw_val = pos_args[0]
+        elif not pos_args and "value" in kw_args and len(kw_args) == 1:
+            raw_val = kw_args["value"]
+        else:
+            raise ValueError("$json_dumps requires exactly 1 value argument")
+        _check_len(raw_val, "value")
+        cleaned = raw_val.strip()
+        value: Any
         try:
-            value = json.loads(raw)
-        except Exception:
-            value = raw
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    if name == "regex_extract" and len(args) in {2, 3}:
-        text = str(args[0])[:65536]
-        pattern = str(args[1])
-        if not pattern or len(pattern) > 500:
-            raise ValueError("$regex_extract invalid pattern length")
-        match = re.search(pattern, text)
+            value = _safe_json_loads(cleaned)
+        except ValueError:
+            try:
+                value = _parse_literal_ast(ast.parse(cleaned, mode="eval").body)
+            except Exception:
+                if cleaned[:1] in {"{", "[", '"'}:
+                    raise ValueError("$json_dumps invalid JSON value") from None
+                value = raw_val
+        try:
+            encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ValueError("$json_dumps value is not JSON serializable") from exc
+        if len(encoded) > _MAX_ARG_LEN:
+            raise ValueError(f"$json_dumps output exceeds maximum length {_MAX_ARG_LEN}")
+        return encoded
+    if name == "regex_extract":
+        if kw_args or len(pos_args) not in {2, 3}:
+            raise ValueError("$regex_extract requires (text, pattern[, group])")
+        text = _check_len(pos_args[0], "text")[:_MAX_REGEX_INPUT_CHARS]
+        pattern = _check_len(pos_args[1], "pattern")
+        if not pattern:
+            raise ValueError("$regex_extract pattern must not be empty")
+        if len(pattern) > _MAX_REGEX_EXPRESSION_LEN:
+            raise ValueError(
+                f"$regex_extract pattern exceeds max length ({_MAX_REGEX_EXPRESSION_LEN})"
+            )
+        if _is_unsafe_regex_pattern(pattern):
+            raise ValueError("$regex_extract rejected unsafe regex pattern")
+        try:
+            match = re.search(pattern, text)
+        except re.error as exc:
+            raise ValueError("$regex_extract invalid regex pattern") from exc
         if match is None:
             raise ValueError("$regex_extract pattern matched nothing")
-        group_arg = str(args[2]).strip() if len(args) == 3 else "0"
-        group = int(group_arg) if group_arg.lstrip("-").isdigit() else group_arg
-        return "" if match.group(group) is None else str(match.group(group))
-    if name == "hmac_sha256_b64" and len(args) == 2:
+        group_arg = str(pos_args[2]).strip() if len(pos_args) == 3 else "0"
+        if group_arg.startswith("group="):
+            group_arg = group_arg.split("=", 1)[1].strip()
+        group: int | str
+        if group_arg.lstrip("-").isdigit():
+            group = int(group_arg)
+            if group < 0:
+                raise ValueError("$regex_extract group must be non-negative")
+        else:
+            group = group_arg
+        try:
+            result = match.group(group)
+        except (IndexError, KeyError) as exc:
+            raise ValueError("$regex_extract group not found") from exc
+        return "" if result is None else str(result)
+    if name in {"hmac_sha256_b64", "hmac_sha512_b64"}:
+        secret: str
+        msg: str
+        if len(pos_args) == 2 and not kw_args:
+            secret, msg = pos_args
+        elif not pos_args and kw_args:
+            hmac_secret = kw_args.get("secret")
+            if hmac_secret is None:
+                hmac_secret = kw_args.get("key")
+            raw_msg = kw_args.get("message")
+            if raw_msg is None:
+                raw_msg = kw_args.get("msg")
+            if hmac_secret is None or raw_msg is None:
+                raise ValueError(f"${name} requires (secret, message)")
+            secret, msg = hmac_secret, raw_msg
+        else:
+            raise ValueError(f"${name} requires (secret, message)")
+        _check_len(secret, "secret")
+        _check_len(msg, "message")
+        digest_mod = (
+            hashlib.sha256 if name == "hmac_sha256_b64" else hashlib.sha512
+        )
         digest = hmac.new(
-            str(args[0]).encode("utf-8"),
-            str(args[1]).encode("utf-8"),
-            hashlib.sha256,
+            secret.encode("utf-8"), msg.encode("utf-8"), digest_mod
         ).digest()
         return base64.b64encode(digest).decode("ascii")
-    if name == "hmac_sha512_b64" and len(args) == 2:
-        digest = hmac.new(
-            str(args[0]).encode("utf-8"),
-            str(args[1]).encode("utf-8"),
-            hashlib.sha512,
-        ).digest()
-        return base64.b64encode(digest).decode("ascii")
-    if name == "aes_cbc_decrypt" and len(args) in {2, 3}:
-        from cryptography.hazmat.primitives import padding as _pkcs7
-        from cryptography.hazmat.primitives.ciphers import (
-            Cipher,
-            algorithms as _algo,
-            modes as _modes,
-        )
-        raw_key = str(args[0])
-        try:
-            key = base64.b64decode(raw_key.encode("ascii"), validate=True)
-        except Exception:
-            key = raw_key.encode("utf-8")
-        if len(key) not in {16, 24, 32}:
-            raise ValueError("$aes_cbc_decrypt invalid key")
-        def _iv_from(raw_iv: str) -> bytes:
-            try:
-                iv_b = base64.b64decode(raw_iv.encode("ascii"), validate=True)
-                if len(iv_b) == 16:
-                    return iv_b
-            except Exception:
-                pass
-            if len(raw_iv.encode("utf-8")) == 16:
-                return raw_iv.encode("utf-8")
-            raise ValueError("$aes_cbc_decrypt invalid iv")
-        if len(args) == 2:
-            blob = base64.b64decode(str(args[1]).encode("ascii"), validate=True)
-            if len(blob) <= 16:
-                raise ValueError("$aes_cbc_decrypt ciphertext too short")
-            iv_bytes, ct_bytes = blob[:16], blob[16:]
-        else:
-            a1, a2 = str(args[1]), str(args[2])
-            try:
-                iv_bytes = _iv_from(a1)
-                ct_bytes = base64.b64decode(a2.encode("ascii"), validate=True)
-                if not ct_bytes or len(ct_bytes) % 16 != 0:
-                    raise ValueError("bad block")
-            except Exception:
-                iv_bytes = _iv_from(a2)
-                ct_bytes = base64.b64decode(a1.encode("ascii"), validate=True)
-        decryptor = _algo.Cipher(
-            _algo.AES(key), _modes.CBC(iv_bytes)
-        ).decryptor()
-        padded = decryptor.update(ct_bytes) + decryptor.finalize()
-        unpadder = _pkcs7.PKCS7(128).unpadder()
-        plain = unpadder.update(padded) + unpadder.finalize()
-        return plain.decode("utf-8")
-    if name == "aes_gcm_decrypt" and len(args) in {2, 3, 4}:
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        raw_key = str(args[0])
-        try:
-            key = base64.b64decode(raw_key.encode("ascii"), validate=True)
-        except Exception:
-            key = raw_key.encode("utf-8")
-        if len(key) not in {16, 24, 32}:
-            raise ValueError("$aes_gcm_decrypt invalid key")
-        if len(args) == 2:
-            blob = base64.b64decode(str(args[1]).encode("ascii"), validate=True)
-            if len(blob) <= 12:
-                raise ValueError("$aes_gcm_decrypt ciphertext too short")
-            nonce, ct_bytes = blob[:12], blob[12:]
-            aad_bytes = None
-        else:
-            nonce = base64.b64decode(str(args[1]).encode("ascii"), validate=True)
-            ct_bytes = base64.b64decode(str(args[2]).encode("ascii"), validate=True)
-            aad_bytes = (
-                str(args[3]).encode("utf-8")
-                if len(args) == 4 and str(args[3])
-                else None
-            )
-        plain = AESGCM(key).decrypt(nonce, ct_bytes, aad_bytes)
-        return plain.decode("utf-8")
-    if name == "sm4_cbc_decrypt" and len(args) in {2, 3}:
-        from cryptography.hazmat.primitives import padding as _pkcs7
-        from cryptography.hazmat.primitives.ciphers import (
-            Cipher,
-            algorithms as _algo,
-            modes as _modes,
-        )
-        def _sm4_key(raw_key: str) -> bytes:
-            cleaned_key = raw_key.strip()
-            if len(cleaned_key) == 32:
-                try:
-                    key_b = bytes.fromhex(cleaned_key)
-                    if len(key_b) == 16:
-                        return key_b
-                except Exception:
-                    pass
-            try:
-                key_b = base64.b64decode(
-                    cleaned_key.encode("ascii"), validate=True
-                )
-                if len(key_b) == 16:
-                    return key_b
-            except Exception:
-                pass
-            return cleaned_key.encode("utf-8")
-        if len(args) == 2:
-            key = _sm4_key(str(args[0]))
-            blob = base64.b64decode(str(args[1]).encode("ascii"), validate=True)
-            iv_bytes, ct_bytes = blob[:16], blob[16:]
-        else:
-            s1, s2 = str(args[1]).strip(), str(args[2]).strip()
-            is_hex = (
-                len(s1) == 32
-                and all(c in "0123456789abcdefABCDEF" for c in s1)
-                and len(s2) >= 32
-                and len(s2) % 2 == 0
-                and all(c in "0123456789abcdefABCDEF" for c in s2)
-            )
-            if is_hex:
-                key = bytes.fromhex(str(args[0]).strip())
-                iv_bytes = bytes.fromhex(s1)
-                ct_bytes = bytes.fromhex(s2)
-            else:
-                key = _sm4_key(str(args[0]))
-                try:
-                    iv_bytes = _sm4_key(s1)
-                    ct_bytes = base64.b64decode(s2.encode("ascii"), validate=True)
-                except Exception:
-                    iv_bytes = _sm4_key(s2)
-                    ct_bytes = base64.b64decode(s1.encode("ascii"), validate=True)
-        decryptor = _algo.Cipher(
-            _algo.SM4(key), _modes.CBC(iv_bytes)
-        ).decryptor()
-        padded = decryptor.update(ct_bytes) + decryptor.finalize()
-        unpadder = _pkcs7.PKCS7(128).unpadder()
-        plain = unpadder.update(padded) + unpadder.finalize()
-        return plain.decode("utf-8")
-    raise ValueError(
-        f"Function ${name} requires ApiPilot extended runtime or hooks.register_custom_functions()"
-    )
+    if name == "aes_cbc_decrypt":
+        return _aes_cbc_decrypt_fn(pos_args, kw_args)
+    if name == "aes_cbc_encrypt":
+        return _aes_cbc_encrypt_fn(pos_args, kw_args)
+    if name == "aes_gcm_decrypt":
+        return _aes_gcm_decrypt_fn(pos_args, kw_args)
+    if name == "aes_gcm_encrypt":
+        return _aes_gcm_encrypt_fn(pos_args, kw_args)
+    if name == "sm4_cbc_decrypt":
+        return _sm4_cbc_decrypt_fn(pos_args, kw_args)
+    if name == "sm4_cbc_encrypt":
+        return _sm4_cbc_encrypt_fn(pos_args, kw_args)
+    if name == "rsa_oaep_encrypt":
+        return _rsa_oaep_encrypt_fn(pos_args, kw_args)
+    if name == "rsa_pss_sign":
+        return _rsa_pss_sign_fn(pos_args, kw_args)
+    if name == "rsa_pkcs1_sign":
+        return _rsa_pkcs1_sign_fn(pos_args, kw_args)
+    if name == "jwt_sign":
+        return _jwt_sign_fn(pos_args, kw_args)
+    raise ValueError(f"Unsupported dynamic function: ${name}")
 
 
 def _find_innermost_placeholder(text: str) -> tuple[int, int, str] | None:
@@ -889,6 +2637,425 @@ def _execute_ws_session(
     }
 
 
+def _sanitize_multipart_header_value(raw: Any) -> str:
+    parts: list[str] = []
+    for ch in str(raw or ""):
+        code = ord(ch)
+        if code == 0x7F or (code < 0x20 and ch != "\\t"):
+            continue
+        if code > 0x7E:
+            parts.append(quote(ch, safe=""))
+        else:
+            parts.append(ch)
+    return "".join(parts).strip(" \\t")
+
+
+def _decode_multipart_file_item(
+    key: str, raw_val: dict[str, Any]
+) -> tuple[str, bytes, str]:
+    filename = _sanitize_multipart_header_value(
+        raw_val.get("filename") or f"{key}.bin"
+    ) or f"{key}.bin"
+    content_type = _sanitize_multipart_header_value(
+        raw_val.get("content_type") or "application/octet-stream"
+    ) or "application/octet-stream"
+    if "content_base64" in raw_val and raw_val["content_base64"] is not None:
+        raw_b64 = str(raw_val["content_base64"])
+        if len(raw_b64) > _MAX_MULTIPART_B64_CHARS:
+            raise ValueError(
+                f"Multipart field '{key}' content_base64 exceeds max limit "
+                f"({_MAX_MULTIPART_B64_CHARS} chars)"
+            )
+        try:
+            raw_bytes = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise ValueError(
+                f"Multipart field '{key}' has invalid content_base64"
+            ) from exc
+    else:
+        text_content = raw_val.get("content")
+        raw_bytes = ("" if text_content is None else str(text_content)).encode("utf-8")
+    return filename, raw_bytes, content_type
+
+
+def _build_multipart_payload(
+    multipart_body: dict[str, Any], ctx: dict[str, Any]
+) -> tuple[dict[str, str], list[tuple[str, tuple[str, bytes, str]]]]:
+    rendered = render(multipart_body, ctx)
+    if not isinstance(rendered, dict):
+        raise ValueError("multipart_body must be an object")
+    form_fields: dict[str, str] = {}
+    file_parts: list[tuple[str, tuple[str, bytes, str]]] = []
+    for field_name, raw_val in rendered.items():
+        key = str(field_name)
+        if isinstance(raw_val, dict) and (
+            "filename" in raw_val
+            or "content" in raw_val
+            or "content_base64" in raw_val
+        ):
+            file_parts.append((key, _decode_multipart_file_item(key, raw_val)))
+        elif isinstance(raw_val, list):
+            for item in raw_val:
+                if isinstance(item, dict) and (
+                    "filename" in item
+                    or "content" in item
+                    or "content_base64" in item
+                ):
+                    file_parts.append(
+                        (key, _decode_multipart_file_item(key, item))
+                    )
+        elif raw_val is not None:
+            form_fields[key] = str(raw_val)
+    return form_fields, file_parts
+
+
+def _parse_content_disposition_filename(
+    headers_lower: dict[str, str]
+) -> str | None:
+    cd = headers_lower.get("content-disposition") or ""
+    if not cd:
+        return None
+    lower = cd.lower()
+    star_idx = lower.find("filename*=")
+    if star_idx != -1:
+        raw_star = cd[star_idx + len("filename*=") :].split(";", 1)[0].strip()
+        if "''" in raw_star:
+            raw_star = raw_star.split("''", 1)[1]
+        raw_star = unquote(raw_star.strip().strip('"'))
+        if raw_star:
+            return raw_star
+    plain_idx = lower.find("filename=")
+    if plain_idx != -1:
+        raw_plain = cd[plain_idx + len("filename=") :].split(";", 1)[0].strip()
+        if raw_plain.startswith('"') and raw_plain.endswith('"') and len(raw_plain) >= 2:
+            raw_plain = raw_plain[1:-1]
+        elif " " in raw_plain:
+            raw_plain = raw_plain.split(" ", 1)[0]
+        raw_plain = raw_plain.strip()
+        if raw_plain:
+            return raw_plain
+    return None
+
+
+def _strict_deep_equal(actual: Any, expected: Any, _depth: int = 0) -> bool:
+    if _depth > _MAX_STRICT_DEEP_EQUAL_DEPTH:
+        return False
+    if isinstance(actual, bool) != isinstance(expected, bool):
+        return False
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        if actual.keys() != expected.keys():
+            return False
+        return all(
+            _strict_deep_equal(actual[key], expected[key], _depth=_depth + 1)
+            for key in actual
+        )
+    if isinstance(actual, (list, tuple)) and isinstance(expected, (list, tuple)):
+        if isinstance(actual, tuple) != isinstance(expected, tuple):
+            return False
+        if len(actual) != len(expected):
+            return False
+        return all(
+            _strict_deep_equal(a_item, e_item, _depth=_depth + 1)
+            for a_item, e_item in zip(actual, expected, strict=True)
+        )
+    return bool(actual == expected)
+
+
+def _json_values_equal(actual: Any, expected: Any) -> bool:
+    return _strict_deep_equal(actual, expected)
+
+
+def _var_values_equal(actual: Any, expected: Any) -> bool:
+    if isinstance(actual, bool) != isinstance(expected, bool):
+        return False
+    if isinstance(actual, (dict, list, tuple)) or isinstance(
+        expected, (dict, list, tuple)
+    ):
+        return _strict_deep_equal(actual, expected)
+    if type(actual) is type(expected):
+        return bool(actual == expected)
+    if isinstance(actual, (int, float, str)) and isinstance(
+        expected, (int, float, str)
+    ):
+        return str(actual) == str(expected)
+    return bool(actual == expected)
+
+
+def _as_finite_number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            num = float(stripped)
+        except ValueError:
+            return None
+        return num if math.isfinite(num) else None
+    return None
+
+
+def _match_status_code(
+    got: int, expected: Any, *, strict_list: bool = False
+) -> bool:
+    if isinstance(expected, list):
+        allowed: list[int] = []
+        for item in expected:
+            if not isinstance(item, bool) and isinstance(item, (int, float, str)):
+                try:
+                    allowed.append(int(item))
+                except (TypeError, ValueError):
+                    if strict_list:
+                        return False
+                    continue
+        return bool(allowed) and got in allowed
+    if isinstance(expected, bool) or not isinstance(expected, (int, float, str)):
+        return False
+    try:
+        return got == int(expected)
+    except (TypeError, ValueError):
+        return False
+
+
+def _body_text(response_text: str | None, response_json: Any) -> str:
+    if response_text is not None:
+        return response_text
+    return (
+        json.dumps(response_json, ensure_ascii=False)
+        if response_json is not None
+        else ""
+    )
+
+
+def _evaluate_jsonpath_target(
+    response_json: Any, target: str
+) -> tuple[bool, Any, str | None]:
+    if response_json is None:
+        return False, None, "Response body is not valid JSON"
+    if not target:
+        return False, None, "Assertion target JSONPath is empty"
+    try:
+        matches = jsonpath_parse(target).find(response_json)
+    except Exception as exc:
+        return False, None, f"Invalid JSONPath '{target}': {exc}"
+    if not matches:
+        return False, None, f"JSONPath '{target}' matched no value"
+    return True, matches[0].value, None
+
+
+def _normalize_openapi_schema_for_jsonschema(
+    node: Any,
+    _depth: int = 0,
+    _max_depth: int = _MAX_SCHEMA_NORMALIZE_DEPTH,
+) -> Any:
+    if _depth > _max_depth:
+        return node
+    if isinstance(node, list):
+        return [
+            _normalize_openapi_schema_for_jsonschema(
+                item, _depth=_depth + 1, _max_depth=_max_depth
+            )
+            for item in node
+        ]
+    if not isinstance(node, dict):
+        return node
+    normalized: dict[str, Any] = {}
+    for key, val in node.items():
+        if key == "nullable":
+            continue
+        normalized[key] = _normalize_openapi_schema_for_jsonschema(
+            val, _depth=_depth + 1, _max_depth=_max_depth
+        )
+    if node.get("nullable") is True:
+        schema_type = normalized.get("type")
+        if isinstance(schema_type, str):
+            if schema_type != "null":
+                normalized["type"] = [schema_type, "null"]
+        elif isinstance(schema_type, list):
+            if "null" not in schema_type:
+                normalized["type"] = [*schema_type, "null"]
+        else:
+            for composite_key in ("anyOf", "oneOf"):
+                variants = normalized.get(composite_key)
+                if isinstance(variants, list):
+                    if not any(
+                        isinstance(v, dict) and v.get("type") == "null"
+                        for v in variants
+                    ):
+                        variants.append({"type": "null"})
+                    break
+    return normalized
+
+
+def _assert_safe_local_json_schema(
+    schema_obj: Any,
+    *,
+    max_depth: int = _MAX_SCHEMA_DEPTH,
+    max_nodes: int = _MAX_SCHEMA_NODES,
+) -> str | None:
+    stack: list[tuple[Any, int]] = [(schema_obj, 0)]
+    visited = 0
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            return f"JSON Schema exceeds maximum nesting depth ({max_depth})"
+        visited += 1
+        if visited > max_nodes:
+            return f"JSON Schema exceeds maximum node budget ({max_nodes})"
+        if isinstance(node, dict):
+            for ref_key in ("$ref", "$dynamicRef"):
+                if ref_key not in node:
+                    continue
+                ref_val = node[ref_key]
+                is_local_ref = (
+                    isinstance(ref_val, str)
+                    and ref_val.strip().startswith("#")
+                    and "://" not in ref_val
+                )
+                if not is_local_ref:
+                    return (
+                        f"External or unsupported JSON Schema {ref_key} "
+                        f"is forbidden: {ref_val!r}"
+                    )
+            if "pattern" in node:
+                pattern_val = node.get("pattern")
+                if isinstance(pattern_val, str):
+                    if len(pattern_val) > _MAX_REGEX_EXPRESSION_LEN:
+                        return (
+                            "JSON Schema rejected regex pattern exceeding maximum "
+                            f"length ({_MAX_REGEX_EXPRESSION_LEN}) in 'pattern'"
+                        )
+                    if _is_unsafe_regex_pattern(pattern_val):
+                        return "JSON Schema rejected unsafe regex pattern in 'pattern'"
+            if "patternProperties" in node:
+                pat_props = node.get("patternProperties")
+                if isinstance(pat_props, dict):
+                    if len(pat_props) > max_nodes:
+                        return f"JSON Schema exceeds maximum node budget ({max_nodes})"
+                    for pat_key in pat_props:
+                        key_text = str(pat_key)
+                        if len(key_text) > _MAX_REGEX_EXPRESSION_LEN:
+                            return (
+                                "JSON Schema rejected regex pattern exceeding maximum "
+                                f"length ({_MAX_REGEX_EXPRESSION_LEN}) in "
+                                "'patternProperties'"
+                            )
+                        if _is_unsafe_regex_pattern(key_text):
+                            return (
+                                "JSON Schema rejected unsafe regex pattern in "
+                                "'patternProperties'"
+                            )
+            for child in node.values():
+                stack.append((child, depth + 1))
+        elif isinstance(node, list):
+            for child in node:
+                stack.append((child, depth + 1))
+    return None
+
+
+def _resolve_json_schema_for_assertion(
+    expected: Any,
+    status_code: int,
+    endpoint_response_schema: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    raw_schema: dict[str, Any] | None = None
+    if isinstance(expected, dict) and expected:
+        raw_schema = expected
+    else:
+        if (
+            expected is not None
+            and expected != ""
+            and expected != "endpoint"
+            and expected != {}
+        ):
+            return None, f"Invalid json_schema expected value: {expected!r}"
+        if (
+            not isinstance(endpoint_response_schema, dict)
+            or not endpoint_response_schema
+        ):
+            return None, "No response_schema available on endpoint or assertion expected"
+        responses = endpoint_response_schema.get("responses")
+        error_responses = endpoint_response_schema.get("error_responses")
+        for source_map in (responses, error_responses):
+            if not isinstance(source_map, dict):
+                continue
+            for candidate_code in (
+                str(status_code),
+                str(endpoint_response_schema.get("status_code", "")),
+                "default",
+            ):
+                if not candidate_code:
+                    continue
+                entry = source_map.get(candidate_code)
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("schema"), dict)
+                    and entry["schema"]
+                ):
+                    raw_schema = entry["schema"]
+                    break
+            if raw_schema is not None:
+                break
+        if raw_schema is None:
+            primary_schema = endpoint_response_schema.get("schema")
+            if isinstance(primary_schema, dict) and primary_schema:
+                raw_schema = primary_schema
+            elif (
+                "type" in endpoint_response_schema
+                or "properties" in endpoint_response_schema
+            ):
+                raw_schema = endpoint_response_schema
+            else:
+                return (
+                    None,
+                    "Endpoint response_schema contains no JSON Schema definition",
+                )
+    safety_err = _assert_safe_local_json_schema(raw_schema)
+    if safety_err is not None:
+        return None, safety_err
+    return _normalize_openapi_schema_for_jsonschema(raw_schema), None
+
+
+_NUM_OPS: dict[str, tuple[Any, str]] = {
+    "eq": (lambda a, b: a == b, "equal to"),
+    "gt": (lambda a, b: a > b, "greater than"),
+    "gte": (lambda a, b: a >= b, "greater than or equal to"),
+    "lt": (lambda a, b: a < b, "less than"),
+    "lte": (lambda a, b: a <= b, "less than or equal to"),
+}
+_LOAD_METRIC_MAP: dict[str, tuple[str, str]] = {
+    "p95_latency_lt": ("p95_ms", "lt"),
+    "p99_latency_lt": ("p99_ms", "lt"),
+    "error_rate_lt": ("error_rate", "lt"),
+    "rps_gt": ("rps", "gt"),
+    "success_count_lte": ("success_count", "lte"),
+}
+_TYPE_NAME_MAP = {
+    bool: "boolean",
+    int: "integer",
+    float: "number",
+    str: "string",
+    list: "array",
+    dict: "object",
+}
+_ALLOWED_JSON_TYPES = frozenset(
+    {
+        "string",
+        "integer",
+        "number",
+        "boolean",
+        "array",
+        "object",
+        "null",
+        "not_null",
+    }
+)
+
+
 def _parse_exists_expected(expected: Any) -> bool:
     if expected is None:
         return True
@@ -983,49 +3150,143 @@ def extract_vars(
     ws_concat_text: str | None = None,
 ) -> None:
     for rule in rules or []:
-        var_name = rule.get("var_name")
+        if not isinstance(rule, dict):
+            continue
+        var_name = str(rule.get("var_name") or "").strip()
         if not var_name:
             continue
-        source = str(rule.get("source") or "json")
-        expr = str(rule.get("expression") or rule.get("jsonpath") or "")
-        match_mode = str(rule.get("match_mode") or "first")
+        source = str(rule.get("source") or "json").strip().lower()
+        expr = str(rule.get("expression") or rule.get("jsonpath") or "").strip()
+        match_mode = str(rule.get("match_mode") or "first").strip().lower()
+        if match_mode not in {"first", "all", "count", "last"}:
+            match_mode = "first"
         found: list[Any] = []
+        validation_error: str | None = None
+        extract_error: str | None = None
         if source == "json":
-            found = _jsonpath_values(resp_json, expr)
+            if resp_json is None:
+                extract_error = f"Extract '{var_name}': response body is not valid JSON"
+            elif not expr:
+                extract_error = f"Extract '{var_name}': empty JSONPath expression"
+            else:
+                try:
+                    found = _jsonpath_values(resp_json, expr)
+                except Exception as exc:
+                    extract_error = (
+                        f"Extract '{var_name}': invalid JSONPath '{expr}': {exc}"
+                    )
         elif source == "header":
-            val = resp.headers.get(expr)
-            if val is not None:
-                found = [val]
+            if not expr:
+                extract_error = f"Extract '{var_name}': empty header name"
+            else:
+                headers_lower = {
+                    str(k).strip().lower(): str(v) for k, v in resp.headers.items()
+                }
+                if expr.lower() in headers_lower:
+                    found = [headers_lower[expr.lower()]]
         elif source == "cookie":
-            val = resp.cookies.get(expr)
-            if val is not None:
-                found = [val]
+            if not expr:
+                extract_error = f"Extract '{var_name}': empty cookie name"
+            else:
+                try:
+                    val = resp.cookies.get(expr)
+                except RuntimeError:
+                    val = None
+                if val is None:
+                    for sc in resp.headers.get_list("set-cookie"):
+                        first_pair = sc.split(";", 1)[0].strip()
+                        if "=" in first_pair:
+                            ck_name, ck_val = first_pair.split("=", 1)
+                            if ck_name.strip() == expr:
+                                val = ck_val.strip()
+                                break
+                if val is not None:
+                    found = [val]
         elif source == "regex":
-            m = re.search(expr, resp.text)
-            if m:
-                found = [m.group(1) if m.groups() else m.group(0)]
+            if not expr:
+                validation_error = f"Extract '{var_name}': empty regex pattern"
+            elif len(expr) > _MAX_REGEX_EXPRESSION_LEN:
+                validation_error = (
+                    f"Extract '{var_name}': regex pattern exceeds max length "
+                    f"({_MAX_REGEX_EXPRESSION_LEN})"
+                )
+            elif _is_unsafe_regex_pattern(expr):
+                validation_error = (
+                    f"Extract '{var_name}': rejected regex with unsafe "
+                    "nested quantifiers"
+                )
+            else:
+                try:
+                    m = re.search(expr, resp.text[:_MAX_REGEX_INPUT_CHARS])
+                except re.error as exc:
+                    validation_error = (
+                        f"Extract '{var_name}': invalid regex '{expr}': {exc}"
+                    )
+                else:
+                    if m:
+                        group_val = (
+                            m.group(1)
+                            if m.lastindex and m.lastindex >= 1
+                            else m.group(0)
+                        )
+                        found = [group_val]
         elif source == "text":
             expr_low = expr.lower()
             if expr_low == "sse_concat":
                 if sse_concat_text is not None:
                     found = [sse_concat_text]
+                else:
+                    extract_error = (
+                        f"Extract '{var_name}': sse_concat requires stream_mode='sse'"
+                    )
             elif expr_low == "ws_concat":
                 if ws_concat_text is not None:
                     found = [ws_concat_text]
+                else:
+                    extract_error = (
+                        f"Extract '{var_name}': ws_concat requires websocket request"
+                    )
             else:
                 found = [resp.text.strip() if expr_low == "strip" else resp.text]
+        elif source == "binary":
+            key_expr = (expr or "sha256").strip().lower()
+            if key_expr == "sha256":
+                found = [hashlib.sha256(resp.content).hexdigest()]
+            elif key_expr == "byte_length":
+                found = [len(resp.content)]
+            elif key_expr == "filename":
+                headers_lower = {
+                    str(k).strip().lower(): str(v)
+                    for k, v in resp.headers.items()
+                }
+                fname = _parse_content_disposition_filename(headers_lower)
+                if fname:
+                    found = [fname]
+            else:
+                validation_error = (
+                    f"Extract '{var_name}': unsupported binary expression "
+                    f"'{expr}'"
+                )
+        else:
+            validation_error = (
+                f"Extract '{var_name}': unsupported extract source '{source}'"
+            )
+        if validation_error is not None:
+            raise ValueError(validation_error)
+        if match_mode == "count" and extract_error is None:
+            ctx[var_name] = len(found)
+            continue
         if not found:
             if "default" in rule and rule["default"] is not None:
                 ctx[var_name] = rule["default"]
             elif rule.get("required"):
                 raise AssertionError(
-                    f"Required extract var {var_name!r} not found ({source}:{expr})"
+                    extract_error
+                    or f"Required extract var {var_name!r} not found ({source}:{expr})"
                 )
             continue
         if match_mode == "all":
             ctx[var_name] = found
-        elif match_mode == "count":
-            ctx[var_name] = len(found)
         elif match_mode == "last":
             ctx[var_name] = found[-1]
         else:
@@ -1041,130 +3302,549 @@ def check_assertions(
     repeat_statuses: list[int] | None = None,
     sse_metrics: dict[str, Any] | None = None,
     ws_metrics: dict[str, Any] | None = None,
+    load_metrics: dict[str, Any] | None = None,
+    repeat_responses_json: list[Any] | None = None,
+    endpoint_response_schema: dict[str, Any] | None = None,
 ) -> None:
+    headers_lower = {
+        str(k).strip().lower(): str(v) for k, v in resp.headers.items()
+    }
     for rule in assertions or []:
+        if not isinstance(rule, dict):
+            raise AssertionError(f"Invalid assertion rule: {rule!r}")
         a_type = rule.get("type")
         target = str(render(rule.get("target", ""), ctx))
         expected = render(rule.get("expected"), ctx)
         if a_type == "status_code":
-            if isinstance(expected, list):
-                assert resp.status_code in expected, f"status {resp.status_code} not in {expected}"
-            else:
-                assert resp.status_code == expected, f"status {resp.status_code} != {expected}"
+            norm_exp: Any = expected
+            if isinstance(expected, str) and expected.strip().startswith("["):
+                try:
+                    parsed_codes = _safe_json_loads(expected)
+                    if isinstance(parsed_codes, list):
+                        norm_exp = parsed_codes
+                except ValueError:
+                    pass
+            assert _match_status_code(resp.status_code, norm_exp), (
+                f"Expected status_code {expected!r}, got {resp.status_code}"
+            )
         elif a_type == "jsonpath_eq":
-            vals = _jsonpath_values(resp_json, target)
-            assert vals and vals[0] == expected, f"{target}: {vals} != {expected}"
+            matched, actual, err = _evaluate_jsonpath_target(resp_json, target)
+            assert matched, err or "JSONPath lookup failed"
+            assert _json_values_equal(actual, expected), (
+                f"JSONPath '{target}' expected {expected!r}, got {actual!r}"
+            )
         elif a_type == "jsonpath_ne":
-            vals = _jsonpath_values(resp_json, target)
-            assert vals and vals[0] != expected, f"{target}: {vals} == {expected}"
+            matched, actual, err = _evaluate_jsonpath_target(resp_json, target)
+            assert matched, err or "JSONPath lookup failed"
+            assert not _json_values_equal(actual, expected), (
+                f"JSONPath '{target}' expected not equal to {expected!r}, "
+                f"got {actual!r}"
+            )
         elif a_type == "jsonpath_in":
-            vals = _jsonpath_values(resp_json, target)
-            assert vals and isinstance(expected, list) and any(
-                vals[0] == item and not (isinstance(vals[0], bool) ^ isinstance(item, bool))
-                for item in expected
-            ), f"{target}: {vals} not in {expected}"
-        elif a_type == "jsonpath_exists":
-            vals = _jsonpath_values(resp_json, target)
-            want_exists = _parse_exists_expected(expected)
-            assert bool(vals) == want_exists, (
-                f"{target} existence expected {want_exists}, got {bool(vals)}"
+            matched, actual, err = _evaluate_jsonpath_target(resp_json, target)
+            assert matched, err or "JSONPath lookup failed"
+            assert isinstance(expected, list) and bool(expected), (
+                f"jsonpath_in requires a non-empty list as expected, got {expected!r}"
+            )
+            assert any(_json_values_equal(actual, item) for item in expected), (
+                f"JSONPath '{target}' value {actual!r} not in expected set {expected!r}"
             )
         elif a_type == "jsonpath_contains":
-            vals = _jsonpath_values(resp_json, target)
-            assert vals and str(expected) in str(vals[0]), (
-                f"{target}: {vals} does not contain {expected}"
+            matched, actual, err = _evaluate_jsonpath_target(resp_json, target)
+            assert matched, err or "JSONPath lookup failed"
+            contains_ok = False
+            if isinstance(actual, str):
+                contains_ok = str(expected) in actual
+            elif isinstance(actual, (list, tuple, set)):
+                contains_ok = any(
+                    _json_values_equal(item, expected) for item in actual
+                )
+            elif isinstance(actual, dict):
+                contains_ok = (
+                    all(
+                        k in actual and _json_values_equal(actual[k], v)
+                        for k, v in expected.items()
+                    )
+                    if isinstance(expected, dict)
+                    else expected in actual
+                )
+            else:
+                raise AssertionError(
+                    f"JSONPath '{target}' value of type {type(actual).__name__} "
+                    "does not support contains check"
+                )
+            assert contains_ok, (
+                f"JSONPath '{target}' value {actual!r} does not contain {expected!r}"
             )
-        elif a_type == "response_time_lt":
-            assert duration_ms < float(expected), f"duration {duration_ms}ms >= {expected}ms"
-        elif a_type == "header_eq":
-            actual = resp.headers.get(target)
-            assert actual == str(expected), f"header {target}: {actual!r} != {expected!r}"
-        elif a_type == "header_exists":
+        elif a_type == "jsonpath_exists":
             want_exists = _parse_exists_expected(expected)
-            has_hdr = target.lower() in {k.lower() for k in resp.headers}
-            assert has_hdr == want_exists, (
-                f"header {target} existence expected {want_exists}, got {has_hdr}"
+            if resp_json is None:
+                passed = not want_exists
+                assert passed, "Response body is not valid JSON"
+            elif not target:
+                raise AssertionError("Assertion target JSONPath is empty")
+            else:
+                try:
+                    actual_exists = bool(jsonpath_parse(target).find(resp_json))
+                except Exception as exc:
+                    raise AssertionError(
+                        f"Invalid JSONPath '{target}': {exc}"
+                    ) from None
+                assert actual_exists is want_exists, (
+                    f"JSONPath '{target}' existence expected {want_exists}, "
+                    f"got {actual_exists}"
+                )
+        elif a_type == "response_time_lt":
+            if isinstance(expected, bool) or not isinstance(
+                expected, (int, float, str)
+            ):
+                raise AssertionError(
+                    f"Invalid response_time_lt threshold: {expected!r}"
+                )
+            try:
+                exp_float = float(expected)
+            except (TypeError, ValueError):
+                raise AssertionError(
+                    f"Invalid response_time_lt threshold: {expected!r}"
+                ) from None
+            assert float(duration_ms) < exp_float, (
+                f"Response time {duration_ms}ms was not less than {expected}ms"
             )
-        elif a_type == "header_contains":
-            actual = resp.headers.get(target, "")
-            assert str(expected) in actual, f"header {target}: {actual!r} lacks {expected!r}"
-        elif a_type == "body_contains":
-            assert str(expected) in resp.text, f"body lacks {expected!r}"
+        elif a_type == "json_schema":
+            schema_obj, schema_err = _resolve_json_schema_for_assertion(
+                expected, resp.status_code, endpoint_response_schema
+            )
+            assert schema_err is None and schema_obj is not None, (
+                schema_err or "Missing JSON Schema"
+            )
+            if target.strip() and target.strip() != "$":
+                matched, target_data, lookup_err = _evaluate_jsonpath_target(
+                    resp_json, target
+                )
+                assert matched, lookup_err or "JSONPath lookup failed"
+            elif resp_json is None:
+                raise AssertionError("Response body is not valid JSON")
+            else:
+                target_data = resp_json
+            safety_err = _assert_safe_local_json_schema(schema_obj)
+            assert safety_err is None, safety_err or "Unsafe JSON Schema"
+            from jsonschema import Draft202012Validator
+            from jsonschema.exceptions import SchemaError
+            from referencing import Registry
+            from referencing.exceptions import Unresolvable
+            try:
+                Draft202012Validator.check_schema(schema_obj)
+                validator = Draft202012Validator(
+                    schema_obj, registry=Registry()
+                )
+                schema_errors = sorted(
+                    validator.iter_errors(target_data),
+                    key=lambda err: list(err.path),
+                )
+            except SchemaError as exc:
+                raise AssertionError(
+                    f"Invalid JSON Schema definition: {exc.message}"
+                ) from None
+            except (Unresolvable, RecursionError) as exc:
+                raise AssertionError(
+                    f"JSON Schema resolution failed: {exc}"
+                ) from None
+            if schema_errors:
+                first_err = schema_errors[0]
+                err_path = ".".join(str(p) for p in first_err.path) or "$"
+                raise AssertionError(
+                    f"JSON Schema mismatch at '{err_path}': {first_err.message}"
+                )
+        elif a_type in {"header_eq", "header_exists", "header_contains"}:
+            header_name = target.strip()
+            assert header_name, "Assertion target header name is empty"
+            if a_type == "header_exists":
+                want_exists = _parse_exists_expected(expected)
+                has_hdr = target.lower() in {k.lower() for k in resp.headers}
+                assert has_hdr == want_exists, (
+                    f"Header '{header_name}' existence expected {want_exists}, "
+                    f"got {has_hdr}"
+                )
+            elif header_name.lower() not in headers_lower:
+                raise AssertionError(f"Response header '{header_name}' not found")
+            else:
+                actual_hdr = headers_lower[header_name.lower()]
+                exp_s = "" if expected is None else str(expected)
+                if a_type == "header_eq":
+                    assert actual_hdr == exp_s, (
+                        f"Header '{header_name}' expected {exp_s!r}, "
+                        f"got {actual_hdr!r}"
+                    )
+                else:
+                    assert exp_s.lower() in actual_hdr.lower(), (
+                        f"Header '{header_name}' value {actual_hdr!r} "
+                        f"does not contain {exp_s!r}"
+                    )
         elif a_type == "body_not_contains":
-            assert str(expected) not in resp.text, f"body unexpectedly contains {expected!r}"
-        elif a_type == "jsonpath_len_eq":
-            vals = _jsonpath_values(resp_json, target)
-            assert vals and len(vals[0]) == int(expected), f"{target} len != {expected}"
-        elif a_type == "jsonpath_len_gte":
-            vals = _jsonpath_values(resp_json, target)
-            assert vals and len(vals[0]) >= int(expected), f"{target} len < {expected}"
-        elif a_type == "jsonpath_len_lte":
-            vals = _jsonpath_values(resp_json, target)
-            assert vals and len(vals[0]) <= int(expected), f"{target} len > {expected}"
-        elif a_type == "jsonpath_gt":
-            vals = _jsonpath_values(resp_json, target)
-            assert vals and float(vals[0]) > float(expected), f"{target} <= {expected}"
-        elif a_type == "jsonpath_gte":
-            vals = _jsonpath_values(resp_json, target)
-            assert vals and float(vals[0]) >= float(expected), f"{target} < {expected}"
-        elif a_type == "jsonpath_lt":
-            vals = _jsonpath_values(resp_json, target)
-            assert vals and float(vals[0]) < float(expected), f"{target} >= {expected}"
-        elif a_type == "jsonpath_lte":
-            vals = _jsonpath_values(resp_json, target)
-            assert vals and float(vals[0]) <= float(expected), f"{target} > {expected}"
-        elif a_type == "repeat_statuses_eq" and repeat_statuses is not None:
-            assert repeat_statuses == expected, f"repeat statuses {repeat_statuses} != {expected}"
+            eff_text = _body_text(resp.text, resp_json)
+            if isinstance(expected, list):
+                needles = [
+                    str(item)
+                    for item in expected
+                    if item is not None and str(item)
+                ]
+            elif expected is not None and str(expected):
+                needles = [str(expected)]
+            else:
+                needles = []
+            assert needles, (
+                "body_not_contains requires non-empty forbidden substring(s)"
+            )
+            lowered = eff_text.lower()
+            hits = [n for n in needles if n.lower() in lowered]
+            assert not hits, (
+                "Response body contains forbidden leak/error pattern(s): "
+                + ", ".join(repr(x) for x in hits)
+            )
+        elif a_type == "body_contains":
+            eff_text = _body_text(resp.text, resp_json)
+            needle = "" if expected is None else str(expected)
+            assert needle, "body_contains requires a non-empty expected substring"
+            assert needle in eff_text, f"Response body does not contain {needle!r}"
+        elif a_type in {"jsonpath_all_eq", "jsonpath_any_eq"}:
+            if resp_json is None:
+                raise AssertionError("Response body is not valid JSON")
+            assert target, "Assertion target JSONPath is empty"
+            try:
+                values = [
+                    m.value for m in jsonpath_parse(target).find(resp_json)
+                ]
+            except Exception as exc:
+                raise AssertionError(
+                    f"Invalid JSONPath '{target}': {exc}"
+                ) from None
+            assert values, f"JSONPath '{target}' matched no elements"
+            fn = all if a_type == "jsonpath_all_eq" else any
+            desc = (
+                "all elements"
+                if a_type == "jsonpath_all_eq"
+                else "at least one element"
+            )
+            assert fn(_json_values_equal(v, expected) for v in values), (
+                f"JSONPath '{target}' expected {desc} == {expected!r}, "
+                f"got {values!r}"
+            )
+        elif a_type in {
+            "jsonpath_len_eq",
+            "jsonpath_len_gte",
+            "jsonpath_len_lte",
+        }:
+            matched, value, err = _evaluate_jsonpath_target(resp_json, target)
+            assert matched, err or "JSONPath lookup failed"
+            if not isinstance(value, (list, dict, str)):
+                raise AssertionError(
+                    f"JSONPath '{target}' value of type "
+                    f"{type(value).__name__} has no length"
+                )
+            actual_len = len(value)
+            exp_num = _as_finite_number(expected)
+            assert exp_num is not None and exp_num.is_integer(), (
+                f"Invalid integer length threshold {expected!r} for {a_type}"
+            )
+            op_fn, op_txt = _NUM_OPS[a_type.removeprefix("jsonpath_len_")]
+            assert op_fn(actual_len, int(exp_num)), (
+                f"JSONPath '{target}' length {actual_len} was not {op_txt} "
+                f"{int(exp_num)}"
+            )
+        elif a_type == "jsonpath_regex":
+            matched, value, err = _evaluate_jsonpath_target(resp_json, target)
+            assert matched, err or "JSONPath lookup failed"
+            pattern = "" if expected is None else str(expected)
+            assert pattern, "jsonpath_regex requires a non-empty regex pattern"
+            assert len(pattern) <= _MAX_REGEX_EXPRESSION_LEN, (
+                f"Regex pattern exceeds max length ({_MAX_REGEX_EXPRESSION_LEN})"
+            )
+            assert not _is_unsafe_regex_pattern(pattern), (
+                "Rejected regex with unsafe nested quantifiers"
+            )
+            assert isinstance(value, str), (
+                f"JSONPath '{target}' value of type {type(value).__name__} "
+                "cannot match regex"
+            )
+            try:
+                passed_regex = (
+                    re.search(pattern, value[:_MAX_REGEX_INPUT_CHARS]) is not None
+                )
+            except re.error as exc:
+                raise AssertionError(
+                    f"Invalid regex '{pattern}': {exc}"
+                ) from None
+            assert passed_regex, (
+                f"JSONPath '{target}' value {value!r} did not match regex "
+                f"{pattern!r}"
+            )
+        elif a_type == "jsonpath_type":
+            matched, value, err = _evaluate_jsonpath_target(resp_json, target)
+            assert matched, err or "JSONPath lookup failed"
+            exp_type = str(expected or "").strip().lower()
+            actual_type = (
+                "null"
+                if value is None
+                else _TYPE_NAME_MAP.get(type(value), type(value).__name__)
+            )
+            assert exp_type in _ALLOWED_JSON_TYPES, (
+                f"Unsupported jsonpath_type expected value: {expected!r}"
+            )
+            passed_type = (
+                value is not None
+                if exp_type == "not_null"
+                else (
+                    actual_type in {"integer", "number"}
+                    if exp_type == "number"
+                    else actual_type == exp_type
+                )
+            )
+            assert passed_type, (
+                f"JSONPath '{target}' expected type '{exp_type}', "
+                f"got '{actual_type}'"
+            )
+        elif a_type == "binary_sha256_eq":
+            exp_hex = str(expected or "").strip().lower()
+            assert exp_hex, (
+                "binary_sha256_eq requires an expected SHA-256 hex digest"
+            )
+            actual_sha = hashlib.sha256(resp.content).hexdigest()
+            assert actual_sha == exp_hex, (
+                f"Binary SHA-256 expected {exp_hex!r}, got {actual_sha!r}"
+            )
+        elif a_type == "binary_size_gte":
+            exp_num = _as_finite_number(expected)
+            assert exp_num is not None and exp_num >= 0, (
+                f"Invalid binary_size_gte threshold: {expected!r}"
+            )
+            actual_size = len(resp.content)
+            assert float(actual_size) >= exp_num, (
+                f"Response byte size {actual_size} was less than {expected!r}"
+            )
+        elif a_type == "repeat_statuses_eq":
+            statuses = list(repeat_statuses or [])
+            assert len(statuses) >= 2, (
+                "repeat_statuses_eq requires repeat >= 2 execution"
+            )
+            assert isinstance(expected, list) and len(expected) == len(statuses), (
+                f"repeat_statuses_eq expected sequence length {len(statuses)}, "
+                f"got {expected!r}"
+            )
+            bad_idx = next(
+                (
+                    i
+                    for i, (g, e) in enumerate(
+                        zip(statuses, expected, strict=True)
+                    )
+                    if not _match_status_code(g, e, strict_list=True)
+                ),
+                None,
+            )
+            assert bad_idx is None, (
+                f"Repeat attempt #{bad_idx + 1} expected status "
+                f"{expected[bad_idx]!r}, got {statuses[bad_idx]}"
+            )
+        elif a_type == "repeat_consistent_jsonpath":
+            statuses = list(repeat_statuses or [])
+            resp_jsons = list(repeat_responses_json or [])
+            assert len(statuses) >= 2 and len(resp_jsons) >= 2, (
+                "repeat_consistent_jsonpath requires repeat >= 2 execution"
+            )
+            assert target.strip(), "Assertion target JSONPath is empty"
+            ok_indices = [
+                i for i, code in enumerate(statuses) if 200 <= code < 300
+            ]
+            assert ok_indices, (
+                "repeat_consistent_jsonpath found no 2xx responses across repeat: "
+                f"{statuses!r}"
+            )
+            vals: list[Any] = []
+            for idx in ok_indices:
+                rj = resp_jsons[idx] if idx < len(resp_jsons) else None
+                matched, val, lookup_err = _evaluate_jsonpath_target(rj, target)
+                if not matched:
+                    raise AssertionError(f"Repeat #{idx + 1}: {lookup_err}")
+                vals.append(val)
+            if len(ok_indices) >= 2:
+                assert all(
+                    _json_values_equal(vals[0], item) for item in vals[1:]
+                ), f"Repeat responses for '{target}' were inconsistent: {vals!r}"
+            else:
+                non_ok = [
+                    c for i, c in enumerate(statuses) if i not in ok_indices
+                ]
+                if str(expected or "").strip().lower() == "strict":
+                    raise AssertionError(
+                        "Strict repeat consistency expected all 2xx, "
+                        f"got {statuses!r}"
+                    )
+                assert ok_indices[0] == 0 and all(
+                    c in {304, 400, 409, 422} for c in non_ok
+                ), (
+                    "Repeat responses did not stay consistent or reject "
+                    f"duplicates cleanly: {statuses!r}"
+                )
+        elif a_type in {
+            "jsonpath_gt",
+            "jsonpath_gte",
+            "jsonpath_lt",
+            "jsonpath_lte",
+        }:
+            matched, value, err = _evaluate_jsonpath_target(resp_json, target)
+            assert matched, err or "JSONPath lookup failed"
+            a_num = _as_finite_number(value)
+            e_num = _as_finite_number(expected)
+            assert a_num is not None, (
+                f"JSONPath '{target}' value {value!r} is not a finite number "
+                f"for {a_type}"
+            )
+            assert e_num is not None, (
+                f"Invalid numeric threshold {expected!r} for {a_type}"
+            )
+            op_fn, op_desc = _NUM_OPS[a_type.removeprefix("jsonpath_")]
+            assert op_fn(a_num, e_num), (
+                f"JSONPath '{target}' value {value!r} was not {op_desc} "
+                f"{expected!r}"
+            )
+        elif a_type in _LOAD_METRIC_MAP:
+            metrics = load_metrics if isinstance(load_metrics, dict) else {}
+            metric_key, op = _LOAD_METRIC_MAP[a_type]
+            assert metric_key in metrics, (
+                f"Load metric '{metric_key}' not available "
+                "(requires load_profile)"
+            )
+            metric_val = metrics[metric_key]
+            a_num = _as_finite_number(metric_val)
+            e_num = _as_finite_number(expected)
+            assert a_num is not None and e_num is not None, (
+                f"Invalid numeric values for {a_type}: "
+                f"actual={metric_val!r}, expected={expected!r}"
+            )
+            op_fn, op_desc = _NUM_OPS[op]
+            assert op_fn(a_num, e_num), (
+                f"{metric_key}={a_num} was not {op_desc} {e_num}"
+            )
         elif a_type == "ttfb_lt":
             actual_ttfb: Any = None
+            ttfb_source: str | None = None
             ws_info = _resolve_ws_metrics(ws_metrics)
             if sse_metrics is not None and sse_metrics.get("ttfb_ms") is not None:
+                ttfb_source = "SSE"
                 actual_ttfb = sse_metrics.get("ttfb_ms")
             elif ws_info is not None and ws_info.get("ttfb_ms") is not None:
+                ttfb_source = "WebSocket"
                 actual_ttfb = ws_info.get("ttfb_ms")
-            assert actual_ttfb is not None, (
-                "ttfb_lt requires stream_mode='sse' or websocket"
+            assert ttfb_source is not None, (
+                "TTFB metric 'ttfb_ms' not available "
+                "(requires stream_mode='sse' or websocket)"
             )
-            assert float(actual_ttfb) < float(expected), (
-                f"ttfb {actual_ttfb}ms >= {expected}ms"
+            a_num = _as_finite_number(actual_ttfb)
+            e_num = _as_finite_number(expected)
+            assert a_num is not None and e_num is not None and e_num > 0, (
+                f"Invalid ttfb_lt threshold: {expected!r}"
+            )
+            assert a_num < e_num, (
+                f"{ttfb_source} TTFB {a_num}ms was not less than {e_num}ms"
             )
         elif a_type == "sse_event_count_gte":
-            assert sse_metrics is not None, "sse_event_count_gte requires stream_mode='sse'"
-            assert int(sse_metrics.get("event_count") or 0) >= int(expected), (
-                f"sse event_count {sse_metrics.get('event_count')} < {expected}"
+            assert (
+                isinstance(sse_metrics, dict)
+                and sse_metrics.get("event_count") is not None
+            ), (
+                "SSE metric 'event_count' not available "
+                "(requires stream_mode='sse')"
+            )
+            actual_count = int(sse_metrics["event_count"])
+            e_num = _as_finite_number(expected)
+            assert e_num is not None and e_num >= 0 and e_num.is_integer(), (
+                f"Invalid integer threshold for sse_event_count_gte: {expected!r}"
+            )
+            assert actual_count >= int(e_num), (
+                f"SSE event_count {actual_count} was less than {int(e_num)}"
             )
         elif a_type == "sse_any_data_contains":
-            assert sse_metrics is not None, "sse_any_data_contains requires stream_mode='sse'"
-            needle = str(expected)
-            ev_filter = target.strip()
-            events = sse_metrics.get("events") or []
-            matched = any(
-                (not ev_filter or str(e.get("event") or "message") == ev_filter)
-                and needle in str(e.get("data") or "")
-                for e in events
-                if isinstance(e, dict) and not e.get("is_sentinel")
+            assert isinstance(sse_metrics, dict), (
+                "SSE events not available (requires stream_mode='sse')"
             )
-            assert matched, f"no SSE event contained {needle!r} (filter={ev_filter!r})"
+            needle = "" if expected is None else str(expected)
+            assert needle, (
+                "sse_any_data_contains requires a non-empty expected substring"
+            )
+            raw_events = (
+                sse_metrics.get("all_events")
+                if isinstance(sse_metrics.get("all_events"), list)
+                else sse_metrics.get("events")
+            )
+            events_list = raw_events if isinstance(raw_events, list) else []
+            event_filter = target.strip()
+            matched_data: str | None = None
+            for ev in events_list:
+                if not isinstance(ev, dict) or ev.get("is_sentinel"):
+                    continue
+                if (
+                    event_filter
+                    and str(ev.get("event") or "message") != event_filter
+                ):
+                    continue
+                ev_data = str(ev.get("data") or "")
+                if needle in ev_data:
+                    matched_data = ev_data[:500]
+                    break
+            scope = f"event='{event_filter}' " if event_filter else ""
+            assert matched_data is not None, (
+                f"No SSE {scope}event data contained {needle!r}"
+            )
         elif a_type == "sse_concat_contains":
-            assert sse_metrics is not None, "sse_concat_contains requires stream_mode='sse'"
-            concat = str(sse_metrics.get("concat_text") or "")
-            assert str(expected) in concat, f"SSE concat text lacks {expected!r}"
+            assert isinstance(sse_metrics, dict), (
+                "SSE concat_text not available (requires stream_mode='sse')"
+            )
+            needle = "" if expected is None else str(expected)
+            assert needle, (
+                "sse_concat_contains requires a non-empty expected substring"
+            )
+            full_concat = str(
+                sse_metrics.get("full_concat_text")
+                if sse_metrics.get("full_concat_text") is not None
+                else sse_metrics.get("concat_text") or ""
+            )
+            assert needle in full_concat, (
+                f"SSE concatenated text does not contain {needle!r}"
+            )
         elif a_type == "sse_last_jsonpath_eq":
-            assert sse_metrics is not None, "sse_last_jsonpath_eq requires stream_mode='sse'"
-            last_js = sse_metrics.get("last_event_json")
-            vals = _jsonpath_values(last_js, target)
-            assert vals and vals[0] == expected and not (
-                isinstance(vals[0], bool) ^ isinstance(expected, bool)
-            ), f"SSE last {target}: {vals} != {expected!r}"
+            assert isinstance(sse_metrics, dict), (
+                "SSE last_event_json not available (requires stream_mode='sse')"
+            )
+            last_json = sse_metrics.get("last_event_json")
+            assert last_json is not None, "No valid JSON frame found in SSE stream"
+            matched, value, lookup_err = _evaluate_jsonpath_target(
+                last_json, target
+            )
+            assert matched, lookup_err or "JSONPath lookup failed"
+            assert _json_values_equal(value, expected), (
+                f"SSE last JSONPath '{target}' expected {expected!r}, "
+                f"got {value!r}"
+            )
         elif a_type == "ws_message_count_gte":
             ws_info = _resolve_ws_metrics(ws_metrics)
-            assert ws_info is not None, "ws_message_count_gte requires websocket request"
+            assert ws_info is not None, (
+                "WebSocket metrics not available (requires websocket request)"
+            )
             raw_count = ws_info.get("message_count")
             if raw_count is None and isinstance(ws_info.get("messages"), list):
                 raw_count = len(ws_info["messages"])
-            actual_count = int(raw_count or 0)
-            assert actual_count >= int(expected), (
-                f"WebSocket message_count {actual_count} < {expected}"
+            count_num = _as_finite_number(raw_count)
+            assert count_num is not None and count_num.is_integer(), (
+                "WebSocket message_count not available"
+            )
+            e_num = _as_finite_number(expected)
+            assert e_num is not None and e_num >= 0 and e_num.is_integer(), (
+                f"Invalid integer threshold for ws_message_count_gte: "
+                f"{expected!r}"
+            )
+            actual_count = int(count_num)
+            assert actual_count >= int(e_num), (
+                f"WebSocket message_count {actual_count} was less than "
+                f"{int(e_num)}"
             )
         elif a_type == "ws_any_message_contains":
             ws_info = _resolve_ws_metrics(ws_metrics)
@@ -1172,7 +3852,9 @@ def check_assertions(
                 "ws_any_message_contains requires websocket request"
             )
             needle = "" if expected is None else str(expected)
-            assert needle, "ws_any_message_contains requires a non-empty expected substring"
+            assert needle, (
+                "ws_any_message_contains requires a non-empty expected substring"
+            )
             raw_messages = ws_info.get("messages")
             message_list = raw_messages if isinstance(raw_messages, list) else []
             matched = False
@@ -1193,7 +3875,9 @@ def check_assertions(
                 msg_json = msg.get("json")
                 if msg_json is not None:
                     try:
-                        candidates.append(json.dumps(msg_json, ensure_ascii=False))
+                        candidates.append(
+                            json.dumps(msg_json, ensure_ascii=False)
+                        )
                     except (TypeError, ValueError):
                         pass
                 if any(needle in candidate for candidate in candidates):
@@ -1212,112 +3896,193 @@ def check_assertions(
             assert last_ws_json is not None, (
                 "No valid JSON frame found in WebSocket session"
             )
-            vals = _jsonpath_values(last_ws_json, target)
-            assert vals and _ws_json_equal(vals[0], expected), (
-                f"WebSocket last {target}: {vals} != {expected!r}"
+            matched, value, lookup_err = _evaluate_jsonpath_target(
+                last_ws_json, target
+            )
+            assert matched, lookup_err or "JSONPath lookup failed"
+            assert _json_values_equal(value, expected), (
+                f"WebSocket last JSONPath '{target}' expected {expected!r}, "
+                f"got {value!r}"
             )
         elif a_type == "ws_close_code_eq":
             ws_info = _resolve_ws_metrics(ws_metrics)
-            assert ws_info is not None, "ws_close_code_eq requires websocket request"
+            assert ws_info is not None, (
+                "ws_close_code_eq requires websocket request"
+            )
             raw_close = ws_info.get("close_code")
-            try:
-                actual_close = int(raw_close)
-            except (TypeError, ValueError):
-                raise AssertionError(
-                    f"WebSocket close_code unavailable: {raw_close!r}"
-                ) from None
-            if isinstance(expected, list):
-                matched_close = False
-                for item in expected:
-                    if isinstance(item, bool):
-                        continue
-                    try:
-                        if int(item) == actual_close:
-                            matched_close = True
-                            break
-                    except (TypeError, ValueError):
-                        continue
-            else:
-                try:
-                    matched_close = actual_close == int(expected)
-                except (TypeError, ValueError):
-                    matched_close = False
-            assert matched_close, (
+            close_num = _as_finite_number(raw_close)
+            assert close_num is not None and close_num.is_integer(), (
+                f"WebSocket close_code unavailable: {raw_close!r}"
+            )
+            actual_close = int(close_num)
+            assert _match_status_code(actual_close, expected), (
                 f"WebSocket close_code expected {expected!r}, got {actual_close}"
             )
         elif a_type == "var_eq":
             found_var, actual_var = _lookup_ctx_var(ctx, target)
             assert found_var, f"Variable '{target}' not found in context"
-            same_var = (
-                type(actual_var) is type(expected) and actual_var == expected
-            ) or (
-                not isinstance(actual_var, bool)
-                and not isinstance(expected, bool)
-                and isinstance(actual_var, (int, float, str))
-                and isinstance(expected, (int, float, str))
-                and str(actual_var) == str(expected)
-            )
-            assert same_var, (
+            assert _var_values_equal(actual_var, expected), (
                 f"Variable '{target}' expected {expected!r}, got {actual_var!r}"
             )
         elif a_type == "var_contains":
             found_var, actual_var = _lookup_ctx_var(ctx, target)
             assert found_var, f"Variable '{target}' not found in context"
+            contains_ok = False
             if isinstance(actual_var, str):
                 contains_ok = str(expected) in actual_var
             elif isinstance(actual_var, (list, tuple, set)):
-                contains_ok = any(item == expected for item in actual_var)
+                contains_ok = any(
+                    _json_values_equal(item, expected) for item in actual_var
+                )
             elif isinstance(actual_var, dict):
                 contains_ok = (
-                    all(k in actual_var and actual_var[k] == v for k, v in expected.items())
+                    all(
+                        k in actual_var
+                        and _json_values_equal(actual_var[k], v)
+                        for k, v in expected.items()
+                    )
                     if isinstance(expected, dict)
                     else expected in actual_var
                 )
             else:
-                contains_ok = False
+                raise AssertionError(
+                    f"Variable '{target}' value of type "
+                    f"{type(actual_var).__name__} does not support contains check"
+                )
             assert contains_ok, (
-                f"Variable '{target}' value {actual_var!r} does not contain {expected!r}"
+                f"Variable '{target}' value {actual_var!r} "
+                f"does not contain {expected!r}"
             )
         elif a_type == "var_jsonpath_eq":
             assert ":" in target, (
-                "var_jsonpath_eq requires target format 'var_name:$.a.b'"
+                "var_jsonpath_eq requires target format 'var_name:$.a.b', "
+                f"got {target!r}"
             )
             var_name_raw, expr_raw = target.split(":", 1)
-            found_var, raw_var_val = _lookup_ctx_var(ctx, var_name_raw)
-            assert found_var, f"Variable '{var_name_raw.strip()}' not found in context"
+            variable_name = var_name_raw.strip()
+            jsonpath_expr = expr_raw.strip()
+            assert variable_name and jsonpath_expr, (
+                "var_jsonpath_eq requires target format 'var_name:$.a.b', "
+                f"got {target!r}"
+            )
+            found_var, raw_var_val = _lookup_ctx_var(ctx, variable_name)
+            assert found_var, f"Variable '{variable_name}' not found in context"
             parsed_var = raw_var_val
             if isinstance(raw_var_val, str):
                 try:
-                    parsed_var = json.loads(raw_var_val)
+                    parsed_var = _safe_json_loads(raw_var_val)
                 except ValueError:
                     raise AssertionError(
-                        f"Variable '{var_name_raw.strip()}' is not valid JSON"
+                        f"Variable '{variable_name}' is not valid JSON"
                     ) from None
-            path_vals = _jsonpath_values(parsed_var, expr_raw.strip())
-            assert path_vals and path_vals[0] == expected and not (
-                isinstance(path_vals[0], bool) ^ isinstance(expected, bool)
-            ), (
-                f"Variable '{var_name_raw.strip()}' JSONPath '{expr_raw.strip()}' "
-                f"expected {expected!r}, got {path_vals!r}"
+            matched, value, lookup_err = _evaluate_jsonpath_target(
+                parsed_var, jsonpath_expr
             )
+            assert matched, lookup_err or "JSONPath lookup failed"
+            assert _json_values_equal(value, expected), (
+                f"Variable '{variable_name}' JSONPath '{jsonpath_expr}' "
+                f"expected {expected!r}, got {value!r}"
+            )
+        else:
+            raise AssertionError(f"Unsupported assertion type: {a_type}")
+
+
+def _skip_is_empty(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, str):
+        return val.strip() == ""
+    if isinstance(val, (list, dict, set, tuple)):
+        return len(val) == 0
+    return False
+
+
+def _skip_eq(left: Any, right: Any) -> bool:
+    return left == right if type(left) is type(right) else str(left) == str(right)
+
+
+def _skip_in(left_val: Any, right_val: Any) -> bool:
+    if isinstance(right_val, (list, tuple, set)):
+        return any(_skip_eq(left_val, item) for item in right_val)
+    if isinstance(right_val, dict):
+        try:
+            if left_val in right_val:
+                return True
+        except TypeError:
+            pass
+        return str(left_val) in right_val
+    if isinstance(right_val, str):
+        return str(left_val) in right_val
+    return False
+
+
+def _eval_skip_condition(left_val: Any, op: str, right_val: Any) -> bool:
+    if op == "exists":
+        return left_val is not None
+    if op == "not_exists":
+        return left_val is None
+    if op == "empty":
+        return _skip_is_empty(left_val)
+    if op == "not_empty":
+        return not _skip_is_empty(left_val)
+    if op == "eq":
+        return _skip_eq(left_val, right_val)
+    if op == "ne":
+        return not _skip_eq(left_val, right_val)
+    if op == "in":
+        return _skip_in(left_val, right_val)
+    if op == "not_in":
+        return not _skip_in(left_val, right_val)
+    if op == "contains":
+        if isinstance(left_val, (list, tuple, set)):
+            return right_val in left_val
+        if isinstance(left_val, dict):
+            return str(right_val) in left_val
+        if left_val is not None:
+            return str(right_val) in str(left_val)
+        return False
+    if op == "not_contains":
+        if isinstance(left_val, (list, tuple, set)):
+            return right_val not in left_val
+        if isinstance(left_val, dict):
+            return str(right_val) not in left_val
+        return left_val is None or str(right_val) not in str(left_val)
+    return False
 
 
 def _should_skip(skip_if: dict[str, Any] | None, ctx: dict[str, Any]) -> str | None:
     if not isinstance(skip_if, dict):
         return None
+    raw_left = str(skip_if.get("left") or "").strip()
+    if raw_left:
+        op = str(skip_if.get("operator") or "eq").strip().lower()
+        raw_right = skip_if.get("right", "")
+        reason = str(skip_if.get("reason") or "").strip()
+        if "{{" not in raw_left:
+            found, direct_val = _lookup_ctx_var(ctx, raw_left)
+            left_val: Any = direct_val if found else None
+        else:
+            left_val = render(raw_left, ctx)
+            if isinstance(left_val, str) and "{{" in left_val:
+                left_val = None
+        right_val = render(raw_right, ctx)
+        if _eval_skip_condition(left_val, op, right_val):
+            return reason or f"Skipped by skip_if ({raw_left} {op})"
+        return None
     var_name = skip_if.get("var")
     if not var_name:
         return None
-    op = skip_if.get("op", "not_exists")
+    legacy_op = str(skip_if.get("op", "not_exists"))
     val = ctx.get(var_name)
-    if op == "exists" and var_name in ctx and val is not None:
-        return f"skip_if: {var_name} exists"
-    if op == "not_exists" and (var_name not in ctx or val is None):
-        return f"skip_if: {var_name} missing"
-    if op == "eq" and val == skip_if.get("value"):
-        return f"skip_if: {var_name} == {skip_if.get('value')!r}"
-    if op == "ne" and val != skip_if.get("value"):
-        return f"skip_if: {var_name} != {skip_if.get('value')!r}"
+    legacy_reason = str(skip_if.get("reason") or "").strip()
+    if legacy_op == "exists" and var_name in ctx and val is not None:
+        return legacy_reason or f"skip_if: {var_name} exists"
+    if legacy_op == "not_exists" and (var_name not in ctx or val is None):
+        return legacy_reason or f"skip_if: {var_name} missing"
+    if legacy_op == "eq" and val == skip_if.get("value"):
+        return legacy_reason or f"skip_if: {var_name} == {skip_if.get('value')!r}"
+    if legacy_op == "ne" and val != skip_if.get("value"):
+        return legacy_reason or f"skip_if: {var_name} != {skip_if.get('value')!r}"
     return None
 
 
@@ -1613,6 +4378,9 @@ def run_case(
         return
 
     active_cfg = bundle_config or {}
+    endpoint_schema = case_def.get("endpoint_response_schema")
+    if not isinstance(endpoint_schema, dict):
+        endpoint_schema = None
     if _user_hooks is not None and hasattr(_user_hooks, "before_case"):
         _user_hooks.before_case(case_def, ctx, active_cfg)
     eval_pre_vars(client, case_def, active_cfg, ctx)
@@ -1666,6 +4434,7 @@ def run_case(
             ws_duration,
             ctx,
             ws_metrics=ws_metrics,
+            endpoint_response_schema=endpoint_schema,
         )
         if case_def.get("data_checks"):
             import pytest
@@ -1693,7 +4462,17 @@ def run_case(
                 pool=min(10.0, stream_to_s),
             ),
         }
-        if req.get("raw_body") is not None:
+        if req.get("multipart_body") is not None:
+            mp_data, mp_files = _build_multipart_payload(
+                req["multipart_body"], ctx
+            )
+            if mp_data:
+                kwargs["data"] = mp_data
+            if mp_files:
+                kwargs["files"] = mp_files
+            elif not mp_data:
+                kwargs["files"] = {}
+        elif req.get("raw_body") is not None:
             kwargs["content"] = str(render(req["raw_body"], ctx)).encode("utf-8")
         elif req.get("form_body") is not None:
             kwargs["data"] = render(req["form_body"], ctx)
@@ -1791,6 +4570,7 @@ def run_case(
             "ttfb_ms": hdr_ms if ttfb_ms is None else ttfb_ms,
             "event_count": len(non_sentinel),
             "concat_text": "".join(concat_parts),
+            "full_concat_text": "".join(concat_parts),
             "last_event_json": last_json,
             "events": events,
         }
@@ -1803,7 +4583,17 @@ def run_case(
             "cookies": cookies or None,
             "timeout": timeout_s,
         }
-        if req.get("raw_body") is not None:
+        if req.get("multipart_body") is not None:
+            mp_data, mp_files = _build_multipart_payload(
+                req["multipart_body"], ctx
+            )
+            if mp_data:
+                kwargs["data"] = mp_data
+            if mp_files:
+                kwargs["files"] = mp_files
+            elif not mp_data:
+                kwargs["files"] = {}
+        elif req.get("raw_body") is not None:
             kwargs["content"] = str(render(req["raw_body"], ctx)).encode("utf-8")
         elif req.get("form_body") is not None:
             kwargs["data"] = render(req["form_body"], ctx)
@@ -1837,6 +4627,7 @@ def run_case(
         raise last_exc
 
     sse_metrics: dict[str, Any] | None = None
+    repeat_responses_json: list[Any] = []
     if is_sse:
         resp, sse_metrics, duration_ms = _send_sse_once()
         resp_json = sse_metrics.get("last_event_json")
@@ -1851,7 +4642,14 @@ def run_case(
             except ValueError:
                 resp_json = None
             try:
-                check_assertions(poll_cfg["until_assertions"], resp, resp_json, duration_ms, ctx)
+                check_assertions(
+                    poll_cfg["until_assertions"],
+                    resp,
+                    resp_json,
+                    duration_ms,
+                    ctx,
+                    endpoint_response_schema=endpoint_schema,
+                )
                 break
             except AssertionError:
                 if time.monotonic() >= deadline:
@@ -1860,11 +4658,16 @@ def run_case(
         repeat_statuses = [resp.status_code]
     else:
         repeat_statuses = []
+        repeat_responses_json = []
         resp = None  # type: ignore[assignment]
         duration_ms = 0.0
         for _ in range(repeat_n):
             resp, duration_ms = _send_once()
             repeat_statuses.append(resp.status_code)
+            try:
+                repeat_responses_json.append(resp.json())
+            except ValueError:
+                repeat_responses_json.append(None)
         try:
             resp_json = resp.json()
         except ValueError:
@@ -1888,6 +4691,10 @@ def run_case(
         ctx,
         repeat_statuses=repeat_statuses if repeat_n > 1 else None,
         sse_metrics=sse_metrics,
+        repeat_responses_json=(
+            repeat_responses_json if repeat_n > 1 else None
+        ),
+        endpoint_response_schema=endpoint_schema,
     )
     if case_def.get("data_checks"):
         import pytest

@@ -76,11 +76,15 @@ from api_pilot.services.coverage_planner import (
     synthesize_protocol_and_non_functional_cases,
 )
 from api_pilot.services.domain_context import merge_and_render_domain_context
+from api_pilot.services.hygiene.auth_rules import _apply_h9_public_endpoint_auth
 from api_pilot.services.response_probe import (
     ProbeObservation,
     format_probe_observation_for_prompt,
     probe_endpoints,
 )
+
+# 延迟解析默认分布式持久化锁，避免 ai_generator <-> ai_jobs 顶层循环导入
+_DistributedProjectPersistLock: Any = None
 
 
 async def generate_test_cases_for_endpoint(
@@ -178,13 +182,20 @@ async def generate_test_cases_for_endpoint(
         target_env, resolved_auth_profile
     )
     profile_managed_map: dict[str, frozenset[str]] = {}
-    if target_env is not None and isinstance(getattr(target_env, "auth_profiles", None), dict):
-        for raw_pname in target_env.auth_profiles:
-            pname = str(raw_pname).strip()
-            if pname:
-                profile_managed_map[pname] = resolve_profile_managed_auth_headers(
-                    target_env, pname
-                )
+    if target_env is not None:
+        raw_profiles = getattr(target_env, "auth_profiles", None)
+        if isinstance(raw_profiles, dict):
+            for raw_pname in raw_profiles:
+                pname = str(raw_pname).strip()
+                if pname:
+                    profile_managed_map[pname] = resolve_profile_managed_auth_headers(
+                        target_env, pname
+                    )
+        profile_managed_map["none"] = resolve_profile_managed_auth_headers(
+            target_env, "none"
+        )
+    # H9 清零需覆盖完整环境托管头（显式 default_auth_profile 不得收窄默认环境头集合）
+    pre_managed_auth_headers = sorted({*managed_auth_headers, *effective_managed_headers})
 
     if is_giant and max_cases is None and coverage_level != "fast":
         implicit_budget: int | None = (
@@ -358,9 +369,18 @@ async def generate_test_cases_for_endpoint(
         valid_auth_profiles=valid_auth_profiles,
         has_default_auth=has_default_auth,
         recommended_auth_profile=resolved_auth_profile,
+        managed_auth_headers=pre_managed_auth_headers,
+        profile_managed_headers=profile_managed_map,
     )
     if implicit_budget is not None:
         specs = enforce_single_endpoint_case_budget(specs, active_strategies, implicit_budget)
+
+    public_posture = auth_posture == "public"
+    synth_managed_headers = (
+        pre_managed_auth_headers if public_posture else effective_managed_headers
+    )
+    synth_auth_profile = "none" if public_posture else resolved_auth_profile
+    synth_profile_inject_header = None if public_posture else profile_inject_header
 
     pending_matrices: list[Any] = []
     data_files_created: list[str] = []
@@ -368,11 +388,22 @@ async def generate_test_cases_for_endpoint(
         matrices = synthesize_ddt_matrices(
             endpoint,
             strategies=active_strategies,
-            env_managed_auth_headers=effective_managed_headers,
+            env_managed_auth_headers=synth_managed_headers,
             available_vars=merged_available_vars or None,
-            auth_profile=resolved_auth_profile,
+            auth_profile=synth_auth_profile,
         )
         for matrix in matrices:
+            if public_posture:
+                cleaned_matrix_spec, matrix_warnings = _apply_h9_public_endpoint_auth(
+                    matrix.case_spec,
+                    endpoint,
+                    auth_posture=auth_posture,
+                    inject_header=effective_inject_header,
+                    managed_auth_headers=synth_managed_headers,
+                    profile_managed_headers=profile_managed_map,
+                )
+                matrix.case_spec = cleaned_matrix_spec
+                pre_warnings.extend(matrix_warnings)
             if save:
                 pending_matrices.append(matrix)
             else:
@@ -394,11 +425,25 @@ async def generate_test_cases_for_endpoint(
             load_profile=load_profile.model_dump() if load_profile else None,
             business_rules=clean_rules,
             role_matrix=clean_roles,
-            env_managed_auth_headers=effective_managed_headers,
+            env_managed_auth_headers=synth_managed_headers,
             available_vars=merged_available_vars or None,
-            auth_profile=resolved_auth_profile,
-            profile_inject_header=profile_inject_header,
+            auth_profile=synth_auth_profile,
+            profile_inject_header=synth_profile_inject_header,
         )
+        if public_posture:
+            cleaned_extra_specs = []
+            for extra in extra_specs:
+                cleaned_extra, extra_warnings = _apply_h9_public_endpoint_auth(
+                    extra,
+                    endpoint,
+                    auth_posture=auth_posture,
+                    inject_header=effective_inject_header,
+                    managed_auth_headers=synth_managed_headers,
+                    profile_managed_headers=profile_managed_map,
+                )
+                pre_warnings.extend(extra_warnings)
+                cleaned_extra_specs.append(cleaned_extra)
+            extra_specs = cleaned_extra_specs
         existing_points = {pt for s in specs for pt in s.coverage_points}
         has_perf_load = any(
             s.load_profile is not None and s.case_type == "performance" for s in specs
@@ -499,31 +544,72 @@ async def generate_test_cases_for_endpoint(
 
     saved_cases: list[TestCase] = []
     if save:
+        # 延迟导入避免 ai_generator <-> ai_jobs 顶层循环导入
+        from api_pilot.services.ai_jobs.locks import (
+            ProjectPersistLockError,
+            acquire_pg_project_persist_advisory_lock,
+            assert_persist_lock_held,
+        )
+
         pending_disk_writes: list[tuple[Path, str, Path | None]] = []
-        async with AsyncExitStack() as stack:
-            if persist_lock is not None:
-                await stack.enter_async_context(persist_lock)
-            for matrix in pending_matrices:
-                _summary, matrix_write = prepare_project_data_file_write(
+        try:
+            async with AsyncExitStack() as stack:
+                active_lock: Any
+                if persist_lock is not None:
+                    entered_lock = await stack.enter_async_context(persist_lock)
+                    if callable(getattr(entered_lock, "assert_lock_held", None)):
+                        active_lock = entered_lock
+                    else:
+                        active_lock = persist_lock
+                else:
+                    lock_cls = _DistributedProjectPersistLock
+                    if lock_cls is None:
+                        from api_pilot.services.ai_jobs.locks import (
+                            _DistributedProjectPersistLock as default_lock_cls,
+                        )
+
+                        lock_cls = default_lock_cls
+                    active_lock = lock_cls(
+                        endpoint.project_id,
+                        settings=active_settings,
+                    )
+                    await stack.enter_async_context(active_lock)
+
+                assert_persist_lock_held(active_lock)
+                acquire_pg_project_persist_advisory_lock(db, endpoint.project_id)
+                for matrix in pending_matrices:
+                    _summary, matrix_write = prepare_project_data_file_write(
+                        endpoint.project_id,
+                        matrix.filename,
+                        matrix.rows,
+                        db=db,
+                        cases_dir=cases_dir,
+                        commit=False,
+                    )
+                    if matrix_write is not None:
+                        pending_disk_writes.append(matrix_write)
+                    data_files_created.append(matrix.data_file)
+                saved_cases, case_writes = _persist_generated_cases(
+                    db,
                     endpoint.project_id,
-                    matrix.filename,
-                    matrix.rows,
-                    db=db,
+                    [endpoint.id] * len(specs),
+                    specs,
                     cases_dir=cases_dir,
+                    commit=False,
                 )
-                if matrix_write is not None:
-                    pending_disk_writes.append(matrix_write)
-                data_files_created.append(matrix.data_file)
-            saved_cases, case_writes = _persist_generated_cases(
-                db,
-                endpoint.project_id,
-                [endpoint.id] * len(specs),
-                specs,
-                cases_dir=cases_dir,
-            )
-            pending_disk_writes.extend(case_writes)
-        if pending_disk_writes:
-            await asyncio.to_thread(write_yaml_mirrors_sync, pending_disk_writes)
+                pending_disk_writes.extend(case_writes)
+                # 唯一一次提交前复检分布式锁，失锁则整事务回滚（0 用例 / 0 数据文件 / 0 YAML）
+                assert_persist_lock_held(active_lock)
+                db.commit()
+                for tc in saved_cases:
+                    db.refresh(tc)
+                # YAML 镜像写盘仍收在分布式锁内，避免失锁后旧锁持有者覆盖磁盘快照
+                if pending_disk_writes:
+                    assert_persist_lock_held(active_lock)
+                    await asyncio.to_thread(write_yaml_mirrors_sync, pending_disk_writes)
+        except ProjectPersistLockError:
+            db.rollback()
+            raise
         coverage_rep = evaluate_endpoint_coverage(
             db,
             endpoint,

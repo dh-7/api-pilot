@@ -61,7 +61,7 @@ class TestRun(Base):
         nullable=True,
         index=True,
     )
-    callback_url: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    callback_url: Mapped[str | None] = mapped_column(String(2000), nullable=True)
     callback_meta: Mapped[dict[str, Any] | None] = mapped_column(JsonVariant, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

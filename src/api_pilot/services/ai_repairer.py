@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import yaml
@@ -45,10 +46,11 @@ from api_pilot.services.case_storage import (
     apply_spec_to_case,
     build_yaml_payload,
     load_case_execution_payload,
+    prepare_project_data_file_write,
     read_project_data_file,
     resolve_cases_dir,
     save_case_yaml,
-    save_project_data_file,
+    write_yaml_mirrors_sync,
 )
 from api_pilot.services.domain_context import merge_and_render_domain_context
 from api_pilot.services.isolated_executor import (
@@ -314,6 +316,7 @@ def _create_revision_snapshot(
     snapshot: dict[str, Any] = {
         "case_spec": _case_to_spec_dict(case),
         "endpoint_id": case.endpoint_id,
+        "contract_fingerprint": case.contract_fingerprint,
     }
     if data_file_row is not None and dataset_row_index is not None and case.data_file:
         snapshot["data_file"] = case.data_file
@@ -329,6 +332,88 @@ def _create_revision_snapshot(
     )
     db.add(rev)
     return rev
+
+
+def _ensure_baseline_revision_snapshot(
+    db: Session,
+    rev: CaseRevision,
+    case: TestCase,
+    *,
+    data_file_row: dict[str, Any] | None = None,
+    dataset_row_index: int | None = None,
+) -> None:
+    """补齐既有基线快照缺失的契约指纹与当前 DDT 行，保障回滚可完整恢复。"""
+    snapshot = dict(rev.snapshot_json or {})
+    changed = False
+    if "contract_fingerprint" not in snapshot:
+        snapshot["contract_fingerprint"] = case.contract_fingerprint
+        changed = True
+    if data_file_row is not None and dataset_row_index is not None and case.data_file:
+        normalized_target = _normalize_data_filename(case.data_file)
+        existing_file = snapshot.get("data_file")
+        existing_norm = (
+            _normalize_data_filename(str(existing_file))
+            if isinstance(existing_file, str) and existing_file
+            else ""
+        )
+        if not (
+            existing_norm == normalized_target
+            and snapshot.get("dataset_row_index") == dataset_row_index
+            and isinstance(snapshot.get("dataset_row"), dict)
+        ):
+            snapshot["data_file"] = case.data_file
+            snapshot["dataset_row_index"] = dataset_row_index
+            snapshot["dataset_row"] = dict(data_file_row)
+            changed = True
+    if changed:
+        rev.snapshot_json = snapshot
+        db.add(rev)
+
+
+def _build_patched_risk_probe(
+    test_case: TestCase,
+    *,
+    patched_spec: TestCaseSpec | None = None,
+    patched_rows: list[dict[str, Any]] | None = None,
+) -> Any:
+    """构造内存补丁态用例代理对象供高危风险评估，绝不修改持久化用例。"""
+    if patched_spec is not None:
+        from api_pilot.schemas.test_case import dump_request_spec
+
+        return SimpleNamespace(
+            id=None,
+            project_id=test_case.project_id,
+            endpoint_id=test_case.endpoint_id,
+            name=patched_spec.name,
+            case_type=patched_spec.case_type,
+            phase=patched_spec.phase,
+            request_data=dump_request_spec(patched_spec.request),
+            assertions=[r.model_dump() for r in patched_spec.assertions],
+            parameters=[dict(row) for row in patched_spec.parameters],
+            data_file=patched_spec.data_file,
+            depends_on=list(patched_spec.depends_on),
+            coverage_points=list(patched_spec.coverage_points),
+            auth_profile=(
+                patched_spec.auth_profile
+                if patched_spec.auth_profile is not None
+                else getattr(test_case, "auth_profile", None)
+            ),
+        )
+    return SimpleNamespace(
+        id=None,
+        project_id=test_case.project_id,
+        endpoint_id=test_case.endpoint_id,
+        name=test_case.name,
+        case_type=test_case.case_type,
+        phase=getattr(test_case, "phase", "main") or "main",
+        request_data=dict(getattr(test_case, "request_data", None) or {}),
+        assertions=list(getattr(test_case, "assertions", None) or []),
+        parameters=[dict(row) for row in (patched_rows or [])],
+        data_file=getattr(test_case, "data_file", None),
+        depends_on=list(getattr(test_case, "depends_on", None) or []),
+        coverage_points=list(getattr(test_case, "coverage_points", None) or []),
+        auth_profile=getattr(test_case, "auth_profile", None),
+    )
 
 
 async def generate_repair_proposal(
@@ -358,13 +443,17 @@ async def generate_repair_proposal(
         )
 
     category = (case_result.diagnosis_category or "").strip()
-    if not category and case_result.ai_diagnosis:
+    diag_not_repairable = False
+    if case_result.ai_diagnosis:
         try:
             parsed_diag = json.loads(case_result.ai_diagnosis)
-            if isinstance(parsed_diag, dict) and isinstance(parsed_diag.get("category"), str):
-                category = parsed_diag["category"].strip()
         except json.JSONDecodeError:
-            category = ""
+            parsed_diag = None
+        if isinstance(parsed_diag, dict):
+            if not category and isinstance(parsed_diag.get("category"), str):
+                category = parsed_diag["category"].strip()
+            if parsed_diag.get("is_repairable_by_case_update") is False:
+                diag_not_repairable = True
 
     if not category:
         raise RepairNotAllowedError(
@@ -374,6 +463,11 @@ async def generate_repair_proposal(
         raise RepairNotAllowedError(
             f"Auto-repair is forbidden for diagnosis category '{category}'. "
             "Only outdated_case, contract_change, or invalid_test_data may generate repair patches."
+        )
+    if diag_not_repairable:
+        raise RepairNotAllowedError(
+            f"Auto-repair is forbidden for case result {crid}: "
+            "diagnosis is marked as not repairable by case update"
         )
 
     test_case = db.get(TestCase, case_result.case_id)
@@ -683,6 +777,39 @@ async def verify_repair_proposal(
             "and cannot be re-verified"
         )
 
+    proposal_category = (proposal.diagnosis_category or "").strip()
+    if proposal_category in NON_REPAIRABLE_CATEGORIES or (
+        proposal_category and proposal_category not in REPAIRABLE_CATEGORIES
+    ):
+        raise RepairNotAllowedError(
+            f"Auto-repair verification is forbidden for diagnosis category "
+            f"'{proposal_category}'"
+        )
+
+    live_cr = (
+        db.get(CaseResult, proposal.case_result_id)
+        if proposal.case_result_id is not None
+        else None
+    )
+    live_category = ""
+    if live_cr is not None:
+        live_category = (live_cr.diagnosis_category or "").strip()
+        if not live_category and live_cr.ai_diagnosis:
+            try:
+                live_diag = json.loads(live_cr.ai_diagnosis)
+            except json.JSONDecodeError:
+                live_diag = None
+            if isinstance(live_diag, dict) and isinstance(live_diag.get("category"), str):
+                live_category = live_diag["category"].strip()
+    if live_category and (
+        live_category in NON_REPAIRABLE_CATEGORIES
+        or live_category not in REPAIRABLE_CATEGORIES
+    ):
+        raise RepairNotAllowedError(
+            f"Verification is forbidden: latest diagnosis category '{live_category}' "
+            "is non-repairable"
+        )
+
     test_case = db.get(TestCase, proposal.case_id)
     if test_case is None:
         raise RepairNotFoundError(f"Linked test case {proposal.case_id} not found")
@@ -701,7 +828,7 @@ async def verify_repair_proposal(
     persist_cookies = False
     setup_failure_policy = "fail_fast"
     if replay_prerequisites:
-        cr = db.get(CaseResult, proposal.case_result_id)
+        cr = live_cr
         run = db.get(TestRun, cr.run_id) if cr is not None else None
         suite = db.get(TestSuite, run.suite_id) if run is not None else None
         if suite is not None:
@@ -765,16 +892,32 @@ async def verify_repair_proposal(
             else None
         ),
     )
+    risk_probe: Any = None
     if proposal.target_scope == "data_file":
         patched_row = dict(proposal.patch_json.get("dataset_row_patch") or {})
         target_payload["dataset_rows"] = [patched_row]
+        probe_rows = [dict(patched_row)]
+        if test_case.data_file:
+            existing_rows = read_project_data_file(
+                test_case.project_id,
+                test_case.data_file,
+                db=db,
+                cases_dir=active_cases_dir,
+            )
+            row_idx = proposal.dataset_row_index
+            if isinstance(row_idx, int) and 0 <= row_idx < len(existing_rows):
+                probe_rows = list(existing_rows)
+                probe_rows[row_idx] = dict(patched_row)
+        risk_probe = _build_patched_risk_probe(test_case, patched_rows=probe_rows)
     else:
         orig_spec_dict = _case_to_spec_dict(test_case)
+        orig_spec = TestCaseSpec.model_validate(orig_spec_dict)
         locked_verify_patch = _enforce_repair_invariants(
             orig_spec_dict,
             dict(proposal.patch_json.get("patched_case") or {}),
         )
         patched_spec = TestCaseSpec.model_validate(locked_verify_patch)
+        validate_no_assertion_weakening(orig_spec, patched_spec)
         from api_pilot.schemas.test_case import dump_extract_rule, dump_request_spec
 
         target_payload["name"] = patched_spec.name
@@ -791,6 +934,25 @@ async def verify_repair_proposal(
         target_payload["for_each"] = (
             patched_spec.for_each.model_dump() if patched_spec.for_each is not None else None
         )
+        # 按 patched_spec 的 data_file/parameters 同步重建 DDT 行，确保 verify 与 apply 一致
+        rebuilt_rows: list[dict[str, Any]] = []
+        if patched_spec.data_file:
+            rebuilt_rows.extend(
+                read_project_data_file(
+                    test_case.project_id,
+                    patched_spec.data_file,
+                    db=db,
+                    cases_dir=active_cases_dir,
+                )
+            )
+        for row in patched_spec.parameters:
+            if isinstance(row, dict):
+                rebuilt_rows.append(dict(row))
+        if rebuilt_rows:
+            target_payload["dataset_rows"] = rebuilt_rows
+        else:
+            target_payload.pop("dataset_rows", None)
+        target_payload["test_data"] = dict(patched_spec.test_data)
         # 保留原用例高敏与前置/后置管道字段，严禁补丁篡改外部 Hook
         orig_auth_profile = getattr(test_case, "auth_profile", None)
         if orig_auth_profile:
@@ -811,6 +973,20 @@ async def verify_repair_proposal(
             target_payload["post_vars"] = orig_post_vars
         else:
             target_payload.pop("post_vars", None)
+        risk_probe = _build_patched_risk_probe(test_case, patched_spec=patched_spec)
+
+    before_risk = assess_single_case_risk_with_db(db, test_case)
+    after_risk = assess_single_case_risk_with_db(db, risk_probe)
+    before_high = before_risk.risk_level == "high"
+    after_high = after_risk.risk_level == "high"
+    review_status = str(getattr(test_case, "review_status", "approved") or "approved")
+    if (not before_high and after_high) or (before_high and review_status != "approved"):
+        reasons = list(after_risk.risk_reasons or before_risk.risk_reasons)
+        raise HighRiskRepairApprovalRequiredError(
+            "Repair verification blocked: patch escalates risk to high or targets an "
+            "unapproved high risk case; explicit high-risk acknowledgement is required",
+            risk_reports=[_high_risk_report(test_case, reasons)],
+        )
 
     execution_cases.append(target_payload)
 
@@ -905,7 +1081,7 @@ def apply_repair_proposal(
     acknowledge_high_risk: bool = False,
     cases_dir: Path | None = None,
 ) -> CaseRepairProposal:
-    """人工审核后应用修复提案：存档旧版本快照、原子更新用例/DDT 并递增版本号。"""
+    """人工审核后应用修复提案：CAS 抢占、单事务落库与提交后统一写镜像。"""
     proposal = db.get(CaseRepairProposal, proposal_id)
     if proposal is None:
         raise RepairNotFoundError(f"Repair proposal {proposal_id} not found")
@@ -924,166 +1100,220 @@ def apply_repair_proposal(
     if test_case is None:
         raise RepairNotFoundError(f"Linked test case {proposal.case_id} not found")
 
+    allowed_statuses = (
+        ("draft", "verification_failed", "verified")
+        if force
+        else ("verified",)
+    )
+    claim = db.execute(
+        update(CaseRepairProposal)
+        .where(
+            CaseRepairProposal.id == proposal_id,
+            CaseRepairProposal.status.in_(allowed_statuses),
+        )
+        .values(status="applied", updated_at=utc_now())
+        .execution_options(synchronize_session=False)
+    )
+    if int(getattr(claim, "rowcount", 0) or 0) != 1:
+        db.rollback()
+        latest = db.get(CaseRepairProposal, proposal_id)
+        if latest is None:
+            raise RepairNotFoundError(f"Repair proposal {proposal_id} not found")
+        if latest.status == "applied":
+            raise RepairNotAllowedError(
+                f"Repair proposal {proposal_id} has already been applied"
+            )
+        if latest.status == "rejected":
+            raise RepairNotAllowedError(f"Repair proposal {proposal_id} was rejected")
+        raise RepairNotAllowedError(
+            f"Repair proposal {proposal_id} must pass isolated verification before apply "
+            f"(current status: '{latest.status}')"
+        )
+    proposal.status = "applied"
+
     active_cases_dir = cases_dir or resolve_cases_dir()
     hydrated_case = test_case
     current_version = max(1, int(hydrated_case.version or 1))
+    pending_writes: list[tuple[Path, str, Path | None]] = []
 
-    # 确保旧版本快照已存档，支持随时回滚
-    existing_rev = db.scalars(
-        select(CaseRevision).where(
-            CaseRevision.case_id == hydrated_case.id,
-            CaseRevision.version == current_version,
-        )
-    ).first()
-
-    before_risk = assess_single_case_risk_with_db(db, hydrated_case)
-    acknowledged_high_risk = False
-    acknowledged_risk_reasons: list[str] = []
-    if proposal.target_scope == "data_file":
-        if not hydrated_case.data_file or proposal.dataset_row_index is None:
-            raise RepairNotAllowedError("Invalid data_file scope metadata on proposal")
-        fname = _normalize_data_filename(hydrated_case.data_file)
-        rows = read_project_data_file(
-            hydrated_case.project_id,
-            fname,
-            db=db,
-            cases_dir=active_cases_dir,
-        )
-        idx = int(proposal.dataset_row_index)
-        if not (0 <= idx < len(rows)):
-            raise RepairNotAllowedError(
-                f"Dataset row index {idx} out of bounds for {hydrated_case.data_file}"
+    try:
+        existing_rev = db.scalars(
+            select(CaseRevision).where(
+                CaseRevision.case_id == hydrated_case.id,
+                CaseRevision.version == current_version,
             )
-        old_row = dict(rows[idx])
-        if existing_rev is None:
+        ).first()
+        before_risk = assess_single_case_risk_with_db(db, hydrated_case)
+        acknowledged_high_risk = False
+        acknowledged_risk_reasons: list[str] = []
+        if proposal.target_scope == "data_file":
+            if not hydrated_case.data_file or proposal.dataset_row_index is None:
+                raise RepairNotAllowedError("Invalid data_file scope metadata on proposal")
+            fname = _normalize_data_filename(hydrated_case.data_file)
+            rows = read_project_data_file(
+                hydrated_case.project_id,
+                fname,
+                db=db,
+                cases_dir=active_cases_dir,
+            )
+            idx = int(proposal.dataset_row_index)
+            if not (0 <= idx < len(rows)):
+                raise RepairNotAllowedError(
+                    f"Dataset row index {idx} out of bounds for {hydrated_case.data_file}"
+                )
+            old_row = dict(rows[idx])
+            if existing_rev is None:
+                _create_revision_snapshot(
+                    db,
+                    hydrated_case,
+                    version=current_version,
+                    change_summary="Baseline snapshot before AI repair",
+                    source="manual",
+                    data_file_row=old_row,
+                    dataset_row_index=idx,
+                )
+            else:
+                _ensure_baseline_revision_snapshot(
+                    db,
+                    existing_rev,
+                    hydrated_case,
+                    data_file_row=old_row,
+                    dataset_row_index=idx,
+                )
+            new_row = dict(proposal.patch_json.get("dataset_row_patch") or {})
+            updated_rows = list(rows)
+            updated_rows[idx] = new_row
+            # 先在内存中评估修改后的风险等级，避免先落库/写盘后再回滚残留脏状态
+            prev_params = list(hydrated_case.parameters or [])
+            hydrated_case.parameters = updated_rows
+            after_risk = assess_single_case_risk_with_db(db, hydrated_case)
+            hydrated_case.parameters = prev_params
+            involved_high_risk = (
+                after_risk.risk_level == "high" or before_risk.risk_level == "high"
+            )
+            if involved_high_risk and not acknowledge_high_risk:
+                reasons = list(after_risk.risk_reasons or before_risk.risk_reasons)
+                raise HighRiskRepairApprovalRequiredError(
+                    "Repair targets or escalates a high risk case; "
+                    "explicit high-risk acknowledgement is required",
+                    risk_reports=[_high_risk_report(hydrated_case, reasons)],
+                )
+            if involved_high_risk:
+                acknowledged_high_risk = True
+                acknowledged_risk_reasons = list(
+                    after_risk.risk_reasons or before_risk.risk_reasons
+                )
+            _summary, pending = prepare_project_data_file_write(
+                hydrated_case.project_id,
+                fname,
+                updated_rows,
+                db=db,
+                cases_dir=active_cases_dir,
+                commit=False,
+            )
+            if pending is not None:
+                pending_writes.append(pending)
+            hydrated_case.version = current_version + 1
+            db.add(hydrated_case)
             _create_revision_snapshot(
                 db,
                 hydrated_case,
-                version=current_version,
-                change_summary="Baseline snapshot before AI repair",
-                source="manual",
-                data_file_row=old_row,
+                version=hydrated_case.version,
+                change_summary=f"AI repair #{proposal.id}: {proposal.summary}",
+                source="ai_repair",
+                data_file_row=new_row,
                 dataset_row_index=idx,
             )
-        new_row = dict(proposal.patch_json.get("dataset_row_patch") or {})
-        updated_rows = list(rows)
-        updated_rows[idx] = new_row
-        # 先在内存中评估修改后的风险等级（通过模拟参数列表），避免先写盘后再回滚残留脏文件
-        prev_params = list(hydrated_case.parameters or [])
-        hydrated_case.parameters = updated_rows
-        after_risk = assess_single_case_risk_with_db(db, hydrated_case)
-        hydrated_case.parameters = prev_params
-        involved_high_risk = (
-            after_risk.risk_level == "high" or before_risk.risk_level == "high"
-        )
-        if involved_high_risk and not acknowledge_high_risk:
-            reasons = list(after_risk.risk_reasons or before_risk.risk_reasons)
-            report = _high_risk_report(hydrated_case, reasons)
-            db.rollback()
-            raise HighRiskRepairApprovalRequiredError(
-                "Repair targets or escalates a high risk case; "
-                "explicit high-risk acknowledgement is required",
-                risk_reports=[report],
+        else:
+            orig_spec_dict = _case_to_spec_dict(hydrated_case)
+            orig_spec = TestCaseSpec.model_validate(orig_spec_dict)
+            locked_apply_patch = _enforce_repair_invariants(
+                orig_spec_dict,
+                dict(proposal.patch_json.get("patched_case") or {}),
             )
-        if involved_high_risk:
-            acknowledged_high_risk = True
-            acknowledged_risk_reasons = list(
-                after_risk.risk_reasons or before_risk.risk_reasons
+            patched_spec = TestCaseSpec.model_validate(locked_apply_patch)
+            validate_no_assertion_weakening(orig_spec, patched_spec)
+            if existing_rev is None:
+                _create_revision_snapshot(
+                    db,
+                    hydrated_case,
+                    version=current_version,
+                    change_summary="Baseline snapshot before AI repair",
+                    source="manual",
+                )
+            else:
+                _ensure_baseline_revision_snapshot(db, existing_rev, hydrated_case)
+            apply_spec_to_case(
+                hydrated_case,
+                patched_spec,
+                is_ai_generated=bool(hydrated_case.is_ai_generated),
             )
-        save_project_data_file(
-            hydrated_case.project_id,
-            fname,
-            updated_rows,
-            db=db,
-            cases_dir=active_cases_dir,
-        )
-        hydrated_case.version = current_version + 1
-        db.add(hydrated_case)
-        _create_revision_snapshot(
-            db,
-            hydrated_case,
-            version=hydrated_case.version,
-            change_summary=f"AI repair #{proposal.id}: {proposal.summary}",
-            source="ai_repair",
-            data_file_row=new_row,
-            dataset_row_index=idx,
-        )
-    else:
-        orig_spec_dict = _case_to_spec_dict(hydrated_case)
-        orig_spec = TestCaseSpec.model_validate(orig_spec_dict)
-        locked_apply_patch = _enforce_repair_invariants(
-            orig_spec_dict,
-            dict(proposal.patch_json.get("patched_case") or {}),
-        )
-        patched_spec = TestCaseSpec.model_validate(locked_apply_patch)
-        validate_no_assertion_weakening(orig_spec, patched_spec)
-        if existing_rev is None:
+            db.flush()
+            after_risk = assess_single_case_risk_with_db(db, hydrated_case)
+            involved_high_risk = (
+                after_risk.risk_level == "high" or before_risk.risk_level == "high"
+            )
+            if involved_high_risk and not acknowledge_high_risk:
+                reasons = list(after_risk.risk_reasons or before_risk.risk_reasons)
+                raise HighRiskRepairApprovalRequiredError(
+                    "Repair targets or escalates a high risk case; "
+                    "explicit high-risk acknowledgement is required",
+                    risk_reports=[_high_risk_report(hydrated_case, reasons)],
+                )
+            if involved_high_risk:
+                acknowledged_high_risk = True
+                acknowledged_risk_reasons = list(
+                    after_risk.risk_reasons or before_risk.risk_reasons
+                )
+            hydrated_case.version = current_version + 1
+            if hydrated_case.endpoint_id is not None:
+                ep = db.get(ApiEndpoint, hydrated_case.endpoint_id)
+                if ep is not None and ep.contract_hash:
+                    hydrated_case.contract_fingerprint = ep.contract_hash
+            case_write = save_case_yaml(
+                db,
+                hydrated_case,
+                cases_dir=active_cases_dir,
+                commit=False,
+                write_yaml_mirror=False,
+            )
+            if isinstance(case_write, tuple):
+                pending_writes.append(case_write)
             _create_revision_snapshot(
                 db,
                 hydrated_case,
-                version=current_version,
-                change_summary="Baseline snapshot before AI repair",
-                source="manual",
+                version=hydrated_case.version,
+                change_summary=f"AI repair #{proposal.id}: {proposal.summary}",
+                source="ai_repair",
             )
-        apply_spec_to_case(
-            hydrated_case,
-            patched_spec,
-            is_ai_generated=bool(hydrated_case.is_ai_generated),
-        )
-        db.flush()
-        after_risk = assess_single_case_risk_with_db(db, hydrated_case)
-        involved_high_risk = (
-            after_risk.risk_level == "high" or before_risk.risk_level == "high"
-        )
-        if involved_high_risk and not acknowledge_high_risk:
-            reasons = list(after_risk.risk_reasons or before_risk.risk_reasons)
-            report = _high_risk_report(hydrated_case, reasons)
-            db.rollback()
-            raise HighRiskRepairApprovalRequiredError(
-                "Repair targets or escalates a high risk case; "
-                "explicit high-risk acknowledgement is required",
-                risk_reports=[report],
-            )
-        if involved_high_risk:
-            acknowledged_high_risk = True
-            acknowledged_risk_reasons = list(
-                after_risk.risk_reasons or before_risk.risk_reasons
-            )
-        hydrated_case.version = current_version + 1
-        if hydrated_case.endpoint_id is not None:
-            ep = db.get(ApiEndpoint, hydrated_case.endpoint_id)
-            if ep is not None and ep.contract_hash:
-                hydrated_case.contract_fingerprint = ep.contract_hash
-        save_case_yaml(db, hydrated_case, cases_dir=active_cases_dir)
-        _create_revision_snapshot(
-            db,
-            hydrated_case,
-            version=hydrated_case.version,
-            change_summary=f"AI repair #{proposal.id}: {proposal.summary}",
-            source="ai_repair",
-        )
 
-    proposal.status = "applied"
-    hydrated_case.review_status = "approved"
-    hydrated_case.reviewed_at = utc_now()
-    if operator_user_id is not None:
-        hydrated_case.reviewed_by = operator_user_id
-    db.add(hydrated_case)
-    audit = list(proposal.audit_log or [])
-    applied_entry: dict[str, Any] = {
-        "action": "applied",
-        "timestamp": utc_now().isoformat(),
-        "operator": operator,
-        "note": note,
-        "new_version": hydrated_case.version,
-    }
-    if acknowledged_high_risk:
-        applied_entry["high_risk_acknowledged"] = True
-        applied_entry["risk_reasons"] = acknowledged_risk_reasons
-    audit.append(applied_entry)
-    proposal.audit_log = audit
-    db.add(proposal)
-    db.commit()
+        proposal.status = "applied"
+        hydrated_case.review_status = "approved"
+        hydrated_case.reviewed_at = utc_now()
+        if operator_user_id is not None:
+            hydrated_case.reviewed_by = operator_user_id
+        db.add(hydrated_case)
+        audit = list(proposal.audit_log or [])
+        applied_entry: dict[str, Any] = {
+            "action": "applied",
+            "timestamp": utc_now().isoformat(),
+            "operator": operator,
+            "note": note,
+            "new_version": hydrated_case.version,
+        }
+        if acknowledged_high_risk:
+            applied_entry["high_risk_acknowledged"] = True
+            applied_entry["risk_reasons"] = acknowledged_risk_reasons
+        audit.append(applied_entry)
+        proposal.audit_log = audit
+        db.add(proposal)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    if pending_writes:
+        write_yaml_mirrors_sync(pending_writes)
     db.refresh(proposal)
     return proposal
 
@@ -1176,76 +1406,101 @@ def rollback_case_to_version(
 
     was_approved = test_case.review_status == "approved"
     restored_spec = TestCaseSpec.model_validate(raw_spec)
-    apply_spec_to_case(
-        test_case,
-        restored_spec,
-        is_ai_generated=bool(test_case.is_ai_generated),
-    )
-
-    # 若快照记录了 DDT 行级数据，先在内存模拟恢复后的数据行用于风险门禁评估
-    restored_row: dict[str, Any] | None = None
-    restored_idx: int | None = None
-    restored_fname: str | None = None
-    restored_rows: list[dict[str, Any]] | None = None
-    if (
-        isinstance(snapshot.get("data_file"), str)
-        and isinstance(snapshot.get("dataset_row_index"), int)
-        and isinstance(snapshot.get("dataset_row"), dict)
-    ):
-        fname = _normalize_data_filename(snapshot["data_file"])
-        rows = read_project_data_file(
-            test_case.project_id,
-            fname,
-            db=db,
-            cases_dir=active_cases_dir,
+    pending_writes: list[tuple[Path, str, Path | None]] = []
+    new_rev: CaseRevision | None = None
+    try:
+        apply_spec_to_case(
+            test_case,
+            restored_spec,
+            is_ai_generated=bool(test_case.is_ai_generated),
         )
-        idx = int(snapshot["dataset_row_index"])
-        if 0 <= idx < len(rows):
-            restored_rows = list(rows)
-            restored_rows[idx] = dict(snapshot["dataset_row"])
-            restored_row = dict(snapshot["dataset_row"])
-            restored_idx = idx
-            restored_fname = fname
+        if "contract_fingerprint" in snapshot:
+            raw_fingerprint = snapshot.get("contract_fingerprint")
+            test_case.contract_fingerprint = (
+                str(raw_fingerprint) if raw_fingerprint is not None else None
+            )
 
-    if restored_rows is not None:
-        prev_params = list(test_case.parameters or [])
-        test_case.parameters = restored_rows
-        after_risk = assess_single_case_risk_with_db(db, test_case)
-        test_case.parameters = prev_params
-    else:
-        after_risk = assess_single_case_risk_with_db(db, test_case)
+        # 若快照记录了 DDT 行级数据，先在内存模拟恢复后的数据行用于风险门禁评估
+        restored_row: dict[str, Any] | None = None
+        restored_idx: int | None = None
+        restored_fname: str | None = None
+        restored_rows: list[dict[str, Any]] | None = None
+        if (
+            isinstance(snapshot.get("data_file"), str)
+            and isinstance(snapshot.get("dataset_row_index"), int)
+            and isinstance(snapshot.get("dataset_row"), dict)
+        ):
+            fname = _normalize_data_filename(snapshot["data_file"])
+            rows = read_project_data_file(
+                test_case.project_id,
+                fname,
+                db=db,
+                cases_dir=active_cases_dir,
+            )
+            idx = int(snapshot["dataset_row_index"])
+            if 0 <= idx < len(rows):
+                restored_rows = list(rows)
+                restored_rows[idx] = dict(snapshot["dataset_row"])
+                restored_row = dict(snapshot["dataset_row"])
+                restored_idx = idx
+                restored_fname = fname
 
-    if was_approved and after_risk.risk_level == "high" and not acknowledge_high_risk:
-        report = _high_risk_report(test_case, list(after_risk.risk_reasons))
+        if restored_rows is not None:
+            prev_params = list(test_case.parameters or [])
+            test_case.parameters = restored_rows
+            after_risk = assess_single_case_risk_with_db(db, test_case)
+            test_case.parameters = prev_params
+        else:
+            after_risk = assess_single_case_risk_with_db(db, test_case)
+
+        if was_approved and after_risk.risk_level == "high" and not acknowledge_high_risk:
+            report = _high_risk_report(test_case, list(after_risk.risk_reasons))
+            raise HighRiskRepairApprovalRequiredError(
+                "Rollback restores a high risk approved case; "
+                "explicit high-risk acknowledgement is required",
+                risk_reports=[report],
+            )
+
+        if restored_rows is not None and restored_fname is not None:
+            _summary, pending = prepare_project_data_file_write(
+                test_case.project_id,
+                restored_fname,
+                restored_rows,
+                db=db,
+                cases_dir=active_cases_dir,
+                commit=False,
+            )
+            if pending is not None:
+                pending_writes.append(pending)
+
+        test_case.version = max(1, int(test_case.version or 1)) + 1
+        case_write = save_case_yaml(
+            db,
+            test_case,
+            cases_dir=active_cases_dir,
+            commit=False,
+            write_yaml_mirror=False,
+        )
+        if isinstance(case_write, tuple):
+            pending_writes.append(case_write)
+
+        new_rev = _create_revision_snapshot(
+            db,
+            test_case,
+            version=test_case.version,
+            change_summary=f"Rollback to version v{target_version}",
+            source="rollback",
+            data_file_row=restored_row,
+            dataset_row_index=restored_idx,
+        )
+        db.commit()
+    except Exception:
         db.rollback()
-        raise HighRiskRepairApprovalRequiredError(
-            "Rollback restores a high risk approved case; "
-            "explicit high-risk acknowledgement is required",
-            risk_reports=[report],
-        )
+        raise
 
-    if restored_rows is not None and restored_fname is not None:
-        save_project_data_file(
-            test_case.project_id,
-            restored_fname,
-            restored_rows,
-            db=db,
-            cases_dir=active_cases_dir,
-        )
-
-    test_case.version = max(1, int(test_case.version or 1)) + 1
-    save_case_yaml(db, test_case, cases_dir=active_cases_dir)
-
-    new_rev = _create_revision_snapshot(
-        db,
-        test_case,
-        version=test_case.version,
-        change_summary=f"Rollback to version v{target_version}",
-        source="rollback",
-        data_file_row=restored_row,
-        dataset_row_index=restored_idx,
-    )
-    db.commit()
+    if pending_writes:
+        write_yaml_mirrors_sync(pending_writes)
+    assert new_rev is not None
     db.refresh(test_case)
     db.refresh(new_rev)
     return test_case, new_rev

@@ -854,8 +854,12 @@ def _persist_generated_cases(
     *,
     cases_dir: Path | None = None,
     write_yaml_mirror: bool | None = None,
+    commit: bool = True,
 ) -> tuple[list[TestCase], list[tuple[Path, str, Path | None]]]:
-    """Persist validated TestCaseSpec items into DB (default draft) and pending YAML writes."""
+    """Persist validated TestCaseSpec items into DB (default draft) and pending YAML writes.
+
+    commit=False 时仅 flush 使主键可用，保留当前事务交由调用方在锁复检后统一提交。
+    """
     rows: list[TestCase] = []
     for spec, ep_id in zip(specs, endpoint_ids, strict=True):
         row = TestCase(project_id=project_id, endpoint_id=ep_id)
@@ -868,5 +872,6 @@ def _persist_generated_cases(
         rows,
         cases_dir=cases_dir,
         write_yaml_mirror=write_yaml_mirror,
+        commit=commit,
     )
     return rows, pending_writes

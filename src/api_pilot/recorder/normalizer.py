@@ -12,6 +12,8 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode
 
 from api_pilot.core.sec.redact import (
+    JsonDepthLimitError,
+    bounded_json_loads,
     is_sensitive_key_name,
     redact_inline_secret_text,
     redact_sensitive_payload,
@@ -176,10 +178,10 @@ def sanitize_request_body_for_har(
     lowered = clean_mime.lower()
     if "json" in lowered or text.lstrip().startswith(("{", "[")):
         try:
-            parsed = json.loads(text)
+            parsed = bounded_json_loads(text, max_depth=64)
             sanitized = _sanitize_har_payload_secrets(parsed)
             return json.dumps(sanitized, ensure_ascii=False), "application/json"
-        except json.JSONDecodeError:
+        except (JsonDepthLimitError, ValueError, RecursionError):
             pass
     if "application/x-www-form-urlencoded" in lowered:
         safe_qs, _ = sanitize_query_string_for_har(text)
@@ -208,11 +210,11 @@ def sanitize_response_body_for_har(
     lowered = clean_mime.lower()
     if "json" in lowered or text.lstrip().startswith(("{", "[")):
         try:
-            parsed = json.loads(text)
+            parsed = bounded_json_loads(text, max_depth=64)
             redacted = redact_sensitive_payload(parsed, mask_sensitive_keys=True)
             cleaned = _apply_inline_har_to_obj(redacted)
             return json.dumps(cleaned, ensure_ascii=False), "application/json", True
-        except json.JSONDecodeError:
+        except (JsonDepthLimitError, ValueError, RecursionError):
             pass
 
     redacted_text = str(redact_sensitive_payload(text, mask_sensitive_keys=True))

@@ -43,6 +43,7 @@ const emit = defineEmits<{
   'update:dataChecks': [value: DataCheckRule[]];
   'update:dataFile': [value: string | null];
   'update:parameters': [value: Array<Record<string, unknown>>];
+  'update:ddtYamlDirty': [dirty: boolean];
 }>();
 
 const assertionExpectedRefs = new Map<number, NaiveInputLike>();
@@ -177,6 +178,7 @@ onBeforeUnmount(() => {
         :model-value="parameters"
         allow-empty
         @update:model-value="(val) => emit('update:parameters', val)"
+        @update:dirty="emit('update:ddtYamlDirty', $event)"
       />
     </NFormItem>
   </NForm>

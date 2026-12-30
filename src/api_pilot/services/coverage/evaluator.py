@@ -8,7 +8,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
+from sqlalchemy.exc import NoInspectionAvailable
 from sqlalchemy.orm import Session
 
 from api_pilot.models import ApiEndpoint, CaseResult, TestCase
@@ -298,6 +299,19 @@ def is_overly_permissive_contract_check(
     return any(200 <= c < 300 for c in codes_to_check)
 
 
+def _is_db_persisted_case(tc: TestCase) -> bool:
+    """区分真实已入库用例与单接口预览构造的未入库临时 TestCase。"""
+    if tc.yaml_path is not None:
+        return True
+    if getattr(tc, "updated_at", None) is not None:
+        return True
+    try:
+        state = inspect(tc)
+    except NoInspectionAvailable:
+        return False
+    return bool(state.persistent or state.detached)
+
+
 def evaluate_endpoint_coverage(
     db: Session,
     endpoint: ApiEndpoint,
@@ -305,6 +319,7 @@ def evaluate_endpoint_coverage(
     plan_endpoint_coverage_fn: PlanEndpointCoverageFn | None = None,
     plan_advisory_points_fn: PlanAdvisoryPointsFn | None = None,
     cases: Sequence[TestCase] | None = None,
+    cases_are_persisted: bool | None = None,
     cases_dir: Path | None = None,
     sibling_methods: Sequence[str] | None = None,
     business_rules: Sequence[str] | None = None,
@@ -358,14 +373,19 @@ def evaluate_endpoint_coverage(
     )
     case_signals = [extract_case_coverage_signals(tc, cases_dir=cases_dir) for tc in linked_cases]
 
-    persisted_case_ids = [
-        tc.id for tc in linked_cases if isinstance(tc.id, int) and tc.id > 0 and cases is None
-    ]
-    if cases is not None:
+    persisted_case_ids: list[int]
+    if cases is None or cases_are_persisted is True:
+        # 已确认来自数据库的用例直接按主键关联结果，绝不依赖 yaml_mirror 的 yaml_path
+        persisted_case_ids = [
+            tc.id for tc in linked_cases if isinstance(tc.id, int) and tc.id > 0
+        ]
+    elif cases_are_persisted is False:
+        persisted_case_ids = []
+    else:
         persisted_case_ids = [
             tc.id
             for tc in linked_cases
-            if isinstance(tc.id, int) and tc.id > 0 and tc.yaml_path is not None
+            if isinstance(tc.id, int) and tc.id > 0 and _is_db_persisted_case(tc)
         ]
     by_case_point, by_case = load_latest_case_results_by_case(db, persisted_case_ids)
 
@@ -573,6 +593,7 @@ def evaluate_project_coverage(
             plan_endpoint_coverage_fn=plan_endpoint_coverage_fn,
             plan_advisory_points_fn=plan_advisory_points_fn,
             cases=cases_by_ep.get(ep.id, []),
+            cases_are_persisted=True,
             cases_dir=cases_dir,
             sibling_methods=siblings_by_path.get(ep.path, [ep.method.upper()]),
         )

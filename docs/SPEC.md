@@ -71,8 +71,8 @@ assertions:
 * **参数化 / 数据驱动（DDT）**：用例支持可选 `parameters`（内联参数行列表 `list[dict]`）与 `data_file`（相对 `{CASES_DIR}/project_{project_id}/` 的 YAML 数据集路径，如 `data/orders.yaml`）；运行期按行展开执行（变量优先级：`行参数 row_vars` > `提取上下文 context_vars` > `环境 global_vars`），支持 `assertions[].expected` / `target` 使用 `{{var}}` 动态渲染；`exhaustive` 模式可基于深层 Schema 遍历与 IPOG Pairwise 算法自动合成涵盖 Header/Cookie/Query/Body/Form/Multipart 与嵌套字段变异的 DDT 矩阵。
 * **YAML 持久化路径与原子写入**：单条用例以独立 `.yaml` 文件存储于 `{CASES_DIR}/project_{project_id}/{case_code}_{id}.yaml`（默认 `CASES_DIR=./cases`，同项目 `case_code` 冲突自动递增后缀消歧）；项目数据文件位于 `{CASES_DIR}/project_{project_id}/data/*.yaml`；环境、测试集与展开契约快照同步至 `environments.yaml`、`suites.yaml` 与 `contracts.yaml`。所有 YAML/DDT 文件采用同目录临时文件 + `os.replace` 原子写入。
 
-## 3. 数据库表设计（SQLite / PostgreSQL 16 + SQLAlchemy 2.0，当前 Alembic 单轨基线 `V017`）
-> 以下为核心业务基础 11 表；生产认证/RBAC/审计/用量/DDT/异步 AI 任务/契约 Mock/任务级 LLM 路由等企业扩展表见第 4 节与 `alembic/versions/`（总计 V001~V017）。
+## 3. 数据库表设计（SQLite / PostgreSQL 16 + SQLAlchemy 2.0，当前 Alembic 单轨基线 `V018`）
+> 以下为核心业务基础 11 表；生产认证/RBAC/审计/用量/DDT/异步 AI 任务/契约 Mock/任务级 LLM 路由等企业扩展表见第 4 节与 `alembic/versions/`（总计 V001~V018）。
 1. `projects`: `id`, `name`, `description`, `created_at`
 2. `environments`: `id`, `project_id`(FK), `name`, `base_url`, `global_vars`(JSON), `created_at`
 3. `llm_configs`: `id`, `name`, `provider`, `base_url`, `api_key`, `model`, `is_default`, `created_at`（支持动态配置 DeepSeek/通义/OpenAI 等云端 API；查询接口返回脱敏后的 `api_key_masked`）
@@ -459,6 +459,12 @@ assertions:
 - **PostgreSQL 连接池与超时治理**：新增 `DB_POOL_TIMEOUT_SECONDS`（默认 30）、`DB_CONNECT_TIMEOUT_SECONDS`（默认 10）、`DB_STATEMENT_TIMEOUT_MS`（默认 30000）、`DB_IDLE_IN_TRANSACTION_TIMEOUT_MS`（默认 60000）；Alembic 迁移、在线热备/恢复及 500 行分批清理豁免语句超时并在 `tar.gz` 压缩或扫盘前释放事务；API Token `last_used_at` 采用 60 秒内存节流与标量提取防回滚懒加载。
 - **无 RWX 多副本防分裂与第 17 个 CLI 子命令**：新增 `BACKUP_STORAGE_SHARED`（默认 `true`）；在 `RUN_DISPATCH_MODE=worker` 且 `BACKUP_STORAGE_SHARED=false` 时，Web 备份接口统一返回 HTTP `503`、`MaintenanceTicker` 跳过本机定时备份、改由独立 K8s `CronJob`（`deploy/k8s/backup-cronjob.example.yaml`）运行 `api-pilot backup` 写向专属 RWO PVC；每个 Worker 节点独立周期清理本机 `/data/runs` 孤儿目录；`YAML_MIRROR_ENABLED=false` 时 `portable_yaml.py` 零本地写盘且 `/health/ready` 豁免 `cases_dir`。
 - **PEP 517 发行与前端双语底座**：`pyproject.toml` 使用 `hatchling>=1.27.0` + PEP 639 元数据，Wheel 内嵌 `api_pilot/_alembic_assets/` 实现脱离源码树运行 CLI 与迁移（前端完整 Web UI 随 Docker 镜像或源码构建交付）；CLI 顶层支持 `-V`/`--version`；前端补齐 44 项动态函数并接入 `vue-i18n` 实现登录页、核心导航壳层、环境切换器、AI 任务抽屉与项目广场中英双语实时切换。
+
+### 4.30 V018 审计加固前向迁移与安全基线收敛（V018，ADR-050）
+- **前向单轨迁移**：新增 `0012_v018_audit_remediation_hardening.py`（`down_revision="V017"`，前向不可假回滚），双库离线 `--sql` 与在线升级均保持幂等可重放；PostgreSQL 执行列宽扩宽，SQLite 依赖动态类型并跳过 `ALTER COLUMN`。
+- **列宽与唯一索引演进**：同步 `users.username`/`email` 与审计、配置、回调字段的列宽契约（`audit_logs.resource_id` 扩宽至 `VARCHAR(512)`、`llm_configs.api_key` 扩宽至 `VARCHAR(1024)`、`test_runs.callback_url` 扩宽至 `VARCHAR(2000)`）；新增 `uq_case_revisions_case_id_version`（`case_revisions(case_id, version)`）、`uq_test_cases_project_case_code`（`test_cases(project_id, case_code)` 非空部分唯一索引，豁免 `case_code = ''`）与 `uq_llm_configs_single_default`（`llm_configs` 单一默认配置部分唯一索引 `WHERE is_default`，SQLite `is_default = 1` / PostgreSQL `is_default IS TRUE`）。
+- **脏库幂等去重与 JSON 语义清洗**：在线升级建索引前幂等收敛同项目重复非空 `case_code`（保留一条并以 `__dup_<id>` 截断至 64 字符）、重复 `case_revisions(case_id, version)`（保留最大 `id`）与多条 `llm_configs.is_default`（仅最大 `id` 保持默认）；`JsonVariant(none_as_null=True)` 全模型启用，清洗历史 `JSON 'null'`：可空列还原 SQL `NULL`，非空列表列回填 `'[]'`，非空字典列回填 `'{}'`。离线模式仅输出 DDL，不执行数据回填。
+- **安全基线收敛**：高危写操作继续强制 `409 HIGH_RISK_CASES_REQUIRE_ACK` 人工二次确认门禁；项目资源查询对不存在资源与非项目成员统一返回防枚举 `404`，不泄露资源是否存在或归属信息。
 
 ## 5. Non-Goals 与安全边界
 - 严禁让大模型直接生成 Python 代码并执行 `eval()` / `exec()`。

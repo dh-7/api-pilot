@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import case, func, or_, select, update
@@ -22,6 +23,7 @@ from api_pilot.models.base import utc_now
 _TERMINAL_RUN_STATUSES = frozenset(
     {"completed", "failed", "cancelled", "timed_out", "interrupted"}
 )
+_DEFAULT_FAILED_SKIP_REASON = "Skipped: execution failed before producing results"
 logger = logging.getLogger(__name__)
 
 class SuiteRunValidationError(ValueError):
@@ -123,13 +125,42 @@ def _renew_run_lease(
         return int(getattr(upd, "rowcount", 0) or 0) == 1
 
 
+def _build_failed_run_planned_items(
+    session: Session,
+    run: TestRun,
+    *,
+    cases_dir: Path | None,
+) -> list[dict[str, Any]] | None:
+    """在失败终态事务内零解密重建计划项，缺套件或坏数据仅告警不阻塞终态落盘。"""
+    try:
+        with session.begin_nested():
+            from api_pilot.services.runner.context_builder import build_run_planned_items
+
+            suite = session.get(TestSuite, run.suite_id)
+            if suite is None:
+                return None
+            return build_run_planned_items(
+                session,
+                suite,
+                cases_dir=cases_dir,
+                allow_draft=bool(run.allow_draft),
+                case_id_filter=run.case_id_filter,
+            )
+    except Exception as exc:
+        logger.warning("Failed to build planned items for failed run %s: %s", run.id, exc)
+        return None
+
+
 def _mark_run_failed(
     session_factory: sessionmaker[Session],
     run_id: int,
     *,
     worker_id: str | None = None,
+    planned_items: list[dict[str, Any]] | None = None,
+    cases_dir: Path | None = None,
+    skip_reason_msg: str | None = None,
 ) -> bool:
-    """使用条件原子 UPDATE 将非终态 TestRun 置为 failed，返回是否赢得终态转换。"""
+    """原子置为 failed，并在同一事务内补齐未执行计划项为 skipped 后重算计数。"""
     with session_factory() as session:
         now = _db_time(session, utc_now())
         conds: list[Any] = [
@@ -144,7 +175,7 @@ def _mark_run_failed(
                     TestRun.worker_id == worker_id,
                 )
             )
-        upd = session.execute(
+        res = session.execute(
             update(TestRun)
             .where(*conds)
             .values(
@@ -155,15 +186,38 @@ def _mark_run_failed(
             )
             .execution_options(synchronize_session=False)
         )
+        rowcount = int(getattr(res, "rowcount", 0) or 0)
+        if rowcount != 1:
+            session.rollback()
+            if worker_id:
+                logger.warning(
+                    "Skipping failed mark for run %s "
+                    "(terminal or owned by another worker than %s)",
+                    run_id,
+                    worker_id,
+                )
+            return False
+
+        run = session.get(TestRun, run_id)
+        if run is not None:
+            effective_planned = planned_items
+            if effective_planned is None:
+                effective_planned = _build_failed_run_planned_items(
+                    session,
+                    run,
+                    cases_dir=cases_dir,
+                )
+            if effective_planned:
+                _backfill_missing_skipped_and_recompute(
+                    session,
+                    run,
+                    effective_planned,
+                    skip_reason_msg=(
+                        skip_reason_msg or _DEFAULT_FAILED_SKIP_REASON
+                    ),
+                )
         session.commit()
-        won = int(getattr(upd, "rowcount", 0) or 0) == 1
-        if not won and worker_id:
-            logger.warning(
-                "Skipping failed mark for run %s (terminal or owned by another worker than %s)",
-                run_id,
-                worker_id,
-            )
-        return won
+        return True
 
 
 def _mark_run_cancelled(
@@ -171,8 +225,10 @@ def _mark_run_cancelled(
     run_id: int,
     *,
     worker_id: str | None = None,
+    planned_items: list[dict[str, Any]] | None = None,
+    skip_reason_msg: str = "Skipped: run cancelled",
 ) -> bool:
-    """使用条件 UPDATE 原子置为 cancelled，校验非终态与归属权，防孤儿节点误杀其他 Worker 批次。"""
+    """原子置为 cancelled 并补齐未执行计划项，校验非终态与归属权防孤儿节点误杀。"""
     with session_factory() as session:
         now = _db_time(session, utc_now())
         conds: list[Any] = [
@@ -199,8 +255,30 @@ def _mark_run_cancelled(
             .execution_options(synchronize_session=False)
         )
         res = session.execute(stmt)
-        session.commit()
-        return int(getattr(res, "rowcount", 0) or 0) == 1
+        rowcount = int(getattr(res, "rowcount", 0) or 0)
+        if rowcount == 1:
+            run = session.get(TestRun, run_id)
+            if run is not None:
+                _backfill_missing_skipped_and_recompute(
+                    session,
+                    run,
+                    planned_items,
+                    skip_reason_msg=skip_reason_msg,
+                )
+            session.commit()
+            return True
+        session.rollback()
+        # API 取消可能已先行将批次置为 cancelled，此处幂等补齐剩余未落库计划项
+        existing = session.get(TestRun, run_id)
+        if existing is not None and existing.status == "cancelled":
+            _backfill_missing_skipped_and_recompute(
+                session,
+                existing,
+                planned_items,
+                skip_reason_msg=skip_reason_msg,
+            )
+            session.commit()
+        return False
 
 
 def _build_case_result_model(
@@ -325,6 +403,85 @@ def _recompute_run_counts(session: Session, run: TestRun) -> None:
     run.total = passed + skipped + failed
 
 
+def _backfill_missing_skipped_and_recompute(
+    session: Session,
+    run: TestRun,
+    planned_items: list[dict[str, Any]] | None,
+    *,
+    skip_reason_msg: str,
+) -> None:
+    """为未落库的计划项补写 skipped 结果并重算批次计数，保证 total 恒等守恒。"""
+    if planned_items:
+        existing = list(
+            session.scalars(select(CaseResult).where(CaseResult.run_id == run.id)).all()
+        )
+        recorded_keys: set[tuple[int | None, int | None, str]] = {
+            (r.case_id, r.dataset_row_index, r.case_name) for r in existing
+        }
+        candidate_ids = {
+            p.get("case_id")
+            for p in planned_items
+            if isinstance(p.get("case_id"), int)
+        }
+        valid_case_ids: set[int] = set()
+        if candidate_ids:
+            valid_case_ids = set(
+                session.scalars(
+                    select(TestCase.id).where(TestCase.id.in_(candidate_ids))
+                ).all()
+            )
+        for p in planned_items:
+            key = (
+                p.get("case_id"),
+                p.get("dataset_row_index"),
+                str(p.get("case_name", "")),
+            )
+            if key in recorded_keys:
+                continue
+            raw_cid = p.get("case_id")
+            cid = raw_cid if isinstance(raw_cid, int) and raw_cid in valid_case_ids else None
+            session.add(
+                CaseResult(
+                    run_id=run.id,
+                    case_id=cid,
+                    case_name=str(p.get("case_name", "")),
+                    status="skipped",
+                    duration_ms=0,
+                    actual_request={},
+                    actual_response={},
+                    assertion_results=[],
+                    coverage_points=list(p.get("coverage_points") or []),
+                    attempts=1,
+                    dataset_row_index=p.get("dataset_row_index"),
+                    error_msg=skip_reason_msg,
+                )
+            )
+            recorded_keys.add(key)
+    _recompute_run_counts(session, run)
+
+
+def backfill_cancelled_run_skipped(
+    session_factory: sessionmaker[Session],
+    run_id: int,
+    *,
+    planned_items: list[dict[str, Any]] | None = None,
+    skip_reason_msg: str = "Skipped: run cancelled",
+) -> bool:
+    """幂等补齐已取消批次缺失的 skipped 结果并重算计数（用于后台取消收敛竞态）。"""
+    with session_factory() as session:
+        run = session.get(TestRun, run_id)
+        if run is None or run.status != "cancelled":
+            return False
+        _backfill_missing_skipped_and_recompute(
+            session,
+            run,
+            planned_items,
+            skip_reason_msg=skip_reason_msg,
+        )
+        session.commit()
+        return True
+
+
 def finalize_incomplete_run(
     session_factory: sessionmaker[Session],
     run_id: int,
@@ -371,54 +528,12 @@ def finalize_incomplete_run(
         if run is None:
             session.rollback()
             return False
-        existing = list(
-            session.scalars(
-                select(CaseResult)
-                .where(CaseResult.run_id == run_id)
-                .order_by(CaseResult.id.asc())
-            ).all()
+        _backfill_missing_skipped_and_recompute(
+            session,
+            run,
+            planned_items,
+            skip_reason_msg=skip_reason_msg,
         )
-        if planned_items:
-            recorded_keys: set[tuple[int | None, int | None, str]] = {
-                (r.case_id, r.dataset_row_index, r.case_name) for r in existing
-            }
-            candidate_ids = {
-                p.get("case_id")
-                for p in planned_items
-                if isinstance(p.get("case_id"), int)
-            }
-            valid_case_ids: set[int] = set()
-            if candidate_ids:
-                valid_case_ids = set(
-                    session.scalars(
-                        select(TestCase.id).where(TestCase.id.in_(candidate_ids))
-                    ).all()
-                )
-            for p in planned_items:
-                key = (p.get("case_id"), p.get("dataset_row_index"), str(p.get("case_name", "")))
-                if key in recorded_keys:
-                    continue
-                raw_cid = p.get("case_id")
-                cid = raw_cid if isinstance(raw_cid, int) and raw_cid in valid_case_ids else None
-                session.add(
-                    CaseResult(
-                        run_id=run_id,
-                        case_id=cid,
-                        case_name=str(p.get("case_name", "")),
-                        status="skipped",
-                        duration_ms=0,
-                        actual_request={},
-                        actual_response={},
-                        assertion_results=[],
-                        coverage_points=list(p.get("coverage_points") or []),
-                        attempts=1,
-                        dataset_row_index=p.get("dataset_row_index"),
-                        error_msg=skip_reason_msg,
-                    )
-                )
-                recorded_keys.add(key)
-
-        _recompute_run_counts(session, run)
         if run.started_at is None:
             run.started_at = now
         session.commit()
@@ -605,6 +720,8 @@ def _persist_run_result(
     result_payload: dict[str, Any] | None,
     *,
     worker_id: str | None = None,
+    planned_items: list[dict[str, Any]] | None = None,
+    skip_reason_msg: str = "Skipped: execution failed before producing results",
 ) -> bool:
     """Persist subprocess execution metrics and CaseResult rows in an isolated session."""
     with session_factory() as session:
@@ -623,6 +740,12 @@ def _persist_run_result(
         if run is None:
             return False
         if not is_valid:
+            _backfill_missing_skipped_and_recompute(
+                session,
+                run,
+                planned_items,
+                skip_reason_msg=skip_reason_msg,
+            )
             session.commit()
             return True
 

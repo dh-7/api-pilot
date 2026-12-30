@@ -14,6 +14,7 @@ from jsonschema.exceptions import SchemaError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
 from api_pilot.engine.extraction.templates import (
     _MAX_REGEX_EXPRESSION_LEN,
     _MAX_REGEX_INPUT_CHARS,
@@ -21,18 +22,45 @@ from api_pilot.engine.extraction.templates import (
     render_template,
 )
 
+_MAX_STRICT_DEEP_EQUAL_DEPTH = 64
 
-def _json_values_equal(actual: Any, expected: Any) -> bool:
-    """Compare JSON values while preventing bool/int equivalence (True == 1)."""
+
+def _strict_deep_equal(actual: Any, expected: Any, *, _depth: int = 0) -> bool:
+    """递归严格比较：区分 bool 与 int，深度超限直接判不等防栈溢出。"""
+    if _depth > _MAX_STRICT_DEEP_EQUAL_DEPTH:
+        return False
     if isinstance(actual, bool) != isinstance(expected, bool):
         return False
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        if actual.keys() != expected.keys():
+            return False
+        return all(
+            _strict_deep_equal(actual[key], expected[key], _depth=_depth + 1)
+            for key in actual
+        )
+    if isinstance(actual, (list, tuple)) and isinstance(expected, (list, tuple)):
+        if isinstance(actual, tuple) != isinstance(expected, tuple):
+            return False
+        if len(actual) != len(expected):
+            return False
+        return all(
+            _strict_deep_equal(a_item, e_item, _depth=_depth + 1)
+            for a_item, e_item in zip(actual, expected, strict=True)
+        )
     return bool(actual == expected)
 
 
+def _json_values_equal(actual: Any, expected: Any) -> bool:
+    """JSON 值严格递归比较（区分 bool 与 int）。"""
+    return _strict_deep_equal(actual, expected)
+
+
 def _var_values_equal(actual: Any, expected: Any) -> bool:
-    """变量断言比较：布尔严格区分，标量允许字符串/数值等值（如 200 与 "200"）。"""
+    """变量断言比较：布尔严格区分，容器递归严格，标量兼容数字字符串等值。"""
     if isinstance(actual, bool) != isinstance(expected, bool):
         return False
+    if isinstance(actual, (dict, list, tuple)) or isinstance(expected, (dict, list, tuple)):
+        return _strict_deep_equal(actual, expected)
     if type(actual) is type(expected):
         return bool(actual == expected)
     if isinstance(actual, (int, float, str)) and isinstance(expected, (int, float, str)):
@@ -246,12 +274,79 @@ def _assert_safe_local_json_schema(
                         f"External or unsupported JSON Schema {ref_key} "
                         f"is forbidden: {ref_val!r}"
                     )
+            if "pattern" in node:
+                pattern_val = node.get("pattern")
+                if isinstance(pattern_val, str):
+                    if len(pattern_val) > _MAX_REGEX_EXPRESSION_LEN:
+                        return (
+                            "JSON Schema rejected regex pattern exceeding maximum "
+                            f"length ({_MAX_REGEX_EXPRESSION_LEN}) in 'pattern'"
+                        )
+                    if _is_unsafe_regex_pattern(pattern_val):
+                        return "JSON Schema rejected unsafe regex pattern in 'pattern'"
+            if "patternProperties" in node:
+                pat_props = node.get("patternProperties")
+                if isinstance(pat_props, dict):
+                    if len(pat_props) > max_nodes:
+                        return f"JSON Schema exceeds maximum node budget ({max_nodes})"
+                    for pat_key in pat_props:
+                        key_text = str(pat_key)
+                        if len(key_text) > _MAX_REGEX_EXPRESSION_LEN:
+                            return (
+                                "JSON Schema rejected regex pattern exceeding maximum "
+                                f"length ({_MAX_REGEX_EXPRESSION_LEN}) in "
+                                "'patternProperties'"
+                            )
+                        if _is_unsafe_regex_pattern(key_text):
+                            return (
+                                "JSON Schema rejected unsafe regex pattern in "
+                                "'patternProperties'"
+                            )
             for child in node.values():
                 stack.append((child, depth + 1))
         elif isinstance(node, list):
             for child in node:
                 stack.append((child, depth + 1))
     return None
+
+
+_SCHEMA_ACTUAL_MAX_BYTES = 4096
+_SCHEMA_ACTUAL_PREVIEW_CHARS = 1024
+
+
+def _summarize_schema_actual(target_data: Any) -> Any:
+    """为 json_schema actual 生成有界摘要，避免将大响应整包写入断言结果。"""
+    try:
+        serialized = json.dumps(target_data, ensure_ascii=False, default=str)
+    except (TypeError, ValueError, RecursionError):
+        try:
+            preview = str(target_data)[:_SCHEMA_ACTUAL_PREVIEW_CHARS]
+        except RecursionError:
+            preview = f"<unserializable {type(target_data).__name__}>"
+        return {
+            "_truncated": True,
+            "type": type(target_data).__name__,
+            "approx_bytes": None,
+            "preview": preview,
+        }
+    approx_bytes = len(serialized.encode("utf-8"))
+    if approx_bytes <= _SCHEMA_ACTUAL_MAX_BYTES:
+        return target_data
+    summary: dict[str, Any] = {
+        "_truncated": True,
+        "type": type(target_data).__name__,
+        "approx_bytes": approx_bytes,
+        "preview": serialized[:_SCHEMA_ACTUAL_PREVIEW_CHARS],
+    }
+    while (
+        len(json.dumps(summary, ensure_ascii=False, default=str).encode("utf-8"))
+        > _SCHEMA_ACTUAL_MAX_BYTES
+    ):
+        preview = str(summary["preview"])
+        if not preview:
+            break
+        summary["preview"] = preview[: max(0, len(preview) // 2)]
+    return summary
 
 
 _NUM_OPS: dict[str, tuple[Any, str]] = {
@@ -391,10 +486,10 @@ def evaluate_assertions(
             norm_exp: Any = expected
             if isinstance(expected, str) and expected.strip().startswith("["):
                 try:
-                    parsed_codes = json.loads(expected)
+                    parsed_codes = bounded_json_loads(expected, max_depth=64)
                     if isinstance(parsed_codes, list):
                         norm_exp = parsed_codes
-                except ValueError:
+                except (JsonDepthLimitError, ValueError, RecursionError):
                     pass
             passed = _match_status_code(status_code, norm_exp)
             if not passed:
@@ -502,11 +597,11 @@ def evaluate_assertions(
                 else:
                     target_data = response_json
                 if error is None:
+                    actual = _summarize_schema_actual(target_data)
                     safety_err = _assert_safe_local_json_schema(schema_obj)
                     if safety_err is not None:
                         error = safety_err
                     else:
-                        actual = target_data
                         try:
                             empty_registry: Registry[Any] = Registry()
                             Draft202012Validator.check_schema(schema_obj)
@@ -1119,8 +1214,8 @@ def evaluate_assertions(
                         parsed_var = raw_value
                         if isinstance(raw_value, str):
                             try:
-                                parsed_var = json.loads(raw_value)
-                            except ValueError:
+                                parsed_var = bounded_json_loads(raw_value, max_depth=64)
+                            except (JsonDepthLimitError, ValueError, RecursionError):
                                 error = (
                                     f"Variable '{variable_name}' is not valid JSON"
                                 )

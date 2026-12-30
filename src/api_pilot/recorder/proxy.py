@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -26,6 +27,8 @@ from api_pilot.core.sec.ssrf import (
 )
 from api_pilot.mcp_server.config import is_loopback_host
 from api_pilot.recorder.normalizer import TrafficRecorderStore
+
+logger = logging.getLogger(__name__)
 
 _HOP_BY_HOP_REQUEST_HEADERS = frozenset(
     {
@@ -316,6 +319,31 @@ async def _send_json_raw(send: Send, status_code: int, payload: dict[str, str]) 
     await send({"type": "http.response.body", "body": body})
 
 
+async def _read_proxy_request_body_limited(
+    request: Request,
+    max_bytes: int,
+) -> bytes | None:
+    """流式读取代理请求体：Content-Length 或累计字节超过上限立即停止并返回 None。"""
+    raw_length = request.headers.get("content-length")
+    if raw_length is not None:
+        try:
+            declared = int(raw_length.strip())
+        except ValueError:
+            declared = -1
+        if declared > max_bytes:
+            return None
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class _ForwardProxyApp(Starlette):
     """拦截 CONNECT 并返回 501 的正向代理 Starlette 应用。"""
 
@@ -371,10 +399,19 @@ def _create_reverse_proxy_app(
                 status_code=503,
             )
 
-        req_body = await request.body()
-        if len(req_body) > max_passthrough_body_bytes:
+        req_body = await _read_proxy_request_body_limited(
+            request,
+            max_passthrough_body_bytes,
+        )
+        if req_body is None:
             return JSONResponse(
-                {"detail": "Request body exceeds recorder proxy passthrough limit"},
+                {
+                    "detail": (
+                        "Request body exceeds recorder proxy passthrough limit "
+                        f"({max_passthrough_body_bytes} bytes)"
+                    ),
+                    "code": "request_body_too_large",
+                },
                 status_code=413,
             )
 
@@ -401,12 +438,27 @@ def _create_reverse_proxy_app(
                 resp_chunks: list[bytes] = []
                 total_resp = 0
                 truncated_for_record = False
+                too_large = False
                 async for chunk in upstream_resp.aiter_bytes():
                     total_resp += len(chunk)
-                    if total_resp <= max_passthrough_body_bytes:
-                        resp_chunks.append(chunk)
+                    if total_resp > max_passthrough_body_bytes:
+                        too_large = True
+                        break
+                    resp_chunks.append(chunk)
                     if total_resp > max_record_body_bytes:
                         truncated_for_record = True
+                if too_large:
+                    return JSONResponse(
+                        {
+                            "detail": (
+                                "Upstream response body exceeds recorder proxy "
+                                "passthrough limit "
+                                f"({max_passthrough_body_bytes} bytes)"
+                            ),
+                            "code": "upstream_response_too_large",
+                        },
+                        status_code=502,
+                    )
                 resp_body = b"".join(resp_chunks)
                 resp_headers_raw = list(upstream_resp.headers.multi_items())
                 status_code = upstream_resp.status_code
@@ -430,20 +482,23 @@ def _create_reverse_proxy_app(
         # 录制侧仅在体积不超限时记录报文体，超限仍完整透传业务响应
         record_req_body = req_body if len(req_body) <= max_record_body_bytes else b""
         record_resp_body = b"" if truncated_for_record else resp_body
-        changed = store.record(
-            method=request.method,
-            path=raw_path,
-            query_string=query_str,
-            request_headers=incoming_headers,
-            request_body=record_req_body,
-            status_code=status_code,
-            response_headers=resp_headers_raw,
-            response_body=record_resp_body,
-            duration_ms=duration_ms,
-            started_datetime_iso=started_iso,
-        )
-        if changed and on_unique_recorded is not None:
-            on_unique_recorded(store.stats().unique_count)
+        try:
+            changed = store.record(
+                method=request.method,
+                path=raw_path,
+                query_string=query_str,
+                request_headers=incoming_headers,
+                request_body=record_req_body,
+                status_code=status_code,
+                response_headers=resp_headers_raw,
+                response_body=record_resp_body,
+                duration_ms=duration_ms,
+                started_datetime_iso=started_iso,
+            )
+            if changed and on_unique_recorded is not None:
+                on_unique_recorded(store.stats().unique_count)
+        except Exception as exc:  # 录制异常不得阻断代理正常响应透传
+            logger.warning("Recorder proxy failed to record exchange: %s", exc)
 
         out_headers: list[tuple[str, str]] = [
             (k, v)
@@ -532,10 +587,19 @@ def _create_forward_proxy_app(
             )
             return JSONResponse({"detail": message}, status_code=403 if blocked else 400)
 
-        req_body = await request.body()
-        if len(req_body) > max_passthrough_body_bytes:
+        req_body = await _read_proxy_request_body_limited(
+            request,
+            max_passthrough_body_bytes,
+        )
+        if req_body is None:
             return JSONResponse(
-                {"detail": "Request body exceeds recorder proxy passthrough limit"},
+                {
+                    "detail": (
+                        "Request body exceeds recorder proxy passthrough limit "
+                        f"({max_passthrough_body_bytes} bytes)"
+                    ),
+                    "code": "request_body_too_large",
+                },
                 status_code=413,
             )
 
@@ -561,12 +625,27 @@ def _create_forward_proxy_app(
                 resp_chunks: list[bytes] = []
                 total_resp = 0
                 truncated_for_record = False
+                too_large = False
                 async for chunk in upstream_resp.aiter_bytes():
                     total_resp += len(chunk)
-                    if total_resp <= max_passthrough_body_bytes:
-                        resp_chunks.append(chunk)
+                    if total_resp > max_passthrough_body_bytes:
+                        too_large = True
+                        break
+                    resp_chunks.append(chunk)
                     if total_resp > max_record_body_bytes:
                         truncated_for_record = True
+                if too_large:
+                    return JSONResponse(
+                        {
+                            "detail": (
+                                "Upstream response body exceeds recorder proxy "
+                                "passthrough limit "
+                                f"({max_passthrough_body_bytes} bytes)"
+                            ),
+                            "code": "upstream_response_too_large",
+                        },
+                        status_code=502,
+                    )
                 resp_body = b"".join(resp_chunks)
                 resp_headers_raw = list(upstream_resp.headers.multi_items())
                 status_code = upstream_resp.status_code
@@ -589,20 +668,23 @@ def _create_forward_proxy_app(
         duration_ms = (time.monotonic() - t0) * 1000.0
         record_req_body = req_body if len(req_body) <= max_record_body_bytes else b""
         record_resp_body = b"" if truncated_for_record else resp_body
-        changed = store.record(
-            method=request.method,
-            path=recorded_path,
-            query_string=query_str,
-            request_headers=incoming_headers,
-            request_body=record_req_body,
-            status_code=status_code,
-            response_headers=resp_headers_raw,
-            response_body=record_resp_body,
-            duration_ms=duration_ms,
-            started_datetime_iso=started_iso,
-        )
-        if changed and on_unique_recorded is not None:
-            on_unique_recorded(store.stats().unique_count)
+        try:
+            changed = store.record(
+                method=request.method,
+                path=recorded_path,
+                query_string=query_str,
+                request_headers=incoming_headers,
+                request_body=record_req_body,
+                status_code=status_code,
+                response_headers=resp_headers_raw,
+                response_body=record_resp_body,
+                duration_ms=duration_ms,
+                started_datetime_iso=started_iso,
+            )
+            if changed and on_unique_recorded is not None:
+                on_unique_recorded(store.stats().unique_count)
+        except Exception as exc:  # 录制异常不得阻断代理正常响应透传
+            logger.warning("Recorder proxy failed to record exchange: %s", exc)
 
         out_headers: list[tuple[str, str]] = [
             (k, v)

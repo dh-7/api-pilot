@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlparse
 
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
 from api_pilot.core.security import (
     SSRFBlockedError,
     redact_sensitive_payload,
@@ -53,10 +54,21 @@ _DISALLOWED_PG_FUNCTIONS_RE = re.compile(
     r"set_config|current_setting|pg_reload_conf|"
     r"query_to_xml|query_to_xml_and_xmlschema|table_to_xml|database_to_xml|schema_to_xml|"
     r"pg_switch_wal|pg_create_restore_point|pg_backup_start|pg_backup_stop|"
-    r"copy_to|pg_execute_server_program"
+    r"copy_to|pg_execute_server_program|"
+    r"repeat|lpad|rpad|string_agg|array_agg|generate_series|"
+    r"array_fill|array_to_json|json_agg|jsonb_agg|json_object_agg|"
+    r"jsonb_object_agg|xmlagg|string_to_array|regexp_split_to_array|"
+    r"to_jsonb|to_json|xmlconcat|xmlelement|xmlforest|"
+    r"json_arrayagg|json_objectagg|json_array|json_object|json_serialize|"
+    r"xmlpi|xmlroot|xmlcomment|xmlparse|xmlserialize|xpath|xpath_exists"
     r")\b",
     re.IGNORECASE,
 )
+_DISALLOWED_SQLITE_FUNCTIONS_RE = re.compile(
+    r"\b(randomblob|zeroblob)\b",
+    re.IGNORECASE,
+)
+_DISALLOWED_SQLITE_FUNCTIONS = frozenset({"randomblob", "zeroblob"})
 _NAMED_PARAM_RE = re.compile(r"(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)")
 _SQL_ALLOWED_AUTHORIZER_ACTIONS = frozenset(
     {
@@ -84,9 +96,14 @@ def _strip_sql_comments_and_literals(sql: str) -> str:
         # 单行注释 -- ...
         if ch == "-" and nxt == "-":
             i += 2
-            while i < n and sql[i] != "\n":
+            while i < n and sql[i] not in ("\n", "\r"):
                 i += 1
-            out.append(" ")
+            out.append("\n")
+            if i < n:
+                if sql[i] == "\r" and i + 1 < n and sql[i + 1] == "\n":
+                    i += 2
+                else:
+                    i += 1
             continue
         # 块注释 /* ... */（禁止嵌套 /*，消除 PG 嵌套注释与 SQLite 非嵌套注释词法分歧）
         if ch == "/" and nxt == "*":
@@ -166,6 +183,11 @@ def validate_readonly_sql(sql: str, *, dialect: str) -> str:
         raise DataCheckError("Multiple SQL statements are forbidden")
     if not stripped:
         raise DataCheckError("SQL query contains only comments")
+    if re.search(r"\bWITH\s+RECURSIVE\b", stripped, re.IGNORECASE):
+        raise DataCheckError(
+            "Disallowed SQL construct: WITH RECURSIVE is not permitted "
+            "in readonly data checks"
+        )
 
     first_word_match = re.match(r"^([a-zA-Z]+)", stripped)
     first_word = first_word_match.group(1).upper() if first_word_match else ""
@@ -183,6 +205,12 @@ def validate_readonly_sql(sql: str, *, dialect: str) -> str:
             raise DataCheckError(
                 f"Disallowed PostgreSQL function detected: {fn_match.group(1)}"
             )
+    elif dialect == "sqlite":
+        fn_match = _DISALLOWED_SQLITE_FUNCTIONS_RE.search(stripped)
+        if fn_match:
+            raise DataCheckError(
+                f"Disallowed SQLite function detected: {fn_match.group(1)}"
+            )
     return raw.rstrip().rstrip(";")
 
 
@@ -196,7 +224,10 @@ def _coerce_result_size(payload: dict[str, Any]) -> dict[str, Any]:
         raise DataCheckError(
             f"Data check result exceeds maximum allowed size ({MAX_RESULT_BYTES} bytes)"
         )
-    loaded = json.loads(encoded.decode("utf-8"))
+    try:
+        loaded = bounded_json_loads(encoded.decode("utf-8"), max_depth=64)
+    except (JsonDepthLimitError, ValueError, RecursionError) as exc:
+        raise DataCheckError("Data check result is not valid bounded JSON") from exc
     if not isinstance(loaded, dict):
         raise DataCheckError("Data check result must serialize to a JSON object")
     return loaded
@@ -246,6 +277,37 @@ def _extract_sqlite_file_path(dsn: str) -> Path:
     return Path(path_str)
 
 
+def _estimate_value_bytes(value: Any) -> int:
+    """迭代估算单行/单值序列化字节数，超 MAX_RESULT_BYTES 提前返回防大值分配。"""
+    total = 0
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if item is None:
+            total += 4
+        elif isinstance(item, bool):
+            total += 5
+        elif isinstance(item, (int, float)):
+            total += 16
+        elif isinstance(item, str):
+            total += len(item.encode("utf-8", errors="replace")) + 2
+        elif isinstance(item, (bytes, bytearray, memoryview)):
+            total += len(item)
+        elif isinstance(item, dict):
+            total += 2
+            for key, nested in item.items():
+                total += len(str(key).encode("utf-8", errors="replace")) + 2
+                stack.append(nested)
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            total += 2
+            stack.extend(item)
+        else:
+            total += len(str(item).encode("utf-8", errors="replace"))
+        if total > MAX_RESULT_BYTES:
+            return total
+    return total
+
+
 def _execute_sqlite_check(
     dsn: str,
     sql: str,
@@ -277,6 +339,10 @@ def _execute_sqlite_check(
     conn = sqlite3.connect(ro_uri, uri=True, timeout=timeout_sec)
     try:
         conn.row_factory = sqlite3.Row
+        limit_length = getattr(sqlite3, "SQLITE_LIMIT_LENGTH", None)
+        setlimit_fn = getattr(conn, "setlimit", None)
+        if isinstance(limit_length, int) and callable(setlimit_fn):
+            setlimit_fn(limit_length, MAX_RESULT_BYTES)
         deadline = time.monotonic() + timeout_sec
 
         def _check_timeout() -> int:
@@ -291,6 +357,10 @@ def _execute_sqlite_check(
             dbname: str | None,
             source: str | None,
         ) -> int:
+            if action == sqlite3.SQLITE_FUNCTION:
+                if (arg2 or "").strip().lower() in _DISALLOWED_SQLITE_FUNCTIONS:
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
             if action in _SQL_ALLOWED_AUTHORIZER_ACTIONS:
                 return sqlite3.SQLITE_OK
             return sqlite3.SQLITE_DENY
@@ -298,13 +368,28 @@ def _execute_sqlite_check(
         conn.set_authorizer(_authorizer)
         try:
             cursor = conn.execute(validated_sql, params)
-            rows = [dict(row) for row in cursor.fetchmany(MAX_SQL_ROWS)]
+            rows: list[dict[str, Any]] = []
+            estimated_bytes = 0
+            while len(rows) < MAX_SQL_ROWS:
+                row = cursor.fetchone()
+                if row is None:
+                    break
+                row_dict = dict(row)
+                estimated_bytes += _estimate_value_bytes(row_dict)
+                if estimated_bytes > MAX_RESULT_BYTES:
+                    raise DataCheckError(
+                        f"SQLite query result exceeds maximum allowed size "
+                        f"({MAX_RESULT_BYTES} bytes)"
+                    )
+                rows.append(row_dict)
         except sqlite3.OperationalError as exc:
             if "interrupted" in str(exc).lower():
                 raise DataCheckError(
                     f"SQLite query exceeded timeout ({int(timeout_ms)}ms)"
                 ) from exc
-            raise
+            raise DataCheckError(f"SQLite query failed: {exc}") from exc
+        except sqlite3.DatabaseError as exc:
+            raise DataCheckError(f"SQLite query failed: {exc}") from exc
     finally:
         conn.set_progress_handler(None, 0)
         conn.close()
@@ -506,15 +591,12 @@ def _assert_not_platform_pg_target(
     pinned_ips: Sequence[str],
     platform_db_url: str | None,
 ) -> None:
+    """目标 PG 与平台 PG 任一节点同 (host, port) 即拦截，忽略 dbname 差异。"""
     if not platform_db_url or not platform_db_url.strip():
         return
     cleaned = platform_db_url.strip()
     scheme = cleaned.split("://", 1)[0].lower() if "://" in cleaned else ""
     if scheme != "postgres" and not scheme.startswith("postgresql"):
-        return
-    path_part, _query = _extract_dsn_path_and_query(cleaned)
-    p_db = path_part.lstrip("/") or "postgres"
-    if dbname != p_db:
         return
     for p_host, p_port in _extract_authority_host_ports(
         cleaned, default_port=5432, allow_multi_host=True
@@ -532,23 +614,12 @@ def _assert_not_platform_redis_target(
     pinned_ips: Sequence[str],
     platform_redis_url: str | None,
 ) -> None:
+    """目标 Redis 与平台 Redis 同 (host, port) 即拦截，忽略 db_index 差异。"""
     if not platform_redis_url or not platform_redis_url.strip():
         return
     cleaned = platform_redis_url.strip()
     scheme = cleaned.split("://", 1)[0].lower() if "://" in cleaned else ""
     if scheme not in {"redis", "rediss"}:
-        return
-    path_part, query_part = _extract_dsn_path_and_query(cleaned)
-    p_db = 0
-    path_db = path_part.lstrip("/")
-    if path_db.isdigit():
-        p_db = int(path_db)
-    else:
-        for qk, qv in parse_qsl(query_part, keep_blank_values=False):
-            if qk.lower() == "db" and qv.isdigit():
-                p_db = int(qv)
-                break
-    if db_index != p_db:
         return
     for p_host, p_port in _extract_authority_host_ports(
         cleaned, default_port=6379, allow_multi_host=False
@@ -625,10 +696,46 @@ def _execute_postgres_check(
                 cur.execute(bound_sql, bound_params or None, prepare=True)
             else:
                 cur.execute(bound_sql, bound_params or None)
-            rows = [dict(r) for r in cur.fetchmany(MAX_SQL_ROWS)]
+            rows: list[dict[str, Any]] = []
+            if hasattr(cur, "fetchone"):
+                estimated_bytes = 0
+                while len(rows) < MAX_SQL_ROWS:
+                    row = cur.fetchone()
+                    if row is None:
+                        break
+                    row_dict = dict(row)
+                    estimated_bytes += _estimate_value_bytes(row_dict)
+                    if estimated_bytes > MAX_RESULT_BYTES:
+                        conn.rollback()
+                        raise DataCheckError(
+                            f"PostgreSQL query result exceeds maximum allowed size "
+                            f"({MAX_RESULT_BYTES} bytes)"
+                        )
+                    rows.append(row_dict)
+            else:
+                fetched_rows = [dict(r) for r in cur.fetchmany(MAX_SQL_ROWS)]
+                estimated_bytes = sum(
+                    _estimate_value_bytes(fetched_row) for fetched_row in fetched_rows
+                )
+                if estimated_bytes > MAX_RESULT_BYTES:
+                    conn.rollback()
+                    raise DataCheckError(
+                        f"PostgreSQL query result exceeds maximum allowed size "
+                        f"({MAX_RESULT_BYTES} bytes)"
+                    )
+                rows = fetched_rows
         conn.rollback()
 
     return _coerce_result_size({"rows": rows, "row_count": len(rows)})
+
+
+def _check_redis_value_size(size: Any, *, command: str) -> None:
+    """Redis 值预检：整数长度超过 MAX_RESULT_BYTES 时在 fetch 前直接拒绝。"""
+    if isinstance(size, int) and not isinstance(size, bool) and size > MAX_RESULT_BYTES:
+        raise DataCheckError(
+            f"Redis {command} result exceeds maximum allowed size "
+            f"({MAX_RESULT_BYTES} bytes)"
+        )
 
 
 def _execute_redis_check(
@@ -692,24 +799,107 @@ def _execute_redis_check(
     client = redis.Redis(**conn_kwargs)
     try:
         if upper_cmd == "GET":
+            strlen_fn = getattr(client, "strlen", None)
+            if callable(strlen_fn):
+                _check_redis_value_size(strlen_fn(args[0]), command="GET")
             raw_val: Any = client.get(args[0])
         elif upper_cmd == "MGET":
+            strlen_fn = getattr(client, "strlen", None)
+            if callable(strlen_fn):
+                total_precheck = 0
+                for key in args:
+                    size = strlen_fn(key)
+                    if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+                        total_precheck += size
+                        if total_precheck > MAX_RESULT_BYTES:
+                            raise DataCheckError(
+                                f"Redis MGET result exceeds maximum allowed size "
+                                f"({MAX_RESULT_BYTES} bytes)"
+                            )
             raw_val = list(client.mget(args))
         elif upper_cmd == "HGET":
             if len(args) != 2:
                 raise DataCheckError("HGET requires exactly 2 arguments (key, field)")
+            hstrlen_fn = getattr(client, "hstrlen", None)
+            if callable(hstrlen_fn):
+                _check_redis_value_size(
+                    hstrlen_fn(args[0], args[1]), command="HGET"
+                )
             raw_val = client.hget(args[0], args[1])
         elif upper_cmd == "HGETALL":
             if len(args) != 1:
                 raise DataCheckError("HGETALL requires exactly 1 argument (key)")
-            collected: dict[str, Any] = {}
-            truncated = False
-            for idx, (hk, hv) in enumerate(client.hscan_iter(args[0], count=100)):
-                if idx >= MAX_REDIS_HGETALL_FIELDS:
-                    truncated = True
-                    break
-                collected[str(hk)] = hv
-            raw_val = {"fields": collected, "truncated": truncated}
+            hlen_fn = getattr(client, "hlen", None)
+            hkeys_fn = getattr(client, "hkeys", None)
+            hstrlen_fn = getattr(client, "hstrlen", None)
+            hmget_fn = getattr(client, "hmget", None)
+            hget_fn = getattr(client, "hget", None)
+            total_fields: int | None = None
+            if callable(hlen_fn):
+                raw_hlen = hlen_fn(args[0])
+                if isinstance(raw_hlen, int) and not isinstance(raw_hlen, bool):
+                    total_fields = raw_hlen
+                    if total_fields > MAX_REDIS_HGETALL_FIELDS * 4:
+                        raise DataCheckError(
+                            f"Redis HGETALL result exceeds maximum allowed size "
+                            f"(too many fields: {total_fields})"
+                        )
+            if callable(hkeys_fn) and callable(hstrlen_fn):
+                raw_keys = list(hkeys_fn(args[0]) or [])
+                truncated = (
+                    len(raw_keys) > MAX_REDIS_HGETALL_FIELDS
+                    or (
+                        total_fields is not None
+                        and total_fields > MAX_REDIS_HGETALL_FIELDS
+                    )
+                )
+                fields = [str(k) for k in raw_keys[:MAX_REDIS_HGETALL_FIELDS]]
+                estimated_bytes = 0
+                for field in fields:
+                    estimated_bytes += len(field.encode("utf-8", errors="replace"))
+                    if estimated_bytes > MAX_RESULT_BYTES:
+                        raise DataCheckError(
+                            f"Redis HGETALL result exceeds maximum allowed size "
+                            f"({MAX_RESULT_BYTES} bytes)"
+                        )
+                    field_size = hstrlen_fn(args[0], field)
+                    if isinstance(field_size, int) and not isinstance(field_size, bool):
+                        estimated_bytes += field_size
+                        if estimated_bytes > MAX_RESULT_BYTES:
+                            raise DataCheckError(
+                                f"Redis HGETALL result exceeds maximum allowed size "
+                                f"({MAX_RESULT_BYTES} bytes)"
+                            )
+                collected: dict[str, Any] = {}
+                if fields:
+                    if callable(hmget_fn):
+                        raw_values = list(hmget_fn(args[0], fields) or [])
+                    elif callable(hget_fn):
+                        raw_values = [hget_fn(args[0], field) for field in fields]
+                    else:
+                        raise DataCheckError(
+                            "Redis client does not support HGETALL value fetch"
+                        )
+                    for field, value in zip(fields, raw_values, strict=False):
+                        collected[field] = value
+                raw_val = {"fields": collected, "truncated": truncated}
+            else:
+                collected = {}
+                truncated = False
+                estimated_bytes = 0
+                for idx, (hk, hv) in enumerate(client.hscan_iter(args[0], count=100)):
+                    if idx >= MAX_REDIS_HGETALL_FIELDS:
+                        truncated = True
+                        break
+                    estimated_bytes += len(str(hk).encode("utf-8", errors="replace"))
+                    estimated_bytes += len(str(hv).encode("utf-8", errors="replace"))
+                    if estimated_bytes > MAX_RESULT_BYTES:
+                        raise DataCheckError(
+                            f"Redis HGETALL result exceeds maximum allowed size "
+                            f"({MAX_RESULT_BYTES} bytes)"
+                        )
+                    collected[str(hk)] = hv
+                raw_val = {"fields": collected, "truncated": truncated}
         elif upper_cmd == "EXISTS":
             raw_val = int(client.exists(*args))
         elif upper_cmd == "TTL":

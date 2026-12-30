@@ -15,6 +15,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect as ws_connect
 from websockets.typing import Subprotocol
 
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
 from api_pilot.core.sec.ssrf import (
     SSRFBlockedError,
     resolve_and_pin_host_ips,
@@ -108,9 +109,22 @@ def _try_parse_json_frame(text: str) -> Any:
     if not stripped:
         return None
     try:
-        return json.loads(stripped)
-    except ValueError:
+        return bounded_json_loads(stripped, max_depth=64)
+    except (JsonDepthLimitError, ValueError, RecursionError):
         return None
+
+
+def _truncate_text_to_utf8_bytes(text: str, max_bytes: int) -> str:
+    """按 UTF-8 字节上限裁剪文本，确保重编码后字节数严格不超限。"""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    clipped = raw[:max_bytes].decode("utf-8", errors="replace")
+    while clipped and len(clipped.encode("utf-8")) > max_bytes:
+        clipped = clipped[:-1]
+    return clipped
 
 
 def _close_code_from_exception(exc: ConnectionClosed, ws: Any) -> int:
@@ -200,6 +214,7 @@ def execute_websocket_request(
     allow_private_networks: bool = True,
     allowed_target_hosts: tuple[str, ...] = (),
     verify_tls: bool = True,
+    max_response_bytes: int = 10 * 1024 * 1024,
     context_vars: dict[str, Any] | None = None,
     global_vars: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -232,6 +247,10 @@ def execute_websocket_request(
     connect_timeout_s = max(0.1, float(connect_timeout_ms) / 1000.0)
     eff_max_messages = max(1, min(200, int(max_messages)))
     eff_max_message_bytes = max(1024, min(1_048_576, int(max_message_bytes)))
+    raw_max_response_bytes = int(max_response_bytes)
+    eff_max_response_bytes = (
+        raw_max_response_bytes if raw_max_response_bytes > 0 else 1024
+    )
     cleaned_headers = _sanitize_ws_headers(headers)
     normalized_steps = _normalize_steps(steps)
     clean_subprotocols: list[Subprotocol] = [
@@ -268,6 +287,7 @@ def execute_websocket_request(
     concat_parts: list[str] = []
     last_json: Any = None
     message_count = 0
+    total_received_bytes = 0
     truncated = False
     close_code: int | None = None
     handshake_ms = 0
@@ -393,6 +413,23 @@ def execute_websocket_request(
                             data_text = encoded[:eff_max_message_bytes].decode(
                                 "utf-8", errors="replace"
                             )
+                    frame_bytes = len(data_text.encode("utf-8"))
+                    remaining_bytes = max(
+                        0, eff_max_response_bytes - total_received_bytes
+                    )
+                    if remaining_bytes <= 0:
+                        truncated = True
+                        break
+                    budget_exhausted = False
+                    if frame_bytes > remaining_bytes:
+                        data_text = _truncate_text_to_utf8_bytes(
+                            data_text, remaining_bytes
+                        )
+                        total_received_bytes = eff_max_response_bytes
+                        truncated = True
+                        budget_exhausted = True
+                    else:
+                        total_received_bytes += frame_bytes
                     expect_contains = raw_step.get("expect_contains")
                     if isinstance(expect_contains, str) and expect_contains:
                         rendered_expect = render_template(
@@ -426,6 +463,8 @@ def execute_websocket_request(
                     )
                     concat_parts.append(data_text)
                     message_count += 1
+                    if budget_exhausted:
+                        break
                     if message_count >= eff_max_messages:
                         truncated = True
                         break
@@ -531,6 +570,7 @@ def _invoke_ws_call(
     verify_tls: bool,
     effective_context: dict[str, Any],
     effective_global_vars: dict[str, Any],
+    max_response_bytes: int = 10 * 1024 * 1024,
 ) -> dict[str, Any]:
     """按声明式配置调用底层 WebSocket 传输执行器。"""
     raw_subpros = ws_cfg.get("subprotocols")
@@ -570,6 +610,7 @@ def _invoke_ws_call(
         allow_private_networks=allow_private_networks,
         allowed_target_hosts=allowed_target_hosts,
         verify_tls=verify_tls,
+        max_response_bytes=max_response_bytes,
         context_vars=effective_context,
         global_vars=effective_global_vars,
     )
@@ -602,6 +643,7 @@ def _run_websocket_case_branch(
     prepare_request_kwargs_fn: Callable[..., tuple[dict[str, Any], dict[str, Any]]],
     build_error_result_fn: Callable[..., dict[str, Any]],
     evaluate_and_pack_response_fn: Callable[..., dict[str, Any]],
+    max_response_bytes: int = 10 * 1024 * 1024,
 ) -> dict[str, Any]:
     """执行 WebSocket 会话分支，统一处理 401 刷新重渲染、脱敏收口与结果打包。"""
     ws_started = time.perf_counter()
@@ -626,6 +668,7 @@ def _run_websocket_case_branch(
             verify_tls=verify_tls,
             effective_context=effective_context,
             effective_global_vars=effective_global_vars,
+            max_response_bytes=max_response_bytes,
         )
         ws_attempts = 1
     except Exception as ws_exc:
@@ -735,6 +778,7 @@ def _run_websocket_case_branch(
                 verify_tls=verify_tls,
                 effective_context=effective_context,
                 effective_global_vars=effective_global_vars,
+                max_response_bytes=max_response_bytes,
             )
             ws_attempts += 1
             ws_status_history.append(int(ws_result.get("status_code") or 0))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import time
 from collections.abc import Iterator
 from typing import Annotated, Any
@@ -15,9 +16,16 @@ from fastapi import FastAPI, File, Form, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 from helpers import start_uvicorn_server
 from pydantic import ValidationError
+from sqlalchemy import Engine
+from sqlalchemy.orm import sessionmaker
 
 from api_pilot.engine import evaluate_assertions, execute_run
+from api_pilot.models import TestRun
 from api_pilot.schemas import RequestSpec, TestCaseSpec
+from api_pilot.services.runner import (
+    background as runner_background,
+    subprocess_exec as runner_subprocess_exec,
+)
 
 
 def _build_echo_test_app() -> FastAPI:
@@ -298,6 +306,41 @@ async def _poll_run_until_terminal(
     raise AssertionError(f"Run {run_id} did not finish within {timeout_s}s")
 
 
+def _pid_is_alive(pid: int) -> bool:
+    """跨平台探测 PID 是否存活，避免 os.kill(pid, 0) 在 Windows 上的语义差异。"""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return bool(exit_code.value == 259)
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 @pytest.mark.asyncio
 async def test_suite_run_reuses_endpoint_schema_and_batch_diagnose(
     client: httpx.AsyncClient,
@@ -451,8 +494,28 @@ async def test_suite_run_reuses_endpoint_schema_and_batch_diagnose(
 async def test_cancel_in_flight_suite_run(
     client: httpx.AsyncClient,
     echo_server_url: str,
+    db_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """POST /api/v1/runs/{rid}/cancel cancels an active run and preserves cancelled state."""
+    """POST /api/v1/runs/{rid}/cancel 必须强杀在途 pytest 子进程并落库 cancelled。"""
+    terminated_targets: list[Any] = []
+    real_terminate = runner_subprocess_exec._terminate_subprocess_tree
+
+    def _spy_terminate_subprocess_tree(proc: Any) -> None:
+        terminated_targets.append(proc)
+        real_terminate(proc)
+
+    monkeypatch.setattr(
+        runner_subprocess_exec,
+        "_terminate_subprocess_tree",
+        _spy_terminate_subprocess_tree,
+    )
+    monkeypatch.setattr(
+        runner_background,
+        "_terminate_subprocess_tree",
+        _spy_terminate_subprocess_tree,
+    )
+
     proj_resp = await client.post("/api/v1/projects", json={"name": "Cancel Proj"})
     pid = proj_resp.json()["id"]
     env_resp = await client.post(
@@ -466,7 +529,12 @@ async def test_cancel_in_flight_suite_run(
         json={
             "name": "慢请求用于中止测试",
             "case_type": "positive",
-            "request": {"method": "GET", "path": "/slow", "query": {"delay_s": 4.0}},
+            "request": {
+                "method": "GET",
+                "path": "/slow",
+                "query": {"delay_s": 20.0},
+                "timeout_ms": 25000,
+            },
             "assertions": [{"type": "status_code", "target": "", "expected": 200}],
         },
     )
@@ -481,17 +549,67 @@ async def test_cancel_in_flight_suite_run(
     assert run_resp.status_code == 202
     rid = run_resp.json()["run_id"]
 
-    # Give the background task a moment to spawn pytest, then cancel
-    await asyncio.sleep(0.3)
+    # 确定性等待后台任务拉起真实 pytest 子进程，禁止盲 sleep 竞速
+    spawn_deadline = time.monotonic() + 15.0
+    handle: Any = None
+    while time.monotonic() < spawn_deadline:
+        candidate = runner_background._active_runs.get(rid)
+        if (
+            candidate is not None
+            and candidate.async_proc is not None
+            and candidate.async_proc.pid is not None
+        ):
+            handle = candidate
+            break
+        await asyncio.sleep(0.02)
+    assert handle is not None, "在途运行句柄未注册或真实 pytest 子进程未拉起"
+    proc = handle.async_proc
+    assert proc is not None and proc.pid is not None, "真实 pytest 子进程未拉起"
+    proc_pid = int(proc.pid)
+
+    t_cancel = time.perf_counter()
     cancel_resp = await client.post(f"/api/v1/runs/{rid}/cancel")
     assert cancel_resp.status_code == 200
     assert cancel_resp.json()["status"] == "cancelled"
 
-    # Wait briefly to verify background runner does not overwrite cancelled status
-    await asyncio.sleep(0.6)
+    # 20s 慢响应下若未真实强杀，8s 窗口内绝不可能自然退出
+    kill_deadline = t_cancel + 8.0
+    while time.perf_counter() < kill_deadline:
+        if (
+            proc.returncode is not None
+            and handle.async_proc is None
+            and not _pid_is_alive(proc_pid)
+        ):
+            break
+        await asyncio.sleep(0.02)
+    elapsed = time.perf_counter() - t_cancel
+    assert elapsed < 8.0, (
+        f"强杀子进程耗时 {elapsed:.2f}s 超出 8s（returncode={proc.returncode}）"
+    )
+    assert proc.returncode is not None and proc.returncode != 0, (
+        f"子进程未在 8s 内被强杀退出（returncode={proc.returncode}）"
+    )
+    assert any(target is proc for target in terminated_targets), (
+        f"未通过 _terminate_subprocess_tree 终止子进程 PID={proc_pid}"
+    )
+    assert not _pid_is_alive(proc_pid), f"子进程 PID={proc_pid} 仍存活"
+    assert handle.async_proc is None
+
+    task = handle.task
+    assert task is not None
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+    except asyncio.CancelledError:
+        pass
+
     detail_resp = await client.get(f"/api/v1/runs/{rid}")
     assert detail_resp.status_code == 200
     assert detail_resp.json()["status"] == "cancelled"
+
+    with sessionmaker(bind=db_engine, expire_on_commit=False)() as db:
+        run_row = db.get(TestRun, int(rid))
+        assert run_row is not None
+        assert run_row.status == "cancelled"
 
     # Cancelling again returns 400
     repeat_cancel = await client.post(f"/api/v1/runs/{rid}/cancel")

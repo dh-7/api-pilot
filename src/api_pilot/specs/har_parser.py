@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from api_pilot.core.sec.redact import (
+    JsonDepthLimitError,
+    bounded_json_loads,
     is_placeholder_auth_or_token,
     is_pure_placeholder,
     is_sensitive_key_name,
@@ -358,8 +359,8 @@ def _extract_request_body(
         stripped = raw_text.strip()
         if "json" in mime_type or stripped.startswith(("{", "[")):
             try:
-                return json.loads(raw_text), None, None, None
-            except json.JSONDecodeError:
+                return bounded_json_loads(raw_text, max_depth=64), None, None, None
+            except (JsonDepthLimitError, ValueError, RecursionError):
                 pass
         return None, None, None, raw_text
 
@@ -383,8 +384,8 @@ def _build_assertions_and_schema(
         return assertions, response_schema
 
     try:
-        parsed_body = json.loads(response_text)
-    except json.JSONDecodeError:
+        parsed_body = bounded_json_loads(response_text, max_depth=64)
+    except (JsonDepthLimitError, ValueError, RecursionError):
         return assertions, response_schema
 
     inferred = _infer_json_schema(parsed_body)
@@ -452,8 +453,11 @@ def parse_har_bytes(
         raise HarParseError("HAR 文件内容为空")
     try:
         decoded = raw_bytes.decode("utf-8-sig")
-        document = json.loads(decoded)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except UnicodeDecodeError as exc:
+        raise HarParseError(f"HAR 文件 JSON 解析失败: {exc}") from exc
+    try:
+        document = bounded_json_loads(decoded, max_depth=64)
+    except (JsonDepthLimitError, ValueError, RecursionError) as exc:
         raise HarParseError(f"HAR 文件 JSON 解析失败: {exc}") from exc
 
     if not isinstance(document, dict):

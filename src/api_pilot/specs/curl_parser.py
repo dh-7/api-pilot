@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import base64
-import json
+import math
 import re
 import shlex
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
 from api_pilot.schemas.test_case import RequestSpec
 from api_pilot.specs.har_parser import (
     _sanitize_har_payload_secrets,
@@ -17,6 +18,274 @@ from api_pilot.specs.har_parser import (
 )
 
 _LINE_CONTINUATION_RE = re.compile(r"\\\r?\n")
+_EXPLICIT_URL_PREFIXES = ("http://", "https://", "ws://", "wss://")
+_VALUE_OPTIONS: frozenset[str] = frozenset(
+    {
+        "-o",
+        "--output",
+        "-E",
+        "--connect-timeout",
+        "--resolve",
+        "-w",
+        "--write-out",
+        "--cacert",
+        "--cert",
+        "--key",
+        "--capath",
+        "--pass",
+        "--key-type",
+        "--cert-type",
+        "--pinnedpubkey",
+        "--pubkey",
+        "-c",
+        "--cookie-jar",
+        "--retry",
+        "--retry-delay",
+        "--retry-max-time",
+        "-x",
+        "--proxy",
+        "--proxy-user",
+        "--proxy-header",
+        "--proxy-cacert",
+        "--proxy-capath",
+        "--proxy-cert",
+        "--proxy-key",
+        "--proxy1.0",
+        "--preproxy",
+        "--socks4",
+        "--socks4a",
+        "--socks5",
+        "--socks5-hostname",
+        "--socks5-gssapi-service",
+        "-U",
+        "--noproxy",
+        "--interface",
+        "--limit-rate",
+        "--rate",
+        "-e",
+        "--referer",
+        "--max-redirs",
+        "--keepalive-time",
+        "--ciphers",
+        "--tls13-ciphers",
+        "--tls-max",
+        "--tlsuser",
+        "--tlspassword",
+        "--unix-socket",
+        "--abstract-unix-socket",
+        "--connect-to",
+        "--dns-servers",
+        "--dns-interface",
+        "--dns-ipv4-addr",
+        "--dns-ipv6-addr",
+        "--doh-url",
+        "--haproxy-clientip",
+        "--oauth2-bearer",
+        "--aws-sigv4",
+        "--variable",
+        "--expand-data",
+        "--expand-url",
+        "--trace",
+        "--trace-ascii",
+        "--stderr",
+        "-D",
+        "--dump-header",
+        "-T",
+        "--upload-file",
+        "-K",
+        "--config",
+        "-r",
+        "--range",
+        "-z",
+        "--time-cond",
+        "--max-filesize",
+        "--speed-limit",
+        "--speed-time",
+        "--expect100-timeout",
+        "--form-string",
+        "--json",
+        "--url-query",
+        "--netrc-file",
+        "--output-dir",
+        "--request-target",
+        "--etag-save",
+        "--etag-compare",
+        "--hsts",
+        "--alt-svc",
+        "--ech",
+        "--proto",
+        "--proto-default",
+        "--proto-redir",
+        "--crlfile",
+        "--egd-file",
+        "--engine",
+        "--random-file",
+    }
+)
+_NO_VALUE_OPTIONS: frozenset[str] = frozenset(
+    {
+        "-4",
+        "--ipv4",
+        "-6",
+        "--ipv6",
+        "-G",
+        "--get",
+        "-I",
+        "--head",
+        "-L",
+        "--location",
+        "--location-trusted",
+        "-k",
+        "--insecure",
+        "-s",
+        "--silent",
+        "-S",
+        "--show-error",
+        "-f",
+        "--fail",
+        "--fail-with-body",
+        "--fail-early",
+        "-i",
+        "--include",
+        "-v",
+        "--verbose",
+        "--compressed",
+        "-g",
+        "--globoff",
+        "-N",
+        "--no-buffer",
+        "-O",
+        "--remote-name",
+        "-J",
+        "--remote-header-name",
+        "-q",
+        "--disable",
+        "-j",
+        "--junk-session-cookies",
+        "--no-progress-meter",
+        "-p",
+        "--proxytunnel",
+        "-R",
+        "--remote-time",
+        "--raw",
+        "-0",
+        "--http1.0",
+        "--http1.1",
+        "--http2",
+        "--http2-prior-knowledge",
+        "--http3",
+        "--tlsv1",
+        "--tlsv1.0",
+        "--tlsv1.1",
+        "--tlsv1.2",
+        "--tlsv1.3",
+        "--ssl",
+        "--ssl-reqd",
+        "--no-keepalive",
+        "-Z",
+        "--parallel",
+        "--create-dirs",
+        "--path-as-is",
+        "--tr-encoding",
+        "--anyauth",
+        "--basic",
+        "--digest",
+        "--ntlm",
+        "--negotiate",
+        "--xattr",
+        "--no-alpn",
+        "--no-npn",
+        "--ssl-no-revoke",
+        "--netrc",
+        "--netrc-optional",
+    }
+)
+
+
+def _is_explicit_url(token: str) -> bool:
+    return token.lower().startswith(_EXPLICIT_URL_PREFIXES)
+
+
+def _looks_like_url_candidate(token: str) -> bool:
+    """判定 token 是否具备路径/主机形态，避免裸数值参数被误判为 URL。"""
+    if not token or token.startswith("-"):
+        return False
+    if "/" in token:
+        return True
+    host_part = token.split("?", 1)[0].split("#", 1)[0]
+    if not host_part:
+        return False
+    if host_part.startswith("["):
+        return True
+    host_only = host_part
+    if ":" in host_only:
+        host_only, port = host_only.rsplit(":", 1)
+        if not port.isdigit():
+            return False
+    host_only = host_only.rsplit("@", 1)[-1]
+    if host_only.lower() == "localhost":
+        return True
+    labels = host_only.split(".")
+    if len(labels) < 2:
+        return False
+    if all(label.isdigit() for label in labels):
+        return len(labels) == 4
+    if not all(label and all(ch.isalnum() or ch == "-" for ch in label) for label in labels):
+        return False
+    return any(ch.isalpha() for ch in labels[-1])
+
+
+def _looks_like_host_url(token: str) -> bool:
+    """判定无 scheme 的合法域名/主机 URL，明确排除 /tmp 等本地文件路径。"""
+    if not token or token.startswith("-"):
+        return False
+    if token.startswith(("/", "./", "../", "\\")):
+        return False
+    host_part = token.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if "@" in host_part:
+        host_part = host_part.rsplit("@", 1)[-1]
+    if not host_part:
+        return False
+    if host_part.startswith("["):
+        return True
+    has_port = False
+    host_only = host_part
+    if ":" in host_only:
+        host_only, port_part = host_only.rsplit(":", 1)
+        if not port_part.isdigit():
+            return False
+        has_port = True
+    if not host_only:
+        return False
+    if host_only.lower() == "localhost":
+        return True
+    if has_port:
+        return True
+    labels = host_only.split(".")
+    if len(labels) < 2:
+        return False
+    if all(label.isdigit() for label in labels):
+        return len(labels) == 4
+    if not all(
+        label and all(ch.isalnum() or ch == "-" for ch in label) for label in labels
+    ):
+        return False
+    return any(ch.isalpha() for ch in labels[-1])
+
+
+def _select_url_token(candidates: list[tuple[str, bool]]) -> str | None:
+    for predicate, after_unknown in (
+        (_is_explicit_url, False),
+        (_looks_like_host_url, False),
+        (_is_explicit_url, True),
+        (_looks_like_host_url, True),
+        (_looks_like_url_candidate, False),
+        (_looks_like_url_candidate, True),
+    ):
+        for token, is_after_unknown in candidates:
+            if is_after_unknown == after_unknown and predicate(token):
+                return token
+    return None
 
 
 class CurlParseError(ValueError):
@@ -88,15 +357,23 @@ def parse_curl_command(command: str) -> ParsedCurlRequest:
     explicit_method: str | None = None
     force_get = False
     url_token: str | None = None
+    url_candidates: list[tuple[str, bool]] = []
     headers: dict[str, str] = {}
     raw_data_items: list[str] = []
     urlencode_items: list[str] = []
     form_parts: dict[str, Any] = {}
     timeout_ms: int | None = None
+    pending_unknown_option = False
 
     idx = 1
     while idx < len(tokens):
         tok = tokens[idx]
+        if not tok.startswith("-"):
+            url_candidates.append((tok, pending_unknown_option))
+            pending_unknown_option = False
+            idx += 1
+            continue
+        pending_unknown_option = False
 
         if tok in {"-X", "--request"} or tok.startswith("--request="):
             inline = tok.split("=", 1)[1] if "=" in tok else None
@@ -114,6 +391,14 @@ def parse_curl_command(command: str) -> ParsedCurlRequest:
             if ":" in val:
                 h_key, h_val = val.split(":", 1)
                 headers[h_key.strip()] = h_val.strip()
+            continue
+
+        if tok == "--json" or tok.startswith("--json="):
+            inline = tok.split("=", 1)[1] if "=" in tok else None
+            val, idx = _consume_opt_value(tokens, idx, tok, inline)
+            raw_data_items.append(val)
+            if not any(k.lower() == "content-type" for k in headers):
+                headers["Content-Type"] = "application/json"
             continue
 
         if tok in {"-d", "--data", "--data-raw", "--data-binary", "--data-ascii"} or tok.startswith(
@@ -149,6 +434,19 @@ def parse_curl_command(command: str) -> ParsedCurlRequest:
                 form_parts[f_key] = f_val
             continue
 
+        if tok == "--form-string" or tok.startswith("--form-string="):
+            inline = tok.split("=", 1)[1] if "=" in tok else None
+            val, idx = _consume_opt_value(tokens, idx, tok, inline)
+            if "=" not in val:
+                raise CurlParseError(f"Invalid --form-string part: {val!r}")
+            f_key, f_val = val.split("=", 1)
+            f_key = f_key.strip()
+            if not f_key:
+                raise CurlParseError(f"Invalid --form-string part: {val!r}")
+            # --form-string 始终按字面文本处理，不把 @ 解析为本地文件上传
+            form_parts[f_key] = f_val
+            continue
+
         if tok in {"-u", "--user"} or tok.startswith("--user="):
             inline = tok.split("=", 1)[1] if "=" in tok else None
             val, idx = _consume_opt_value(tokens, idx, tok, inline)
@@ -173,9 +471,11 @@ def parse_curl_command(command: str) -> ParsedCurlRequest:
             val, idx = _consume_opt_value(tokens, idx, tok, inline)
             try:
                 seconds = float(val)
-            except ValueError as exc:
+                if not math.isfinite(seconds) or seconds <= 0:
+                    raise ValueError("max-time must be finite and positive")
+                timeout_ms = max(100, min(300_000, int(round(seconds * 1000))))
+            except (ValueError, OverflowError) as exc:
                 raise CurlParseError(f"Invalid --max-time value: {val!r}") from exc
-            timeout_ms = max(100, min(300_000, int(round(seconds * 1000))))
             continue
 
         if tok == "--url" or tok.startswith("--url="):
@@ -188,41 +488,46 @@ def parse_curl_command(command: str) -> ParsedCurlRequest:
             idx += 1
             continue
 
-        if tok in {
-            "-o",
-            "--output",
-            "--connect-timeout",
-            "--resolve",
-            "-w",
-            "--write-out",
-            "--cacert",
-            "--cert",
-            "--key",
-        }:
+        if tok in _VALUE_OPTIONS:
             _, idx = _consume_opt_value(tokens, idx, tok, None)
             continue
 
-        if tok.startswith("-"):
+        if tok in _NO_VALUE_OPTIONS:
             idx += 1
             continue
 
-        if url_token is None:
-            url_token = tok
-        idx += 1
+        if tok.startswith("--") and "=" in tok:
+            idx += 1
+            continue
 
+        if tok.startswith("-"):
+            # 未登记选项可能带值：紧随其后的首个非 '-' token 降级为低优先级候选
+            pending_unknown_option = True
+            idx += 1
+            continue
+
+    if url_token is None:
+        url_token = _select_url_token(url_candidates)
     if not url_token:
         raise CurlParseError("No target URL found in cURL command")
 
-    split_url = urlsplit(url_token)
+    # curl 允许省略 scheme 的裸主机形式（如 example.com/api），统一补 http:// 再解析
+    normalized_url = url_token
+    if "://" not in normalized_url and not normalized_url.startswith("/"):
+        normalized_url = f"http://{normalized_url}"
+    try:
+        split_url = urlsplit(normalized_url)
+        parsed_host = split_url.hostname if split_url.scheme else None
+        parsed_port = split_url.port if parsed_host else None
+    except ValueError as exc:
+        raise CurlParseError(f"非法 URL: {exc}") from exc
+
     origin: str | None = None
-    if split_url.scheme and split_url.hostname:
-        host = split_url.hostname
+    if split_url.scheme and parsed_host:
+        host = parsed_host
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        try:
-            port_part = f":{split_url.port}" if split_url.port is not None else ""
-        except ValueError:
-            port_part = ""
+        port_part = f":{parsed_port}" if parsed_port is not None else ""
         # 剥离 URL userinfo（user:pass@），严禁凭据进入 preconditions 落库
         origin = f"{split_url.scheme}://{host}{port_part}"
     path = split_url.path or "/"
@@ -263,11 +568,17 @@ def parse_curl_command(command: str) -> ParsedCurlRequest:
             parsed_as_json = False
             if looks_json:
                 try:
-                    json_body = json.loads(combined_data)
+                    json_body = bounded_json_loads(combined_data, max_depth=64)
                     parsed_as_json = True
-                except json.JSONDecodeError:
+                except (JsonDepthLimitError, RecursionError) as exc:
+                    raise CurlParseError(
+                        "JSON payload nesting depth exceeds limit"
+                    ) from exc
+                except ValueError as exc:
                     if "json" in content_type:
-                        raise CurlParseError("Invalid JSON payload in cURL -d/--data") from None
+                        raise CurlParseError(
+                            "Invalid JSON payload in cURL -d/--data"
+                        ) from exc
             if not parsed_as_json:
                 if "x-www-form-urlencoded" in content_type or "=" in combined_data:
                     form_body = {}

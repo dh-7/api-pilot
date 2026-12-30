@@ -695,7 +695,6 @@ async def debug_single_case(
     for hsv in env.helper_secret_values:
         if hsv not in sensitive_vals_list:
             sensitive_vals_list.append(hsv)
-    sensitive_snapshot = tuple(sensitive_vals_list)
     auth_cfg = getattr(env, "auth_config", None)
     auth_profiles_cfg = getattr(env, "auth_profiles", None)
     data_sources_cfg = getattr(env, "data_sources", None)
@@ -732,6 +731,11 @@ async def debug_single_case(
         persist_cookies=bool(payload.persist_cookies),
         include_extracted_vars=True,
     )
+    for extra_sensitive in exec_payload.get("sensitive_values") or []:
+        if isinstance(extra_sensitive, str) and extra_sensitive:
+            if extra_sensitive not in sensitive_vals_list:
+                sensitive_vals_list.append(extra_sensitive)
+    sensitive_snapshot = tuple(sensitive_vals_list)
     if db.in_transaction():
         db.rollback()
 
@@ -775,7 +779,11 @@ async def debug_single_case(
                     case_name=str(item.get("case_name") or ""),
                     status=str(item.get("status") or "error"),
                     duration_ms=int(item.get("duration_ms") or 0),
-                    error_msg=item.get("error_msg"),
+                    error_msg=redact_sensitive_payload(
+                        item.get("error_msg"),
+                        sensitive_snapshot,
+                        mask_sensitive_keys=True,
+                    ),
                     extracted_vars=item_extracted,
                 )
             )
@@ -792,7 +800,32 @@ async def debug_single_case(
             executed_row_index=executed_row_index,
         )
 
-    actual_request = dict(target_res.get("actual_request") or {})
+    raw_actual_request = dict(target_res.get("actual_request") or {})
+    sanitized_request = redact_sensitive_payload(
+        sanitize_request_snapshot(
+            raw_actual_request,
+            mask_headers=True,
+            sensitive_values=sensitive_snapshot,
+        ),
+        sensitive_snapshot,
+        mask_sensitive_keys=True,
+    )
+    actual_request = sanitized_request if isinstance(sanitized_request, dict) else {}
+    sanitized_response = redact_sensitive_payload(
+        dict(target_res.get("actual_response") or {}),
+        sensitive_snapshot,
+        mask_sensitive_keys=True,
+    )
+    sanitized_assertions = redact_sensitive_payload(
+        list(target_res.get("assertion_results") or []),
+        sensitive_snapshot,
+        mask_sensitive_keys=True,
+    )
+    sanitized_error_msg = redact_sensitive_payload(
+        target_res.get("error_msg"),
+        sensitive_snapshot,
+        mask_sensitive_keys=True,
+    )
     curl_cmd = (
         ""
         if target_res.get("status") == "skipped"
@@ -802,10 +835,12 @@ async def debug_single_case(
         status=str(target_res.get("status") or "error"),
         duration_ms=int(target_res.get("duration_ms") or 0),
         attempts=int(target_res.get("attempts") or 1),
-        error_msg=target_res.get("error_msg"),
+        error_msg=sanitized_error_msg,
         actual_request=actual_request,
-        actual_response=dict(target_res.get("actual_response") or {}),
-        assertion_results=list(target_res.get("assertion_results") or []),
+        actual_response=sanitized_response if isinstance(sanitized_response, dict) else {},
+        assertion_results=(
+            sanitized_assertions if isinstance(sanitized_assertions, list) else []
+        ),
         extracted_vars=merged_extracted,
         prerequisite_results=prereq_summaries,
         curl_command=curl_cmd,

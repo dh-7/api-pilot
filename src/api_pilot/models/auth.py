@@ -122,7 +122,7 @@ class AuditLog(Base):
     actor_username: Mapped[str] = mapped_column(String(100), default="system", nullable=False)
     action: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     resource_type: Mapped[str] = mapped_column(String(64), nullable=False)
-    resource_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    resource_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
     detail: Mapped[dict[str, Any]] = mapped_column(JsonVariant, default=dict, nullable=False)
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

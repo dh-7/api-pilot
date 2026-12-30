@@ -36,10 +36,13 @@ from api_pilot.services.ai_jobs.lifecycle import (
     _update_ai_job_stage,
 )
 from api_pilot.services.ai_jobs.locks import (
+    ProjectPersistLockError,
     _active_ai_jobs,
     _ActiveAiJobHandle,
     _DistributedProjectPersistLock,
     _get_ai_job_semaphore,
+    acquire_pg_project_persist_advisory_lock,
+    assert_persist_lock_held,
 )
 from api_pilot.services.ai_repairer import generate_repair_proposal
 from api_pilot.services.case_storage import resolve_cases_dir
@@ -460,17 +463,25 @@ async def _run_batch_one(
                 error_msg=str(exc)[:500],
             )
 
-        async with item_lock:
-            ctx.batch_item_slots[idx] = item_summary
-            done_items = [x for x in ctx.batch_item_slots if x is not None]
-            await asyncio.to_thread(
-                _flush_batch_progress,
-                ctx.session_factory,
+        try:
+            async with item_lock:
+                ctx.batch_item_slots[idx] = item_summary
+                done_items = [x for x in ctx.batch_item_slots if x is not None]
+                await asyncio.to_thread(
+                    _flush_batch_progress,
+                    ctx.session_factory,
+                    ctx.job_id,
+                    done_items,
+                    total=len(indexed_eps),
+                    stage_message=f"已完成 {len(done_items)}/{len(indexed_eps)} 个接口",
+                    expected_worker_id=ctx.worker_id,
+                )
+        except Exception as flush_exc:
+            logger.warning(
+                "Batch AI job %s endpoint %s progress flush failed: %s",
                 ctx.job_id,
-                done_items,
-                total=len(indexed_eps),
-                stage_message=f"已完成 {len(done_items)}/{len(indexed_eps)} 个接口",
-                expected_worker_id=ctx.worker_id,
+                ep_obj.id,
+                flush_exc,
             )
 
 
@@ -480,9 +491,17 @@ async def _create_batch_suite(
 ) -> int:
     """在落库互斥锁保护下创建批量生成套件并同步便携 YAML。"""
     payload = ctx.payload
-    async with ctx.persist_lock:
+    async with ctx.persist_lock as entered_lock:
+        active_lock: Any = (
+            entered_lock
+            if callable(getattr(entered_lock, "assert_lock_held", None))
+            else ctx.persist_lock
+        )
+
         def _create() -> int:
             with ctx.session_factory() as sdb:
+                # 事务起始即持 PG 事务级咨询锁，提交前再校验分布式锁未失锁
+                acquire_pg_project_persist_advisory_lock(sdb, ctx.project_id)
                 s_name = payload.get("suite_name") or f"AI 批量生成套件 (#{ctx.job_id})"
                 suite = TestSuite(
                     project_id=ctx.project_id,
@@ -490,8 +509,15 @@ async def _create_batch_suite(
                     case_ids=all_saved_ids,
                 )
                 sdb.add(suite)
-                sdb.commit()
+                try:
+                    assert_persist_lock_held(active_lock)
+                    sdb.commit()
+                except ProjectPersistLockError:
+                    sdb.rollback()
+                    raise
                 sdb.refresh(suite)
+                # 提交后、写 suites.yaml 前仍须持锁，失锁即跳过写盘防止旧锁覆盖新快照
+                assert_persist_lock_held(active_lock)
                 sync_project_suites_yaml(
                     sdb,
                     ctx.project_id,
@@ -550,7 +576,7 @@ async def _run_batch_endpoints_job(ctx: _JobExecutionContext) -> None:
     ]
     try:
         await asyncio.gather(*sub_tasks)
-    except asyncio.CancelledError:
+    except BaseException:
         for st in sub_tasks:
             if not st.done():
                 st.cancel()

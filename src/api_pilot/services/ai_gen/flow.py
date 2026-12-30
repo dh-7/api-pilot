@@ -119,15 +119,20 @@ async def generate_flow_for_endpoints(
     clean_rules = merged_domain.effective_business_rules
     clean_roles = merged_domain.effective_role_matrix
     env_context_text, env_var_names = format_environment_context(target_env)
-    flow_managed_auth_headers = resolve_env_managed_auth_headers(target_env)
+    effective_managed_headers = resolve_env_managed_auth_headers(target_env)
     flow_profile_managed_map: dict[str, frozenset[str]] = {}
-    if target_env is not None and isinstance(getattr(target_env, "auth_profiles", None), dict):
-        for raw_pname in target_env.auth_profiles:
-            pname = str(raw_pname).strip()
-            if pname:
-                flow_profile_managed_map[pname] = resolve_profile_managed_auth_headers(
-                    target_env, pname
-                )
+    if target_env is not None:
+        raw_profiles = getattr(target_env, "auth_profiles", None)
+        if isinstance(raw_profiles, dict):
+            for raw_pname in raw_profiles:
+                pname = str(raw_pname).strip()
+                if pname:
+                    flow_profile_managed_map[pname] = resolve_profile_managed_auth_headers(
+                        target_env, pname
+                    )
+        flow_profile_managed_map["none"] = resolve_profile_managed_auth_headers(
+            target_env, "none"
+        )
 
     proj_has_security = project_declares_security(db, project_id)
     ep_auth_profiles: dict[int, str] = {}
@@ -275,6 +280,8 @@ async def generate_flow_for_endpoints(
             auth_posture=step_posture,
             observation=obs,
             inject_header=step_inject_header,
+            managed_auth_headers=effective_managed_headers,
+            profile_managed_headers=flow_profile_managed_map,
             valid_auth_profiles=flow_valid_auth_profiles,
             has_default_auth=flow_has_default_auth,
             recommended_auth_profile=(
@@ -292,7 +299,7 @@ async def generate_flow_for_endpoints(
             observation=obs,
             mode="flow",
             inject_header=step_inject_header,
-            managed_auth_headers=flow_managed_auth_headers,
+            managed_auth_headers=effective_managed_headers,
             extracted_vars=upstream_extracted_vars,
             profile_managed_headers=flow_profile_managed_map or None,
         )
@@ -323,41 +330,82 @@ async def generate_flow_for_endpoints(
     saved_cases: list[TestCase] = []
     suite_id: int | None = None
     if save:
+        # 延迟导入避免 ai_generator <-> ai_jobs 顶层循环导入
+        from api_pilot.services.ai_jobs.locks import (
+            ProjectPersistLockError,
+            _DistributedProjectPersistLock,
+            acquire_pg_project_persist_advisory_lock,
+            assert_persist_lock_held,
+        )
+
         mirror_enabled = (settings or get_settings()).yaml_mirror_enabled
         pending_disk_writes: list[tuple[Path, str, Path | None]] = []
-        async with AsyncExitStack() as stack:
-            if persist_lock is not None:
-                await stack.enter_async_context(persist_lock)
-            saved_cases, case_writes = _persist_generated_cases(
-                db,
-                project_id,
-                matched_ep_ids,
-                specs,
-                cases_dir=cases_dir,
-                write_yaml_mirror=mirror_enabled,
-            )
-            pending_disk_writes.extend(case_writes)
-            if create_suite and saved_cases:
-                resolved_suite_name = suite_name or (
-                    f"AI Flow ({flow_mode}): {scenario[:60]}"
-                    if scenario
-                    else f"AI Chained Flow Suite ({flow_mode})"
-                )
-                suite = TestSuite(
-                    project_id=project_id,
-                    name=resolved_suite_name,
-                    case_ids=[tc.id for tc in saved_cases],
-                )
-                db.add(suite)
-                db.commit()
-                db.refresh(suite)
-                suite_id = suite.id
-                if mirror_enabled:
-                    pending_disk_writes.append(
-                        build_project_suites_yaml_write(db, project_id, cases_dir=cases_dir)
+        suite: TestSuite | None = None
+        try:
+            async with AsyncExitStack() as stack:
+                active_lock: Any
+                if persist_lock is not None:
+                    entered_lock = await stack.enter_async_context(persist_lock)
+                    if callable(getattr(entered_lock, "assert_lock_held", None)):
+                        active_lock = entered_lock
+                    else:
+                        active_lock = persist_lock
+                else:
+                    active_lock = _DistributedProjectPersistLock(
+                        project_id, settings=settings
                     )
-        if pending_disk_writes:
-            await asyncio.to_thread(write_yaml_mirrors_sync, pending_disk_writes)
+                    await stack.enter_async_context(active_lock)
+
+                assert_persist_lock_held(active_lock)
+                if specs or create_suite:
+                    acquire_pg_project_persist_advisory_lock(db, project_id)
+                saved_cases, case_writes = _persist_generated_cases(
+                    db,
+                    project_id,
+                    matched_ep_ids,
+                    specs,
+                    cases_dir=cases_dir,
+                    write_yaml_mirror=mirror_enabled,
+                    commit=False,
+                )
+                pending_disk_writes.extend(case_writes)
+                if create_suite and saved_cases:
+                    resolved_suite_name = suite_name or (
+                        f"AI Flow ({flow_mode}): {scenario[:60]}"
+                        if scenario
+                        else f"AI Chained Flow Suite ({flow_mode})"
+                    )
+                    suite = TestSuite(
+                        project_id=project_id,
+                        name=resolved_suite_name,
+                        case_ids=[tc.id for tc in saved_cases],
+                    )
+                    db.add(suite)
+                    db.flush()
+                # 单事务唯一一次提交前复检分布式锁，失锁则整事务回滚（0 用例 / 0 套件 / 0 YAML）
+                assert_persist_lock_held(active_lock)
+                db.commit()
+                for tc in saved_cases:
+                    db.refresh(tc)
+                if suite is not None:
+                    db.refresh(suite)
+                    suite_id = suite.id
+                # suites.yaml / 用例 YAML 均在分布式锁内构建并落盘
+                if mirror_enabled:
+                    if suite is not None:
+                        pending_disk_writes.append(
+                            build_project_suites_yaml_write(
+                                db, project_id, cases_dir=cases_dir
+                            )
+                        )
+                    if pending_disk_writes:
+                        assert_persist_lock_held(active_lock)
+                        await asyncio.to_thread(
+                            write_yaml_mirrors_sync, pending_disk_writes
+                        )
+        except ProjectPersistLockError:
+            db.rollback()
+            raise
 
     return AIFlowGenerationResult(
         project_id=project_id,

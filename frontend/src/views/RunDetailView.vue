@@ -1,3 +1,223 @@
+<script lang="ts">
+import { ref as vueRef, type Ref } from 'vue';
+import { extractApiErrorMessage as extractGuardApiErrorMessage } from '@/api/client';
+import type {
+  CaseResultRead as CaseResultRecord,
+  CaseRevisionRead as CaseRevisionRecord,
+  EnvironmentRead as EnvironmentRecord,
+  RepairProposalRead as RepairProposalRecord,
+  RunComparisonRead as RunComparisonRecord,
+} from '@/api/types';
+
+export type RunResultStatusFilter = 'all' | 'failed' | 'skipped';
+
+export interface RunDetailPaginationState {
+  page: number;
+  pageSize: number;
+  itemCount: number;
+}
+
+export interface RunDetailResultQuery {
+  status?: string;
+  includePayload: boolean;
+  limit: number;
+  offset: number;
+}
+
+export interface RunDetailStateGuardDeps {
+  getPid: () => number;
+  getRid: () => number;
+  pagination: RunDetailPaginationState;
+  getOffset: () => number;
+  resetPage: () => void;
+  listCaseRepairProposals: (caseId: number) => Promise<RepairProposalRecord[]>;
+  listCaseRevisions: (caseId: number) => Promise<CaseRevisionRecord[]>;
+  listRunCaseResults: (
+    rid: number,
+    query: RunDetailResultQuery,
+  ) => Promise<{ items: CaseResultRecord[]; total: number }>;
+  listEnvironments: (pid: number) => Promise<EnvironmentRecord[]>;
+  caseResultsLoading?: Ref<boolean>;
+  notify?: { error?: (message: string) => void };
+}
+
+export function buildRunResultStatusQuery(
+  filter: RunResultStatusFilter,
+): string | undefined {
+  if (filter === 'failed') return 'failed,error';
+  if (filter === 'skipped') return 'skipped';
+  return undefined;
+}
+
+/**
+ * 运行详情视图竞态守卫控制器：
+ * - 抽屉提案/版本加载按 repairLoadSeq + selectedResult.case_id 守卫，切换抽屉立即清空旧数据；
+ * - 分页结果按 resultsPageSeq + rid/status/page 条件守卫，乱序迟到响应静默丢弃；
+ * - 切换 rid 彻底重置抽屉/提案/版本/对比/筛选/分页；环境加载按 envLoadSeq + reqPid 守卫。
+ */
+export function createRunDetailStateGuards(deps: RunDetailStateGuardDeps) {
+  let repairLoadSeq = 0;
+  let resultsPageSeq = 0;
+  let envLoadSeq = 0;
+  let activeRepairCaseId: number | null = null;
+
+  const statusFilter = vueRef<RunResultStatusFilter>('all');
+  const comparison = vueRef<RunComparisonRecord | null>(null);
+  const drawerVisible = vueRef(false);
+  const selectedResultId = vueRef<number | null>(null);
+  const selectedResult = vueRef<CaseResultRecord | null>(null);
+  const caseResultsPage = vueRef<CaseResultRecord[]>([]);
+
+  const environments = vueRef<EnvironmentRecord[]>([]);
+  const repairProposals = vueRef<RepairProposalRecord[]>([]);
+  const caseRevisions = vueRef<CaseRevisionRecord[]>([]);
+  const verifyEnvId = vueRef<number | null>(null);
+
+  function setCaseResultsLoading(value: boolean): void {
+    if (deps.caseResultsLoading) {
+      deps.caseResultsLoading.value = value;
+    }
+  }
+
+  function beginResultDrawer(row: CaseResultRecord): void {
+    // 先作废旧目标在途请求并清空提案/版本，再切换选中结果，杜绝上一条用例残留展示
+    repairLoadSeq += 1;
+    repairProposals.value = [];
+    caseRevisions.value = [];
+    activeRepairCaseId = row.case_id ?? null;
+    selectedResultId.value = row.id;
+    selectedResult.value = row;
+    drawerVisible.value = true;
+  }
+
+  function isActiveRepairTarget(caseId: number): boolean {
+    return (
+      drawerVisible.value &&
+      activeRepairCaseId === caseId &&
+      selectedResult.value?.case_id === caseId
+    );
+  }
+
+  async function loadRepairAndRevisions(caseId: number | null): Promise<void> {
+    if (!caseId) {
+      repairLoadSeq += 1;
+      activeRepairCaseId = null;
+      repairProposals.value = [];
+      caseRevisions.value = [];
+      return;
+    }
+    const seq = ++repairLoadSeq;
+    const isCurrent = (): boolean =>
+      seq === repairLoadSeq && selectedResult.value?.case_id === caseId;
+    try {
+      const [propsRes, revsRes] = await Promise.all([
+        deps.listCaseRepairProposals(caseId),
+        deps.listCaseRevisions(caseId),
+      ]);
+      if (!isCurrent()) return;
+      repairProposals.value = propsRes;
+      caseRevisions.value = revsRes;
+    } catch {
+      if (!isCurrent()) return;
+      repairProposals.value = [];
+      caseRevisions.value = [];
+    }
+  }
+
+  async function loadCaseResultsPage(): Promise<void> {
+    const reqRid = deps.getRid();
+    if (!Number.isInteger(reqRid) || reqRid <= 0) {
+      resultsPageSeq += 1;
+      caseResultsPage.value = [];
+      deps.pagination.itemCount = 0;
+      setCaseResultsLoading(false);
+      return;
+    }
+    const reqStatus = statusFilter.value;
+    const reqPage = deps.pagination.page;
+    const reqPageSize = deps.pagination.pageSize;
+    const reqOffset = deps.getOffset();
+    const seq = ++resultsPageSeq;
+    setCaseResultsLoading(true);
+    const isStale = (): boolean =>
+      seq !== resultsPageSeq ||
+      deps.getRid() !== reqRid ||
+      statusFilter.value !== reqStatus ||
+      deps.pagination.page !== reqPage;
+    try {
+      const res = await deps.listRunCaseResults(reqRid, {
+        status: buildRunResultStatusQuery(reqStatus),
+        includePayload: false,
+        limit: reqPageSize,
+        offset: reqOffset,
+      });
+      if (isStale()) return;
+      caseResultsPage.value = res.items;
+      deps.pagination.itemCount = res.total;
+    } catch (error) {
+      if (isStale()) return;
+      deps.notify?.error?.(extractGuardApiErrorMessage(error));
+    } finally {
+      if (seq === resultsPageSeq) {
+        setCaseResultsLoading(false);
+      }
+    }
+  }
+
+  async function loadEnvironments(): Promise<void> {
+    const reqPid = deps.getPid();
+    const seq = ++envLoadSeq;
+    environments.value = [];
+    verifyEnvId.value = null;
+    if (!Number.isInteger(reqPid) || reqPid <= 0) return;
+    try {
+      const list = await deps.listEnvironments(reqPid);
+      if (seq !== envLoadSeq || deps.getPid() !== reqPid) return;
+      environments.value = list;
+    } catch {
+      if (seq !== envLoadSeq || deps.getPid() !== reqPid) return;
+      environments.value = [];
+    }
+  }
+
+  function resetForRunChange(): void {
+    resultsPageSeq += 1;
+    repairLoadSeq += 1;
+    activeRepairCaseId = null;
+    drawerVisible.value = false;
+    selectedResultId.value = null;
+    selectedResult.value = null;
+    repairProposals.value = [];
+    caseRevisions.value = [];
+    comparison.value = null;
+    statusFilter.value = 'all';
+    caseResultsPage.value = [];
+    deps.pagination.itemCount = 0;
+    deps.resetPage();
+    setCaseResultsLoading(false);
+  }
+
+  return {
+    statusFilter,
+    comparison,
+    drawerVisible,
+    selectedResultId,
+    selectedResult,
+    caseResultsPage,
+    environments,
+    repairProposals,
+    caseRevisions,
+    verifyEnvId,
+    beginResultDrawer,
+    isActiveRepairTarget,
+    loadRepairAndRevisions,
+    loadCaseResultsPage,
+    loadEnvironments,
+    resetForRunChange,
+  };
+}
+</script>
+
 <script setup lang="ts">
 import { computed, h, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -61,10 +281,8 @@ import type {
   AssertionResultItem,
   CaseResultRead,
   CaseRevisionRead,
-  EnvironmentRead,
   LLMConfigRead,
   RepairProposalRead,
-  RunComparisonRead,
   SseResponseSnapshot,
   WebSocketResponseSnapshot,
 } from '@/api/types';
@@ -105,15 +323,8 @@ const cancelling = ref(false);
 const rerunning = ref(false);
 const batchDiagnosing = ref(false);
 const exportingReport = ref<'junit' | 'html' | null>(null);
-const statusFilter = ref<'all' | 'failed' | 'skipped'>('all');
-const comparison = ref<RunComparisonRead | null>(null);
-
-const drawerVisible = ref(false);
-const selectedResultId = ref<number | null>(null);
-const selectedResult = ref<CaseResultRead | null>(null);
 const detailLoading = ref(false);
 
-const caseResultsPage = ref<CaseResultRead[]>([]);
 const {
   pagination: resultPagination,
   loading: caseResultsLoading,
@@ -121,12 +332,39 @@ const {
   resetPage: resetResultPage,
 } = useTablePage(50, [20, 50, 100, 200]);
 
-const environments = ref<EnvironmentRead[]>([]);
-const repairProposals = ref<RepairProposalRead[]>([]);
-const caseRevisions = ref<CaseRevisionRead[]>([]);
+const {
+  statusFilter,
+  comparison,
+  drawerVisible,
+  selectedResultId,
+  selectedResult,
+  caseResultsPage,
+  environments,
+  repairProposals,
+  caseRevisions,
+  verifyEnvId,
+  beginResultDrawer,
+  isActiveRepairTarget,
+  loadRepairAndRevisions,
+  loadCaseResultsPage,
+  loadEnvironments,
+  resetForRunChange,
+} = createRunDetailStateGuards({
+  getPid: () => pid.value,
+  getRid: () => rid.value,
+  pagination: resultPagination,
+  getOffset: resultOffset,
+  resetPage: resetResultPage,
+  listCaseRepairProposals,
+  listCaseRevisions,
+  listRunCaseResults,
+  listEnvironments,
+  caseResultsLoading,
+  notify: { error: (msg) => message.error(msg) },
+});
+
 const repairLoading = ref(false);
 const repairSubmitting = ref(false);
-const verifyEnvId = ref<number | null>(null);
 const replayPrerequisites = ref(true);
 
 const activeRepairJob = computed(() => {
@@ -153,25 +391,6 @@ const canGenerateRepair = computed<boolean>(() => {
   const cat = cr.diagnosis_category;
   return cat === 'outdated_case' || cat === 'contract_change' || cat === 'invalid_test_data';
 });
-
-async function loadRepairAndRevisions(caseId: number | null): Promise<void> {
-  if (!caseId) {
-    repairProposals.value = [];
-    caseRevisions.value = [];
-    return;
-  }
-  try {
-    const [propsRes, revsRes] = await Promise.all([
-      listCaseRepairProposals(caseId),
-      listCaseRevisions(caseId),
-    ]);
-    repairProposals.value = propsRes;
-    caseRevisions.value = revsRes;
-  } catch {
-    repairProposals.value = [];
-    caseRevisions.value = [];
-  }
-}
 
 async function handleCreateRepairProposal(): Promise<void> {
   const cr = selectedResult.value;
@@ -206,6 +425,7 @@ async function handleCancelActiveRepairJob(): Promise<void> {
 }
 
 async function handleVerifyProposal(prop: RepairProposalRead): Promise<void> {
+  if (!isActiveRepairTarget(prop.case_id)) return;
   const targetEnv = verifyEnvId.value ?? runDetail.value?.env_id ?? environments.value[0]?.id ?? null;
   if (!targetEnv) {
     message.warning('请先选择用于隔离验证的目标环境');
@@ -217,6 +437,7 @@ async function handleVerifyProposal(prop: RepairProposalRead): Promise<void> {
         env_id: targetEnv,
         replay_prerequisites: replayPrerequisites.value,
       });
+      if (!isActiveRepairTarget(prop.case_id)) return;
       if (res.status === 'verified') {
         message.success('隔离回归验证通过！现在可以人工确认应用');
       } else {
@@ -264,6 +485,7 @@ async function handleApplyProposal(
   prop: RepairProposalRead,
   acknowledgeHighRisk = false,
 ): Promise<void> {
+  if (!isActiveRepairTarget(prop.case_id)) return;
   repairLoading.value = true;
   try {
     await applyRepairProposal(prop.id, {
@@ -271,9 +493,11 @@ async function handleApplyProposal(
       note: '已通过前端 Diff 审核并应用',
       acknowledge_high_risk: acknowledgeHighRisk,
     });
+    if (!isActiveRepairTarget(prop.case_id)) return;
     message.success('修复补丁已应用，原版本已自动归档可随时回滚');
     await loadRepairAndRevisions(prop.case_id);
   } catch (error) {
+    if (!isActiveRepairTarget(prop.case_id)) return;
     const highRisk = extractHighRiskReviewDetail(error);
     if (highRisk && !acknowledgeHighRisk) {
       confirmHighRiskAction(
@@ -293,9 +517,11 @@ async function handleApplyProposal(
 }
 
 async function handleRejectProposal(prop: RepairProposalRead): Promise<void> {
+  if (!isActiveRepairTarget(prop.case_id)) return;
   await runAction(
     async () => {
       await rejectRepairProposal(prop.id, { operator: 'web-user', reason: '人工审核拒绝' });
+      if (!isActiveRepairTarget(prop.case_id)) return;
       message.info('已拒绝该修复提案');
       await loadRepairAndRevisions(prop.case_id);
     },
@@ -307,14 +533,17 @@ async function handleRollbackRevision(
   rev: CaseRevisionRead,
   acknowledgeHighRisk = false,
 ): Promise<void> {
+  if (!isActiveRepairTarget(rev.case_id)) return;
   repairLoading.value = true;
   try {
     const res = await rollbackCaseToVersion(rev.case_id, rev.version, {
       acknowledge_high_risk: acknowledgeHighRisk,
     });
+    if (!isActiveRepairTarget(rev.case_id)) return;
     message.success(`已回滚至 v${res.restored_from_version}（新版本号 v${res.new_version}）`);
     await loadRepairAndRevisions(rev.case_id);
   } catch (error) {
+    if (!isActiveRepairTarget(rev.case_id)) return;
     const highRisk = extractHighRiskReviewDetail(error);
     if (highRisk && !acknowledgeHighRisk) {
       confirmHighRiskAction(
@@ -331,33 +560,6 @@ async function handleRollbackRevision(
   } finally {
     repairLoading.value = false;
   }
-}
-
-function buildStatusQueryParam(): string | undefined {
-  if (statusFilter.value === 'failed') return 'failed,error';
-  if (statusFilter.value === 'skipped') return 'skipped';
-  return undefined;
-}
-
-async function loadCaseResultsPage(): Promise<void> {
-  if (!Number.isInteger(rid.value) || rid.value <= 0) {
-    caseResultsPage.value = [];
-    resultPagination.itemCount = 0;
-    return;
-  }
-  await runAction(
-    async () => {
-      const res = await listRunCaseResults(rid.value, {
-        status: buildStatusQueryParam(),
-        includePayload: false,
-        limit: resultPagination.pageSize,
-        offset: resultOffset(),
-      });
-      caseResultsPage.value = res.items;
-      resultPagination.itemCount = res.total;
-    },
-    { loadingRef: caseResultsLoading },
-  );
 }
 
 const paginationConfig = computed(() => ({
@@ -446,13 +648,16 @@ const canRerunIncomplete = computed<boolean>(() => {
 });
 
 async function loadComparison(): Promise<void> {
-  if (!Number.isInteger(rid.value) || rid.value <= 0 || isPolling.value || !runDetail.value) {
+  const reqRid = rid.value;
+  if (!Number.isInteger(reqRid) || reqRid <= 0 || isPolling.value || !runDetail.value) {
     return;
   }
   try {
-    comparison.value = await compareRun(rid.value);
+    const res = await compareRun(reqRid);
+    if (rid.value !== reqRid) return;
+    comparison.value = res;
   } catch {
-    comparison.value = null;
+    if (rid.value === reqRid) comparison.value = null;
   }
 }
 
@@ -540,9 +745,7 @@ async function handleDiagnose(cr: CaseResultRead): Promise<void> {
 }
 
 async function openResultDrawer(row: CaseResultRead): Promise<void> {
-  selectedResultId.value = row.id;
-  selectedResult.value = row;
-  drawerVisible.value = true;
+  beginResultDrawer(row);
   verifyEnvId.value = runDetail.value?.env_id ?? environments.value[0]?.id ?? null;
   detailLoading.value = true;
   await runAction(async () => {
@@ -638,6 +841,12 @@ const assertionColumns: DataTableColumns<AssertionResultItem> = [
   },
 ];
 
+watch(rid, (newRid, oldRid) => {
+  if (newRid === oldRid) return;
+  resetForRunChange();
+  detailLoading.value = false;
+});
+
 watch(
   () => [
     rid.value,
@@ -701,18 +910,22 @@ watch(statusFilter, () => {
   void loadCaseResultsPage();
 });
 
-onMounted(async () => {
+watch(pid, (newPid, oldPid) => {
+  if (newPid === oldPid) return;
+  void loadEnvironments();
+});
+
+async function loadLlmConfigs(): Promise<void> {
   try {
-    const [llms, envs] = await Promise.all([
-      listLlmConfigs(),
-      Number.isInteger(pid.value) && pid.value > 0 ? listEnvironments(pid.value) : Promise.resolve([]),
-    ]);
-    llmConfigs.value = llms;
-    environments.value = envs;
+    llmConfigs.value = await listLlmConfigs();
   } catch {
     llmConfigs.value = [];
-    environments.value = [];
   }
+}
+
+onMounted(() => {
+  void loadLlmConfigs();
+  void loadEnvironments();
 });
 </script>
 

@@ -110,6 +110,8 @@ def _apply_h1_unique_randomization(
     mode: HygieneMode,
 ) -> tuple[TestCaseSpec, list[HygieneWarning]]:
     warnings: list[HygieneWarning] = []
+    if spec.case_type == "security":
+        return spec, warnings
     if mode != "single":
         return spec, warnings
     if spec.request.method.upper() not in {"POST", "PUT"}:

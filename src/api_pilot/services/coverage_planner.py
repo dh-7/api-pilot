@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import re
 from collections.abc import Collection, Sequence
 from pathlib import Path
@@ -76,6 +77,7 @@ from api_pilot.services.coverage.point_planner import (  # noqa: E402
     _format_cookie_header,
     _freeze_random_templates,
     _has_nonempty_2xx_response_schema,
+    _requires_strict_positive,
     _sample_non_empty_path_segment,
     _set_nested_path,
     build_baseline_request as build_baseline_request,
@@ -89,7 +91,14 @@ from api_pilot.services.coverage.point_planner import (  # noqa: E402
 
 def _slug_for_endpoint(endpoint: ApiEndpoint) -> str:
     raw = f"{endpoint.method.lower()}_{endpoint.path}"
-    return re.sub(r"[^a-zA-Z0-9]+", "_", raw).strip("_")[:48] or "endpoint"
+    prefix = re.sub(r"[^a-zA-Z0-9]+", "_", raw).strip("_") or "endpoint"
+    path_hash = hashlib.sha256(
+        f"{endpoint.method.upper()} {endpoint.path}".encode()
+    ).hexdigest()[:8]
+    ep_id = getattr(endpoint, "id", None)
+    if ep_id is not None:
+        return f"{prefix[:32]}_e{ep_id}_{path_hash}"
+    return f"{prefix[:38]}_{path_hash}"
 
 
 def _code_slug_for_module(module_name: str) -> str:
@@ -194,7 +203,9 @@ def _extract_security_auth_headers(req_schema: dict[str, Any]) -> list[tuple[str
         sec_type = str(sec.get("type", "")).lower()
         sec_scheme = str(sec.get("scheme", "")).lower()
         pair: tuple[str, str] | None = None
-        if sec_type == "http" and sec_scheme == "bearer":
+        if sec_type in {"oauth2", "openidconnect"}:
+            pair = ("Authorization", "bearer")
+        elif sec_type == "http" and sec_scheme == "bearer":
             pair = ("Authorization", "bearer")
         elif sec_type == "http" and sec_scheme == "basic":
             pair = ("Authorization", "basic")
@@ -202,6 +213,8 @@ def _extract_security_auth_headers(req_schema: dict[str, Any]) -> list[tuple[str
             hname = str(sec.get("name") or "").strip()
             if hname:
                 pair = (hname, "apikey")
+        elif sec_type == "apikey" and str(sec.get("in", "")).lower() == "cookie":
+            pair = ("Cookie", "cookie")
         if pair is None:
             continue
         low = pair[0].lower()
@@ -273,7 +286,12 @@ def synthesize_ddt_matrices(
     results: list[SynthesizedDdtMatrix] = []
 
     query_keys = list((req_schema.get("query_params") or {}).keys())
-    cookie_keys = list((req_schema.get("cookie_params") or {}).keys())
+    cookie_keys = list(
+        dict.fromkeys([
+            *(req_schema.get("cookie_params") or {}).keys(),
+            *(baseline.get("cookies") or {}).keys(),
+        ])
+    )
     header_keys = [
         str(k) for k in (req_schema.get("header_params") or {}) if str(k) not in baseline["headers"]
     ]
@@ -590,6 +608,11 @@ def synthesize_ddt_matrices(
     # 2. Boundary Value Matrix
     if "boundary" in strategies:
         bnd_rows: list[dict[str, Any]] = []
+        numeric_bq_count = sum(
+            1 for f in fields
+            if f.location in {"body", "query"}
+            and _resolve_schema_type(f.schema) in {"integer", "number"}
+        )
         for f in fields:
             loc, fpath, schema = f.location, f.path, f.schema
             stype = _resolve_schema_type(schema)
@@ -617,11 +640,22 @@ def synthesize_ddt_matrices(
                         cands.append((f"{fpath}_低于最小值", f"boundary:below_min:{tid}",
                                       schema["minimum"] - step_delta, validation_statuses))
                 else:
+                    strict_positive = _requires_strict_positive(
+                        f, endpoint, numeric_body_query_count=numeric_bq_count
+                    )
+                    zero_statuses = (
+                        validation_statuses
+                        if strict_positive else [ok_status, *validation_statuses]
+                    )
+                    neg_statuses = (
+                        [ok_status, *validation_statuses]
+                        if loc == "query" and not strict_positive
+                        else validation_statuses
+                    )
                     cands.append((f"{fpath}_零值边界", f"boundary:non_positive:{tid}",
-                                  0, [ok_status, *validation_statuses]))
+                                  0, zero_statuses))
                     cands.append((f"{fpath}_负值边界", f"boundary:non_positive:{tid}", -1,
-                                  [ok_status, *validation_statuses] if loc == "query"
-                                  else validation_statuses))
+                                  neg_statuses))
                 if "maximum" in schema or "exclusiveMaximum" in schema:
                     if isinstance(schema.get("exclusiveMaximum"), (int, float)):
                         cands.append((f"{fpath}_等于exclusiveMaximum", f"boundary:above_max:{tid}",
@@ -636,21 +670,33 @@ def synthesize_ddt_matrices(
                             cands.append((f"{fpath}_{label}", f"boundary:on_point:{tid}",
                                           schema[key], [ok_status]))
             elif stype == "string":
-                min_len, max_len = schema.get("minLength"), schema.get("maxLength")
-                has_min = isinstance(min_len, int) and min_len > 0
-                if has_min or isinstance(max_len, int) or f.required:
+                raw_min, raw_max = schema.get("minLength"), schema.get("maxLength")
+                min_len: int | None = (
+                    raw_min
+                    if isinstance(raw_min, int) and not isinstance(raw_min, bool)
+                    else None
+                )
+                max_len: int | None = (
+                    raw_max
+                    if isinstance(raw_max, int) and not isinstance(raw_max, bool)
+                    else None
+                )
+                has_min = min_len is not None and min_len > 0
+                if has_min or max_len is not None or f.required:
                     cands.append((f"{fpath}_空字符串", f"boundary:string_len:{tid}", "",
                                   validation_statuses if (has_min or f.required)
                                   else [ok_status, *validation_statuses]))
-                    ws_len = max(3, min_len if isinstance(min_len, int) else 3)
-                    if not isinstance(max_len, int) or ws_len <= max_len:
+                    ws_len = max(3, min_len) if min_len is not None else 3
+                    if ws_len < _MAX_SAFE_STR_LEN and (
+                        max_len is None or ws_len <= max_len
+                    ):
                         cands.append((f"{fpath}_纯空白字符串", f"boundary:string_len:{tid}",
                                       " " * ws_len, validation_statuses if schema.get("pattern")
                                       else [ok_status, *validation_statuses]))
-                if isinstance(min_len, int) and min_len > 1:
+                if min_len is not None and 1 < min_len < _MAX_SAFE_STR_LEN:
                     cands.append((f"{fpath}_低于最小长度", f"boundary:string_len:{tid}",
                                   "a" * (min_len - 1), validation_statuses))
-                if isinstance(max_len, int) and 0 < max_len < _MAX_SAFE_STR_LEN:
+                if max_len is not None and 0 < max_len < _MAX_SAFE_STR_LEN:
                     cands.append((f"{fpath}_超过最大长度", f"boundary:string_len:{tid}",
                                   "a" * (max_len + 1), validation_statuses))
                 if (
@@ -660,7 +706,10 @@ def synthesize_ddt_matrices(
                 ):
                     for ln, lbl in ((min_len, "合法最小长度OnPoint"),
                                     (max_len, "合法最大长度OnPoint")):
-                        if isinstance(ln, int) and 0 < ln < _MAX_SAFE_STR_LEN:
+                        if (
+                            isinstance(ln, int) and not isinstance(ln, bool)
+                            and 0 < ln < _MAX_SAFE_STR_LEN
+                        ):
                             cands.append((
                                 f"{fpath}_{lbl}", f"boundary:on_point:{tid}",
                                 _build_unique_string_for_length(
@@ -697,9 +746,13 @@ def synthesize_ddt_matrices(
 
             for label, probe_key, val, exp_statuses in cands:
                 if loc == "path" and stype in {"integer", "number"}:
+                    if ok_status in exp_statuses:
+                        path_statuses = list(dict.fromkeys([*exp_statuses, 404]))
+                    else:
+                        path_statuses = list(dict.fromkeys([404, *exp_statuses]))
                     bnd_rows.append(_row(
                         row_name=label, probe_point=probe_key,
-                        expected_status=[ok_status, 404, *validation_statuses],
+                        expected_status=path_statuses,
                         req_path=_render_path_with_override(
                             endpoint.path,
                             req_schema.get("path_params") or {},
@@ -903,12 +956,45 @@ def synthesize_protocol_and_non_functional_cases(
         query_keys = list((req_schema.get("query_params") or {}).keys())
         sec_auth_header_keys = [h for h, _kind in sec_auth_headers]
         prof_inj_clean = str(profile_inject_header or "").strip() or None
+        business_header_lowers = {
+            str(k).strip().lower()
+            for k in (req_schema.get("header_params") or {})
+            if str(k).strip()
+        }
+        sec_auth_lowers = {h.lower() for h in sec_auth_header_keys}
+        if prof_inj_clean:
+            sec_auth_lowers.add(prof_inj_clean.lower())
+        auth_header_tokens = (
+            "auth", "token", "key", "cookie", "session", "secret", "sig", "cred", "jwt", "pass",
+        )
+        # 仅清空托管鉴权头：排除端点 header_params 显式声明的非鉴权业务头（如 X-Tenant-Id）
+        managed_raw = [
+            str(h).strip()
+            for h in (env_managed_auth_headers or [])
+            if str(h).strip()
+            and (
+                str(h).strip().lower() not in business_header_lowers
+                or str(h).strip().lower() in sec_auth_lowers
+                or any(tok in str(h).strip().lower() for tok in auth_header_tokens)
+            )
+        ]
         existing_hdr_lowers = {
             str(k).lower() for k in [*baseline["headers"].keys(), *sec_auth_header_keys]
         }
         all_header_keys = list(dict.fromkeys([*baseline["headers"].keys(), *sec_auth_header_keys]))
         if prof_inj_clean and prof_inj_clean.lower() not in existing_hdr_lowers:
             all_header_keys.append(prof_inj_clean)
+        all_header_lowers = {k.lower() for k in all_header_keys}
+        for hname in managed_raw:
+            if hname.lower() not in all_header_lowers:
+                all_header_keys.append(hname)
+                all_header_lowers.add(hname.lower())
+        managed_header_keys = list(
+            dict.fromkeys(
+                next((k for k in all_header_keys if k.lower() == h.lower()), h)
+                for h in managed_raw
+            )
+        )
         prof_inj_key: str | None = None
         if prof_inj_clean:
             prof_inj_key = next(
@@ -923,14 +1009,15 @@ def synthesize_protocol_and_non_functional_cases(
                 cookie_keys=[], has_body=has_body, include_req_path=False, **kw,
             )
 
-        if req_schema.get("security") or prof_inj_key:
-            # 显式置空安全认证头以清除 auth_config / auth_profiles / default_headers，
-            # 不误清普通业务头
+        if req_schema.get("security") or prof_inj_key or managed_header_keys:
+            # 显式置空安全认证头与环境托管鉴权头，避免 default_headers 自动注入穿透
             no_auth_h = dict(baseline["headers"])
             for hname in sec_auth_header_keys:
                 no_auth_h[hname] = ""
             if prof_inj_key:
                 no_auth_h[prof_inj_key] = ""
+            for hname in managed_header_keys:
+                no_auth_h[hname] = ""
             for k in list(no_auth_h):
                 if k.lower() in {"authorization", "x-api-key"}:
                     no_auth_h[k] = ""
@@ -941,12 +1028,19 @@ def synthesize_protocol_and_non_functional_cases(
                         tampered_h[hname] = "Bearer invalid.tampered.token"
                     elif kind == "basic":
                         tampered_h[hname] = "Basic aW52YWxpZDppbnZhbGlk"
+                    elif kind == "cookie":
+                        tampered_h[hname] = "session=invalid.tampered.cookie"
                     else:
                         tampered_h[hname] = "invalid_tampered_key"
             else:
                 for k in list(tampered_h):
                     if "key" in k.lower() or "token" in k.lower():
                         tampered_h[k] = "invalid_tampered_key"
+            for hname in managed_header_keys:
+                if hname.lower() == "authorization":
+                    tampered_h[hname] = "Bearer invalid.tampered.token"
+                else:
+                    tampered_h[hname] = "invalid_tampered_key"
             if prof_inj_key:
                 if prof_inj_key.lower() == "authorization":
                     tampered_h[prof_inj_key] = "Bearer invalid.tampered.token"
@@ -961,18 +1055,25 @@ def synthesize_protocol_and_non_functional_cases(
             has_bearer_or_auth = (
                 any(kind == "bearer" for _h, kind in sec_auth_headers)
                 or any(k.lower() == "authorization" for k in baseline["headers"])
+                or any(k.lower() == "authorization" for k in managed_header_keys)
                 or (prof_inj_key is not None and prof_inj_key.lower() == "authorization")
             )
             if has_bearer_or_auth:
-                expired_h = {
-                    **baseline["headers"],
-                    "Authorization": (
-                        "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
-                        "eyJzdWIiOiIxIiwiZXhwIjoxfQ.invalid_sig"
-                    ),
-                }
-                if prof_inj_key and prof_inj_key.lower() != "authorization":
-                    expired_h[prof_inj_key] = ""
+                expired_jwt = (
+                    "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+                    "eyJzdWIiOiIxIiwiZXhwIjoxfQ.invalid_sig"
+                )
+                expired_h = {**baseline["headers"], "Authorization": expired_jwt}
+                for hname in managed_header_keys:
+                    if hname.lower() == "authorization":
+                        expired_h[hname] = expired_jwt
+                    else:
+                        expired_h[hname] = "invalid_tampered_key"
+                if prof_inj_key:
+                    if prof_inj_key.lower() == "authorization":
+                        expired_h[prof_inj_key] = expired_jwt
+                    else:
+                        expired_h[prof_inj_key] = ""
                 sec_rows.append(_sec_row(
                     row_name="过期JWT令牌拦截", probe_point="security:invalid_token",
                     expected_status=[401, 403], header_override=expired_h,

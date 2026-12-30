@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import json
 from pathlib import Path
 from typing import Any
@@ -653,24 +652,7 @@ async def test_mcp_import_recorded_har_cases_and_mocks_with_redaction() -> None:
 
 def test_mcp_server_still_zero_db_or_services_imports() -> None:
     """静态架构守卫：新增第 9 工具后 mcp_server 仍严禁导入 DB/ORM/Services。"""
+    from test_mcp_server import assert_mcp_directory_boundaries
+
     mcp_dir = Path(__file__).resolve().parents[1] / "src" / "api_pilot" / "mcp_server"
-    forbidden_prefixes = (
-        "sqlalchemy",
-        "api_pilot.core.db",
-        "api_pilot.models",
-        "api_pilot.services",
-    )
-    py_files = sorted(mcp_dir.glob("*.py"))
-    assert py_files
-    for py_file in py_files:
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert not alias.name.startswith(forbidden_prefixes), (
-                        f"{py_file.name} 违规导入 {alias.name}"
-                    )
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                assert not node.module.startswith(forbidden_prefixes), (
-                    f"{py_file.name} 违规从 {node.module} 导入"
-                )
+    assert_mcp_directory_boundaries(mcp_dir)

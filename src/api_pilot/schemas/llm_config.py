@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ReasoningEffort = Literal["none", "low", "medium", "high"]
 LLMTaskType = Literal[
@@ -57,6 +57,15 @@ class LLMConfigUpdate(BaseModel):
     reasoning_effort: ReasoningEffort | None = None
     max_tokens: int | None = Field(default=None, ge=256, le=65536)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+
+    @model_validator(mode="after")
+    def _reject_explicit_null_non_nullable(self) -> "LLMConfigUpdate":
+        """拒绝将数据库 NOT NULL 列显式更新为 None；api_key 等可空列保留清空语义。"""
+        non_nullable = ("name", "provider", "base_url", "model", "is_default")
+        for field_name in non_nullable:
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"Field '{field_name}' cannot be null")
+        return self
 
 
 class LLMConfigRead(BaseModel):

@@ -14,6 +14,7 @@ from pydantic import (
     model_validator,
 )
 
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
 from api_pilot.schemas.domain_context import (
     DOMAIN_CONTEXT_MAX_TOTAL_CHARS,
     DomainContextSpec,
@@ -158,10 +159,14 @@ class ImportRecordedHarInput(_BaseToolInput):
             raise ValueError("har_json 不能为空")
         # 仅接受内联 JSON 文本，天然杜绝宿主机文件路径读取（LFI）
         try:
-            parsed = json.loads(stripped)
-        except json.JSONDecodeError as exc:
+            parsed = bounded_json_loads(
+                stripped,
+                max_depth=64,
+                max_bytes=_MAX_HAR_JSON_BYTES,
+            )
+        except (JsonDepthLimitError, ValueError, RecursionError) as exc:
             raise ValueError(
-                "har_json 必须为内联 HAR 1.2 JSON 文本，严禁传入宿主机文件路径"
+                "har_json 嵌套深度超限或非合法内联 HAR 1.2 JSON 文本"
             ) from exc
         if not isinstance(parsed, dict) or not isinstance(parsed.get("log"), dict):
             raise ValueError("har_json 必须为包含 log 对象的 HAR 1.2 JSON")

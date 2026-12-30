@@ -41,6 +41,7 @@ from api_pilot.services.runner.finalize import (
     _mark_run_running,
     _persist_run_result,
     _renew_run_lease,
+    backfill_cancelled_run_skipped,
     finalize_incomplete_run,
 )
 from api_pilot.services.runner.stream_reader import (
@@ -324,6 +325,7 @@ async def _execute_run_in_background(
                     session_factory,
                     run_id,
                     worker_id=worker_id,
+                    planned_items=planned_items,
                 )
                 return
 
@@ -336,6 +338,12 @@ async def _execute_run_in_background(
             )
             if not should_continue:
                 # 批次已达终态或已由其他 Worker 持有，严禁覆写状态或触发重复回调
+                await asyncio.to_thread(
+                    backfill_cancelled_run_skipped,
+                    session_factory,
+                    run_id,
+                    planned_items=planned_items,
+                )
                 return
             if active_handle.cancel_requested:
                 won_terminal_transition = await asyncio.to_thread(
@@ -343,6 +351,7 @@ async def _execute_run_in_background(
                     session_factory,
                     run_id,
                     worker_id=worker_id,
+                    planned_items=planned_items,
                 )
                 return
 
@@ -455,6 +464,14 @@ async def _execute_run_in_background(
 
             await _drain_stream()
 
+            if await asyncio.to_thread(
+                backfill_cancelled_run_skipped,
+                session_factory,
+                run_id,
+                planned_items=planned_items,
+            ):
+                return
+
             if active_handle.shutdown_requested and not active_handle.cancel_requested:
                 won_terminal_transition = await asyncio.to_thread(
                     finalize_incomplete_run,
@@ -474,6 +491,7 @@ async def _execute_run_in_background(
                     session_factory,
                     run_id,
                     worker_id=worker_id,
+                    planned_items=planned_items,
                 )
                 return
             if await asyncio.to_thread(_check_remote_cancel):
@@ -482,6 +500,7 @@ async def _execute_run_in_background(
                     session_factory,
                     run_id,
                     worker_id=worker_id,
+                    planned_items=planned_items,
                 )
                 return
 
@@ -556,6 +575,7 @@ async def _execute_run_in_background(
                     run_id,
                     result_payload,
                     worker_id=worker_id,
+                    planned_items=planned_items,
                 )
     except asyncio.CancelledError:
         if active_handle.shutdown_requested and not active_handle.cancel_requested:
@@ -578,6 +598,7 @@ async def _execute_run_in_background(
                     session_factory,
                     run_id,
                     worker_id=worker_id,
+                    planned_items=planned_items,
                 )
             )
     except Exception:
@@ -587,11 +608,16 @@ async def _execute_run_in_background(
                 session_factory,
                 run_id,
                 worker_id=worker_id,
+                planned_items=planned_items,
             )
             return
         logger.exception("Background suite run %s failed unexpectedly", run_id)
         won_terminal_transition = await asyncio.to_thread(
-            _mark_run_failed, session_factory, run_id, worker_id=worker_id
+            _mark_run_failed,
+            session_factory,
+            run_id,
+            worker_id=worker_id,
+            planned_items=planned_items,
         )
     finally:
         _close_async_subprocess_transport(active_handle.async_proc)

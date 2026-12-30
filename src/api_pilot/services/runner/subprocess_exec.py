@@ -273,6 +273,14 @@ def _run_pytest_subprocess_sync(
         handle.sync_proc = None
     return proc.returncode, stdout_text, stderr_text
 
+
+def _positive_ms_to_seconds(value: Any, *, default: float) -> float:
+    """将正整数毫秒配置转为秒，非法或非正值回退默认值。"""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return float(value) / 1000.0
+    return default
+
+
 def _compute_subprocess_timeout(
     execution_cases: list[dict[str, Any]],
     *,
@@ -282,28 +290,79 @@ def _compute_subprocess_timeout(
     total_case_timeout_s = 0.0
     for item in execution_cases:
         req = item.get("request")
-        timeout_ms = req.get("timeout_ms") if isinstance(req, dict) else None
+        req_dict = req if isinstance(req, dict) else {}
+        single_req_s = _positive_ms_to_seconds(req_dict.get("timeout_ms"), default=30.0)
+        if str(req_dict.get("stream_mode") or "").strip().lower() == "sse":
+            stream_timeout_s = _positive_ms_to_seconds(
+                req_dict.get("stream_timeout_ms"),
+                default=max(single_req_s, 30.0),
+            )
+            single_req_s = max(single_req_s, stream_timeout_s)
+        ws_cfg = req_dict.get("websocket")
+        if isinstance(ws_cfg, dict):
+            connect_timeout_s = _positive_ms_to_seconds(
+                ws_cfg.get("connect_timeout_ms"),
+                default=5.0,
+            )
+            ws_total_s = connect_timeout_s
+            raw_steps = ws_cfg.get("steps")
+            if isinstance(raw_steps, list):
+                for step in raw_steps:
+                    if not isinstance(step, dict):
+                        continue
+                    action = str(step.get("action") or "").strip()
+                    if action == "wait_ms":
+                        raw_wait = step.get("data")
+                        if (
+                            isinstance(raw_wait, (int, float))
+                            and not isinstance(raw_wait, bool)
+                            and raw_wait > 0
+                        ):
+                            ws_total_s += float(raw_wait) / 1000.0
+                    elif action == "recv" or action.startswith("send_"):
+                        ws_total_s += _positive_ms_to_seconds(
+                            step.get("timeout_ms"),
+                            default=connect_timeout_s,
+                        )
+            single_req_s = max(single_req_s, ws_total_s)
         repeat = (
-            max(1, int(req.get("repeat", 1)))
-            if isinstance(req, dict) and isinstance(req.get("repeat"), int)
+            max(1, int(req_dict.get("repeat", 1)))
+            if isinstance(req_dict.get("repeat"), int)
+            and not isinstance(req_dict.get("repeat"), bool)
             else 1
         )
-        per_exec_s = (
-            float(timeout_ms) / 1000.0
-            if isinstance(timeout_ms, (int, float)) and timeout_ms > 0
-            else 30.0
-        ) * repeat
-        retry_cfg = req.get("retry") if isinstance(req, dict) else None
+        per_exec_s = single_req_s * repeat
+        retry_cfg = req_dict.get("retry")
         if isinstance(retry_cfg, dict) and int(retry_cfg.get("max_retries") or 0) > 0:
             retries = min(5, int(retry_cfg.get("max_retries", 0)))
             backoff_s = float(retry_cfg.get("backoff_ms", 200)) / 1000.0
-            per_exec_s = per_exec_s * (retries + 1) + backoff_s * (2**retries)
-        poll_cfg = req.get("poll_until") if isinstance(req, dict) else None
+            raw_mult = retry_cfg.get("backoff_multiplier", 2.0)
+            try:
+                multiplier = float(raw_mult)
+            except (TypeError, ValueError):
+                multiplier = 2.0
+            if not math.isfinite(multiplier):
+                multiplier = 2.0
+            multiplier = max(1.0, min(5.0, multiplier))
+            retry_wait_s = sum(
+                backoff_s * (multiplier**attempt) for attempt in range(retries)
+            )
+            per_exec_s = per_exec_s * (retries + 1) + retry_wait_s
+        poll_cfg = req_dict.get("poll_until")
         if isinstance(poll_cfg, dict) and poll_cfg.get("timeout_ms"):
             per_exec_s = max(per_exec_s, float(poll_cfg["timeout_ms"]) / 1000.0 + 10.0)
+        delay_s = 0.0
+        raw_delay_ms = req_dict.get("delay_before_ms")
+        if (
+            isinstance(raw_delay_ms, (int, float))
+            and not isinstance(raw_delay_ms, bool)
+            and raw_delay_ms > 0
+        ):
+            delay_s = float(raw_delay_ms) / 1000.0
         load_profile = item.get("load_profile")
         if isinstance(load_profile, dict) and load_profile:
             per_exec_s = max(per_exec_s, float(load_profile.get("timeout_seconds", 30.0)) + 15.0)
+        per_exec_s += delay_s
         for_each_cfg = item.get("for_each")
         for_each_factor = 1
         if isinstance(for_each_cfg, dict) and for_each_cfg.get("items_var"):

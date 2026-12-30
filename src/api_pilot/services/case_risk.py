@@ -24,7 +24,8 @@ if TYPE_CHECKING:
 
 RiskLevel = Literal["none", "high"]
 
-_MAX_DDT_SAMPLE_ROWS = 30
+# 与 engine/case_helpers.py:_MAX_DDT_ROWS 执行上限对齐，消除 31~1000 行 DDT 绕过盲区
+_MAX_DDT_SAMPLE_ROWS = 1000
 _READ_ONLY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
@@ -257,13 +258,26 @@ def _is_obviously_invalid_id_token(segment: str) -> bool:
     return False
 
 
+def _extract_single_brace_tail_var(tail: str) -> str | None:
+    """提取末段单花括号 OpenAPI 路径参数名（如 {order_id}），非单花括号返回 None。"""
+    token = tail.strip()
+    if len(token) < 3 or not token.startswith("{") or not token.endswith("}"):
+        return None
+    if token.startswith("{{") or token.endswith("}}"):
+        return None
+    inner = token[1:-1].strip()
+    if not inner or "{" in inner or "}" in inner:
+        return None
+    return inner
+
+
 def _path_tail_is_valid_static_or_seed_id(
     path: str,
     *,
     upstream_vars: set[str],
     seed_vars: set[str],
 ) -> tuple[bool, str | None]:
-    """判定 DELETE 目标路径末端是否为有效静态 ID（含 UUID）或环境种子变量（非无效探针且非自建）。"""
+    """判定 DELETE 目标路径末端是否为有效静态资源标识或未绑定上游的路径参数。"""
     clean = path.split("?", 1)[0].strip().rstrip("/")
     segments = [seg for seg in clean.split("/") if seg]
     if not segments:
@@ -276,6 +290,11 @@ def _path_tail_is_valid_static_or_seed_id(
     tail_vars = _extract_var_names(tail)
     if tail_vars:
         return True, tail
+    single_var = _extract_single_brace_tail_var(tail)
+    if single_var is not None:
+        if single_var in upstream_vars:
+            return False, None
+        return True, tail
     if vars_in_path & seed_vars or any(_SEED_VAR_PREFIX_RE.match(v) for v in vars_in_path):
         return True, tail
     if _STATIC_INT_SEGMENT_RE.match(tail):
@@ -285,8 +304,9 @@ def _path_tail_is_valid_static_or_seed_id(
         return False, None
     if _STATIC_UUID_SEGMENT_RE.match(tail) and tail.lower() != _ZERO_UUID:
         return True, tail
-    if tail.startswith("{") and tail.endswith("}"):
-        return False, None
+    # 有效字符串 slug 资源标识（如 /orders/ord-prod-001、/projects/acme）
+    if len(segments) >= 2 and not _is_obviously_invalid_id_token(tail):
+        return True, tail
     return False, None
 
 
@@ -296,11 +316,13 @@ def _collect_candidate_paths_and_bodies(
     *,
     endpoint_path: str | None,
     dataset_rows: Sequence[Mapping[str, Any]] | None,
-) -> tuple[list[str], set[str], str]:
+) -> tuple[list[str], list[str], set[str], str]:
     paths: list[str] = []
+    actual_paths: list[str] = []
     seen: set[str] = set()
+    seen_actual: set[str] = set()
 
-    def _add_path(raw: Any) -> None:
+    def _add_path(raw: Any, *, actual: bool = True) -> None:
         text = str(raw or "").strip()
         if not text:
             return
@@ -309,14 +331,17 @@ def _collect_candidate_paths_and_bodies(
         if text not in seen:
             seen.add(text)
             paths.append(text)
+        if actual and text not in seen_actual:
+            seen_actual.add(text)
+            actual_paths.append(text)
 
     _add_path(req.get("path"))
-    _add_path(endpoint_path)
+    _add_path(endpoint_path, actual=False)
 
     case_name = str(_get_attr_or_key(case_obj, "name", default="") or "")
     name_match = _NAME_PATH_PREFIX_RE.match(case_name)
     if name_match:
-        _add_path(name_match.group(1))
+        _add_path(name_match.group(1), actual=False)
 
     body_keys = set()
     body_keys.update(_collect_body_keys(req.get("json_body")))
@@ -345,7 +370,7 @@ def _collect_candidate_paths_and_bodies(
 
     data_file = str(_get_attr_or_key(case_obj, "data_file", default="") or "")
     data_file_stem = Path(data_file).stem if data_file else ""
-    return paths, body_keys, data_file_stem
+    return paths, actual_paths, body_keys, data_file_stem
 
 
 def _case_method(case_obj: Any, req: Mapping[str, Any]) -> str:
@@ -432,7 +457,7 @@ def assess_case_risk(
 
     upstream_vars = {str(v).strip() for v in (upstream_extracted_vars or ()) if str(v).strip()}
     seed_vars = {str(v).strip() for v in (env_seed_var_names or ()) if str(v).strip()}
-    paths, body_keys, data_file_stem = _collect_candidate_paths_and_bodies(
+    paths, actual_paths, body_keys, data_file_stem = _collect_candidate_paths_and_bodies(
         case_obj,
         req,
         endpoint_path=endpoint_path,
@@ -505,7 +530,8 @@ def assess_case_risk(
             and not only_upstream_target
             and not _ddt_rows_only_invalid_tail_ids(case_obj, dataset_rows)
         ):
-            for p in paths:
+            # 仅对实际请求路径与 DDT 行路径判定，避免 endpoint_path 模板误杀无效探针
+            for p in actual_paths:
                 hit, tail = _path_tail_is_valid_static_or_seed_id(
                     p, upstream_vars=upstream_vars, seed_vars=seed_vars
                 )

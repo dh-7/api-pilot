@@ -43,6 +43,33 @@ def get_or_404[T](db: Session, model: type[T], obj_id: int, label: str) -> T:
     return obj
 
 
+def get_opaque_or_404[T](db: Session, model: type[T], obj_id: int) -> T:
+    """按主键读取资源；不存在时返回统一防枚举 404（绝不回显资源 ID）。"""
+    obj = db.get(model, obj_id)
+    if obj is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+    return obj
+
+
+def get_project_resource_or_404[T](
+    db: Session,
+    model: type[T],
+    obj_id: int,
+    principal: AuthPrincipal,
+    *,
+    min_role: ProjectRole = "viewer",
+) -> T:
+    """读取项目归属资源并校验项目角色，不存在与非成员统一返回相同 404。"""
+    obj = get_opaque_or_404(db, model, obj_id)
+    project_id = getattr(obj, "project_id", None)
+    if project_id is not None:
+        require_project_access(db, principal, int(project_id), min_role=min_role)
+    return obj
+
+
 def paginate_scalars[T](
     db: Session,
     stmt: Select[tuple[T]] | Any,

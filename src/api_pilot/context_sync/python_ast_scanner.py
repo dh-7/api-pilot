@@ -956,7 +956,7 @@ def _route_code_summary(
     return " | ".join(parts)[:1200]
 
 
-def _analyze_file(
+def _analyze_file_impl(
     path: Path,
     repo_dir: Path,
     *,
@@ -970,7 +970,7 @@ def _analyze_file(
     try:
         source = path.read_text(encoding="utf-8", errors="replace")
         tree = ast.parse(source, filename=str(path))
-    except (OSError, SyntaxError, ValueError):
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
         return False
     rel_source = str(path.relative_to(repo_dir)).replace("\\", "/")
     router_prefixes, include_prefixes = _collect_router_prefixes(tree)
@@ -1071,6 +1071,45 @@ def _analyze_file(
     return True
 
 
+def _analyze_file(
+    path: Path,
+    repo_dir: Path,
+    *,
+    route_accumulator: list[dict[str, Any]],
+    project_state_machines: list[dict[str, Any]],
+    project_error_codes: list[dict[str, Any]],
+    project_role_rules: list[str],
+    project_business_rules: list[str],
+    repo_enum_lookup: dict[str, dict[str, str]] | None = None,
+) -> bool:
+    """AST 遍历兜底：深层嵌套触发栈/内存保护时回滚本文件副作用并跳过。"""
+    lengths = (
+        len(route_accumulator),
+        len(project_state_machines),
+        len(project_error_codes),
+        len(project_role_rules),
+        len(project_business_rules),
+    )
+    try:
+        return _analyze_file_impl(
+            path,
+            repo_dir,
+            route_accumulator=route_accumulator,
+            project_state_machines=project_state_machines,
+            project_error_codes=project_error_codes,
+            project_role_rules=project_role_rules,
+            project_business_rules=project_business_rules,
+            repo_enum_lookup=repo_enum_lookup,
+        )
+    except (RecursionError, MemoryError):
+        del route_accumulator[lengths[0]:]
+        del project_state_machines[lengths[1]:]
+        del project_error_codes[lengths[2]:]
+        del project_role_rules[lengths[3]:]
+        del project_business_rules[lengths[4]:]
+        return False
+
+
 def scan_python_repository(repo_dir: Path, *, max_files: int = 500) -> dict[str, Any]:
     """静态扫描仓库 Python 代码并返回路由级与项目级原始上下文条目。"""
     files = iter_python_files(repo_dir, max_files=max_files)
@@ -1079,9 +1118,9 @@ def scan_python_repository(repo_dir: Path, *, max_files: int = 500) -> dict[str,
         try:
             source = path.read_text(encoding="utf-8", errors="replace")
             tree = ast.parse(source, filename=str(path))
-        except (OSError, SyntaxError, ValueError):
+            file_enums, _enum_defs = _collect_enums(tree)
+        except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
             continue
-        file_enums, _enum_defs = _collect_enums(tree)
         repo_enum_lookup.update(file_enums)
 
     routes: list[dict[str, Any]] = []

@@ -18,7 +18,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
@@ -58,7 +60,7 @@ jobs:
             /tmp/apipilot-wheel-smoke/bin/api-pilot --version
             /tmp/apipilot-wheel-smoke/bin/api-pilot --help >/dev/null
             /tmp/apipilot-wheel-smoke/bin/api-pilot migrate --no-backup --database-url sqlite:////tmp/apipilot-wheel-smoke/smoke.db >/tmp/apipilot-wheel-smoke/migrate.json
-            /tmp/apipilot-wheel-smoke/bin/python -c 'import json; d = json.load(open("/tmp/apipilot-wheel-smoke/migrate.json", encoding="utf-8")); assert d["migrated"] is True and d["up_to_date"] is True and d["alembic_version"] == "V017", d'
+            /tmp/apipilot-wheel-smoke/bin/python -c 'import json; d = json.load(open("/tmp/apipilot-wheel-smoke/migrate.json", encoding="utf-8")); assert d["migrated"] is True and d["up_to_date"] is True and d["alembic_version"] == "V018", d'
             /tmp/apipilot-wheel-smoke/bin/api-pilot migrate --status --database-url sqlite:////tmp/apipilot-wheel-smoke/smoke.db >/dev/null
           )
 
@@ -90,7 +92,9 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
@@ -150,8 +154,10 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "20"
           cache: npm
@@ -172,12 +178,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "20"
           cache: npm
@@ -187,7 +195,7 @@ jobs:
       - name: Python dependency vulnerability audit
         run: |
           uv export --frozen --no-dev --no-hashes --no-emit-project -o /tmp/apipilot-prod-req.txt
-          uvx pip-audit -r /tmp/apipilot-prod-req.txt
+          uvx --from pip-audit==2.10.1 pip-audit -r /tmp/apipilot-prod-req.txt
       - name: Frontend production dependency audit
         working-directory: frontend
         run: npm audit --omit=dev --audit-level=high
@@ -223,7 +231,9 @@ jobs:
     timeout-minutes: 15
     needs: [backend, frontend, security-and-manifests]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Build production image
         run: docker build -t apipilot:ci .
       - name: Trivy image vulnerability scan (CRITICAL/HIGH)
@@ -276,12 +286,14 @@ jobs:
     timeout-minutes: 15
     needs: [backend, frontend]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "20"
           cache: npm
@@ -301,7 +313,7 @@ jobs:
         run: npm run test:e2e
       - name: Upload Playwright report on failure
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: playwright-e2e-report
           path: |

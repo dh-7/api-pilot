@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 import jwt
 from fastapi import HTTPException, Request, status
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -43,6 +43,7 @@ _DUMMY_PASSWORD_HASH = hash_password("ApiPilotDummyTimingGuard123!")
 _API_TOKEN_TOUCH_INTERVAL_SECONDS = 60.0
 _api_token_touch_lock = threading.Lock()
 _api_token_touch_cache: dict[str, float] = {}
+_SUPERADMIN_ADVISORY_LOCK_KEY = 7109001
 
 
 def reset_api_token_touch_cache() -> None:
@@ -386,18 +387,21 @@ def assert_project_role(
     *,
     min_role: ProjectRole = "viewer",
 ) -> Project:
-    """Ensure the project exists and the principal has at least min_role on it."""
+    """Ensure the project exists and the principal has at least min_role on it.
+
+    项目不存在与非项目成员统一返回防枚举 404；项目内角色不足仍返回 403。
+    """
     project = db.get(Project, project_id)
     if project is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Project {project_id} not found",
+            detail="Not found",
         )
     role = get_effective_project_role(db, principal, project_id)
     if role is None:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Forbidden: no access to project {project_id}",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
         )
     if ROLE_LEVELS[role] < ROLE_LEVELS[min_role]:
         raise HTTPException(
@@ -493,6 +497,66 @@ def count_active_superadmins(db: Session) -> int:
     )
 
 
+def bump_user_token_version(db: Session, user_id: int) -> int | None:
+    """使用 SQL 原子自增 token_version，避免并发读改写丢失更新。"""
+    stmt = (
+        update(User)
+        .where(User.id == user_id)
+        .values(token_version=func.coalesce(User.token_version, 1) + 1)
+        .returning(User.token_version)
+        .execution_options(synchronize_session=False)
+    )
+    new_version = db.execute(stmt).scalar_one_or_none()
+    return int(new_version) if new_version is not None else None
+
+
+def lock_active_superadmins(
+    db: Session,
+    *,
+    target_user_id: int | None = None,
+) -> list[User]:
+    """在当前事务内获取超管互斥锁并读取最新活跃超管集合。
+
+    PostgreSQL 使用事务级咨询锁 + FOR UPDATE；SQLite 以无副作用 UPDATE 升级为写锁
+    串行化并发事务；事务提交或回滚后锁自动释放。
+    """
+    dialect_name = db.get_bind().dialect.name
+    stmt = (
+        select(User)
+        .where(User.is_superadmin.is_(True), User.is_active.is_(True))
+        .order_by(User.id.asc())
+    )
+    if dialect_name == "postgresql":
+        db.execute(text(f"SELECT pg_advisory_xact_lock({_SUPERADMIN_ADVISORY_LOCK_KEY})"))
+        stmt = stmt.with_for_update()
+    elif dialect_name == "sqlite":
+        target = target_user_id
+        if target is None:
+            target = db.scalar(
+                select(User.id)
+                .where(User.is_superadmin.is_(True), User.is_active.is_(True))
+                .order_by(User.id.asc())
+                .limit(1)
+            )
+        if target is not None:
+            db.execute(
+                text("UPDATE users SET id = id WHERE id = :target_id"),
+                {"target_id": int(target)},
+            )
+    return list(
+        db.scalars(stmt.execution_options(populate_existing=True)).all()
+    )
+
+
+def count_active_superadmins_locked(
+    db: Session,
+    *,
+    target_user_id: int | None = None,
+) -> int:
+    """获取事务级超管互斥锁后统计活跃超管数量。"""
+    return len(lock_active_superadmins(db, target_user_id=target_user_id))
+
+
 def _parse_normalized_ip(
     raw_ip: str | None,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -583,16 +647,20 @@ def record_audit_log(
     request: Request | None = None,
 ) -> AuditLog:
     """Persist an immutable audit log entry for security-sensitive mutations."""
+    # 写前按列宽安全截断，防止超长主键/路径触发 PostgreSQL 截断异常
+    resource_id_text = str(resource_id) if resource_id is not None else None
+    ip_address = get_client_ip(request)
+    request_id = get_current_request_id()
     entry = AuditLog(
         project_id=project_id,
         actor_user_id=principal.user_id if principal is not None else None,
-        actor_username=principal.username if principal is not None else "system",
-        action=action,
-        resource_type=resource_type,
-        resource_id=str(resource_id) if resource_id is not None else None,
+        actor_username=(principal.username if principal is not None else "system")[:100],
+        action=action[:100],
+        resource_type=resource_type[:100],
+        resource_id=resource_id_text[:512] if resource_id_text is not None else None,
         detail=dict(detail or {}),
-        ip_address=get_client_ip(request),
-        request_id=get_current_request_id(),
+        ip_address=ip_address[:64] if ip_address is not None else None,
+        request_id=request_id[:64] if request_id is not None else None,
     )
     db.add(entry)
     db.commit()

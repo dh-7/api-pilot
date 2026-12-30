@@ -5,7 +5,10 @@ from datetime import UTC, datetime
 from sqlalchemy import JSON
 from sqlalchemy.dialects.postgresql import JSONB
 
-JsonVariant = JSON().with_variant(JSONB(), "postgresql")
+JsonVariant = JSON(none_as_null=True).with_variant(
+    JSONB(none_as_null=True),
+    "postgresql",
+)
 
 
 def utc_now() -> datetime:

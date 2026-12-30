@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import json
-from typing import Annotated, cast
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile, status
 from sqlalchemy.orm import Session
@@ -15,6 +14,7 @@ from api_pilot.api.deps import (
 )
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db, run_in_db_thread
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
 from api_pilot.core.security import read_upload_bytes_limited
 from api_pilot.models import MockStub
 from api_pilot.schemas import (
@@ -41,6 +41,21 @@ from api_pilot.specs import HarParseError
 
 router = APIRouter(prefix="/projects/{pid}/mocks", tags=["mocks"])
 import_router = APIRouter(prefix="/projects/{pid}/import", tags=["mocks"])
+_MULTIPART_OVERHEAD_BYTES = 65_536
+
+
+def _build_replay_request(request: Request, body: bytes) -> Request:
+    """用已预读请求体构造内部重放 Request，兼容 Starlette form() 解析。"""
+    delivered = False
+
+    async def _replay_receive() -> dict[str, Any]:
+        nonlocal delivered
+        if delivered:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        delivered = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return Request(request.scope, receive=_replay_receive)
 
 
 async def _read_request_bytes_limited(request: Request, *, max_bytes: int) -> bytes:
@@ -75,14 +90,18 @@ def _check_content_length(request: Request, max_bytes: int) -> None:
 
 async def _read_har_import_bytes(request: Request, *, max_bytes: int) -> bytes:
     """兼容 multipart UploadFile 上传与 JSON Body har_text 两种 HAR 导入载体。"""
-    _check_content_length(request, max_bytes)
     content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
 
     if content_type == "application/json":
+        _check_content_length(request, max_bytes)
         raw_body = await _read_request_bytes_limited(request, max_bytes=max_bytes)
         try:
-            payload = json.loads(raw_body.decode("utf-8-sig"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            payload = bounded_json_loads(
+                raw_body.decode("utf-8-sig"),
+                max_depth=64,
+                max_bytes=max_bytes,
+            )
+        except (UnicodeDecodeError, JsonDepthLimitError, ValueError, RecursionError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="请求体必须为合法 JSON（包含 har_text 字段）",
@@ -102,7 +121,14 @@ async def _read_har_import_bytes(request: Request, *, max_bytes: int) -> bytes:
         return har_bytes
 
     if content_type in {"multipart/form-data", "application/x-www-form-urlencoded"}:
-        form = await request.form()
+        prefetch_limit = max_bytes + _MULTIPART_OVERHEAD_BYTES
+        _check_content_length(request, prefetch_limit)
+        prefetched_body = await _read_request_bytes_limited(
+            request,
+            max_bytes=prefetch_limit,
+        )
+        replay_request = _build_replay_request(request, prefetched_body)
+        form = await replay_request.form()
         try:
             file_obj = form.get("file")
             if file_obj is not None and not isinstance(file_obj, str):

@@ -21,7 +21,12 @@ from pathlib import Path
 from typing import Any
 
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.security import parse_csv_list, strip_dsn_credentials
+from api_pilot.core.sec.redact import is_pure_placeholder
+from api_pilot.core.security import (
+    _is_sensitive_key_name,
+    parse_csv_list,
+    strip_dsn_credentials,
+)
 from api_pilot.models import Environment
 from api_pilot.services.runner.subprocess_exec import (
     resolve_subprocess_cwd,
@@ -33,6 +38,72 @@ from api_pilot.services.runner_service import (
     _subprocess_group_kwargs,
     _terminate_subprocess_tree,
 )
+
+
+def _collect_sensitive_override_values(
+    override_vars: dict[str, Any] | None,
+    existing_secret_keys: set[str] | frozenset[str],
+) -> tuple[list[str], set[str]]:
+    """收集 override_vars 中敏感键及覆盖既有机密键的明文标量，防止覆写后绕过脱敏。"""
+    sensitive_vals: list[str] = []
+    secret_keys_set: set[str] = set()
+    if not isinstance(override_vars, dict):
+        return sensitive_vals, secret_keys_set
+    existing_keys = {str(key) for key in existing_secret_keys}
+    seen_values: set[str] = set()
+
+    def _append_scalar(value: Any) -> None:
+        if isinstance(value, bool) or value is None:
+            return
+        if isinstance(value, str):
+            str_val = value.strip()
+            if not str_val:
+                return
+        elif isinstance(value, (int, float)):
+            str_val = str(value).strip()
+            if len(str_val) < 4:
+                return
+        else:
+            return
+        if is_pure_placeholder(str_val):
+            return
+        if str_val not in seen_values:
+            seen_values.add(str_val)
+            sensitive_vals.append(str_val)
+
+    def _collect_scalars(node: Any) -> None:
+        if isinstance(node, (str, int, float)) and not isinstance(node, bool):
+            _append_scalar(node)
+        elif isinstance(node, dict):
+            for child in node.values():
+                _collect_scalars(child)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                _collect_scalars(child)
+
+    def _walk_nested(node: Any) -> None:
+        if isinstance(node, dict):
+            for child_key, child_val in node.items():
+                child_key_str = str(child_key)
+                if (
+                    _is_sensitive_key_name(child_key_str)
+                    or child_key_str in existing_keys
+                ):
+                    _collect_scalars(child_val)
+                else:
+                    _walk_nested(child_val)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                _walk_nested(child)
+
+    for raw_key, raw_value in override_vars.items():
+        key_str = str(raw_key)
+        if _is_sensitive_key_name(key_str) or key_str in existing_keys:
+            secret_keys_set.add(key_str)
+            _collect_scalars(raw_value)
+        else:
+            _walk_nested(raw_value)
+    return sensitive_vals, secret_keys_set
 
 
 def build_raw_env_execution_payload(
@@ -63,7 +134,12 @@ def build_raw_env_execution_payload(
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """基于纯字典属性组装隔离执行器载荷（避免 db.rollback() 后触碰已过期 ORM 对象）。"""
     active_settings = settings or get_settings()
-    secret_keys_tuple = tuple(sorted(decrypted_secrets.keys()))
+    existing_secret_keys = set(decrypted_secrets.keys())
+    override_sensitive_vals, override_secret_keys = _collect_sensitive_override_values(
+        override_vars,
+        existing_secret_keys,
+    )
+    secret_keys_tuple = tuple(sorted(existing_secret_keys | override_secret_keys))
     effective_global = {
         **dict(global_vars or {}),
         **dict(decrypted_secrets or {}),
@@ -82,6 +158,9 @@ def build_raw_env_execution_payload(
     )
 
     sensitive_vals = [v for v in decrypted_secrets.values() if v]
+    for override_val in override_sensitive_vals:
+        if override_val not in sensitive_vals:
+            sensitive_vals.append(override_val)
     if isinstance(helper_hooks, dict):
         for h_cfg in helper_hooks.values():
             if isinstance(h_cfg, dict) and isinstance(h_cfg.get("secret_headers"), dict):

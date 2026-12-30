@@ -25,6 +25,8 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from faker import Faker
 
+from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
+
 _faker = Faker()
 _FUNC_CALL_RE = re.compile(r"^\$([a-zA-Z_][a-zA-Z0-9_]*)(?:\((.*)\))?$", re.DOTALL)
 _MAX_ARG_LEN = 1_048_576  # 1 MiB 安全上限，防止超大输入拖垮执行进程
@@ -194,8 +196,8 @@ def _eval_canonical_json(raw_args: str) -> str:
         raise TemplateFunctionError("$canonical_json requires a JSON argument")
     _check_len(stripped, name="json_str")
     try:
-        loaded = json.loads(stripped)
-    except json.JSONDecodeError as exc:
+        loaded = bounded_json_loads(stripped, max_depth=64)
+    except (JsonDepthLimitError, ValueError, RecursionError) as exc:
         raise TemplateFunctionError("$canonical_json invalid JSON input") from exc
     return json.dumps(_canonicalize_obj(loaded), ensure_ascii=False, separators=(",", ":"))
 
@@ -208,8 +210,8 @@ def _eval_canonical_query(raw_args: str) -> str:
     pairs: list[tuple[str, str]] = []
     if stripped.startswith("{"):
         try:
-            loaded = json.loads(stripped)
-        except json.JSONDecodeError as exc:
+            loaded = bounded_json_loads(stripped, max_depth=64)
+        except (JsonDepthLimitError, ValueError, RecursionError) as exc:
             raise TemplateFunctionError("$canonical_query invalid JSON mapping") from exc
         if not isinstance(loaded, dict):
             raise TemplateFunctionError("$canonical_query JSON input must be an object")
@@ -786,8 +788,8 @@ def _fn_json_get(pos: list[str], kw: dict[str, str]) -> str:
     if not raw_path.strip() or len(raw_path) > 256:
         raise TemplateFunctionError("$json_get path must be 1..256 characters")
     try:
-        loaded = json.loads(raw_json)
-    except json.JSONDecodeError as exc:
+        loaded = bounded_json_loads(raw_json, max_depth=64)
+    except (JsonDepthLimitError, ValueError, RecursionError) as exc:
         raise TemplateFunctionError("$json_get invalid JSON input") from exc
 
     found, value = _resolve_simple_json_path(loaded, raw_path)
@@ -859,28 +861,30 @@ _fn_b64_encode = _make_unary_fn(
 )
 
 
-def _parse_literal_ast(node: ast.AST) -> Any:
-    """解析纯 JSON/Python 字面量 AST（零 eval/exec，仅白名单字面量节点）。"""
+def _parse_literal_ast(node: ast.AST, *, _depth: int = 0) -> Any:
+    """解析纯 JSON/Python 字面量 AST（零 eval/exec，仅白名单字面量节点，限深防栈溢出）。"""
+    if _depth > 64:
+        raise TemplateFunctionError("literal nesting depth exceeds maximum limit")
     if isinstance(node, ast.Constant):
         if node.value is None or isinstance(node.value, (str, int, float, bool)):
             return node.value
         raise ValueError("unsupported literal constant")
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        operand = _parse_literal_ast(node.operand)
+        operand = _parse_literal_ast(node.operand, _depth=_depth + 1)
         if isinstance(operand, (int, float)) and not isinstance(operand, bool):
             return -operand if isinstance(node.op, ast.USub) else +operand
         raise ValueError("unsupported unary literal")
     if isinstance(node, (ast.List, ast.Tuple)):
-        return [_parse_literal_ast(elt) for elt in node.elts]
+        return [_parse_literal_ast(elt, _depth=_depth + 1) for elt in node.elts]
     if isinstance(node, ast.Dict):
         mapping: dict[str, Any] = {}
         for key_node, val_node in zip(node.keys, node.values, strict=True):
             if key_node is None:
                 raise ValueError("unsupported dict unpacking")
-            key_val = _parse_literal_ast(key_node)
+            key_val = _parse_literal_ast(key_node, _depth=_depth + 1)
             if not isinstance(key_val, str):
                 raise ValueError("literal dict keys must be strings")
-            mapping[key_val] = _parse_literal_ast(val_node)
+            mapping[key_val] = _parse_literal_ast(val_node, _depth=_depth + 1)
         return mapping
     raise ValueError("unsupported literal node")
 
@@ -897,17 +901,23 @@ def _fn_json_dumps(pos: list[str], kw: dict[str, str]) -> str:
     cleaned = raw.strip()
     value: Any
     try:
-        value = json.loads(cleaned)
+        value = bounded_json_loads(cleaned, max_depth=64)
+    except (JsonDepthLimitError, RecursionError) as exc:
+        raise TemplateFunctionError(
+            "$json_dumps JSON value exceeds maximum nesting depth"
+        ) from exc
     except ValueError:
         try:
             value = _parse_literal_ast(ast.parse(cleaned, mode="eval").body)
-        except (SyntaxError, ValueError, MemoryError):
+        except TemplateFunctionError:
+            raise
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
             if cleaned[:1] in {"{", "[", '"'}:
                 raise TemplateFunctionError("$json_dumps invalid JSON value") from None
             value = raw
     try:
         encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise TemplateFunctionError("$json_dumps value is not JSON serializable") from exc
     if len(encoded) > _MAX_ARG_LEN:
         raise TemplateFunctionError(
@@ -1489,8 +1499,8 @@ def _fn_jwt_sign(pos: list[str], kw: dict[str, str]) -> str:
     _check_len(payload_raw, name="payload_json")
     _check_len(secret_or_key, name="secret_or_key")
     try:
-        claims = json.loads(payload_raw)
-    except json.JSONDecodeError as exc:
+        claims = bounded_json_loads(payload_raw, max_depth=64)
+    except (JsonDepthLimitError, ValueError, RecursionError) as exc:
         raise TemplateFunctionError("$jwt_sign payload must be valid JSON object") from exc
     if not isinstance(claims, dict):
         raise TemplateFunctionError("$jwt_sign payload must be a JSON object")

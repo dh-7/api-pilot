@@ -494,12 +494,18 @@ def test_p1_fix9_prod_baseline_blocks_change_me_admin_password_and_metrics_token
 
 
 def test_p1_fix10_docker_compose_does_not_override_env_production_secrets() -> None:
-    """Fix10: docker-compose.yml 不得用 environment 覆盖 .env.production 密码与连接池配置。"""
+    """Fix10: postgres/redis 不挂载全量 .env.production，其余服务不覆写连接池配置。"""
     repo_root = Path(__file__).resolve().parents[1]
     compose = yaml.safe_load((repo_root / "docker-compose.yml").read_text("utf-8"))
     services = compose["services"]
     for svc_name in ("postgres", "redis"):
-        assert ".env.production" in (services[svc_name].get("env_file") or [])
+        assert not services[svc_name].get("env_file"), f"{svc_name} 不得挂载全量 env_file"
+    assert set((services["postgres"].get("environment") or {}).keys()) == {
+        "POSTGRES_USER",
+        "POSTGRES_PASSWORD",
+        "POSTGRES_DB",
+    }
+    assert set((services["redis"].get("environment") or {}).keys()) == {"REDIS_PASSWORD"}
     for svc_name in ("migrate", "api", "worker"):
         env_map = services[svc_name].get("environment") or {}
         for forbidden_key in ("DATABASE_URL", "REDIS_URL", "DB_POOL_SIZE", "DB_MAX_OVERFLOW"):

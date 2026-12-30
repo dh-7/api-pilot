@@ -18,10 +18,8 @@ from typing import Any
 
 import httpx
 
-from api_pilot.core.security import (
-    SSRFBlockedError,
-    create_ssrf_safe_httpx_client,
-)
+from api_pilot.core.sec.redact import bounded_json_loads
+from api_pilot.core.security import SSRFBlockedError, create_ssrf_safe_httpx_client
 from api_pilot.engine.case_helpers import (  # noqa: F401
     _DATA_CHECK_RUNTIME_VAR,
     _DEBUG_MAX_EXTRACTED_PREVIEW_CHARS,
@@ -449,7 +447,7 @@ def _execute_single_request_core(
             effective_global_vars=effective_global_vars,
             allow_private_networks=allow_private_networks,
             allowed_target_hosts=allowed_target_hosts,
-            verify_tls=verify_tls,
+            verify_tls=verify_tls, max_response_bytes=max_response_bytes,
             is_named_profile=is_named_profile,
             auth_manager=auth_manager,
             seen_auth_epoch=seen_auth_epoch,
@@ -635,8 +633,8 @@ def _execute_single_request_core(
             if resp is not None:
                 poll_json: Any = None
                 try:
-                    poll_json = resp.json()
-                except ValueError:
+                    poll_json = bounded_json_loads(resp.text, max_depth=64)
+                except (ValueError, RecursionError):
                     poll_json = None
                 poll_elapsed = max(0, int(round((time.perf_counter() - started) * 1000)))
                 poll_checks = evaluate_assertions(
@@ -744,8 +742,8 @@ def _execute_single_request_core(
             repeat_statuses.append(resp.status_code)
             if len(repeat_responses_json) < _MAX_REPEAT_RESPONSES_STORED:
                 try:
-                    repeat_responses_json.append(resp.json())
-                except ValueError:
+                    repeat_responses_json.append(bounded_json_loads(resp.text, max_depth=64))
+                except (ValueError, RecursionError):
                     repeat_responses_json.append(None)
 
     duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))

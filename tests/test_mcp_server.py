@@ -48,45 +48,981 @@ from api_pilot.services.auth_service import (
 )
 from target_app.main import app as target_app
 
+_MCP_FORBIDDEN_IMPORT_PREFIXES = (
+    "sqlalchemy",
+    "api_pilot.core.db",
+    "api_pilot.models",
+    "api_pilot.services",
+    "importlib",
+)
+_MCP_ALLOWED_EXTERNAL_MODULES = frozenset(
+    {
+        "__future__",
+        "asyncio",
+        "collections",
+        "contextlib",
+        "dataclasses",
+        "httpx",
+        "ipaddress",
+        "json",
+        "logging",
+        "mcp",
+        "os",
+        "pydantic",
+        "re",
+        "sys",
+        "time",
+        "typing",
+        "urllib",
+    }
+)
+_MCP_ALLOWED_INTERNAL_PREFIXES = (
+    "api_pilot.core.sec",
+    "api_pilot.mcp_server",
+    "api_pilot.schemas.domain_context",
+)
+_MCP_ALLOWED_DUNDER_ATTRS = frozenset({"__init__", "__name__"})
+_MCP_PROTECTED_REBIND_NAMES = frozenset({"re", "logging", "sys"})
+_MCP_SENSITIVE_IMPORT_MODULES = frozenset({"httpx", "logging", "re", "sys"})
+_MCP_FORBIDDEN_SYS_ATTRS = frozenset(
+    {
+        "modules",
+        "_getframe",
+        "_current_frames",
+        "meta_path",
+        "path_hooks",
+        "settrace",
+        "setprofile",
+    }
+)
+_MCP_HTTP_VERB_ATTRS = frozenset(
+    {"request", "get", "post", "put", "patch", "delete", "send", "stream"}
+)
+_MCP_HTTP_CLIENT_CLASS_NAMES = frozenset({"AsyncClient", "Client"})
+_FORBIDDEN_DYNAMIC_NAMES = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "import_module",
+        "setattr",
+        "delattr",
+        "builtins",
+        "__builtins__",
+        "globals",
+        "locals",
+        "vars",
+        "__subclasses__",
+        "__loader__",
+        "__spec__",
+    }
+)
+_FORBIDDEN_IMPORT_ALIAS_NAMES = _FORBIDDEN_DYNAMIC_NAMES | {"getattr"}
+_FORBIDDEN_IMPORT_STRING_LITERALS = frozenset({"__import__", "import_module"})
+_ALLOWED_REQUEST_METHODS = frozenset({"GET", "POST", "PUT"})
+_ALLOWED_SERVER_GETATTR_OWNER = "logging"
+
+
+def _matches_forbidden_module(module_name: str, prefixes: tuple[str, ...]) -> bool:
+    return any(
+        module_name == prefix or module_name.startswith(f"{prefix}.")
+        for prefix in prefixes
+    )
+
+
+def _is_allowed_mcp_module(module_name: str) -> bool:
+    """Fail-Closed 白名单：仅放行指定标准库/第三方根模块与内部受控前缀。"""
+    if not module_name:
+        return False
+    root = module_name.split(".", 1)[0]
+    if root in _MCP_ALLOWED_EXTERNAL_MODULES:
+        return True
+    return any(
+        module_name == prefix or module_name.startswith(f"{prefix}.")
+        for prefix in _MCP_ALLOWED_INTERNAL_PREFIXES
+    )
+
+
+def _is_re_compile_attribute(node: ast.Attribute) -> bool:
+    """仅放行标准库 re.compile 正则编译，不构成动态代码执行。"""
+    return (
+        node.attr == "compile"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "re"
+    )
+
+
+def _allowed_getattr_name_ids(tree: ast.AST, is_client: bool) -> set[int]:
+    """Fail-Closed 白名单：client.py 零 getattr，其余文件仅允许 getattr(logging, ...)。"""
+    if is_client:
+        return set()
+    allowed: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == _ALLOWED_SERVER_GETATTR_OWNER
+        ):
+            allowed.add(id(node.func))
+    return allowed
+
+
+def _is_request_json_func(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Attribute):
+        return expr.attr == "_request_json"
+    return isinstance(expr, ast.Name) and expr.id == "_request_json"
+
+
+def _collect_docstring_node_ids(tree: ast.AST) -> set[int]:
+    doc_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                doc_ids.add(id(body[0].value))
+    return doc_ids
+
+
+def _looks_like_url_path_literal(value: str) -> bool:
+    stripped = value.strip()
+    if not stripped or any(ch.isspace() for ch in stripped):
+        return False
+    if stripped.startswith(("http://", "https://")):
+        return True
+    if not stripped.startswith("/"):
+        return False
+    allowed_punct = "/-_.{}:?=&%~+@;,[]"
+    return all(
+        ch.isascii() and (ch.isalnum() or ch in allowed_punct)
+        for ch in stripped
+    )
+
+
+def _assignment_value(node: ast.AST) -> ast.expr | None:
+    if isinstance(node, ast.Assign):
+        return node.value
+    if isinstance(node, ast.AnnAssign):
+        return node.value
+    if isinstance(node, ast.AugAssign):
+        return node.value
+    if isinstance(node, ast.NamedExpr):
+        return node.value
+    return None
+
+
+def _assert_no_apply_literals(tree: ast.AST, filename: str) -> None:
+    """封堵 /apply 字面量赋值与 URL 路径片段，跳过 docstring 与中文提示文本。"""
+    docstring_ids = _collect_docstring_node_ids(tree)
+    for node in ast.walk(tree):
+        value = _assignment_value(node)
+        if value is not None:
+            for sub in ast.walk(value):
+                if (
+                    isinstance(sub, ast.Constant)
+                    and isinstance(sub.value, str)
+                    and "/apply" in sub.value.lower()
+                ):
+                    raise AssertionError(
+                        f"{filename} 禁止将含 /apply 的字符串赋给变量"
+                    )
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in docstring_ids:
+                continue
+            if (
+                "/apply" in node.value.lower()
+                and _looks_like_url_path_literal(node.value)
+            ):
+                raise AssertionError(
+                    f"{filename} 禁止在表达式中出现 repair /apply 路径字面量"
+                )
+
+
+def _binding_target_names(target: ast.expr) -> set[str]:
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: set[str] = set()
+        for element in target.elts:
+            names |= _binding_target_names(element)
+        return names
+    if isinstance(target, ast.Starred):
+        return _binding_target_names(target.value)
+    if isinstance(target, (ast.Attribute, ast.Subscript)):
+        return _binding_target_names(target.value)
+    return set()
+
+
+def _assert_no_protected_rebinding(tree: ast.AST, filename: str) -> None:
+    """禁止对 re/logging/sys 做任何绑定层重绑定（赋值、for/with、参数、异常名等）。"""
+
+    def check_target(target: ast.expr) -> None:
+        rebound = _binding_target_names(target) & _MCP_PROTECTED_REBIND_NAMES
+        assert not rebound, (
+            f"{filename} 禁止重绑定受保护模块名 {sorted(rebound)}"
+        )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                check_target(target)
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+            check_target(node.target)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            check_target(node.target)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    check_target(item.optional_vars)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = node.args
+            all_args = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+            if args.vararg is not None:
+                all_args.append(args.vararg)
+            if args.kwarg is not None:
+                all_args.append(args.kwarg)
+            for arg in all_args:
+                assert arg.arg not in _MCP_PROTECTED_REBIND_NAMES, (
+                    f"{filename} 禁止用受保护模块名 {arg.arg} 作为参数名"
+                )
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            rebound = set(node.names) & _MCP_PROTECTED_REBIND_NAMES
+            assert not rebound, (
+                f"{filename} 禁止声明受保护模块名 {sorted(rebound)}"
+            )
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name is not None:
+                assert node.name not in _MCP_PROTECTED_REBIND_NAMES, (
+                    f"{filename} 禁止用受保护模块名 {node.name} 作为异常变量"
+                )
+
+
+def _assert_import_alias_binding(alias: ast.alias, filename: str) -> None:
+    if alias.asname:
+        assert alias.asname not in _MCP_PROTECTED_REBIND_NAMES, (
+            f"{filename} 禁止通过导入别名覆盖受保护模块名 {alias.asname}"
+        )
+        assert alias.asname not in _FORBIDDEN_IMPORT_ALIAS_NAMES, (
+            f"{filename} 禁止导入危险别名 {alias.asname}"
+        )
+
+
+def _assert_import_node(node: ast.Import, filename: str) -> None:
+    for alias in node.names:
+        assert not _matches_forbidden_module(
+            alias.name, _MCP_FORBIDDEN_IMPORT_PREFIXES
+        ), f"{filename} 违规导入 {alias.name}"
+        assert _is_allowed_mcp_module(alias.name), (
+            f"{filename} 导入模块不在 Fail-Closed 白名单内: {alias.name}"
+        )
+        root = alias.name.split(".", 1)[0]
+        if root == "httpx":
+            assert alias.name == "httpx", (
+                f"{filename} 禁止导入 httpx 子模块 {alias.name}"
+            )
+        if root in _MCP_SENSITIVE_IMPORT_MODULES:
+            assert alias.asname is None, (
+                f"{filename} 禁止为敏感模块 {alias.name} 设置导入别名"
+            )
+        _assert_import_alias_binding(alias, filename)
+
+
+def _assert_import_from_node(node: ast.ImportFrom, filename: str) -> None:
+    assert node.level < 2, (
+        f"{filename} 违规跨包相对导入 (level={node.level})"
+    )
+    module = node.module or ""
+    is_relative = node.level == 1
+    if not is_relative:
+        assert module, f"{filename} 禁止空模块绝对导入"
+        assert not _matches_forbidden_module(
+            module, _MCP_FORBIDDEN_IMPORT_PREFIXES
+        ), f"{filename} 违规从 {module} 导入"
+        assert _is_allowed_mcp_module(module), (
+            f"{filename} 导入模块不在 Fail-Closed 白名单内: {module}"
+        )
+        root = module.split(".", 1)[0]
+        assert root not in _MCP_SENSITIVE_IMPORT_MODULES, (
+            f"{filename} 禁止从敏感模块 {module} 属性导入"
+        )
+    for alias in node.names:
+        assert alias.name != "*", f"{filename} 禁止通配符导入"
+        full_name = f"{module}.{alias.name}" if module else alias.name
+        assert not _matches_forbidden_module(
+            full_name, _MCP_FORBIDDEN_IMPORT_PREFIXES
+        ), f"{filename} 违规导入完整模块名 {full_name}"
+        if not is_relative:
+            assert _is_allowed_mcp_module(full_name), (
+                f"{filename} 导入成员不在 Fail-Closed 白名单内: {full_name}"
+            )
+        assert alias.name not in _FORBIDDEN_IMPORT_ALIAS_NAMES, (
+            f"{filename} 禁止导入危险符号 {alias.name}"
+        )
+        _assert_import_alias_binding(alias, filename)
+
+
+def _assert_no_dynamic_import_reflection(tree: ast.AST, filename: str) -> None:
+    """Fail-Closed 封堵动态执行/反射原语、双下划线逃逸与 _request_json 非直接引用。"""
+    is_client = Path(filename).name == "client.py"
+    direct_request_json_funcs = {
+        id(node.func)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and _is_request_json_func(node.func)
+    }
+    allowed_getattr_ids = _allowed_getattr_name_ids(tree, is_client)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if node.id in _FORBIDDEN_DYNAMIC_NAMES:
+                raise AssertionError(
+                    f"{filename} 禁止引用动态执行/反射标识符 {node.id}"
+                )
+            if node.id == "getattr" and id(node) not in allowed_getattr_ids:
+                raise AssertionError(
+                    f"{filename} 仅允许 getattr(logging, ...) 白名单用法"
+                )
+            if node.id == "_request_json":
+                if not is_client:
+                    raise AssertionError(
+                        f"{filename} 仅 client.py 允许引用 _request_json"
+                    )
+                if id(node) not in direct_request_json_funcs:
+                    raise AssertionError(
+                        f"{filename} 禁止将 _request_json 作为非直接调用引用"
+                    )
+        elif isinstance(node, ast.Attribute):
+            if (
+                node.attr.startswith("__")
+                and node.attr.endswith("__")
+                and node.attr not in _MCP_ALLOWED_DUNDER_ATTRS
+            ):
+                raise AssertionError(
+                    f"{filename} 禁止访问未授权双下划线属性 .{node.attr}"
+                )
+            if node.attr in _FORBIDDEN_DYNAMIC_NAMES:
+                if not (node.attr == "compile" and _is_re_compile_attribute(node)):
+                    raise AssertionError(
+                        f"{filename} 禁止引用动态执行/反射属性 .{node.attr}"
+                    )
+            if node.attr == "getattr":
+                raise AssertionError(
+                    f"{filename} 禁止通过属性形式引用 getattr"
+                )
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "sys"
+                and node.attr in _MCP_FORBIDDEN_SYS_ATTRS
+            ):
+                raise AssertionError(
+                    f"{filename} 禁止访问危险系统属性 sys.{node.attr}"
+                )
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "re"
+                and node.attr != "compile"
+            ):
+                raise AssertionError(
+                    f"{filename} re 模块仅允许 re.compile 白名单用法"
+                )
+            if node.attr == "_request_json":
+                if not is_client:
+                    raise AssertionError(
+                        f"{filename} 仅 client.py 允许引用 _request_json"
+                    )
+                if id(node) not in direct_request_json_funcs:
+                    raise AssertionError(
+                        f"{filename} 禁止将 _request_json 作为非直接调用引用"
+                    )
+        elif isinstance(node, ast.Subscript):
+            slice_node = node.slice
+            if isinstance(slice_node, ast.Constant) and isinstance(
+                slice_node.value, str
+            ):
+                if slice_node.value in _FORBIDDEN_IMPORT_STRING_LITERALS:
+                    raise AssertionError(
+                        f"{filename} 禁止通过下标反射获取 {slice_node.value!r}"
+                    )
+                if is_client and "_request_json" in slice_node.value:
+                    raise AssertionError(
+                        f"{filename} 禁止通过下标反射获取 _request_json"
+                    )
+        elif isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                if node.value in _FORBIDDEN_IMPORT_STRING_LITERALS:
+                    raise AssertionError(
+                        f"{filename} 禁止出现动态导入/反射字符串常量 {node.value!r}"
+                    )
+                if is_client and "_request_json" in node.value:
+                    raise AssertionError(
+                        f"{filename} 禁止出现 _request_json 字符串常量"
+                    )
+
+
+def _is_verify_tail(tail: list[ast.expr]) -> bool:
+    if len(tail) != 2 or not isinstance(tail[0], ast.FormattedValue):
+        return False
+    trailing = tail[1]
+    if not (isinstance(trailing, ast.Constant) and isinstance(trailing.value, str)):
+        return False
+    return trailing.value.lower() == "/verify"
+
+
+def _assert_safe_request_path(path_expr: ast.expr, filename: str) -> None:
+    """Fail-Closed 白名单校验 _request_json path 格式。"""
+    if isinstance(path_expr, ast.Constant):
+        assert isinstance(path_expr.value, str), (
+            f"{filename} _request_json path 常量必须为字符串"
+        )
+        assert path_expr.value.startswith("/api/v1/"), (
+            f"{filename} _request_json path 必须以 /api/v1/ 开头"
+        )
+        assert "/apply" not in path_expr.value.lower(), (
+            f"{filename} 禁止封装 repair /apply 路径"
+        )
+        return
+    if not isinstance(path_expr, ast.JoinedStr):
+        raise AssertionError(
+            f"{filename} _request_json path 必须为字符串常量或 f-string"
+        )
+    parts = path_expr.values
+    leading_parts: list[str] = []
+    for part in parts:
+        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            leading_parts.append(part.value)
+        else:
+            break
+    leading = "".join(leading_parts)
+    assert leading.startswith("/api/v1/"), (
+        f"{filename} _request_json 动态路径静态起始段必须以 /api/v1/ 开头"
+    )
+    for part in ast.walk(path_expr):
+        if isinstance(part, ast.FormattedValue):
+            assert isinstance(part.value, (ast.Name, ast.Attribute)), (
+                f"{filename} f-string 动态路径仅允许 Name/Attribute 插值"
+            )
+    constants: list[str] = []
+    for idx, part in enumerate(parts):
+        if not (isinstance(part, ast.Constant) and isinstance(part.value, str)):
+            continue
+        constants.append(part.value)
+        lowered = part.value.lower()
+        assert "/apply" not in lowered, (
+            f"{filename} 禁止封装 repair /apply 路径"
+        )
+        next_is_formatted = (
+            idx + 1 < len(parts) and isinstance(parts[idx + 1], ast.FormattedValue)
+        )
+        assert not (next_is_formatted and lowered.endswith("/app")), (
+            f"{filename} 禁止 /app 前缀拼接动态片段绕过 /apply 检查"
+        )
+    joined = "".join(constants).lower()
+    assert "/apply" not in joined, f"{filename} 禁止封装 repair /apply 路径"
+    for idx, part in enumerate(parts):
+        if not (
+            isinstance(part, ast.Constant)
+            and isinstance(part.value, str)
+            and "repair-proposals" in part.value.lower()
+        ):
+            continue
+        tail = parts[idx + 1 :]
+        if not tail:
+            continue
+        assert _is_verify_tail(tail), (
+            f"{filename} repair-proposals 后仅允许 /{{id}}/verify 静态安全动作段"
+        )
+
+
+def _build_parent_map(tree: ast.AST) -> dict[int, ast.AST]:
+    parents: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    return parents
+
+
+def _enclosing_function_name(node: ast.AST, parents: dict[int, ast.AST]) -> str | None:
+    current = parents.get(id(node))
+    while current is not None:
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return current.name
+        current = parents.get(id(current))
+    return None
+
+
+def _collect_annotation_node_ids(tree: ast.AST) -> set[int]:
+    annotation_ids: set[int] = set()
+    for node in ast.walk(tree):
+        annotations: list[ast.expr] = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.returns is not None:
+                annotations.append(node.returns)
+            args = node.args
+            for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
+                if arg.annotation is not None:
+                    annotations.append(arg.annotation)
+            if args.vararg is not None and args.vararg.annotation is not None:
+                annotations.append(args.vararg.annotation)
+            if args.kwarg is not None and args.kwarg.annotation is not None:
+                annotations.append(args.kwarg.annotation)
+        elif isinstance(node, ast.AnnAssign) and node.annotation is not None:
+            annotations.append(node.annotation)
+        for annotation in annotations:
+            for sub in ast.walk(annotation):
+                annotation_ids.add(id(sub))
+    return annotation_ids
+
+
+def _call_func_name(func: ast.expr) -> str | None:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
+def _is_httpx_module_attr(node: ast.Attribute) -> bool:
+    current: ast.expr = node.value
+    while isinstance(current, ast.Attribute):
+        current = current.value
+    return isinstance(current, ast.Name) and current.id == "httpx"
+
+
+def _is_http_like_receiver(expr: ast.expr, http_names: set[str]) -> bool:
+    if isinstance(expr, ast.Name):
+        lowered = expr.id.lower()
+        if expr.id in http_names:
+            return True
+        if lowered in {"httpx", "client", "http_client", "async_client", "session"}:
+            return True
+        return "client" in lowered
+    if isinstance(expr, ast.Attribute):
+        if "client" in expr.attr.lower() or expr.attr == "httpx":
+            return True
+        if _is_httpx_module_attr(expr):
+            return True
+        return _is_http_like_receiver(expr.value, http_names)
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if isinstance(func, ast.Name):
+            return func.id == "_get_client" or "client" in func.id.lower()
+        if isinstance(func, ast.Attribute):
+            if func.attr == "_get_client" or "client" in func.attr.lower():
+                return True
+            return _is_httpx_module_attr(func)
+        return False
+    if isinstance(expr, ast.Subscript):
+        return _is_http_like_receiver(expr.value, http_names)
+    return False
+
+
+def _collect_http_alias_names(tree: ast.AST) -> set[str]:
+    names = {"httpx", "client", "http_client", "async_client", "session"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            if _is_http_like_receiver(node.value, names):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            if _is_http_like_receiver(node.value, names) and isinstance(node.target, ast.Name):
+                names.add(node.target.id)
+        elif isinstance(node, ast.NamedExpr):
+            if _is_http_like_receiver(node.value, names) and isinstance(node.target, ast.Name):
+                names.add(node.target.id)
+    return names
+
+
+def _assert_request_json_call(node: ast.Call, filename: str) -> None:
+    method_exprs: list[ast.expr] = []
+    path_exprs: list[ast.expr] = []
+    if len(node.args) >= 1:
+        method_exprs.append(node.args[0])
+    if len(node.args) >= 2:
+        path_exprs.append(node.args[1])
+    for kw in node.keywords:
+        if kw.arg == "method":
+            method_exprs.append(kw.value)
+        elif kw.arg == "path":
+            path_exprs.append(kw.value)
+    assert method_exprs and path_exprs, (
+        f"{filename} _request_json 必须显式传入 method 与 path"
+    )
+    for method_expr in method_exprs:
+        assert isinstance(method_expr, ast.Constant) and isinstance(
+            method_expr.value, str
+        ), f"{filename} _request_json method 必须为字符串常量"
+        assert method_expr.value.upper() in _ALLOWED_REQUEST_METHODS, (
+            f"{filename} _request_json method 仅允许 GET/POST/PUT"
+        )
+    for path_expr in path_exprs:
+        _assert_safe_request_path(path_expr, filename)
+
+
+def _assert_mcp_http_guard(tree: ast.AST, filename: str) -> None:
+    """全包 HTTP 安全通道守卫：唯一合法出站经 client.py _request_json 受控白名单。"""
+    is_client = Path(filename).name == "client.py"
+    parents = _build_parent_map(tree)
+    annotation_ids = _collect_annotation_node_ids(tree)
+    http_names = _collect_http_alias_names(tree)
+    function_names = [
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+    ]
+    assert not any(
+        "apply" in name.lower() or "delete" in name.lower()
+        for name in function_names
+    ), f"{filename} 禁止定义 apply/delete 相关客户端方法"
+    allowed_get_client_ids: set[int] = set()
+    allowed_factory_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func_name = _call_func_name(node.func)
+        if func_name is None:
+            continue
+        enclosing = _enclosing_function_name(node, parents)
+        if func_name == "_get_client" and is_client and enclosing == "_request_json":
+            allowed_get_client_ids.add(id(node.func))
+        if (
+            func_name == "create_ssrf_safe_async_httpx_client"
+            and is_client
+            and enclosing == "_get_client"
+        ):
+            allowed_factory_ids.add(id(node.func))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if node.id == "_get_client" and id(node) not in allowed_get_client_ids:
+                raise AssertionError(
+                    f"{filename} 仅允许 client.py 的 _request_json 调用 _get_client"
+                )
+            if (
+                node.id == "create_ssrf_safe_async_httpx_client"
+                and id(node) not in allowed_factory_ids
+            ):
+                raise AssertionError(
+                    f"{filename} 禁止绕过受控 SSRF 安全 HTTP 客户端工厂"
+                )
+        elif isinstance(node, ast.Attribute):
+            if node.attr == "_get_client" and id(node) not in allowed_get_client_ids:
+                raise AssertionError(
+                    f"{filename} 仅允许 client.py 的 _request_json 调用 _get_client"
+                )
+            if (
+                node.attr == "create_ssrf_safe_async_httpx_client"
+                and id(node) not in allowed_factory_ids
+            ):
+                raise AssertionError(
+                    f"{filename} 禁止绕过受控 SSRF 安全 HTTP 客户端工厂"
+                )
+            if _is_httpx_module_attr(node) and node.attr in _MCP_HTTP_VERB_ATTRS:
+                raise AssertionError(
+                    f"{filename} 禁止直接引用 httpx 请求方法 .{node.attr}"
+                )
+            if (
+                _is_httpx_module_attr(node)
+                and node.attr in _MCP_HTTP_CLIENT_CLASS_NAMES
+                and id(node) not in annotation_ids
+            ):
+                raise AssertionError(
+                    f"{filename} 禁止新建 httpx 客户端 .{node.attr}"
+                )
+        elif isinstance(node, ast.Call):
+            if _is_request_json_func(node.func):
+                _assert_request_json_call(node, filename)
+            func = node.func
+            func_name = _call_func_name(func)
+            if func_name in _MCP_HTTP_CLIENT_CLASS_NAMES and (
+                isinstance(func, ast.Name)
+                or (
+                    isinstance(func, ast.Attribute)
+                    and _is_httpx_module_attr(func)
+                )
+            ):
+                raise AssertionError(
+                    f"{filename} 禁止新建 httpx 客户端 {func_name}"
+                )
+            if isinstance(func, ast.Name) and func.id in _MCP_HTTP_VERB_ATTRS:
+                raise AssertionError(
+                    f"{filename} 禁止直接调用 HTTP 请求方法 {func.id}"
+                )
+            if isinstance(func, ast.Attribute) and func.attr in _MCP_HTTP_VERB_ATTRS:
+                enclosing = _enclosing_function_name(node, parents)
+                if (
+                    func.attr == "stream"
+                    and is_client
+                    and enclosing == "_request_json"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "client"
+                ):
+                    continue
+                if func.attr == "get" and not _is_http_like_receiver(func.value, http_names):
+                    continue
+                raise AssertionError(
+                    f"{filename} 禁止直接调用 HTTP 请求方法 .{func.attr}"
+                )
+
+
+def assert_mcp_package_import_boundaries(source: str, filename: str) -> None:
+    """递归 AST 守卫：Fail-Closed 封堵动态执行/反射、越权导入与 repair 写操作封装。"""
+    tree = ast.parse(source, filename=filename)
+    _assert_no_dynamic_import_reflection(tree, filename)
+    _assert_no_protected_rebinding(tree, filename)
+    _assert_no_apply_literals(tree, filename)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            _assert_import_node(node, filename)
+        elif isinstance(node, ast.ImportFrom):
+            _assert_import_from_node(node, filename)
+    _assert_mcp_http_guard(tree, filename)
+
+
+def assert_mcp_directory_boundaries(mcp_dir: Path) -> None:
+    py_files = sorted(mcp_dir.rglob("*.py"))
+    assert py_files, "mcp_server 包不能为空"
+    for py_file in py_files:
+        source = py_file.read_text(encoding="utf-8")
+        assert_mcp_package_import_boundaries(source, str(py_file))
+
 
 def test_mcp_server_strict_thin_wrapper_no_db_or_apply_imports() -> None:
     """静态架构守卫：MCP Server 严禁导入 DB/ORM/SQLAlchemy，且严禁封装 repair /apply。"""
     mcp_dir = Path(__file__).resolve().parents[1] / "src" / "api_pilot" / "mcp_server"
-    forbidden_prefixes = (
-        "sqlalchemy",
-        "api_pilot.core.db",
-        "api_pilot.models",
-        "api_pilot.services",
-    )
-    py_files = sorted(mcp_dir.glob("*.py"))
-    assert py_files, "mcp_server 包不能为空"
+    assert_mcp_directory_boundaries(mcp_dir)
 
-    for py_file in py_files:
-        source = py_file.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert not alias.name.startswith(forbidden_prefixes), (
-                        f"{py_file.name} 违规导入 {alias.name}"
-                    )
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                assert not node.module.startswith(forbidden_prefixes), (
-                    f"{py_file.name} 违规从 {node.module} 导入"
-                )
-        # 通过 AST 校验客户端与工具层绝不封装 repair /apply 或 DELETE HTTP 调用
-        if py_file.name == "client.py":
-            method_names = {
-                node.name for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
-            }
-            assert not any("apply" in name or "delete" in name for name in method_names)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                    if node.func.attr == "_request_json" and len(node.args) >= 2:
-                        if isinstance(node.args[0], ast.Constant):
-                            assert str(node.args[0].value).upper() != "DELETE"
-                        if isinstance(node.args[1], ast.Constant):
-                            assert "/apply" not in str(node.args[1].value)
+
+@pytest.mark.parametrize(
+    ("filename", "source"),
+    [
+        ("client.py", "from api_pilot import models\n"),
+        ("client.py", "from api_pilot.core import db\n"),
+        ("client.py", "from api_pilot import services as svc\n"),
+        ("client.py", "from .. import models\n"),
+        ("client.py", "from importlib import import_module\n"),
+        ("client.py", "import importlib\nimportlib.import_module('sqlalchemy')\n"),
+        ("client.py", "importlib.import_module('sqlalchemy')\n"),
+        ("client.py", "__import__('api_pilot.models')\n"),
+        (
+            "client.py",
+            "def f():\n"
+            "    return _request_json(method='DELETE', path='/repairs/1/apply')\n",
+        ),
+        ("client.py", "def f():\n    return _request_json('GET', '/repairs/1/apply')\n"),
+        ("client.py", "def f():\n    return _request_json('DELETE', '/repairs/1')\n"),
+        (
+            "client.py",
+            "def f(x):\n"
+            "    return _request_json('GET', f'/repairs/{x}/apply')\n",
+        ),
+        (
+            "client.py",
+            "def f(method):\n    return _request_json(method, '/api/v1/x')\n",
+        ),
+        ("client.py", "def f(path):\n    return _request_json('GET', path)\n"),
+        (
+            "client.py",
+            "def f():\n"
+            "    return getattr(builtins, '__import__')('api_pilot.models')\n",
+        ),
+        ("client.py", "_imp = __import__\n_imp('api_pilot.models')\n"),
+        (
+            "client.py",
+            "import builtins\nf = builtins.__import__\nf('sqlalchemy')\n",
+        ),
+        (
+            "client.py",
+            "async def bad(self):\n"
+            "    fn = getattr(self, '_request_json')\n"
+            "    return await fn('DELETE', '/api/v1/repairs/1/apply')\n",
+        ),
+        (
+            "client.py",
+            "async def bad2(self):\n"
+            "    fn = self._request_json\n"
+            "    return await fn('DELETE', '/api/v1/repairs/1/apply')\n",
+        ),
+        (
+            "client.py",
+            'eval("__import__(\'api_pilot.models\')")\n',
+        ),
+        (
+            "client.py",
+            'exec("import sqlalchemy")\n',
+        ),
+        (
+            "client.py",
+            "async def b(self):\n"
+            '    return await getattr(self, "_request" + "_json")('
+            '"DELETE", "/api/v1/repairs/1/apply")\n',
+        ),
+        (
+            "client.py",
+            "async def b2(self, rid):\n"
+            '    return await self._request_json('
+            '"POST", f"/api/v1/repairs/{rid}/app{\'ly\'}")\n',
+        ),
+        (
+            "client.py",
+            "async def b3(self):\n"
+            '    return await self._request_json("POST", '
+            '"/api/v1/repairs/1/" + "apply")\n',
+        ),
+    ],
+)
+def test_mcp_ast_boundary_guard_rejects_bypass_samples(
+    filename: str, source: str
+) -> None:
+    """负例回归：各类导入/动态导入/HTTP 绕过样本必须被公共 AST 守卫拦截。"""
+    with pytest.raises(AssertionError):
+        assert_mcp_package_import_boundaries(source, filename)
+
+
+@pytest.mark.parametrize(
+    ("filename", "source"),
+    [
+        # 1) 未入白名单导入与危险别名
+        ("client.py", "from builtins import eval as _e\n"),
+        ("client.py", "from builtins import getattr as _g\n"),
+        ("client.py", "from builtins import eval\n"),
+        ("client.py", "import functools, operator\n"),
+        # 2) 双下划线属性逃逸
+        (
+            "client.py",
+            'object.__getattribute__(self, "_request" + "_json")\n',
+        ),
+        (
+            "client.py",
+            'self.__dict__["_request_json"]\n',
+        ),
+        # 3) operator/functools 反射构造属性名
+        (
+            "client.py",
+            "import functools, operator\n"
+            'operator.attrgetter("_request_json")(self)()\n',
+        ),
+        # 4) /apply 路径字面量赋值后以 f"{p}" 整段变量绕过
+        (
+            "client.py",
+            'p = "/api/v1/repair-proposals/1/apply"\n'
+            "async def f(self):\n"
+            '    await self._request_json("POST", f"{p}")\n',
+        ),
+        # 5) 变量起始的动态路径（未以 /api/v1/ 静态段开头）
+        (
+            "client.py",
+            'p = "/api/v1/repair-proposals"\n'
+            "async def f(self):\n"
+            '    await self._request_json("POST", f"{p}/1")\n',
+        ),
+        # 6) repair-proposals 后紧跟未验证动作插值
+        (
+            "client.py",
+            "async def f(self, pid, action):\n"
+            '    await self._request_json("POST", '
+            'f"/api/v1/repair-proposals/{pid}/{action}")\n',
+        ),
+        # 7) sys 反射与受保护模块名重绑定
+        (
+            "client.py",
+            'import sys\nsys.modules["builtins"].eval("1")\n',
+        ),
+        (
+            "client.py",
+            'import sys\nre = sys.modules["builtins"]\nre.compile("x")\n',
+        ),
+        (
+            "client.py",
+            'import sys\nlogging = sys.stderr\n',
+        ),
+        # 8) _get_client 链式直调与 httpx 客户端绕过
+        (
+            "client.py",
+            "async def f(self):\n"
+            '    await self._get_client().post("/api/v1/repair-proposals/1/apply")\n',
+        ),
+        (
+            "client.py",
+            "import httpx\n"
+            "async def f():\n"
+            '    return await httpx.AsyncClient().post("/api/v1/x")\n',
+        ),
+        (
+            "client.py",
+            "import httpx\n"
+            "def f():\n"
+            '    return httpx.get("/api/v1/x")\n',
+        ),
+        # 9) 非 client.py 内直调 _request_json 或 DELETE 方法
+        (
+            "tools.py",
+            "async def f(client):\n"
+            '    return await client._request_json("DELETE", "/api/v1/repair-proposals/1")\n',
+        ),
+        (
+            "client.py",
+            "async def f(self):\n"
+            '    return await self._request_json("DELETE", "/api/v1/repair-proposals/1")\n',
+        ),
+    ],
+)
+def test_mcp_ast_boundary_guard_rejects_red_team_round3_bypasses(
+    filename: str, source: str
+) -> None:
+    """三轮红队回归：严格白名单、双下划线、sys/重绑定与全包 HTTP 通道绕过全部 Fail-Closed。"""
+    with pytest.raises(AssertionError):
+        assert_mcp_package_import_boundaries(source, filename)
+
+
+def test_mcp_ast_boundary_guard_accepts_safe_request_sample() -> None:
+    """正例回归：合法常量方法 + f-string 路径不得被 AST 守卫误报。"""
+    source = (
+        "import json\n"
+        "def f(client, project_id):\n"
+        "    return client._request_json('GET', f'/api/v1/projects/{project_id}/x')\n"
+    )
+    assert_mcp_package_import_boundaries(source, "client.py")
+
+
+def test_mcp_ast_boundary_guard_accepts_real_safe_patterns() -> None:
+    """正例回归：受控客户端工厂/stream 与中文 apply 提示文本不得被误杀。"""
+    client_source = (
+        "import httpx\n"
+        "from api_pilot.core.sec.ssrf import create_ssrf_safe_async_httpx_client\n"
+        "class C:\n"
+        '    """刻意不实现 DELETE 与 repair/apply。"""\n'
+        "    def _get_client(self) -> httpx.AsyncClient:\n"
+        "        return create_ssrf_safe_async_httpx_client()\n"
+        "    async def _request_json(self, method, path):\n"
+        "        client = self._get_client()\n"
+        "        async with client.stream(method, path) as response:\n"
+        "            return response\n"
+    )
+    assert_mcp_package_import_boundaries(client_source, "client.py")
+    tools_source = (
+        "def f(proposal_id):\n"
+        "    return {\n"
+        '        "next_step": (\n'
+        '            "请通过 " f"POST /api/v1/repair-proposals/{proposal_id}/apply 手动应用。"\n'
+        "        )\n"
+        "    }\n"
+    )
+    assert_mcp_package_import_boundaries(tools_source, "tools.py")
+
+
+def test_mcp_ast_directory_guard_scans_subpackages(tmp_path: Path) -> None:
+    """递归扫描：子目录中的违规 Python 模块同样必须被目录守卫拦截。"""
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "evil.py").write_text("from api_pilot import models\n", encoding="utf-8")
+    with pytest.raises(AssertionError):
+        assert_mcp_directory_boundaries(tmp_path)
 
 
 def test_mcp_config_security_and_url_validation() -> None:
@@ -454,14 +1390,14 @@ async def test_mcp_server_end_to_end_protocol_rbac_tools_and_repair_guardrails(
                     assert data_resources["suites"]["items"][0]["id"] == suite_a_id
                     assert data_resources["suites"]["items"][0]["persist_cookies"] is False
 
-                    # 3) 跨项目越权必须被服务端 RBAC 拦截返回 FORBIDDEN
+                    # 3) 跨项目越权必须被服务端 RBAC 拦截返回 NOT_FOUND
                     res_cross = await session.call_tool(
                         "list_project_endpoints",
                         {"params": {"project_id": pid_b}},
                     )
                     assert res_cross.is_error is True
                     cross_err = json.loads(res_cross.content[0].text)  # type: ignore[union-attr]
-                    assert cross_err["error_code"] == "FORBIDDEN"
+                    assert cross_err["error_code"] == "NOT_FOUND"
 
                     # 4) import_or_diff_openapi（先 import 再 diff）
                     openapi_json = json.dumps(target_app.openapi(), ensure_ascii=False)
