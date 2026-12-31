@@ -22,10 +22,10 @@ from starlette.types import Receive, Scope, Send
 
 from api_pilot.core.sec.ssrf import (
     SSRFBlockedError,
+    _is_loopback_ip,
     create_ssrf_safe_async_httpx_client,
     validate_static_outbound_url,
 )
-from api_pilot.mcp_server.config import is_loopback_host
 from api_pilot.recorder.normalizer import TrafficRecorderStore
 
 logger = logging.getLogger(__name__)
@@ -77,6 +77,42 @@ class RecorderProxyError(ValueError):
     """本地录制代理监听地址或目标地址不符合安全约束时抛出。"""
 
 
+def _normalize_hostname(raw_host: str) -> str:
+    """统一主机名归一化：转小写、去方括号与 FQDN 尾点。"""
+    cleaned = (raw_host or "").strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned.rstrip(".")
+
+
+def _is_loopback_host(host: str) -> bool:
+    """判定主机是否为回环地址（覆盖尾点、IPv4-mapped/6to4/Teredo/NAT64 内嵌回环）。"""
+    cleaned = _normalize_hostname(host)
+    if not cleaned:
+        return False
+    if cleaned == "localhost":
+        return True
+    candidate = cleaned.split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    return _is_loopback_ip(ip_obj)
+
+
+def _validate_proxy_listen_binding(listen_host: str, listen_port: int) -> None:
+    """公共入口强制校验监听地址仅限回环、端口在合法范围（0 表示临时端口）。"""
+    if not _is_loopback_host(listen_host):
+        raise RecorderProxyError(
+            f"出于安全基线，录制代理仅允许绑定本机回环地址（127.0.0.1 / localhost / ::1），"
+            f"已拒绝监听地址: {listen_host!r}"
+        )
+    if isinstance(listen_port, bool) or not isinstance(listen_port, int):
+        raise RecorderProxyError(f"监听端口非法: {listen_port!r}")
+    if not (0 <= listen_port <= 65535):
+        raise RecorderProxyError(f"监听端口必须在 0~65535 之间，收到: {listen_port}")
+
+
 def parse_listen_address(raw_listen: str) -> tuple[str, int]:
     """解析并校验 --listen host:port，强制仅允许回环地址（防开放代理风险）。"""
     cleaned = (raw_listen or "").strip()
@@ -98,7 +134,7 @@ def parse_listen_address(raw_listen: str) -> tuple[str, int]:
             f"--listen 格式应为 host:port（如 127.0.0.1:8888），收到: {cleaned!r}"
         )
 
-    if not is_loopback_host(host):
+    if not _is_loopback_host(host):
         raise RecorderProxyError(
             f"出于安全基线，录制代理仅允许绑定本机回环地址（127.0.0.1 / localhost / ::1），"
             f"已拒绝监听地址: {host!r}"
@@ -108,7 +144,7 @@ def parse_listen_address(raw_listen: str) -> tuple[str, int]:
     port = int(port_str.strip())
     if not (1 <= port <= 65535):
         raise RecorderProxyError(f"监听端口必须在 1~65535 之间，收到: {port}")
-    return host, port
+    return _normalize_hostname(host), port
 
 
 def validate_proxy_target_url(
@@ -138,10 +174,10 @@ def validate_proxy_target_url(
     except SSRFBlockedError as exc:
         raise RecorderProxyError(f"--target 被安全策略拦截: {exc}") from exc
 
-    target_host = (parsed.hostname or "").strip().lower()
+    target_host = _normalize_hostname(parsed.hostname or "")
     if (
-        is_loopback_host(target_host)
-        and is_loopback_host(listen_host)
+        _is_loopback_host(target_host)
+        and _is_loopback_host(listen_host)
         and target_port == listen_port
     ):
         raise RecorderProxyError(
@@ -256,7 +292,7 @@ def validate_forward_target_url(
         )
     if parsed.username is not None or parsed.password is not None:
         raise RecorderProxyError("正向代理目标 URL 禁止嵌入 userinfo 凭据")
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    host = _normalize_hostname(parsed.hostname or "")
     if not host:
         raise RecorderProxyError(f"正向代理目标 URL 缺少主机名: {cleaned!r}")
     try:
@@ -273,11 +309,11 @@ def validate_forward_target_url(
     except SSRFBlockedError as exc:
         raise RecorderProxyError(f"目标地址被安全策略永久封禁: {exc}") from exc
 
-    if is_loopback_host(host) and listen_port and port == listen_port:
+    if _is_loopback_host(host) and listen_port and port == listen_port:
         raise RecorderProxyError(
             f"目标 {host}:{port} 指向代理自身监听端口（{listen_host}:{listen_port}），已阻断自环"
         )
-    if not is_loopback_host(host):
+    if not _is_loopback_host(host):
         if not any(_entry_matches_host(entry, host, port) for entry in allow_hosts):
             raise RecorderProxyError(
                 f"目标主机 {host}:{port} 不在正向代理白名单内（默认仅放行回环主机；"
@@ -344,8 +380,8 @@ async def _read_proxy_request_body_limited(
     return b"".join(chunks)
 
 
-class _ForwardProxyApp(Starlette):
-    """拦截 CONNECT 并返回 501 的正向代理 Starlette 应用。"""
+class _ConnectRejectingProxyApp(Starlette):
+    """正向与反向录制代理共用：在 ASGI 层统一拦截 CONNECT 并返回 501。"""
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") == "http" and str(scope.get("method", "")).upper() == "CONNECT":
@@ -367,9 +403,16 @@ def _create_reverse_proxy_app(
     request_timeout: float,
     upstream_transport: httpx.AsyncBaseTransport | None,
     on_unique_recorded: Callable[[int], None] | None,
+    listen_host: str = "127.0.0.1",
+    listen_port: int = 0,
 ) -> Starlette:
     """构造反向代理 ASGI 应用（保持 Phase 27 行为 100% 向后兼容）。"""
-    parsed_target = urlsplit(target_url)
+    normalized_target_url = validate_proxy_target_url(
+        target_url,
+        listen_host=listen_host,
+        listen_port=listen_port,
+    )
+    parsed_target = urlsplit(normalized_target_url)
     base_prefix = parsed_target.path.rstrip("/")
     target_origin = urlunsplit((parsed_target.scheme, parsed_target.netloc, "", "", ""))
 
@@ -511,7 +554,7 @@ def _create_reverse_proxy_app(
         return response
 
     methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
-    return Starlette(
+    return _ConnectRejectingProxyApp(
         routes=[
             Route("/", _proxy_handler, methods=methods),
             Route("/{path:path}", _proxy_handler, methods=methods),
@@ -696,7 +739,7 @@ def _create_forward_proxy_app(
             response.headers.append(k, v)
         return response
 
-    return _ForwardProxyApp(
+    return _ConnectRejectingProxyApp(
         routes=[
             Route("/", _forward_handler, methods=_FORWARD_ALLOWED_METHODS),
             Route("/{path:path}", _forward_handler, methods=_FORWARD_ALLOWED_METHODS),
@@ -721,6 +764,7 @@ def create_recorder_proxy_app(
 ) -> Starlette:
     """创建轻量异步录制代理 ASGI 应用：mode='reverse' 反代 / mode='forward' 显式正向代理。"""
     normalized_mode = (mode or "reverse").strip().lower()
+    _validate_proxy_listen_binding(listen_host, listen_port)
     if normalized_mode == "forward":
         return _create_forward_proxy_app(
             store,
@@ -737,9 +781,16 @@ def create_recorder_proxy_app(
         raise RecorderProxyError(f"未知的录制代理模式: {mode!r}（仅支持 reverse / forward）")
     if not target_url or not str(target_url).strip():
         raise RecorderProxyError("反向代理模式必须提供 --target 目标基址")
-    return _create_reverse_proxy_app(
+    validated_target = validate_proxy_target_url(
         str(target_url),
+        listen_host=listen_host,
+        listen_port=listen_port,
+    )
+    return _create_reverse_proxy_app(
+        validated_target,
         store,
+        listen_host=listen_host,
+        listen_port=listen_port,
         max_record_body_bytes=max_record_body_bytes,
         max_passthrough_body_bytes=max_passthrough_body_bytes,
         request_timeout=request_timeout,
@@ -762,6 +813,7 @@ async def run_recorder_proxy(
     request_timeout: float = 30.0,
 ) -> None:
     """运行本地回环录制代理直至人工 Ctrl+C、达到 --duration 或达到 --max-unique。"""
+    _validate_proxy_listen_binding(listen_host, listen_port)
     server_ref: list[uvicorn.Server] = []
 
     def _check_max_unique(unique_count: int) -> None:

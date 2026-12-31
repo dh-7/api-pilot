@@ -16,6 +16,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import parse_qsl, urlsplit
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -34,13 +35,13 @@ _NAME_PATH_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _AUTH_LIFECYCLE_EXCLUDE_RE = re.compile(
-    r"/(?:login|signin|sign-in|register|signup|sign-up|logout)(?:/|$)"
+    r"/(?:log[_-]?in|sign[_-]?in|sign[_-]?up|register|logout)(?:/|$)"
     r"|/(?:oauth|auth)/token(?:/|$)|/token/refresh(?:/|$)",
     re.IGNORECASE,
 )
 # 登录与令牌签发/刷新端点（不含 register，因为 POST /register 可用于自建临时用户后自删）
 _LOGIN_OR_TOKEN_POST_RE = re.compile(
-    r"/(?:login|signin|sign-in|logout)(?:/|$)"
+    r"/(?:log[_-]?in|sign[_-]?in|logout)(?:/|$)"
     r"|/(?:oauth|auth)/token(?:/|$)|/token/refresh(?:/|$)",
     re.IGNORECASE,
 )
@@ -64,12 +65,16 @@ _CREDENTIAL_BODY_KEYS = frozenset(
     }
 )
 _ACCOUNT_PATH_RE = re.compile(
-    r"/(?:users?|accounts?|members?|staff)(?:/|$)|/(?:admins?)(?:/[^/]+)?$",
+    r"/(?:users?|accounts?|members?|staff)(?:/|$)"
+    r"|/(?:admins?)(?:/[^/?]+)?$"
+    r"|/(?:admins?)(?:/[^/?]+)*/(?:role|roles|permission|permissions|ban|unban|"
+    r"disable|enable|enabled|deactivate|activate|lock|unlock|suspend|grant|revoke|"
+    r"status|state)(?:/|$)",
     re.IGNORECASE,
 )
 _ACCOUNT_ACTION_PATH_RE = re.compile(
-    r"/(?:ban|unban|disable|deactivate|lock|suspend|role|roles|"
-    r"permission|permissions|grant|revoke)(?:/|$)",
+    r"/(?:ban|unban|disable|enable|enabled|deactivate|activate|lock|unlock|suspend|"
+    r"role|roles|permission|permissions|grant|revoke|status|state)(?:/|$)",
     re.IGNORECASE,
 )
 _ACCOUNT_FILE_RE = re.compile(
@@ -148,6 +153,14 @@ def _to_mapping(value: Any) -> Mapping[str, Any]:
         if isinstance(dumped, Mapping):
             return dumped
     return {}
+
+
+def _path_without_query(raw: Any) -> str:
+    """剥离路径内嵌查询串与 fragment，避免 `?role=admin` 干扰 `$` 锚定匹配。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    return urlsplit(text).path or ""
 
 
 def _extract_expected_status_codes(assertions: Any) -> list[int]:
@@ -278,7 +291,7 @@ def _path_tail_is_valid_static_or_seed_id(
     seed_vars: set[str],
 ) -> tuple[bool, str | None]:
     """判定 DELETE 目标路径末端是否为有效静态资源标识或未绑定上游的路径参数。"""
-    clean = path.split("?", 1)[0].strip().rstrip("/")
+    clean = _path_without_query(path).strip().rstrip("/")
     segments = [seg for seg in clean.split("/") if seg]
     if not segments:
         return False, None
@@ -321,6 +334,7 @@ def _collect_candidate_paths_and_bodies(
     actual_paths: list[str] = []
     seen: set[str] = set()
     seen_actual: set[str] = set()
+    body_keys: set[str] = set()
 
     def _add_path(raw: Any, *, actual: bool = True) -> None:
         text = str(raw or "").strip()
@@ -334,6 +348,12 @@ def _collect_candidate_paths_and_bodies(
         if actual and text not in seen_actual:
             seen_actual.add(text)
             actual_paths.append(text)
+        for qkey, _qval in parse_qsl(
+            urlsplit(text).query, keep_blank_values=True
+        ):
+            clean_qkey = qkey.strip().lower()
+            if clean_qkey:
+                body_keys.add(clean_qkey)
 
     _add_path(req.get("path"))
     _add_path(endpoint_path, actual=False)
@@ -343,10 +363,14 @@ def _collect_candidate_paths_and_bodies(
     if name_match:
         _add_path(name_match.group(1), actual=False)
 
-    body_keys = set()
     body_keys.update(_collect_body_keys(req.get("json_body")))
     body_keys.update(_collect_body_keys(req.get("form_body")))
+    body_keys.update(_collect_body_keys(req.get("multipart_body")))
     body_keys.update(_collect_body_keys(req.get("data")))
+    body_keys.update(_collect_body_keys(req.get("query")))
+    req_graphql = _to_mapping(req.get("graphql"))
+    if req_graphql:
+        body_keys.update(_collect_body_keys(req_graphql.get("variables")))
 
     inline_params = _get_attr_or_key(case_obj, "parameters", default=()) or ()
     sampled_rows: list[Mapping[str, Any]] = []
@@ -363,10 +387,21 @@ def _collect_candidate_paths_and_bodies(
         for pkey in ("req_path", "path"):
             if pkey in row:
                 _add_path(row.get(pkey))
-        for bkey in ("body_payload", "json_body", "form_body", "payload", "body"):
+        for bkey in (
+            "body_payload",
+            "json_body",
+            "form_body",
+            "multipart_body",
+            "payload",
+            "body",
+            "query",
+        ):
             bval = row.get(bkey)
             if isinstance(bval, Mapping):
                 body_keys.update(_collect_body_keys(bval))
+        row_graphql = row.get("graphql")
+        if isinstance(row_graphql, Mapping):
+            body_keys.update(_collect_body_keys(row_graphql.get("variables")))
 
     data_file = str(_get_attr_or_key(case_obj, "data_file", default="") or "")
     data_file_stem = Path(data_file).stem if data_file else ""
@@ -424,7 +459,7 @@ def _ddt_rows_only_invalid_tail_ids(
             continue
         raw_p = row.get("req_path") or row.get("path")
         if raw_p:
-            clean = str(raw_p).split("?", 1)[0].strip().rstrip("/")
+            clean = _path_without_query(raw_p).strip().rstrip("/")
             tail = clean.split("/")[-1] if clean else ""
             if tail:
                 sampled.append(tail)
@@ -471,35 +506,39 @@ def assess_case_risk(
     is_auth_lifecycle = (
         method != "DELETE"
         and bool(paths)
-        and all(_AUTH_LIFECYCLE_EXCLUDE_RE.search(p.split("?", 1)[0]) for p in paths)
+        and all(_AUTH_LIFECYCLE_EXCLUDE_RE.search(_path_without_query(p)) for p in paths)
     )
     only_upstream_target = _uses_only_upstream_vars_for_target(req, paths, upstream_vars)
 
     # R1: 改密 / 凭据轮转（绝不因业务负向 400/422 误豁免）
     if method in _WRITE_METHODS and not is_auth_lifecycle and not only_upstream_target:
         cred_path_hit = any(
-            _CREDENTIAL_PATH_RE.search(p.split("?", 1)[0])
-            and not _AUTH_LIFECYCLE_EXCLUDE_RE.search(p.split("?", 1)[0])
+            _CREDENTIAL_PATH_RE.search(_path_without_query(p))
+            and not _AUTH_LIFECYCLE_EXCLUDE_RE.search(_path_without_query(p))
             for p in paths
         )
         cred_file_hit = bool(data_file_stem and _CREDENTIAL_FILE_RE.search(data_file_stem))
         cred_body_hit = bool(
             body_keys & _CREDENTIAL_BODY_KEYS
             and method in {"PUT", "PATCH", "POST"}
-            and not any(_AUTH_LIFECYCLE_EXCLUDE_RE.search(p.split("?", 1)[0]) for p in paths)
+            and not any(
+                _AUTH_LIFECYCLE_EXCLUDE_RE.search(_path_without_query(p)) for p in paths
+            )
         )
         if cred_path_hit or cred_file_hit or cred_body_hit:
             matched_rules.append("R1_credential_mutation")
             reasons.append("可能修改账号密码或轮转凭据（R1），易导致测试基准账号登录失效")
 
     # R2: 删改账号 / 权限 / 启停
-    account_path_hit = any(_ACCOUNT_PATH_RE.search(p.split("?", 1)[0]) for p in paths) or bool(
+    account_path_hit = any(_ACCOUNT_PATH_RE.search(_path_without_query(p)) for p in paths) or bool(
         data_file_stem and _ACCOUNT_FILE_RE.search(data_file_stem)
     )
     if account_path_hit and not is_auth_lifecycle and not only_upstream_target:
         if method == "DELETE":
             all_invalid_ids = bool(paths) and all(
-                _is_obviously_invalid_id_token(p.split("?", 1)[0].rstrip("/").split("/")[-1])
+                _is_obviously_invalid_id_token(
+                    _path_without_query(p).rstrip("/").split("/")[-1]
+                )
                 for p in paths
             )
             if not (phase == "teardown" and depends_on) and not all_invalid_ids:
@@ -507,26 +546,27 @@ def assess_case_risk(
                 reasons.append("可能删除账号资源（R2），易破坏基准测试账号")
         elif method in {"PUT", "PATCH", "POST"}:
             action_hit = any(
-                _ACCOUNT_ACTION_PATH_RE.search(p.split("?", 1)[0]) for p in paths
+                _ACCOUNT_ACTION_PATH_RE.search(_path_without_query(p)) for p in paths
             )
             body_perm_hit = bool(body_keys & _ACCOUNT_MUTATION_BODY_KEYS) or (
-                any(_ACCOUNT_PATH_RE.search(p.split("?", 1)[0]) for p in paths)
-                and "status" in body_keys
+                any(_ACCOUNT_PATH_RE.search(_path_without_query(p)) for p in paths)
+                and bool(body_keys & {"status", "state"})
             )
             if action_hit or body_perm_hit:
                 matched_rules.append("R2_account_mutation")
                 reasons.append("可能篡改账号角色、权限或启停状态（R2），易破坏多角色基准")
 
     # R3: 无前置自造直接删除种子数据或批量清空资源
-    if method in {"DELETE", "POST", "PUT"}:
-        bulk_hit = any(_BULK_DESTRUCTIVE_PATH_RE.search(p.split("?", 1)[0]) for p in paths)
+    if method in {"DELETE", "POST", "PUT", "PATCH"}:
+        bulk_hit = any(
+            _BULK_DESTRUCTIVE_PATH_RE.search(_path_without_query(p)) for p in paths
+        )
         if bulk_hit and not is_auth_lifecycle:
             matched_rules.append("R3_destructive_seed_mutation")
             reasons.append("命中批量清空或重置资源路径（R3），可能清空测试库种子数据")
         elif (
             method == "DELETE"
-            and phase != "teardown"
-            and not depends_on
+            and not (phase == "teardown" and bool(depends_on))
             and not only_upstream_target
             and not _ddt_rows_only_invalid_tail_ids(case_obj, dataset_rows)
         ):
@@ -644,7 +684,7 @@ def assess_cases_risk_with_db(
                 and str(req_data.get("method") or "").upper() == "POST"
             ):
                 # 排除登录/令牌签发类 POST（提取的 token/user_id 属于已有账号，不可豁免 R1/R2/R3）
-                post_path = str(req_data.get("path") or "").split("?", 1)[0]
+                post_path = _path_without_query(req_data.get("path"))
                 if post_path and _LOGIN_OR_TOKEN_POST_RE.search(post_path):
                     continue
                 vset: set[str] = set()

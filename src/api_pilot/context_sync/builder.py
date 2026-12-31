@@ -34,8 +34,17 @@ _CODE_SUMMARY_MAX_CHARS = 4000
 _NOTES_MAX_CHARS = 500
 
 
+def _redact_inline_text(value: str) -> str:
+    """脱敏整段文本及斜杠分段，覆盖路径段内 `key=value` 形式的内联凭据。"""
+    redacted = _redact_inline_secret_text(value)
+    if "/" not in redacted:
+        return redacted
+    return "/".join(_redact_inline_secret_text(part) for part in redacted.split("/"))
+
+
 def _redact_text(value: Any) -> str:
-    return _redact_inline_secret_text(str(value if value is not None else "")).strip()
+    text = str(value if value is not None else "")
+    return _redact_inline_text(text).strip()
 
 
 def _clip_text(value: Any, max_chars: int) -> str:
@@ -205,7 +214,8 @@ def _aggregate_endpoint_contexts(
         if not method or not raw_path:
             continue
         path = normalize_route_path("", raw_path)
-        key = f"{method} {path}"
+        display_path = _redact_inline_text(path)
+        key = f"{method} {display_path}"
         bucket = grouped.setdefault(
             key,
             {
@@ -272,10 +282,15 @@ def _build_project_context(
         path = str(route.get("path") or "").strip()
         if not method or not path:
             continue
+        display_path = _redact_inline_text(path)
         func = str(route.get("function") or "handler")
         summary_raw = str(route.get("code_summary") or route.get("docstring") or "").strip()
         summary = _clip_text(summary_raw, 220) if summary_raw else ""
-        line = f"{method} {path} ({func}): {summary}" if summary else f"{method} {path}"
+        line = (
+            f"{method} {display_path} ({func}): {summary}"
+            if summary
+            else f"{method} {display_path}"
+        )
         if line not in summary_lines:
             summary_lines.append(line)
     code_summary = "\n".join(summary_lines)[:_CODE_SUMMARY_MAX_CHARS] if summary_lines else None

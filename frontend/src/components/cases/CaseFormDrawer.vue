@@ -189,6 +189,114 @@ export function createDebugRequestSeqGuard(): DebugRequestSeqGuard {
     },
   };
 }
+
+export interface DrawerDebugState<TResult = unknown> {
+  result: TResult | null;
+  debugging: boolean;
+}
+
+export interface DrawerDebugRunOptions<TDraft, TResult> {
+  /** 非重入检查通过后、校验之前已清空旧结果；返回 null 表示校验失败不发请求 */
+  prepare: () => TDraft | null;
+  /** 发起真实调试请求 */
+  run: (draft: TDraft) => Promise<TResult>;
+  onError?: (error: unknown) => void;
+}
+
+export interface DrawerDebugController<TResult = unknown> {
+  readonly result: TResult | null;
+  readonly debugging: boolean;
+  readonly inFlight: boolean;
+  clearResult(): void;
+  start(): number | null;
+  isCurrent(token: number): boolean;
+  applyResult(token: number, result: TResult): boolean;
+  finish(token: number): boolean;
+  invalidate(): void;
+  reset(): void;
+  execute<TDraft>(options: DrawerDebugRunOptions<TDraft, TResult>): Promise<boolean>;
+}
+
+/**
+ * 抽屉调试生命周期控制器：统一处理旧结果清理、在途锁、迟到响应丢弃与关闭作废。
+ * 校验失败路径会先清空上一次成功结果；抽屉关闭 invalidate 后旧回包绝不回写。
+ */
+export function createDrawerDebugController<TResult = unknown>(
+  state: DrawerDebugState<TResult> = { result: null, debugging: false },
+  guard: DebugRequestSeqGuard = createDebugRequestSeqGuard(),
+): DrawerDebugController<TResult> {
+  const invalidate = (): void => {
+    guard.invalidate();
+    state.debugging = false;
+  };
+
+  return {
+    get result() {
+      return state.result;
+    },
+    get debugging() {
+      return state.debugging;
+    },
+    get inFlight() {
+      return guard.inFlight;
+    },
+    clearResult(): void {
+      state.result = null;
+    },
+    start(): number | null {
+      const token = guard.tryStart();
+      if (token === null) return null;
+      state.debugging = true;
+      return token;
+    },
+    isCurrent(token: number): boolean {
+      return guard.isCurrent(token);
+    },
+    applyResult(token: number, result: TResult): boolean {
+      if (!guard.isCurrent(token)) return false;
+      state.result = result;
+      return true;
+    },
+    finish(token: number): boolean {
+      if (!guard.finish(token)) return false;
+      state.debugging = false;
+      return true;
+    },
+    invalidate,
+    reset(): void {
+      guard.invalidate();
+      state.debugging = false;
+      state.result = null;
+    },
+    async execute<TDraft>(options: DrawerDebugRunOptions<TDraft, TResult>): Promise<boolean> {
+      if (guard.inFlight) return false;
+      // 进入试跑即清理旧结果，避免 env/draft 校验失败后界面残留上一次成功响应
+      state.result = null;
+      let draft: TDraft | null;
+      try {
+        draft = options.prepare();
+      } catch (error) {
+        options.onError?.(error);
+        return false;
+      }
+      if (draft === null) return false;
+      const token = guard.tryStart();
+      if (token === null) return false;
+      state.debugging = true;
+      try {
+        const result = await options.run(draft);
+        if (!guard.isCurrent(token)) return false;
+        state.result = result;
+        return true;
+      } catch (error) {
+        if (guard.isCurrent(token)) options.onError?.(error);
+        return false;
+      } finally {
+        if (guard.finish(token)) state.debugging = false;
+      }
+    },
+  };
+}
 </script>
 
 <script setup lang="ts">
@@ -224,7 +332,10 @@ import {
   makeAssertionDraft, parseYamlToPayload,
   type AssertionDraft, type CaseFormState, type RuleMergeOutcome,
 } from '@/utils/caseFormCodec';
-import { validateCaseFormConflicts } from '@/utils/caseFormHelpers';
+import {
+  deriveExpectedResultFromAssertions,
+  validateCaseFormConflicts,
+} from '@/utils/caseFormHelpers';
 import {
   buildAssertionRuleFromNode, buildExtractRuleFromNode,
   buildHeaderAssertionRule, buildHeaderExtractRule,
@@ -267,6 +378,7 @@ const yamlSource = ref('');
 const yamlBaseline = ref('');
 const requestTabRef = ref<InstanceType<typeof CaseRequestExtractTab> | null>(null);
 let focusTimer: ReturnType<typeof setTimeout> | null = null;
+let drawerWatchSeq = 0;
 
 // 调试工作台状态
 const debugSplitOpen = ref(false);
@@ -285,6 +397,23 @@ const initialFormSnapshot = ref('');
 const dirtyGuard = createCaseDrawerDirtyGuard();
 const yamlDirtyTracker = createYamlDirtyBaselineTracker();
 const debugGuard = createDebugRequestSeqGuard();
+const debugController = createDrawerDebugController<CaseDebugResponse>(
+  {
+    get result() {
+      return debugResult.value;
+    },
+    set result(value: CaseDebugResponse | null) {
+      debugResult.value = value;
+    },
+    get debugging() {
+      return debugging.value;
+    },
+    set debugging(value: boolean) {
+      debugging.value = value;
+    },
+  },
+  debugGuard,
+);
 
 const form = reactive<CaseFormState>(createEmptyCaseFormState());
 
@@ -319,6 +448,18 @@ const availableVariables = computed(() =>
     selectedPrereqCaseObjs.value,
     form.extract,
     form.pre_vars,
+    [],
+    form.auth_profile,
+  ),
+);
+const assertionAvailableVariables = computed(() =>
+  collectAvailableVariables(
+    selectedDebugEnv.value,
+    selectedPrereqCaseObjs.value,
+    form.extract,
+    form.pre_vars,
+    form.post_vars,
+    form.auth_profile,
   ),
 );
 const preVarPresetOptions = computed(() => {
@@ -518,48 +659,49 @@ function handleSwitchViewMode(nextMode: 'form' | 'yaml'): void {
 }
 
 async function handleRunDebug(): Promise<void> {
+  if (!props.show) return;
   if (!canStartCaseDebug({ debugging: debugging.value })) return;
-  const envId = debugEnvId.value ?? projectStore.activeEnvId;
-  if (!envId) {
-    message.warning('请先在项目下创建或选择一个目标调试环境');
-    return;
-  }
-  let draft: CaseDebugDraft;
-  try {
-    draft =
-      viewMode.value === 'yaml'
-        ? buildDebugDraftFromYaml(yamlSource.value, form.endpoint_id)
-        : buildDebugDraftFromForm(form);
-  } catch (error) {
-    message.error(error instanceof Error ? error.message : '请求参数校验失败');
-    return;
-  }
-  debugSplitOpen.value = true;
-  if (!isWideWorkbench.value) {
-    if (viewMode.value === 'yaml') yamlNarrowTab.value = 'yaml-result';
-    else activeTab.value = 'debug-result';
-  }
-  const token = debugGuard.tryStart();
-  if (token === null) return;
-  debugging.value = true;
-  try {
-    const { debugCase } = await import('@/api/cases');
-    const result = await debugCase(props.projectId, {
-      env_id: envId,
-      case_id: props.editingCase?.id ?? null,
-      draft_case: draft,
-      override_vars: debugOverrideVars.value,
-      prerequisite_case_ids: prereqCaseIds.value,
-      persist_cookies: debugPersistCookies.value,
-      run_data_checks: debugRunDataChecks.value,
-      dataset_row_index: hasDdtData.value ? debugRowIndex.value || 0 : 0,
-    });
-    if (debugGuard.isCurrent(token)) debugResult.value = result;
-  } catch (error) {
-    if (debugGuard.isCurrent(token)) message.error(extractApiErrorMessage(error));
-  } finally {
-    if (debugGuard.finish(token)) debugging.value = false;
-  }
+  debugResult.value = null;
+  await debugController.execute<{ envId: number; draft: CaseDebugDraft }>({
+    prepare: () => {
+      const envId = debugEnvId.value ?? projectStore.activeEnvId;
+      if (!envId) {
+        message.warning('请先在项目下创建或选择一个目标调试环境');
+        return null;
+      }
+      try {
+        const draft =
+          viewMode.value === 'yaml'
+            ? buildDebugDraftFromYaml(yamlSource.value, form.endpoint_id)
+            : buildDebugDraftFromForm(form);
+        return { envId, draft };
+      } catch (error) {
+        message.error(error instanceof Error ? error.message : '请求参数校验失败');
+        return null;
+      }
+    },
+    run: async ({ envId, draft }) => {
+      debugSplitOpen.value = true;
+      if (!isWideWorkbench.value) {
+        if (viewMode.value === 'yaml') yamlNarrowTab.value = 'yaml-result';
+        else activeTab.value = 'debug-result';
+      }
+      const { debugCase } = await import('@/api/cases');
+      return debugCase(props.projectId, {
+        env_id: envId,
+        case_id: props.editingCase?.id ?? null,
+        draft_case: draft,
+        override_vars: debugOverrideVars.value,
+        prerequisite_case_ids: prereqCaseIds.value,
+        persist_cookies: debugPersistCookies.value,
+        run_data_checks: debugRunDataChecks.value,
+        dataset_row_index: hasDdtData.value ? debugRowIndex.value || 0 : 0,
+      });
+    },
+    onError: (error) => {
+      message.error(extractApiErrorMessage(error));
+    },
+  });
 }
 
 async function handleSubmit(): Promise<void> {
@@ -614,6 +756,9 @@ async function handleSubmit(): Promise<void> {
     if (viewMode.value === 'form') activeTab.value = 'advanced';
     return;
   }
+  const resolvedExpectedResult =
+    (payload.expected_result ?? '').trim() ||
+    deriveExpectedResultFromAssertions(payload.assertions ?? []);
   saving.value = true;
   try {
     if (props.editingCase) {
@@ -621,7 +766,7 @@ async function handleSubmit(): Promise<void> {
         ...payload,
         case_code: payload.case_code || undefined,
         module: payload.module || undefined,
-        expected_result: payload.expected_result || undefined,
+        expected_result: resolvedExpectedResult,
       };
       await updateCase(props.editingCase.id, updateBody);
       message.success('用例已更新并同步至 YAML');
@@ -655,7 +800,7 @@ async function handleSubmit(): Promise<void> {
               ...payload,
               case_code: payload.case_code || undefined,
               module: payload.module || undefined,
-              expected_result: payload.expected_result || undefined,
+              expected_result: resolvedExpectedResult,
               acknowledge_high_risk: true,
             });
             message.success('用例已更新并确认高危风险');
@@ -747,6 +892,7 @@ watch(
 watch(
   () => [props.show, props.editingCase, props.initialDraft] as const,
   async ([visible, tc, draft]) => {
+    const seq = ++drawerWatchSeq;
     // 抽屉关闭或重开都必须清零一次性跳过标记，防止跨会话泄漏绕过脏确认
     dirtyGuard.resetOnDrawerWatch();
     if (focusTimer) {
@@ -754,6 +900,9 @@ watch(
       focusTimer = null;
     }
     ddtYamlDirty.value = false;
+    // 抽屉关闭/重开都必须立即作废在途调试请求，旧回包不得覆写 debugResult
+    debugGuard.invalidate();
+    debugging.value = false;
     if (!visible) return;
     viewMode.value = 'form';
     yamlNarrowTab.value = 'yaml-code';
@@ -761,8 +910,6 @@ watch(
     yamlBaseline.value = '';
     yamlDirtyTracker.reset();
     highRiskConfirmOpen.value = false;
-    debugGuard.invalidate();
-    debugging.value = false;
     activeTab.value = 'request';
     debugResult.value = null;
     prereqCaseIds.value = [];
@@ -775,12 +922,14 @@ watch(
     initialFormSnapshot.value = captureCaseFormSnapshot(form);
     if (!tc && !draft) {
       await nextTick();
+      if (seq !== drawerWatchSeq || !props.show) return;
       focusTimer = setTimeout(() => {
         requestTabRef.value?.focusPathInput();
         focusTimer = null;
       }, 120);
     }
     await loadWorkbenchSupport();
+    if (seq !== drawerWatchSeq || !props.show) return;
     debugEnvId.value = projectStore.activeEnvId ?? projectStore.projectEnvironments[0]?.id ?? null;
     if (props.autoRunDebug) void handleRunDebug();
   },
@@ -856,7 +1005,7 @@ onBeforeUnmount(() => {
               <CaseAssertionsDdtTab
                 :assertions="form.assertions" :data-checks="form.data_checks" :data-source-options="dataSourceOptions"
                 :data-file="form.data_file" :parameters="form.parameters"
-                :data-file-options="dataFileOptions" :available-variables="availableVariables"
+                :data-file-options="dataFileOptions" :available-variables="assertionAvailableVariables"
                 @add-assertion="addAssertionRule" @update-assertion="updateAssertionRule"
                 @remove-assertion="(idx) => form.assertions.splice(idx, 1)"
                 @update:data-checks="(val) => (form.data_checks = val)"

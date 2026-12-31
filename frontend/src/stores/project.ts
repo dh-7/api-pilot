@@ -3,22 +3,13 @@ import { computed, ref } from 'vue';
 import { listEnvironments } from '@/api/environments';
 import { listProjects } from '@/api/projects';
 import type { EnvironmentRead, ProjectRead } from '@/api/types';
+import { safeGetItem, safeRemoveItem, safeSetItem } from '@/utils/safeStorage';
 
 const ACTIVE_PROJECT_STORAGE_KEY = 'apipilot_active_project_id';
 const ACTIVE_ENV_MAP_STORAGE_KEY = 'apipilot_active_env_map';
 
-function resolveSafeStorage(): Storage | null {
-  if (typeof window !== 'undefined' && window.localStorage) {
-    return window.localStorage;
-  }
-  if (typeof globalThis.localStorage !== 'undefined') {
-    return globalThis.localStorage;
-  }
-  return null;
-}
-
 function readActiveEnvMap(): Record<string, number> {
-  const raw = resolveSafeStorage()?.getItem(ACTIVE_ENV_MAP_STORAGE_KEY);
+  const raw = safeGetItem('local', ACTIVE_ENV_MAP_STORAGE_KEY);
   if (!raw) {
     return {};
   }
@@ -44,7 +35,7 @@ export const useProjectStore = defineStore('project', () => {
   const loading = ref(false);
   const loadError = ref<string | null>(null);
 
-  const rawStored = resolveSafeStorage()?.getItem(ACTIVE_PROJECT_STORAGE_KEY) ?? null;
+  const rawStored = safeGetItem('local', ACTIVE_PROJECT_STORAGE_KEY);
   const storedId = rawStored ? Number(rawStored) : NaN;
   const activeProjectId = ref<number | null>(Number.isFinite(storedId) && storedId > 0 ? storedId : null);
 
@@ -102,26 +93,18 @@ export const useProjectStore = defineStore('project', () => {
 
   function setActiveProjectId(pid: number | null): void {
     activeProjectId.value = pid;
-    const storage = resolveSafeStorage();
-    if (!storage) {
-      return;
-    }
     if (pid === null) {
-      storage.removeItem(ACTIVE_PROJECT_STORAGE_KEY);
+      safeRemoveItem('local', ACTIVE_PROJECT_STORAGE_KEY);
     } else {
-      storage.setItem(ACTIVE_PROJECT_STORAGE_KEY, String(pid));
+      safeSetItem('local', ACTIVE_PROJECT_STORAGE_KEY, String(pid));
     }
   }
 
   function persistEnvMap(map: Record<string, number>): void {
-    const storage = resolveSafeStorage();
-    if (!storage) {
-      return;
-    }
     if (Object.keys(map).length === 0) {
-      storage.removeItem(ACTIVE_ENV_MAP_STORAGE_KEY);
+      safeRemoveItem('local', ACTIVE_ENV_MAP_STORAGE_KEY);
     } else {
-      storage.setItem(ACTIVE_ENV_MAP_STORAGE_KEY, JSON.stringify(map));
+      safeSetItem('local', ACTIVE_ENV_MAP_STORAGE_KEY, JSON.stringify(map));
     }
   }
 

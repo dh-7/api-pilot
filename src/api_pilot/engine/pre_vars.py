@@ -45,6 +45,7 @@ MAX_HELPER_TIMEOUT_SECONDS = 10.0
 MAX_HELPER_RESPONSE_BYTES = 262_144  # 256 KiB
 MAX_PRE_VAR_VALUE_CHARS = 262_144
 _MAX_ERROR_SNIPPET_CHARS = 300
+_HELPER_CALLS_CONTEXT_KEY = "_apipilot_helper_calls_used"
 
 
 def _step_kind(step: dict[str, Any]) -> str:
@@ -433,7 +434,11 @@ def _invoke_single_helper_hook(
     resp_bytes = resp.content
     resp_len = len(resp_bytes)
     if not (200 <= resp.status_code < 300):
-        snippet = _safe_redact_error(resp.text[:200], sensitive_snapshot_fn())
+        # 先对完整响应体脱敏再截断，避免跨 200 字符边界的密钥残留明文前缀
+        redacted_full = _safe_redact_error(resp.text, sensitive_snapshot_fn())
+        snippet = (
+            f"{redacted_full[:197]}..." if len(redacted_full) > 200 else redacted_full
+        )
         return (
             {},
             {},
@@ -778,8 +783,10 @@ def evaluate_pre_vars_pipeline(
     """按序求值声明式 pre_vars 管道并写入 context_vars；出错立即返回安全脱敏报错。"""
     steps, expand_err = expand_case_pre_var_steps(case_pre_vars, env_pre_var_presets)
     if expand_err is not None:
+        context_vars.pop(_HELPER_CALLS_CONTEXT_KEY, None)
         return {}, expand_err
     if not steps:
+        context_vars.pop(_HELPER_CALLS_CONTEXT_KEY, None)
         return {}, None
     request_meta_ctx: dict[str, Any] = {}
     if isinstance(request_meta, dict):
@@ -787,7 +794,7 @@ def evaluate_pre_vars_pipeline(
             request_meta_ctx["_req_method"] = str(request_meta["method"]).upper()
         if request_meta.get("path") is not None:
             request_meta_ctx["_req_path"] = str(request_meta["path"])
-    return _run_expanded_steps(
+    computed_meta, run_err = _run_expanded_steps(
         steps,
         phase_label="pre_vars",
         source_label="pre_var",
@@ -804,6 +811,15 @@ def evaluate_pre_vars_pipeline(
         sync_client_factory=sync_client_factory,
         secret_keys=secret_keys,
     )
+    if run_err is not None:
+        context_vars.pop(_HELPER_CALLS_CONTEXT_KEY, None)
+        return computed_meta, run_err
+    pre_helper_calls = sum(1 for item in steps if _step_kind(item) == "helper")
+    if pre_helper_calls:
+        context_vars[_HELPER_CALLS_CONTEXT_KEY] = pre_helper_calls
+    else:
+        context_vars.pop(_HELPER_CALLS_CONTEXT_KEY, None)
+    return computed_meta, None
 
 
 def _noop_record_sensitive(_values: list[str]) -> None:
@@ -838,11 +854,31 @@ def evaluate_post_vars(
     resp_status: int | None = None,
     resp_text: str | None = None,
     resp_headers: dict[str, Any] | None = None,
+    prior_helper_calls: int = 0,
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
     """求值响应后置 post_vars 管道并写入 context_vars（_resp_* 绝不外泄持久化）。"""
+    context_prior = context_vars.pop(_HELPER_CALLS_CONTEXT_KEY, None)
+    context_prior_calls = (
+        max(0, context_prior)
+        if isinstance(context_prior, int) and not isinstance(context_prior, bool)
+        else 0
+    )
+    explicit_prior_calls = (
+        max(0, prior_helper_calls)
+        if isinstance(prior_helper_calls, int) and not isinstance(prior_helper_calls, bool)
+        else 0
+    )
+    effective_prior_calls = max(context_prior_calls, explicit_prior_calls)
     steps, expand_err = expand_case_post_var_steps(case_post_vars, env_pre_var_presets)
     if expand_err is not None:
         return {}, expand_err
+    post_helper_calls = sum(1 for item in steps if _step_kind(item) == "helper")
+    combined_helper_calls = effective_prior_calls + post_helper_calls
+    if combined_helper_calls > MAX_HELPER_CALLS_PER_CASE:
+        return {}, (
+            f"Combined pre_vars and post_vars helper hook calls ({combined_helper_calls}) "
+            f"exceeded maximum limit ({MAX_HELPER_CALLS_PER_CASE})"
+        )
     if not steps:
         return {}, None
     effective_status = response_status

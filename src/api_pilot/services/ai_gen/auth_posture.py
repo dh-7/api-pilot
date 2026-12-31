@@ -502,9 +502,10 @@ def resolve_baseline_strip_auth_headers(
 ) -> frozenset[str]:
     """计算基线/探测请求需剥离的环境托管鉴权占位符头名小写集合。
 
-    覆盖默认 `auth_config` 与命名 `auth_profiles` 托管自定义头（如 `X-Gotify-Key`），
-    避免从多备选 OpenAPI/Swagger 2.0 `security` 合成的 `Authorization: {{api_key}}`
-    被误判为缺失环境变量；对 `profile_name='none'` 或无托管鉴权环境不做额外剥离。
+    仅覆盖环境实际托管注入的头（默认 `auth_config`、命名 `auth_profiles` 的
+    `inject_header` 与非空 `default_headers`），并在环境注入端点声明的某个 apiKey
+    头时同步剥离同组多备选 security 合成占位符；绝不无条件剥离环境未托管的
+    `X-API-Key`。对 `profile_name='none'` 或无托管鉴权环境不做额外剥离。
     """
     if env is None:
         return frozenset()
@@ -513,21 +514,27 @@ def resolve_baseline_strip_auth_headers(
     if cleaned_profile.lower() == "none":
         return frozenset(managed)
 
+    # 若当前环境或激活的命名槽位配置了动态认证方案（auth_managed），它已接管端点
+    # 的默认 Bearer/Basic 鉴权，需剥离基线合成的 Authorization 占位符；但绝不无条件
+    # 剥离环境未托管的端点 apiKey 头（仅当托管头命中该端点 apiKey 头组时才扩展）。
     auth_managed = False
-    if not cleaned_profile:
-        raw_auth = getattr(env, "auth_config", None)
-        auth_managed = isinstance(raw_auth, dict) and bool(str(raw_auth.get("type") or "").strip())
-    else:
+    if cleaned_profile:
         raw_profiles = getattr(env, "auth_profiles", None)
-        prof_cfg = raw_profiles.get(cleaned_profile) if isinstance(raw_profiles, dict) else None
-        auth_managed = isinstance(prof_cfg, dict) and bool(str(prof_cfg.get("type") or "").strip())
+        if isinstance(raw_profiles, dict):
+            prof_cfg = raw_profiles.get(cleaned_profile)
+            auth_managed = bool(
+                isinstance(prof_cfg, dict) and str(prof_cfg.get("type") or "").strip()
+            )
+    else:
+        raw_auth = getattr(env, "auth_config", None)
+        auth_managed = bool(
+            isinstance(raw_auth, dict) and str(raw_auth.get("type") or "").strip()
+        )
+    if auth_managed:
+        managed.add("authorization")
 
     ep_apikey_lower = {h.lower() for h in _extract_apikey_header_names(endpoint)}
-    has_managed_auth_header = any(
-        _AUTH_HEADER_RE.match(h) or h in ep_apikey_lower for h in managed
-    )
-    if auth_managed or has_managed_auth_header:
-        managed.update({"authorization", "x-api-key"})
+    if ep_apikey_lower and managed & ep_apikey_lower:
         managed.update(ep_apikey_lower)
     return frozenset(managed)
 

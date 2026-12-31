@@ -29,7 +29,8 @@ from openai import (
     PermissionDeniedError,
     UnprocessableEntityError,
 )
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import Connection, Engine, and_, func, or_, select, text, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from api_pilot import __version__
@@ -543,17 +544,59 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
 
 
 def _stale_pending_cutoff(
-    db: Session,
-    *,
-    now_utc: datetime,
     settings: Settings,
+    *,
+    effective_timeout_seconds: int | None = None,
+    max_retries: int | None = None,
 ) -> datetime:
+    """按有效单次超时与全部重试次数计算 pending 预占的过期截止时间（至少 600s）。"""
+    env_timeout = max(1, int(settings.llm_timeout_seconds or 180))
+    if effective_timeout_seconds is None or int(effective_timeout_seconds) <= 0:
+        effective_timeout = max(_PENDING_QUOTA_STALE_MIN_SECONDS, env_timeout)
+    else:
+        effective_timeout = max(env_timeout, int(effective_timeout_seconds))
+    raw_retries = settings.llm_max_retries if max_retries is None else max_retries
+    retries = max(0, int(raw_retries or 0))
     stale_seconds = max(
         _PENDING_QUOTA_STALE_MIN_SECONDS,
-        int(settings.llm_timeout_seconds or 180) + 120,
+        effective_timeout * (retries + 1) + 120,
     )
-    cutoff = now_utc - timedelta(seconds=stale_seconds)
-    return db_utc_datetime(db, cutoff)
+    return datetime.now(UTC) - timedelta(seconds=stale_seconds)
+
+
+def _resolve_db_max_llm_timeout_seconds(db: Session) -> int | None:
+    """读取 DB 中 LLMConfig/LLMTaskRoute 的最大超时，作为飞行中预占的保守上界。"""
+    try:
+        with db.no_autoflush:
+            config_max = db.scalar(select(func.max(LLMConfig.timeout_seconds)))
+            route_max = db.scalar(select(func.max(LLMTaskRoute.timeout_seconds)))
+    except Exception:
+        return None
+    candidates: list[int] = []
+    for raw in (config_max, route_max):
+        if raw is None:
+            continue
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            candidates.append(value)
+    return max(candidates) if candidates else None
+
+
+def _resolve_effective_timeout_seconds(
+    db: Session,
+    *,
+    effective_timeout_seconds: int | None = None,
+) -> int | None:
+    candidates: list[int] = []
+    if effective_timeout_seconds is not None and int(effective_timeout_seconds) > 0:
+        candidates.append(int(effective_timeout_seconds))
+    db_max = _resolve_db_max_llm_timeout_seconds(db)
+    if db_max is not None:
+        candidates.append(db_max)
+    return max(candidates) if candidates else None
 
 
 def _abandon_stale_pending_quota_rows(
@@ -561,8 +604,21 @@ def _abandon_stale_pending_quota_rows(
     *,
     project_id: int | None,
     settings: Settings,
+    effective_timeout_seconds: int | None = None,
+    max_retries: int | None = None,
 ) -> int:
-    cutoff = _stale_pending_cutoff(db, now_utc=datetime.now(UTC), settings=settings)
+    resolved_timeout = _resolve_effective_timeout_seconds(
+        db,
+        effective_timeout_seconds=effective_timeout_seconds,
+    )
+    cutoff = db_utc_datetime(
+        db,
+        _stale_pending_cutoff(
+            settings,
+            effective_timeout_seconds=resolved_timeout,
+            max_retries=max_retries,
+        ),
+    )
     conds: list[Any] = [
         LLMUsageLog.status == "pending",
         LLMUsageLog.created_at < cutoff,
@@ -615,12 +671,23 @@ def _create_pending_quota_reservation(
     estimated_prompt_tokens: int,
     settings: Settings,
     verify_lock_fn: Callable[[], bool] | None = None,
+    commit: bool = True,
 ) -> LLMUsageLog:
     lock_key = _quota_lock_key(project_id)
     with _quota_lock:
         _acquire_pg_advisory_xact_lock(db, lock_key)
-        _abandon_stale_pending_quota_rows(db, project_id=project_id, settings=settings)
-        check_daily_token_quota(db, project_id=project_id, settings=settings)
+        _abandon_stale_pending_quota_rows(
+            db,
+            project_id=project_id,
+            settings=settings,
+            effective_timeout_seconds=resolved.timeout_seconds,
+        )
+        check_daily_token_quota(
+            db,
+            project_id=project_id,
+            settings=settings,
+            effective_timeout_seconds=resolved.timeout_seconds,
+        )
         reserved = LLMUsageLog(
             project_id=project_id,
             user_id=user_id,
@@ -643,13 +710,46 @@ def _create_pending_quota_reservation(
             except Exception:
                 lock_valid = False
             if not lock_valid:
-                db.rollback()
+                if commit:
+                    db.rollback()
+                elif reserved in db:
+                    db.expunge(reserved)
                 raise LLMServiceUnavailableError(
                     "LLM quota lock lost before commit, please retry"
                 )
-        db.commit()
-        db.refresh(reserved)
+        if commit:
+            db.commit()
+            db.refresh(reserved)
+        else:
+            db.flush([reserved])
         return reserved
+
+
+def _create_pending_quota_reservation_locally(
+    db: Session,
+    *,
+    resolved: ResolvedLLMConfig,
+    operation_type: str,
+    project_id: int | None,
+    user_id: int | None,
+    estimated_prompt_tokens: int,
+    settings: Settings,
+    verify_lock_fn: Callable[[], bool] | None = None,
+) -> int:
+    """在调用方已有事务内预占配额（禁止 commit/rollback，仅 flush 待同步行）。"""
+    with db.no_autoflush:
+        row = _create_pending_quota_reservation(
+            db,
+            resolved=resolved,
+            operation_type=operation_type,
+            project_id=project_id,
+            user_id=user_id,
+            estimated_prompt_tokens=estimated_prompt_tokens,
+            settings=settings,
+            verify_lock_fn=verify_lock_fn,
+            commit=False,
+        )
+    return int(row.id)
 
 
 def _create_pending_quota_reservation_in_factory(
@@ -686,13 +786,20 @@ async def _reserve_quota_if_needed_async(
     user_id: int | None,
     estimated_prompt_tokens: int,
     settings: Settings,
+    caller_had_transaction: bool = False,
 ) -> int | None:
     """异步非阻塞分布式配额预占（子线程开独立 Session，绝不跨线程共享活动连接）。"""
     quota = int(settings.llm_daily_token_quota or 0)
     if quota <= 0:
         return None
-    # 抢锁前立即释放在主线程开启的无脏改动只读隐式事务，避免带着活动连接等待分布式锁
-    if db.in_transaction() and not db.new and not db.dirty and not db.deleted:
+    # 仅当调用方进入前未开事务时，才释放本次读配置隐式开启的只读事务
+    if (
+        not caller_had_transaction
+        and db.in_transaction()
+        and not db.new
+        and not db.dirty
+        and not db.deleted
+    ):
         db.rollback()
     from api_pilot.core.redis_coord import CoordinatorUnavailableError, get_coordinator
 
@@ -752,6 +859,18 @@ async def _reserve_quota_if_needed_async(
     factory = session_factory_from_db(db)
     renew_task = asyncio.create_task(_renew_loop())
     try:
+        if caller_had_transaction and _sqlite_caller_holds_write_transaction(db):
+            # 调用方持有 SQLite 未提交写事务：独立连接写库会锁冲突，改在同事务内仅 flush
+            return _create_pending_quota_reservation_locally(
+                db,
+                resolved=resolved,
+                operation_type=operation_type,
+                project_id=project_id,
+                user_id=user_id,
+                estimated_prompt_tokens=estimated_prompt_tokens,
+                settings=settings,
+                verify_lock_fn=_verify_lock,
+            )
         return await asyncio.to_thread(
             _create_pending_quota_reservation_in_factory,
             factory,
@@ -775,6 +894,8 @@ def check_daily_token_quota(
     *,
     project_id: int | None = None,
     settings: Settings | None = None,
+    effective_timeout_seconds: int | None = None,
+    max_retries: int | None = None,
 ) -> None:
     """Verify today's total LLM token usage is below configured daily quota (0 = unlimited)."""
     active_settings = settings or get_settings()
@@ -786,7 +907,18 @@ def check_daily_token_quota(
         db,
         now_utc.replace(hour=0, minute=0, second=0, microsecond=0),
     )
-    stale_cutoff = _stale_pending_cutoff(db, now_utc=now_utc, settings=active_settings)
+    resolved_timeout = _resolve_effective_timeout_seconds(
+        db,
+        effective_timeout_seconds=effective_timeout_seconds,
+    )
+    stale_cutoff = db_utc_datetime(
+        db,
+        _stale_pending_cutoff(
+            active_settings,
+            effective_timeout_seconds=resolved_timeout,
+            max_retries=max_retries,
+        ),
+    )
     stmt = select(func.coalesce(func.sum(LLMUsageLog.total_tokens), 0)).where(
         LLMUsageLog.created_at >= day_start,
         or_(
@@ -807,6 +939,118 @@ def check_daily_token_quota(
         )
 
 
+def _can_isolate_usage_session(db: Session) -> bool:
+    """判断能否为用量账本建立独立可见的短 Session（非共享内存 SQLite 除外）。"""
+    try:
+        bind = db.get_bind()
+        engine = bind.engine if isinstance(bind, Connection) else bind
+        if not isinstance(engine, Engine):
+            return False
+        url = engine.url
+        if url.get_backend_name() != "sqlite":
+            return True
+        database = url.database
+        if not database or database == ":memory:":
+            return False
+        return "mode=memory" not in str(url).lower()
+    except Exception:
+        return False
+
+
+def _sqlite_caller_holds_write_transaction(db: Session) -> bool:
+    """检测 SQLite 调用方是否持有未提交写事务（此时另一连接写同库会锁冲突）。"""
+    try:
+        bind = db.get_bind()
+        engine = bind.engine if isinstance(bind, Connection) else bind
+        if not isinstance(engine, Engine) or engine.url.get_backend_name() != "sqlite":
+            return False
+        transaction = db.get_transaction()
+        if transaction is None:
+            return False
+        connections = getattr(transaction, "connections", None)
+        if not connections:
+            return False
+        for connection in connections:
+            dbapi = getattr(
+                getattr(connection, "connection", None),
+                "dbapi_connection",
+                None,
+            )
+            if getattr(dbapi, "in_transaction", False):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _write_usage_in_isolated_session(
+    db: Session,
+    writer: Callable[[Session], LLMUsageLog | None],
+) -> LLMUsageLog | None:
+    """在独立短 Session 中提交用量账本写入，严禁提交或回滚调用方 Session。"""
+    if _can_isolate_usage_session(db) and not _sqlite_caller_holds_write_transaction(db):
+        try:
+            factory = session_factory_from_db(db)
+        except Exception:
+            logger.warning(
+                "Failed to build isolated LLM usage session factory; "
+                "falling back to caller session flush",
+                exc_info=True,
+            )
+        else:
+            try:
+                with factory() as usage_db:
+                    row = writer(usage_db)
+                    usage_db.commit()
+                    if row is not None:
+                        usage_db.refresh(row)
+                        usage_db.expunge(row)
+                    return row
+            except OperationalError as exc:
+                message = str(exc).lower()
+                if not any(
+                    token in message for token in ("locked", "busy", "no such table")
+                ):
+                    raise
+                logger.warning(
+                    "Isolated LLM usage write unavailable (%s); "
+                    "falling back to caller session flush",
+                    exc,
+                )
+    row = writer(db)
+    if row is not None:
+        db.flush([row])
+    return row
+
+
+def _update_usage_row_in_isolated_session(
+    db: Session,
+    reserved_id: int,
+    *,
+    prompt_tokens: int,
+    completion_tokens: int,
+    total_tokens: int,
+    latency_ms: int,
+    status: str,
+    error_msg: str | None,
+) -> LLMUsageLog | None:
+    """在独立短 Session 中回写预占用量行；返回 None 表示预占行不存在。"""
+
+    def _apply(usage_db: Session) -> LLMUsageLog | None:
+        row = usage_db.get(LLMUsageLog, reserved_id)
+        if row is None:
+            return None
+        row.prompt_tokens = max(0, int(prompt_tokens))
+        row.completion_tokens = max(0, int(completion_tokens))
+        row.total_tokens = max(0, int(total_tokens))
+        row.latency_ms = max(0, int(latency_ms))
+        row.status = status
+        row.error_msg = error_msg[:1000] if isinstance(error_msg, str) else None
+        return row
+
+    return _write_usage_in_isolated_session(db, _apply)
+
+
 def record_llm_usage(
     db: Session,
     *,
@@ -821,25 +1065,30 @@ def record_llm_usage(
     status: str = "success",
     error_msg: str | None = None,
 ) -> LLMUsageLog:
-    """Persist an LLM token usage and latency ledger row."""
-    log_row = LLMUsageLog(
-        project_id=project_id,
-        user_id=user_id,
-        llm_config_id=resolved.config_id,
-        provider=resolved.provider,
-        model=resolved.model,
-        operation_type=operation_type,
-        prompt_tokens=max(0, int(prompt_tokens)),
-        completion_tokens=max(0, int(completion_tokens)),
-        total_tokens=max(0, int(total_tokens or (prompt_tokens + completion_tokens))),
-        latency_ms=max(0, int(latency_ms)),
-        status=status,
-        error_msg=error_msg[:1000] if isinstance(error_msg, str) else None,
-    )
-    db.add(log_row)
-    db.commit()
-    db.refresh(log_row)
-    return log_row
+    """Persist an LLM token usage and latency ledger row in an isolated short session."""
+    error_text = error_msg[:1000] if isinstance(error_msg, str) else None
+
+    def _persist(usage_db: Session) -> LLMUsageLog:
+        log_row = LLMUsageLog(
+            project_id=project_id,
+            user_id=user_id,
+            llm_config_id=resolved.config_id,
+            provider=resolved.provider,
+            model=resolved.model,
+            operation_type=operation_type,
+            prompt_tokens=max(0, int(prompt_tokens)),
+            completion_tokens=max(0, int(completion_tokens)),
+            total_tokens=max(0, int(total_tokens or (prompt_tokens + completion_tokens))),
+            latency_ms=max(0, int(latency_ms)),
+            status=status,
+            error_msg=error_text,
+        )
+        usage_db.add(log_row)
+        return log_row
+
+    persisted = _write_usage_in_isolated_session(db, _persist)
+    assert persisted is not None
+    return persisted
 
 
 def _resolve_base_default_llm_config(
@@ -1073,6 +1322,7 @@ class LLMClient:
         max_retries_override: int | None = None,
     ) -> LLMCompletionResult:
         """Execute a chat completion using resolved DB/.env config and configured mode."""
+        caller_had_transaction = db.in_transaction()
         active_settings = self._settings or get_settings()
         resolved = resolve_llm_config(
             db,
@@ -1089,10 +1339,12 @@ class LLMClient:
             user_id=user_id,
             estimated_prompt_tokens=est_prompt,
             settings=active_settings,
+            caller_had_transaction=caller_had_transaction,
         )
-        # 仅无脏改动的只读隐式事务回滚释锁，严禁提前 commit() 破坏调用方事务
+        # 仅调用方进入前未开事务时，回滚本次读配置隐式开启的只读事务
         if (
-            reserved_id is None
+            not caller_had_transaction
+            and reserved_id is None
             and db.in_transaction()
             and not db.new
             and not db.dirty
@@ -1100,6 +1352,7 @@ class LLMClient:
         ):
             db.rollback()
         started = time.perf_counter()
+        updated_row: LLMUsageLog | None = None
         try:
             result = await self.complete_with_config(
                 resolved,
@@ -1114,18 +1367,21 @@ class LLMClient:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             if reserved_id is not None:
                 try:
-                    reserved_row = db.get(LLMUsageLog, reserved_id)
-                    if reserved_row is not None:
-                        reserved_row.prompt_tokens = 0
-                        reserved_row.completion_tokens = 0
-                        reserved_row.total_tokens = 0
-                        reserved_row.latency_ms = max(0, elapsed_ms)
-                        reserved_row.status = "cancelled"
-                        reserved_row.error_msg = "Cancelled by user"
-                        db.commit()
+                    _update_usage_row_in_isolated_session(
+                        db,
+                        reserved_id,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        total_tokens=0,
+                        latency_ms=elapsed_ms,
+                        status="cancelled",
+                        error_msg="Cancelled by user",
+                    )
                 except Exception:
-                    with suppress(Exception):
-                        db.rollback()
+                    logger.warning(
+                        "Failed to mark reserved LLM usage row as cancelled",
+                        exc_info=True,
+                    )
             raise
         except Exception as exc:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -1136,16 +1392,19 @@ class LLMClient:
                 (SSRFBlockedError, LLMServiceUnavailableError),
             ) or isinstance(exc.__cause__, SSRFBlockedError)
             failed_prompt_tokens = 0 if blocked_before_dispatch else est_prompt
-            reserved_row = db.get(LLMUsageLog, reserved_id) if reserved_id is not None else None
-            if reserved_row is not None:
-                reserved_row.prompt_tokens = failed_prompt_tokens
-                reserved_row.completion_tokens = 0
-                reserved_row.total_tokens = failed_prompt_tokens
-                reserved_row.latency_ms = max(0, elapsed_ms)
-                reserved_row.status = "error"
-                reserved_row.error_msg = safe_err
-                db.commit()
-            else:
+            updated_row = None
+            if reserved_id is not None:
+                updated_row = _update_usage_row_in_isolated_session(
+                    db,
+                    reserved_id,
+                    prompt_tokens=failed_prompt_tokens,
+                    completion_tokens=0,
+                    total_tokens=failed_prompt_tokens,
+                    latency_ms=elapsed_ms,
+                    status="error",
+                    error_msg=safe_err,
+                )
+            if updated_row is None:
                 record_llm_usage(
                     db,
                     resolved=resolved,
@@ -1161,16 +1420,19 @@ class LLMClient:
                 )
             raise
 
-        reserved_row = db.get(LLMUsageLog, reserved_id) if reserved_id is not None else None
-        if reserved_row is not None:
-            reserved_row.prompt_tokens = max(0, int(result.prompt_tokens))
-            reserved_row.completion_tokens = max(0, int(result.completion_tokens))
-            reserved_row.total_tokens = max(0, int(result.total_tokens))
-            reserved_row.latency_ms = max(0, int(result.latency_ms))
-            reserved_row.status = "success"
-            reserved_row.error_msg = None
-            db.commit()
-        else:
+        updated_row = None
+        if reserved_id is not None:
+            updated_row = _update_usage_row_in_isolated_session(
+                db,
+                reserved_id,
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+                total_tokens=result.total_tokens,
+                latency_ms=result.latency_ms,
+                status="success",
+                error_msg=None,
+            )
+        if updated_row is None:
             record_llm_usage(
                 db,
                 resolved=resolved,

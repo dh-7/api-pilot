@@ -1,5 +1,133 @@
+<script lang="ts">
+import type {
+  PreVarHelperStep as PreVarHelperStepSpec,
+  PreVarStep,
+} from '@/api/types';
+
+export type HelperJsonBodyParseResult =
+  | { status: 'empty' }
+  | { status: 'ok'; value: unknown }
+  | { status: 'error'; error: string };
+
+/** 签名模板固定为 3 步，插入前校验剩余步骤容量，避免只写入半截签名链。 */
+export function canApplyStepTemplate(
+  currentCount: number,
+  templateCount: number,
+  maxSteps: number,
+): boolean {
+  return currentCount + templateCount <= maxSteps;
+}
+
+/** Helper JSON Body 输入解析：空串代表清空，非法 JSON 只返回错误态，绝不透传原始字符串。 */
+export function parseHelperJsonBodyInput(raw: string): HelperJsonBodyParseResult {
+  const trimmed = raw.trim();
+  if (!trimmed) return { status: 'empty' };
+  try {
+    return { status: 'ok', value: JSON.parse(trimmed) as unknown };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return { status: 'error', error: `JSON 语法错误：${detail}` };
+  }
+}
+
+export interface HelperBodyLocalState {
+  drafts: Record<number, string>;
+  errors: Record<number, string>;
+  committed: Record<number, string>;
+}
+
+export function createHelperBodyLocalState(): HelperBodyLocalState {
+  return { drafts: {}, errors: {}, committed: {} };
+}
+
+function hasStateEntry(record: Record<number, string>, idx: number): boolean {
+  return Object.prototype.hasOwnProperty.call(record, idx);
+}
+
+/** 将任意已提交 JSON 值规范化为稳定比较键，跨深拷贝后仍可识别同一已提交值。 */
+export function helperBodyValueKey(value: unknown): string | null {
+  if (value === undefined) return null;
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? null : serialized;
+  } catch {
+    return null;
+  }
+}
+
+/** 展示已提交的 JSON Body：字符串值必须带引号回显（如 "hello"），避免被误读为非法原文。 */
+export function formatHelperBody(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') {
+    return JSON.stringify(val);
+  }
+  try {
+    const serialized = JSON.stringify(val, null, 2);
+    return serialized === undefined ? String(val) : serialized;
+  } catch {
+    return String(val);
+  }
+}
+
+/**
+ * 仅将疑似历史遗留的原始 JSON 容器文本报错；
+ * 已通过输入框成功解析提交的字符串值按 committedKey 精确豁免，绝不再误报非法 JSON。
+ */
+export function resolveStoredHelperBodyError(
+  step: Pick<PreVarHelperStepSpec, 'json_body'>,
+  committedKey?: string,
+): string {
+  const body = step.json_body;
+  if (typeof body !== 'string') return '';
+  if (committedKey !== undefined && helperBodyValueKey(body) === committedKey) return '';
+  // 合法 JSON 字符串值（如 "hello" / 任意普通文本）零误报，仅校验形如遗留容器的原文
+  const firstChar = body.trimStart().charAt(0);
+  if (firstChar !== '{' && firstChar !== '[') return '';
+  const result = parseHelperJsonBodyInput(body);
+  return result.status === 'error' ? result.error : '';
+}
+
+/** 同步本地草稿/错误/已提交键：外部用例切换（resetExternal）时彻底丢弃旧用例草稿。 */
+export function syncHelperBodyLocalState(
+  prev: HelperBodyLocalState,
+  steps: PreVarStep[] | null | undefined,
+  resetExternal = false,
+): HelperBodyLocalState {
+  const base = resetExternal ? createHelperBodyLocalState() : prev;
+  const next = createHelperBodyLocalState();
+  (steps ?? []).forEach((step, idx) => {
+    if (!step || typeof step !== 'object') return;
+    const kind = step.kind ?? ('preset' in step ? 'preset' : 'helper' in step ? 'helper' : 'expr');
+    if (kind !== 'helper') return;
+    const helperStep = step as PreVarHelperStepSpec;
+    if (!resetExternal && hasStateEntry(base.drafts, idx)) {
+      next.drafts[idx] = base.drafts[idx];
+    }
+    if (!resetExternal && hasStateEntry(base.errors, idx)) {
+      next.errors[idx] = base.errors[idx];
+    }
+    const bodyKey = helperBodyValueKey(helperStep.json_body);
+    let committedKey: string | undefined;
+    if (
+      !resetExternal &&
+      bodyKey !== null &&
+      hasStateEntry(base.committed, idx) &&
+      base.committed[idx] === bodyKey
+    ) {
+      committedKey = base.committed[idx];
+      next.committed[idx] = committedKey;
+    }
+    const legacyError = resolveStoredHelperBodyError(helperStep, committedKey);
+    if (legacyError && !hasStateEntry(next.drafts, idx)) {
+      next.errors[idx] = legacyError;
+    }
+  });
+  return next;
+}
+</script>
+
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, toRaw, watch } from 'vue';
 import {
   NButton,
   NCheckbox,
@@ -9,6 +137,7 @@ import {
   NSelect,
   NSpace,
   NTag,
+  useMessage,
   type DropdownOption,
   type SelectOption,
 } from 'naive-ui';
@@ -19,7 +148,6 @@ import type {
   PreVarExprStep,
   PreVarHelperStep,
   PreVarPresetStep,
-  PreVarStep,
 } from '@/api/types';
 import KeyValueEditor from '@/components/common/KeyValueEditor.vue';
 import TemplateInsertPopover from '@/components/common/TemplateInsertPopover.vue';
@@ -55,6 +183,19 @@ const emit = defineEmits<{
 }>();
 
 const exprInputRefs = ref<Record<number, NaiveInputLike | null>>({});
+const message = useMessage();
+const helperBodyDrafts = ref<Record<number, string>>({});
+const helperBodyJsonErrors = ref<Record<number, string>>({});
+const helperBodyCommitted = ref<Record<number, string>>({});
+const warnedLegacyBodyKeys = new Set<string>();
+let lastEmittedStepsRaw: PreVarStep[] | null = null;
+let lastSeenStepsRaw: PreVarStep[] | null = null;
+const SIGN_TEMPLATE_STEP_COUNT = 3;
+
+function emitSteps(next: PreVarStep[]): void {
+  lastEmittedStepsRaw = toRaw(next);
+  emit('update:modelValue', next);
+}
 
 const HELPER_SOURCE_OPTIONS: SelectOption[] = [
   { label: 'JSONPath', value: 'json' },
@@ -75,10 +216,29 @@ const stepKindOptions = computed<SelectOption[]>(() => {
   return opts;
 });
 
-const templateDropdownOptions: DropdownOption[] = [
-  { label: 'HMAC-SHA256 网关签名（3 步：ts → nonce → signature）', key: 'hmac_gateway' },
-  { label: '国密 SM3 规范签名（3 步：ts → canonical → sm3_upper）', key: 'sm3_gateway' },
-];
+const hasTemplateCapacity = computed(() =>
+  canApplyStepTemplate(
+    props.modelValue?.length ?? 0,
+    SIGN_TEMPLATE_STEP_COUNT,
+    props.maxSteps,
+  ),
+);
+
+const templateDropdownOptions = computed<DropdownOption[]>(() => {
+  const disabled = !hasTemplateCapacity.value;
+  return [
+    {
+      label: 'HMAC-SHA256 网关签名（3 步：ts → nonce → signature）',
+      key: 'hmac_gateway',
+      disabled,
+    },
+    {
+      label: '国密 SM3 规范签名（3 步：ts → canonical → sm3_upper）',
+      key: 'sm3_gateway',
+      disabled,
+    },
+  ];
+});
 
 function inferKind(step: PreVarStep): 'expr' | 'preset' | 'helper' {
   if (step.kind === 'preset' || step.kind === 'helper' || step.kind === 'expr') {
@@ -144,50 +304,64 @@ function addStep(kind: 'expr' | 'preset' | 'helper' = 'expr'): void {
   } else {
     next.push({ kind: 'expr', name: '', expr: '', sensitive: false } satisfies PreVarExprStep);
   }
-  emit('update:modelValue', next);
+  emitSteps(next);
+}
+
+function buildTemplateSteps(key: string): PreVarExprStep[] {
+  return key === 'sm3_gateway'
+    ? [
+        { kind: 'expr', name: 'req_ts', expr: '{{$timestamp()}}', sensitive: false },
+        {
+          kind: 'expr',
+          name: 'sign_base',
+          expr: '{{$join("&", {{_req_method}}, {{_req_path}}, {{req_ts}})}}',
+          sensitive: false,
+        },
+        {
+          kind: 'expr',
+          name: 'x_sm3_sign',
+          expr: '{{$upper({{$sm3({{$join(":", {{api_secret}}, {{sign_base}})}})}})}}',
+          sensitive: true,
+        },
+      ]
+    : [
+        { kind: 'expr', name: 'req_ts', expr: '{{$timestamp()}}', sensitive: false },
+        { kind: 'expr', name: 'req_nonce', expr: '{{$random_str(16)}}', sensitive: false },
+        {
+          kind: 'expr',
+          name: 'x_signature',
+          expr: '{{$hmac_sha256({{api_secret}}, {{$join("|", {{req_ts}}, {{req_nonce}}, {{_req_path}})}})}}',
+          sensitive: true,
+        },
+      ];
 }
 
 function applySignTemplate(key: string): void {
-  const next = cloneSteps(props.modelValue);
-  const templateSteps: PreVarExprStep[] =
-    key === 'sm3_gateway'
-      ? [
-          { kind: 'expr', name: 'req_ts', expr: '{{$timestamp()}}', sensitive: false },
-          {
-            kind: 'expr',
-            name: 'sign_base',
-            expr: '{{$join("&", {{_req_method}}, {{_req_path}}, {{req_ts}})}}',
-            sensitive: false,
-          },
-          {
-            kind: 'expr',
-            name: 'x_sm3_sign',
-            expr: '{{$upper({{$sm3({{$join(":", {{api_secret}}, {{sign_base}})}})}})}}',
-            sensitive: true,
-          },
-        ]
-      : [
-          { kind: 'expr', name: 'req_ts', expr: '{{$timestamp()}}', sensitive: false },
-          { kind: 'expr', name: 'req_nonce', expr: '{{$random_str(16)}}', sensitive: false },
-          {
-            kind: 'expr',
-            name: 'x_signature',
-            expr: '{{$hmac_sha256({{api_secret}}, {{$join("|", {{req_ts}}, {{req_nonce}}, {{_req_path}})}})}}',
-            sensitive: true,
-          },
-        ];
-  for (const st of templateSteps) {
-    if (next.length < props.maxSteps) {
-      next.push(st);
-    }
+  const templateSteps = buildTemplateSteps(key);
+  const currentCount = props.modelValue?.length ?? 0;
+  if (!canApplyStepTemplate(currentCount, templateSteps.length, props.maxSteps)) {
+    const remaining = Math.max(0, props.maxSteps - currentCount);
+    message.warning(
+      `剩余步骤容量不足（需 ${templateSteps.length} 步，仅剩 ${remaining} 步），无法插入完整签名模板`,
+    );
+    return;
   }
-  emit('update:modelValue', next);
+  const next = cloneSteps(props.modelValue);
+  next.push(...templateSteps);
+  emitSteps(next);
+}
+
+function resetHelperBodyLocalState(): void {
+  helperBodyDrafts.value = {};
+  helperBodyJsonErrors.value = {};
+  helperBodyCommitted.value = {};
 }
 
 function removeStep(idx: number): void {
   const next = cloneSteps(props.modelValue);
   next.splice(idx, 1);
-  emit('update:modelValue', next);
+  resetHelperBodyLocalState();
+  emitSteps(next);
 }
 
 function moveStep(idx: number, delta: -1 | 1): void {
@@ -196,11 +370,13 @@ function moveStep(idx: number, delta: -1 | 1): void {
   const next = cloneSteps(props.modelValue);
   const [moved] = next.splice(idx, 1);
   next.splice(target, 0, moved);
-  emit('update:modelValue', next);
+  resetHelperBodyLocalState();
+  emitSteps(next);
 }
 
 function switchStepKind(idx: number, newKind: 'expr' | 'preset' | 'helper'): void {
   const next = cloneSteps(props.modelValue);
+  resetHelperBodyLocalState();
   if (newKind === 'preset') {
     next[idx] = { kind: 'preset', preset: String(props.presetOptions[0]?.value ?? '') };
   } else if (newKind === 'helper') {
@@ -216,38 +392,112 @@ function switchStepKind(idx: number, newKind: 'expr' | 'preset' | 'helper'): voi
   } else {
     next[idx] = { kind: 'expr', name: '', expr: '', sensitive: false };
   }
-  emit('update:modelValue', next);
+  emitSteps(next);
 }
 
 function patchStep(idx: number, patch: Record<string, unknown>): void {
   const next = cloneSteps(props.modelValue);
   next[idx] = { ...(next[idx] as unknown as Record<string, unknown>), ...patch } as unknown as PreVarStep;
-  emit('update:modelValue', next);
+  emitSteps(next);
+}
+
+function hasLocalEntry(record: Record<number, string>, idx: number): boolean {
+  return Object.prototype.hasOwnProperty.call(record, idx);
+}
+
+function helperBodyDisplayValue(idx: number, step: PreVarHelperStep): string {
+  if (hasLocalEntry(helperBodyDrafts.value, idx)) return helperBodyDrafts.value[idx];
+  return formatHelperBody(step.json_body);
+}
+
+function helperBodyDisplayError(idx: number, step: PreVarHelperStep): string {
+  if (hasLocalEntry(helperBodyDrafts.value, idx)) {
+    return helperBodyJsonErrors.value[idx] ?? '';
+  }
+  return (
+    helperBodyJsonErrors.value[idx] ||
+    resolveStoredHelperBodyError(step, helperBodyCommitted.value[idx])
+  );
+}
+
+function clearHelperBodyError(idx: number): void {
+  if (!hasLocalEntry(helperBodyJsonErrors.value, idx)) return;
+  const nextErrors = { ...helperBodyJsonErrors.value };
+  delete nextErrors[idx];
+  helperBodyJsonErrors.value = nextErrors;
+}
+
+function clearHelperBodyCommitted(idx: number): void {
+  if (!hasLocalEntry(helperBodyCommitted.value, idx)) return;
+  const nextCommitted = { ...helperBodyCommitted.value };
+  delete nextCommitted[idx];
+  helperBodyCommitted.value = nextCommitted;
 }
 
 function updateHelperBodyRaw(idx: number, raw: string): void {
-  const trimmed = raw.trim();
-  if (!trimmed) {
+  helperBodyDrafts.value = { ...helperBodyDrafts.value, [idx]: raw };
+  const result = parseHelperJsonBodyInput(raw);
+  if (result.status === 'empty') {
+    clearHelperBodyError(idx);
+    clearHelperBodyCommitted(idx);
     patchStep(idx, { json_body: null });
     return;
   }
-  try {
-    patchStep(idx, { json_body: JSON.parse(trimmed) });
-  } catch {
-    // 保留未完成输入的字符串形式，待用户补完或校验提示
-    patchStep(idx, { json_body: raw });
+  if (result.status === 'ok') {
+    clearHelperBodyError(idx);
+    const key = helperBodyValueKey(result.value);
+    if (key !== null) {
+      helperBodyCommitted.value = { ...helperBodyCommitted.value, [idx]: key };
+    } else {
+      clearHelperBodyCommitted(idx);
+    }
+    patchStep(idx, { json_body: result.value });
+    return;
   }
+  // 非法 JSON 仅记录本地错误提示，绝不把原始字符串写入 modelValue
+  helperBodyJsonErrors.value = { ...helperBodyJsonErrors.value, [idx]: result.error };
 }
 
-function formatHelperBody(val: unknown): string {
-  if (val === null || val === undefined) return '';
-  if (typeof val === 'string') return val;
-  try {
-    return JSON.stringify(val, null, 2);
-  } catch {
-    return String(val);
-  }
-}
+// 兼容历史数据：仅当外部切换用例 / 加载遗留数据时重新同步草稿与错误态
+watch(
+  () => props.modelValue,
+  (steps) => {
+    const raw = toRaw(steps ?? []);
+    const isOwnEmit = lastEmittedStepsRaw !== null && raw === lastEmittedStepsRaw;
+    lastEmittedStepsRaw = null;
+    const shouldResetExternal =
+      !isOwnEmit && (lastSeenStepsRaw === null || raw !== lastSeenStepsRaw);
+    const synced = syncHelperBodyLocalState(
+      {
+        drafts: helperBodyDrafts.value,
+        errors: helperBodyJsonErrors.value,
+        committed: helperBodyCommitted.value,
+      },
+      steps,
+      shouldResetExternal,
+    );
+    helperBodyDrafts.value = synced.drafts;
+    helperBodyJsonErrors.value = synced.errors;
+    helperBodyCommitted.value = synced.committed;
+    lastSeenStepsRaw = raw;
+
+    (steps ?? []).forEach((step, idx) => {
+      if (!step || typeof step !== 'object') return;
+      if (inferKind(step) !== 'helper') return;
+      const helperStep = step as PreVarHelperStep;
+      if (hasLocalEntry(synced.drafts, idx)) return;
+      const legacyError = resolveStoredHelperBodyError(helperStep, synced.committed[idx]);
+      if (!legacyError) return;
+      const warnKey = `${idx}:${String(helperStep.json_body)}`;
+      if (warnedLegacyBodyKeys.has(warnKey)) return;
+      warnedLegacyBodyKeys.add(warnKey);
+      message.warning(
+        `步骤 #${idx + 1} 的 Helper JSON Body 为非法 JSON，已按原始文本展示，请修正后再继续编辑`,
+      );
+    });
+  },
+  { immediate: true, deep: true },
+);
 
 function addHelperExtract(idx: number): void {
   const step = props.modelValue[idx] as PreVarHelperStep;
@@ -454,10 +704,16 @@ function removeHelperExtract(idx: number, rIdx: number): void {
                 type="textarea"
                 :rows="3"
                 class="mono-text"
-                :value="formatHelperBody((step as PreVarHelperStep).json_body)"
+                :value="helperBodyDisplayValue(idx, step as PreVarHelperStep)"
                 placeholder='{"payload": "{{sign_base}}"}'
                 @update:value="(v) => updateHelperBodyRaw(idx, v)"
               />
+              <div
+                v-if="helperBodyDisplayError(idx, step as PreVarHelperStep)"
+                class="pv-json-error"
+              >
+                {{ helperBodyDisplayError(idx, step as PreVarHelperStep) }}
+              </div>
             </div>
           </div>
           <div>
@@ -542,11 +798,20 @@ function removeHelperExtract(idx: number, rIdx: number): void {
           调用外部 Helper
         </NButton>
         <NDropdown :options="templateDropdownOptions" @select="(k) => applySignTemplate(String(k))">
-          <NButton size="small" secondary type="primary">
+          <NButton
+            size="small"
+            secondary
+            type="primary"
+            :disabled="!hasTemplateCapacity"
+            :title="hasTemplateCapacity ? undefined : '剩余步骤容量不足 3 步，无法插入完整签名模板'"
+          >
             <template #icon><Sparkles :size="13" /></template>
             快捷签名模板
           </NButton>
         </NDropdown>
+        <span v-if="!hasTemplateCapacity" class="pv-template-hint">
+          剩余容量不足 3 步，无法插入完整签名模板
+        </span>
       </NSpace>
     </NSpace>
   </div>
@@ -605,6 +870,19 @@ function removeHelperExtract(idx: number, rIdx: number): void {
   font-size: 11px;
   color: var(--ap-text-3);
   margin-bottom: 4px;
+}
+
+.pv-json-error {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ap-danger, #e88080);
+  word-break: break-word;
+}
+
+.pv-template-hint {
+  font-size: 12px;
+  color: var(--ap-danger, #e88080);
 }
 
 .pv-readonly-list {

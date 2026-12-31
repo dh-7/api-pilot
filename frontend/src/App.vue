@@ -1,3 +1,49 @@
+<script lang="ts">
+export type AuthStorageSyncAction = 'ignore' | 'logout' | 'resync';
+
+export interface AuthStorageSyncEventLike {
+  key: string | null;
+  newValue: string | null;
+}
+
+export interface AuthStorageSyncContext {
+  authEnabled: boolean;
+  currentToken: string;
+  tokenStorageKey?: string;
+  sameStorageArea?: boolean;
+}
+
+const DEFAULT_AUTH_TOKEN_STORAGE_KEY = 'apipilot_access_token';
+
+/**
+ * 跨标签页 storage 事件归类：
+ * - 非本页 localStorage、未启鉴权、无关 key、token 未变化时忽略；
+ * - 清空整个 storage（key=null）或登录令牌被移除时按登出处理；
+ * - 令牌被另一标签页替换为新值时必须重新同步本地身份，避免旧 UI 继续使用新 token 发请求。
+ */
+export function classifyAuthStorageSyncEvent(
+  event: AuthStorageSyncEventLike,
+  context: AuthStorageSyncContext,
+): AuthStorageSyncAction {
+  if (context.sameStorageArea === false) {
+    return 'ignore';
+  }
+  if (!context.authEnabled) {
+    return 'ignore';
+  }
+  if (event.key === null) {
+    return 'logout';
+  }
+  if (event.key !== (context.tokenStorageKey ?? DEFAULT_AUTH_TOKEN_STORAGE_KEY)) {
+    return 'ignore';
+  }
+  if (!event.newValue) {
+    return 'logout';
+  }
+  return event.newValue === context.currentToken ? 'ignore' : 'resync';
+}
+</script>
+
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onErrorCaptured, onMounted, watchEffect } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -56,12 +102,32 @@ function handleUnauthorized(): void {
 }
 
 function handleStorageEvent(event: StorageEvent): void {
-  // 仅当开启鉴权且其他标签页移除了登录令牌或清空 storage 时同步登出
-  if (
-    authStore.authEnabled &&
-    ((event.key === AUTH_TOKEN_STORAGE_KEY && !event.newValue) || event.key === null)
-  ) {
+  let sameStorageArea = true;
+  try {
+    if (event.storageArea && event.storageArea !== window.localStorage) {
+      sameStorageArea = false;
+    }
+  } catch {
+    // 受限浏览器访问 localStorage getter 可能抛出 SecurityError，无法判定来源时直接忽略
+    return;
+  }
+  const action = classifyAuthStorageSyncEvent(event, {
+    authEnabled: authStore.authEnabled,
+    currentToken: authStore.token,
+    tokenStorageKey: AUTH_TOKEN_STORAGE_KEY,
+    sameStorageArea,
+  });
+  if (action === 'logout') {
     handleUnauthorized();
+    return;
+  }
+  if (action === 'resync') {
+    // 另一标签页切换了登录账号/令牌：先清理旧账号缓存，再同步 token 并重新拉取最新用户身份
+    aiJobsStore.clear();
+    projectStore.resetAll();
+    clearAllQuickDebugStorage();
+    authStore.setToken(event.newValue ?? '');
+    void authStore.bootstrap(true);
   }
 }
 

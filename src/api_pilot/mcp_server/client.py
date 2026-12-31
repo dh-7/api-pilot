@@ -171,7 +171,8 @@ class ApiPilotHttpClient:
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError:
-            sanitized_text = str(self.sanitize(text[:800]))
+            # 先对完整错误文本脱敏再截断，杜绝跨 800 截断边界的凭据前缀残留
+            sanitized_text = str(self.sanitize(text))[:800]
             return sanitized_text, None
 
         sanitized_obj = self.sanitize(parsed)

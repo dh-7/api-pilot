@@ -26,9 +26,160 @@ from api_pilot.services.case_storage import (
     load_case_dataset_rows,
 )
 from api_pilot.services.coverage.models import PlannedCoveragePoint
+from api_pilot.specs.schema_walker import walk_request_schema
 
 PlanEndpointCoverageFn = Callable[..., list[PlannedCoveragePoint]]
 PlanAdvisoryPointsFn = Callable[..., list[CoveragePointRead]]
+
+_AUTH_HEADER_KEYS = frozenset(
+    {
+        "authorization",
+        "api_key",
+        "api-key",
+        "x-api-key",
+        "x-auth-token",
+        "x-access-token",
+        "x-admin-token",
+    }
+)
+
+
+def _has_missing_auth(headers: dict[str, Any]) -> bool:
+    """仅当所有鉴权请求头均缺失或值为空（None/空白）时视为未携带认证。"""
+    for raw_key, raw_value in headers.items():
+        if str(raw_key).strip().lower() not in _AUTH_HEADER_KEYS:
+            continue
+        if raw_value is not None and str(raw_value).strip():
+            return False
+    return True
+
+
+def _build_field_constraints(request_schema: Any) -> dict[str, dict[str, Any]]:
+    """把 endpoint.request_schema 展平为 target -> 字段约束映射，供边界点真实判定。"""
+    if not isinstance(request_schema, dict) or not request_schema:
+        return {}
+    walk = walk_request_schema(request_schema)
+    constraints: dict[str, dict[str, Any]] = {}
+    for field in walk.fields:
+        key = f"{field.location}.{field.path}"
+        constraints[key] = field.schema if isinstance(field.schema, dict) else {}
+    return constraints
+
+
+def _split_field_segments(field_path: str) -> list[str]:
+    return [seg for seg in field_path.split(".") if seg]
+
+
+def _is_path_missing(node: Any, segments: Sequence[str]) -> bool:
+    """按点分路径逐层判定字段缺失（支持嵌套对象与 [] 数组段）。"""
+    if not segments:
+        return False
+    head, *rest = segments
+    if head.endswith("[]"):
+        key = head[:-2]
+        if not isinstance(node, dict) or key not in node:
+            return True
+        items = node[key]
+        if not isinstance(items, list):
+            return True
+        if not rest:
+            return False
+        if not items:
+            return True
+        return any(_is_path_missing(item, rest) for item in items)
+    if not isinstance(node, dict) or head not in node:
+        return True
+    if not rest:
+        return False
+    return _is_path_missing(node[head], rest)
+
+
+def _get_path_value(node: Any, segments: Sequence[str]) -> tuple[bool, Any]:
+    """按点分路径读取嵌套字段值，返回 (是否命中, 值)。"""
+    if not segments:
+        return True, node
+    head, *rest = segments
+    if head.endswith("[]"):
+        key = head[:-2]
+        if not isinstance(node, dict) or key not in node:
+            return False, None
+        items = node[key]
+        if not isinstance(items, list) or not items:
+            return False, None
+        if not rest:
+            return True, items
+        return _get_path_value(items[0], rest)
+    if not isinstance(node, dict) or head not in node:
+        return False, None
+    return _get_path_value(node[head], rest)
+
+
+def _is_below_min(value: int | float, schema: dict[str, Any]) -> bool:
+    minimum = schema.get("minimum")
+    if isinstance(minimum, (int, float)) and not isinstance(minimum, bool):
+        if schema.get("exclusiveMinimum") is True:
+            return value <= minimum
+        return value < minimum
+    exclusive_min = schema.get("exclusiveMinimum")
+    if isinstance(exclusive_min, (int, float)) and not isinstance(exclusive_min, bool):
+        return value <= exclusive_min
+    return value <= 0
+
+
+def _is_above_max(value: int | float, schema: dict[str, Any]) -> bool:
+    maximum = schema.get("maximum")
+    if isinstance(maximum, (int, float)) and not isinstance(maximum, bool):
+        if schema.get("exclusiveMaximum") is True:
+            return value >= maximum
+        return value > maximum
+    exclusive_max = schema.get("exclusiveMaximum")
+    if isinstance(exclusive_max, (int, float)) and not isinstance(exclusive_max, bool):
+        return value >= exclusive_max
+    return False
+
+
+def _is_string_len_boundary(value: str, schema: dict[str, Any]) -> bool:
+    min_len = schema.get("minLength")
+    max_len = schema.get("maxLength")
+    min_len_int: int | None = (
+        min_len
+        if isinstance(min_len, int) and not isinstance(min_len, bool) and min_len >= 0
+        else None
+    )
+    max_len_int: int | None = (
+        max_len
+        if isinstance(max_len, int) and not isinstance(max_len, bool) and max_len >= 0
+        else None
+    )
+    if min_len_int is not None or max_len_int is not None:
+        if min_len_int is not None and len(value) < min_len_int:
+            return True
+        if max_len_int is not None and len(value) > max_len_int:
+            return True
+        return False
+    return len(value) == 0 or len(value) <= 2 or len(value) >= 51
+
+
+def _is_array_boundary(value: list[Any], schema: dict[str, Any]) -> bool:
+    min_items = schema.get("minItems")
+    max_items = schema.get("maxItems")
+    min_items_int: int | None = (
+        min_items
+        if isinstance(min_items, int) and not isinstance(min_items, bool) and min_items >= 0
+        else None
+    )
+    max_items_int: int | None = (
+        max_items
+        if isinstance(max_items, int) and not isinstance(max_items, bool) and max_items >= 0
+        else None
+    )
+    if min_items_int is not None or max_items_int is not None:
+        if min_items_int is not None and len(value) < min_items_int:
+            return True
+        if max_items_int is not None and len(value) > max_items_int:
+            return True
+        return False
+    return len(value) == 0
 
 
 def extract_case_coverage_signals(
@@ -86,11 +237,7 @@ def extract_case_coverage_signals(
     headers_dict: dict[str, Any] = raw_headers if isinstance(raw_headers, dict) else {}
     headers_str = " ".join(f"{k}:{v}" for k, v in headers_dict.items()).lower()
     serialized_req = str(req).lower()
-    has_missing_auth = (
-        "authorization" not in headers_str
-        and "api_key" not in headers_str
-        and "x-api-key" not in headers_str
-    )
+    has_missing_auth = _has_missing_auth(headers_dict)
     has_invalid_token = (
         "invalid" in headers_str or "expired" in headers_str or "tamper" in headers_str
     )
@@ -123,6 +270,9 @@ def extract_case_coverage_signals(
         "has_race_assertions": bool(assertion_types & {"success_count_lte", "error_rate_lt"}),
         "has_body_not_contains": "body_not_contains" in assertion_types,
         "has_raw_body": req.get("raw_body") is not None,
+        "has_non_json_body": any(
+            bool(req.get(key)) for key in ("form_body", "multipart_body", "raw_body")
+        ),
         "repeat": repeat_cnt,
         "has_missing_auth": has_missing_auth,
         "has_invalid_token": has_invalid_token,
@@ -137,11 +287,19 @@ def extract_case_coverage_signals(
 def match_case_against_point(
     point: PlannedCoveragePoint,
     cases_info: Sequence[dict[str, Any]],
+    *,
+    request_schema: dict[str, Any] | None = None,
+    field_constraints: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Strictly match cases against a PlannedCoveragePoint without inflation."""
     matched_items: list[dict[str, Any]] = []
     seen_labels: set[str] = set()
     parts = point.key.split(":")
+    constraints = (
+        field_constraints
+        if field_constraints is not None
+        else _build_field_constraints(request_schema)
+    )
 
     for item in cases_info:
         label = item["label"]
@@ -175,41 +333,61 @@ def match_case_against_point(
                     for codes in row_statuses_by_point.values()
                 ):
                     hit = True
-        elif point.category == "param_validation" and case_type == "negative":
+        elif point.category == "param_validation" and case_type in {"negative", "boundary"}:
             kind = parts[1] if len(parts) > 1 else ""
             target = parts[2] if len(parts) > 2 else ""
             loc, _, field_name = target.partition(".")
-            if kind == "missing" and "." not in field_name:
-                if (
-                    loc == "body"
-                    and isinstance(item["req_body"], dict)
-                    and len(item["req_body"]) > 0
-                    and field_name not in item["req_body"]
-                ):
-                    hit = True
+            segments = _split_field_segments(field_name)
+            if kind == "missing":
+                if loc == "body":
+                    body_source = item["req_body"]
+                    if body_source is None and not item.get("has_non_json_body", False):
+                        body_source = {}
+                    if isinstance(body_source, dict):
+                        hit = bool(segments) and _is_path_missing(body_source, segments)
                 elif loc == "query" and isinstance(item["req_query"], dict):
-                    if field_name not in item["req_query"] and bool(item["req_query"]):
-                        hit = True
-            elif kind == "type" and loc == "path" and any(
-                seg in item["req_path"] for seg in ("invalid", "abc", "bad")
+                    hit = bool(segments) and _is_path_missing(item["req_query"], segments)
+            elif (
+                kind == "type"
+                and case_type == "negative"
+                and loc == "path"
+                and any(seg in item["req_path"] for seg in ("invalid", "abc", "bad"))
             ):
                 hit = True
         elif point.category == "boundary" and case_type == "boundary":
             kind = parts[1] if len(parts) > 1 else ""
             target = parts[2] if len(parts) > 2 else ""
             loc, _, field_name = target.partition(".")
-            if (
-                loc == "body"
-                and isinstance(item["req_body"], dict)
-                and field_name in item["req_body"]
-            ):
-                val = item["req_body"][field_name]
-                if kind in {"below_min", "non_positive"} and isinstance(val, (int, float)):
-                    hit = val <= 0
-                elif kind == "string_len" and isinstance(val, str):
-                    hit = len(val) == 0 or len(val) <= 2 or len(val) >= 51
-                elif kind == "array" and isinstance(val, list):
-                    hit = len(val) == 0
+            segments = _split_field_segments(field_name)
+            if loc in {"body", "query"}:
+                source = (
+                    item["req_body"]
+                    if loc == "body" and isinstance(item["req_body"], dict)
+                    else item["req_query"]
+                    if loc == "query" and isinstance(item["req_query"], dict)
+                    else None
+                )
+                found, val = (
+                    _get_path_value(source, segments) if source is not None else (False, None)
+                )
+                if found:
+                    schema = constraints.get(target, {})
+                    if (
+                        kind in {"below_min", "non_positive"}
+                        and isinstance(val, (int, float))
+                        and not isinstance(val, bool)
+                    ):
+                        hit = _is_below_min(val, schema) if kind == "below_min" else val <= 0
+                    elif (
+                        kind == "above_max"
+                        and isinstance(val, (int, float))
+                        and not isinstance(val, bool)
+                    ):
+                        hit = _is_above_max(val, schema)
+                    elif kind == "string_len" and isinstance(val, str):
+                        hit = _is_string_len_boundary(val, schema)
+                    elif kind == "array" and isinstance(val, list):
+                        hit = _is_array_boundary(val, schema)
             elif loc == "path" and any(seg in item["req_path"] for seg in ("/0", "/-1")):
                 hit = True
         elif point.category == "negative" and case_type == "negative":
@@ -372,6 +550,7 @@ def evaluate_endpoint_coverage(
         has_role_matrix=bool([r for r in (role_matrix or []) if str(r).strip()]),
     )
     case_signals = [extract_case_coverage_signals(tc, cases_dir=cases_dir) for tc in linked_cases]
+    field_constraints = _build_field_constraints(getattr(endpoint, "request_schema", None))
 
     persisted_case_ids: list[int]
     if cases is None or cases_are_persisted is True:
@@ -406,7 +585,9 @@ def evaluate_endpoint_coverage(
     }
 
     for pt in planned:
-        matched_signals = match_case_against_point(pt, case_signals)
+        matched_signals = match_case_against_point(
+            pt, case_signals, field_constraints=field_constraints
+        )
         matched_labels = [m["label"] for m in matched_signals]
         covered = bool(matched_signals)
 

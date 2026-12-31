@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import threading
 import time
 from collections.abc import Sequence
@@ -29,8 +30,11 @@ from api_pilot.core.security import (
 from api_pilot.models import ApiToken, AuditLog, Project, ProjectMember, User
 from api_pilot.models.base import utc_now
 from api_pilot.schemas.auth import ProjectRole
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
 
 AuthMethod = Literal["jwt", "api_token", "anonymous_disabled"]
+
+logger = logging.getLogger(__name__)
 
 ROLE_LEVELS: dict[ProjectRole, int] = {
     "viewer": 1,
@@ -73,6 +77,15 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(UTC)
 
 
+def _is_valid_db_id(value: object) -> bool:
+    """校验主键位于 DB Integer 正数范围内，防止越界值进入 SQLite/PostgreSQL 绑定。"""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= MAX_DB_INT32_ID
+    )
+
+
 def ensure_initial_admin(
     db: Session,
     *,
@@ -81,7 +94,9 @@ def ensure_initial_admin(
     """Idempotently ensure an initial superadmin account exists on startup."""
     active_settings = settings or get_settings()
     existing_superadmin = db.scalars(
-        select(User).where(User.is_superadmin.is_(True)).order_by(User.id.asc())
+        select(User)
+        .where(User.is_superadmin.is_(True), User.is_active.is_(True))
+        .order_by(User.id.asc())
     ).first()
     if existing_superadmin is not None:
         return existing_superadmin
@@ -90,14 +105,24 @@ def ensure_initial_admin(
         select(User).where(User.username == active_settings.initial_admin_username)
     ).first()
     if existing_by_name is not None:
-        existing_by_name.is_superadmin = True
-        existing_by_name.is_active = True
-        db.commit()
-        db.refresh(existing_by_name)
-        return existing_by_name
+        if not existing_by_name.is_superadmin:
+            # 严禁静默提升既有普通用户为超管，避免权限升级与凭据被意外沿用
+            raise RuntimeError(
+                "Cannot promote existing non-superadmin user to initial admin: "
+                f"username={existing_by_name.username!r}"
+            )
+        logger.warning(
+            "Initial admin username %r matches a disabled superadmin and no active "
+            "superadmin exists; refusing to silently re-activate or return it",
+            existing_by_name.username,
+        )
+        raise RuntimeError(
+            "Initial admin account is a disabled superadmin; re-enable it explicitly "
+            "or configure a different INITIAL_ADMIN_USERNAME"
+        )
 
     must_change = (
-        active_settings.app_env.lower() in {"prod", "production"}
+        active_settings.is_production_env
         and active_settings.initial_admin_password == "Admin@123456"
     )
     admin = User(
@@ -186,7 +211,8 @@ def resolve_bearer_principal(
                 detail="API token has expired",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        owner = db.get(User, token_row.user_id)
+        owner_id_raw = token_row.user_id
+        owner = db.get(User, owner_id_raw) if _is_valid_db_id(owner_id_raw) else None
         if owner is None or not owner.is_active:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -199,7 +225,7 @@ def resolve_bearer_principal(
         raw_token_role = token_row.role
         owner_id = owner.id
         owner_username = owner.username
-        owner_is_superadmin = bool(owner.is_superadmin)
+        owner_must_change_password = bool(getattr(owner, "must_change_password", False))
 
         now_mono = time.monotonic()
         with _api_token_touch_lock:
@@ -237,18 +263,15 @@ def resolve_bearer_principal(
         token_role: ProjectRole = (
             raw_token_role if raw_token_role in ROLE_LEVELS else "viewer"
         )  # type: ignore[assignment]
-        is_super = (
-            owner_is_superadmin
-            and token_project_id is None
-            and token_role == "admin"
-        )
+        # 治理红线：API Token 永不获得 superadmin 权限，即使 owner 为超管且为全局 admin Token
         return AuthPrincipal(
             user_id=owner_id,
             username=owner_username,
-            is_superadmin=is_super,
+            is_superadmin=False,
             auth_method="api_token",
             token_project_id=token_project_id,
             token_role=token_role,
+            must_change_password=owner_must_change_password,
         )
 
     try:
@@ -280,7 +303,7 @@ def resolve_bearer_principal(
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
-    user = db.get(User, user_id)
+    user = db.get(User, user_id) if _is_valid_db_id(user_id) else None
     if user is None or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -310,6 +333,10 @@ def get_effective_project_role(
     project_id: int,
 ) -> ProjectRole | None:
     """Compute effective project role for principal, or None if not authorized."""
+    if not _is_valid_db_id(project_id):
+        return None
+    if principal.user_id is not None and not _is_valid_db_id(principal.user_id):
+        return None
     if principal.is_superadmin:
         return "admin"
 
@@ -391,6 +418,11 @@ def assert_project_role(
 
     项目不存在与非项目成员统一返回防枚举 404；项目内角色不足仍返回 403。
     """
+    if not _is_valid_db_id(project_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
     project = db.get(Project, project_id)
     if project is None:
         raise HTTPException(
@@ -421,7 +453,7 @@ def list_accessible_project_ids(
     if principal.auth_method == "api_token" and principal.token_project_id is not None:
         role = get_effective_project_role(db, principal, principal.token_project_id)
         return {principal.token_project_id} if role is not None else set()
-    if principal.user_id is None:
+    if not _is_valid_db_id(principal.user_id):
         return set()
     if principal.auth_method == "api_token":
         owner = db.get(User, principal.user_id)
@@ -440,7 +472,9 @@ def grant_project_creator_admin(
     principal: AuthPrincipal,
 ) -> None:
     """Automatically assign project admin role to the authenticated user creating a project."""
-    if principal.user_id is None:
+    if principal.user_id is None or not _is_valid_db_id(principal.user_id):
+        return
+    if not _is_valid_db_id(project_id):
         return
     existing = db.scalars(
         select(ProjectMember).where(
@@ -499,6 +533,8 @@ def count_active_superadmins(db: Session) -> int:
 
 def bump_user_token_version(db: Session, user_id: int) -> int | None:
     """使用 SQL 原子自增 token_version，避免并发读改写丢失更新。"""
+    if not _is_valid_db_id(user_id):
+        return None
     stmt = (
         update(User)
         .where(User.id == user_id)
@@ -531,6 +567,8 @@ def lock_active_superadmins(
         stmt = stmt.with_for_update()
     elif dialect_name == "sqlite":
         target = target_user_id
+        if target is not None and not _is_valid_db_id(target):
+            target = None
         if target is None:
             target = db.scalar(
                 select(User.id)

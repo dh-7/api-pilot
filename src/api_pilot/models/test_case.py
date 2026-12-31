@@ -3,11 +3,11 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, text
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api_pilot.core.db import Base
-from api_pilot.models.base import JsonVariant, utc_now
+from api_pilot.models.base import JsonVariant, UTCDateTime, utc_now
 
 if TYPE_CHECKING:
     from api_pilot.models.project import Project
@@ -110,11 +110,11 @@ class TestCase(Base):
         nullable=True,
     )
     reviewed_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         nullable=True,
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         default=utc_now,
         onupdate=utc_now,
         nullable=False,
@@ -151,7 +151,7 @@ class TestSuite(Base):
         server_default="fail_fast",
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         default=utc_now,
         nullable=False,
     )

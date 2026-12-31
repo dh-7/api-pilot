@@ -1,5 +1,35 @@
+<script lang="ts">
+export interface BatchUpdateDraftState {
+  applyModule: boolean;
+  module: string;
+  applyPriority: boolean;
+  priority: string;
+  applyAuthProfile: boolean;
+  authProfile: string | null;
+  addHeaders: Record<string, unknown>;
+  removeHeaderKeysRaw: string;
+}
+
+/**
+ * 判断批量更新草稿是否至少包含一项有效变更，
+ * 防止未勾选或仅填写空白值时提交空更新导致版本号与快照无意义递增。
+ */
+export function hasEffectiveBatchUpdateChanges(state: BatchUpdateDraftState): boolean {
+  if (state.applyModule && state.module.trim().length > 0) return true;
+  if (state.applyPriority) return true;
+  if (state.applyAuthProfile) return true;
+  if (Object.keys(state.addHeaders || {}).some((key) => key.trim().length > 0)) {
+    return true;
+  }
+  return state.removeHeaderKeysRaw
+    .split(',')
+    .map((item) => item.trim())
+    .some(Boolean);
+}
+</script>
+
 <script setup lang="ts">
-import { reactive, watch } from 'vue';
+import { computed, reactive, watch } from 'vue';
 import {
   NAlert,
   NButton,
@@ -10,6 +40,7 @@ import {
   NModal,
   NSelect,
   NSpace,
+  useMessage,
   type SelectOption,
 } from 'naive-ui';
 import type { CasePriority, TestCaseBatchUpdateRequest } from '@/api/types';
@@ -31,6 +62,8 @@ const emit = defineEmits<{
   submit: [payload: TestCaseBatchUpdateRequest];
 }>();
 
+const message = useMessage();
+
 const priorityOptions: SelectOption[] = ['P0', 'P1', 'P2', 'P3'].map((p) => ({
   label: p,
   value: p,
@@ -46,6 +79,8 @@ const state = reactive({
   addHeaders: {} as Record<string, unknown>,
   removeHeaderKeysRaw: '',
 });
+
+const hasEffectiveChanges = computed(() => hasEffectiveBatchUpdateChanges(state));
 
 watch(
   () => props.show,
@@ -63,6 +98,10 @@ watch(
 );
 
 function handleConfirm(): void {
+  if (!hasEffectiveChanges.value) {
+    message.warning('请至少勾选一项并填写有效的批量更新字段');
+    return;
+  }
   const payload: TestCaseBatchUpdateRequest = {
     case_ids: [...props.caseIds],
   };
@@ -154,7 +193,14 @@ function handleConfirm(): void {
     <template #footer>
       <NSpace justify="end">
         <NButton @click="emit('update:show', false)">取消</NButton>
-        <NButton type="primary" :loading="saving" @click="handleConfirm">应用批量更新</NButton>
+        <NButton
+          type="primary"
+          :loading="saving"
+          :disabled="saving || !hasEffectiveChanges"
+          @click="handleConfirm"
+        >
+          应用批量更新
+        </NButton>
       </NSpace>
     </template>
   </NModal>

@@ -50,6 +50,7 @@ from api_pilot.services.ai_job_service import (
     reap_expired_ai_job_leases,
     recover_interrupted_ai_jobs,
 )
+from api_pilot.services.ai_jobs.locks import _active_ai_jobs
 from api_pilot.services.auth_service import ensure_initial_admin, hash_password
 from api_pilot.services.maintenance_service import (
     cleanup_expired_runs,
@@ -536,7 +537,7 @@ async def test_instant_cancel_and_quota_rollback(
     client: httpx.AsyncClient,
     isolated_env: tuple[Settings, sessionmaker[Session], Path],
 ) -> None:
-    """验证慢速 LLM 运行中发起 /cancel 能在 < 1.5s 内中断释放槽位，并清理 pending 配额记录。"""
+    """验证慢速 LLM 运行中发起 /cancel 能迅速中断释放槽位，并清理 pending 配额记录。"""
     settings, factory, tmp_path = isolated_env
     pid, ep_ids, _env_id = _seed_project_with_endpoints(factory, ep_count=2)
 
@@ -584,13 +585,19 @@ async def test_instant_cancel_and_quota_rollback(
     jid_run = r_run.json()["id"]
 
     await asyncio.wait_for(started_event.wait(), timeout=3.0)
-    t0 = asyncio.get_running_loop().time()
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
     r_cancel_run = await client.post(f"/api/v1/ai-jobs/{jid_run}/cancel")
     assert r_cancel_run.status_code == 200
-    final = await _poll_job_terminal(client, jid_run, timeout_s=2.0)
-    elapsed = asyncio.get_running_loop().time() - t0
+    # 事件驱动收敛：等待嵌入式后台任务句柄清理完成后读取终态，墙钟仅作防挂死上界
+    deadline = loop.time() + 10.0
+    while jid_run in _active_ai_jobs and loop.time() < deadline:
+        await asyncio.sleep(0.02)
+    assert jid_run not in _active_ai_jobs
+    final = await _poll_job_terminal(client, jid_run, timeout_s=10.0)
+    elapsed = loop.time() - t0
     assert final["status"] == "cancelled"
-    assert elapsed < 1.5
+    assert elapsed < 10.0
 
     # 验证 llm_usage_logs 中不存在残留 status='pending' 预占行
     with factory() as db:

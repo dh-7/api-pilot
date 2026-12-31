@@ -2,11 +2,11 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from api_pilot.core.db import Base
-from api_pilot.models.base import utc_now
+from api_pilot.models.base import UTCDateTime, utc_now
 
 
 class LLMUsageLog(Base):
@@ -42,7 +42,7 @@ class LLMUsageLog(Base):
     status: Mapped[str] = mapped_column(String(32), default="success", nullable=False)
     error_msg: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         default=utc_now,
         nullable=False,
     )

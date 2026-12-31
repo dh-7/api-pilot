@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import re
 from collections.abc import Collection, Sequence
 from pathlib import Path
@@ -20,6 +21,7 @@ from api_pilot.schemas.endpoint import (
 from api_pilot.schemas.test_case import (
     AssertionRule,
     CaseType,
+    GraphQLRequestSpec,
     LoadProfile,
     RequestSpec,
     TestCaseSpec,
@@ -130,6 +132,62 @@ def _on_point_array(schema: dict[str, Any], field_name: str, count: int) -> list
     return arr
 
 
+def _raw_content_type(req_schema: dict[str, Any]) -> str:
+    body = req_schema.get("body")
+    if isinstance(body, dict):
+        ct = body.get("content_type")
+        if isinstance(ct, str) and ct.strip():
+            return ct.strip()
+    return "text/plain"
+
+
+def _coerce_raw_body_text(payload: Any) -> str:
+    if isinstance(payload, str):
+        return payload
+    if payload is None:
+        return ""
+    if isinstance(payload, (dict, list)):
+        return json.dumps(payload, ensure_ascii=False)
+    return str(payload)
+
+
+def _ensure_raw_content_type_header(
+    baseline: dict[str, Any], req_schema: dict[str, Any]
+) -> None:
+    headers = baseline.get("headers")
+    if not isinstance(headers, dict):
+        headers = {}
+        baseline["headers"] = headers
+    if not any(str(k).lower() == "content-type" for k in headers):
+        headers["Content-Type"] = _raw_content_type(req_schema)
+
+
+def _normalize_graphql_payload(payload: Any) -> Any:
+    """将 DDT 行 GraphQL 载荷中的内部键 operation_name 规范为标准 operationName。"""
+    if not isinstance(payload, dict):
+        return payload
+    normalized = copy.deepcopy(payload)
+    if "operation_name" in normalized:
+        raw_op = normalized.pop("operation_name")
+        if raw_op not in (None, "") and not normalized.get("operationName"):
+            normalized["operationName"] = raw_op
+    return normalized
+
+
+def _graphql_request_spec(payload: Any) -> GraphQLRequestSpec:
+    data = payload if isinstance(payload, dict) else {}
+    query = str(data.get("query") or "").strip() or "{ __typename }"
+    raw_vars = data.get("variables")
+    variables: dict[str, Any] = raw_vars if isinstance(raw_vars, dict) else {}
+    raw_op = data.get("operation_name") or data.get("operationName")
+    op_name = str(raw_op).strip() if raw_op is not None else ""
+    return GraphQLRequestSpec(
+        query=query,
+        variables=variables,
+        operation_name=op_name or None,
+    )
+
+
 def _build_ddt_row(
     *,
     baseline: dict[str, Any],
@@ -150,6 +208,8 @@ def _build_ddt_row(
     row: dict[str, Any] = {"row_name": row_name, "probe_point": probe_point}
     if include_req_path:
         row["req_path"] = req_path or baseline["path"]
+    if isinstance(expected_status, list):
+        expected_status = list(dict.fromkeys(expected_status))
     row["expected_status"] = expected_status
     eff_q = query_override if query_override is not None else baseline["query"]
     for qk in query_keys:
@@ -165,6 +225,12 @@ def _build_ddt_row(
         row["body_payload"] = body_override
     elif has_body:
         row["body_payload"] = copy.deepcopy(baseline["body_payload"])
+    if "body_payload" in row:
+        body_kind = baseline.get("body_kind")
+        if body_kind == "graphql":
+            row["body_payload"] = _normalize_graphql_payload(row["body_payload"])
+        elif body_kind == "raw" and isinstance(row["body_payload"], (dict, list)):
+            row["body_payload"] = _coerce_raw_body_text(row["body_payload"])
     return row
 
 
@@ -276,9 +342,18 @@ def synthesize_ddt_matrices(
         baseline["headers"] = strip_managed_auth_placeholders(
             baseline["headers"], env_managed_auth_headers
         )
+    body_kind = baseline["body_kind"] if "body_kind" in baseline else "json"
+    if body_kind == "raw":
+        _ensure_raw_content_type_header(baseline, req_schema)
+    elif body_kind == "graphql":
+        baseline["body_payload"] = _normalize_graphql_payload(baseline.get("body_payload"))
     ok_status = _extract_primary_2xx_status(endpoint.method, resp_schema)
     error_statuses = _extract_error_statuses(resp_schema)
+    is_graphql = req_schema.get("protocol") == "graphql"
+    has_explicit_4xx = any(400 <= code < 500 for code in error_statuses)
     validation_statuses = [c for c in error_statuses if c in {400, 422}] or [400, 422]
+    if is_graphql and not has_explicit_4xx:
+        validation_statuses = list(dict.fromkeys([200, *validation_statuses]))
 
     module_name = infer_module_from_path(endpoint.path, endpoint.tags)
     code_slug = _code_slug_for_module(module_name)
@@ -324,6 +399,10 @@ def synthesize_ddt_matrices(
                 }
             elif body_kind == "form":
                 kwargs["form_body"] = {"__raw__": OMIT_SENTINEL}
+            elif body_kind == "raw":
+                kwargs["raw_body"] = "{{body_payload}}"
+            elif body_kind == "graphql":
+                kwargs["json_body"] = "{{body_payload}}"
             elif body_kind != "multipart":
                 kwargs["json_body"] = "{{body_payload}}"
         return RequestSpec(**kwargs)
@@ -867,6 +946,10 @@ def synthesize_protocol_and_non_functional_cases(
         baseline["headers"] = strip_managed_auth_placeholders(
             baseline["headers"], env_managed_auth_headers
         )
+    if baseline.get("body_kind") == "raw":
+        _ensure_raw_content_type_header(baseline, req_schema)
+    elif baseline.get("body_kind") == "graphql":
+        baseline["body_payload"] = _normalize_graphql_payload(baseline.get("body_payload"))
     method = endpoint.method.upper()
     ok_status = _extract_primary_2xx_status(method, resp_schema)
     error_statuses = _extract_error_statuses(resp_schema)
@@ -879,6 +962,10 @@ def synthesize_protocol_and_non_functional_cases(
         bk = baseline["body_kind"]
         if payload is not None and bk in {"form", "multipart"} and isinstance(payload, dict):
             return {f"{bk}_body": payload}
+        if payload is not None and bk == "raw":
+            return {"raw_body": _coerce_raw_body_text(payload)}
+        if payload is not None and bk == "graphql":
+            return {"graphql": _graphql_request_spec(payload)}
         return {"json_body": payload}
 
     def _synth(
@@ -1139,6 +1226,16 @@ def synthesize_protocol_and_non_functional_cases(
             bk = baseline["body_kind"]
             if has_body and bk == "json":
                 sec_kw["json_body"] = "{{body_payload}}"
+            elif has_body and bk == "graphql":
+                for row in sec_rows:
+                    if isinstance(row.get("body_payload"), dict):
+                        row["body_payload"] = _normalize_graphql_payload(row["body_payload"])
+                sec_kw["json_body"] = "{{body_payload}}"
+            elif has_body and bk == "raw":
+                for row in sec_rows:
+                    if isinstance(row.get("body_payload"), (dict, list)):
+                        row["body_payload"] = _coerce_raw_body_text(row["body_payload"])
+                sec_kw["raw_body"] = "{{body_payload}}"
             elif (
                 has_body and bk in {"form", "multipart"}
                 and isinstance(baseline["body_payload"], dict)

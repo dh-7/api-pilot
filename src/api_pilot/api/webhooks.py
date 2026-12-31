@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Annotated, cast
 from weakref import WeakKeyDictionary
 
@@ -15,7 +17,7 @@ from sqlalchemy.orm import Session
 from api_pilot.api.deps import require_project_access
 from api_pilot.api.suites import _resolve_runs_dir
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import get_db, session_factory_from_db
+from api_pilot.core.db import get_db, run_in_db_thread, session_factory_from_db
 from api_pilot.core.redis_coord import get_coordinator
 from api_pilot.core.security import (
     SSRFBlockedError,
@@ -26,7 +28,6 @@ from api_pilot.models import Environment, TestSuite
 from api_pilot.schemas import TestRunStatus, WebhookTriggerRequest, WebhookTriggerResponse
 from api_pilot.services import (
     SuiteRunValidationError,
-    create_and_schedule_suite_run_async,
     resolve_cases_dir,
     wait_for_run_completion,
 )
@@ -37,6 +38,7 @@ from api_pilot.services.auth_service import (
     resolve_bearer_principal,
 )
 from api_pilot.services.notification_service import parse_and_validate_webhook_url_async
+from api_pilot.services.runner_service import prepare_suite_run_for_dispatch
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
@@ -45,6 +47,20 @@ _MAX_CONCURRENT_WEBHOOK_WAITS = 16
 _WEBHOOK_WAIT_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     WeakKeyDictionary()
 )
+
+
+@dataclass(slots=True)
+class _PreparedWebhookRun:
+    run_id: int
+    suite_id: int
+    env_id: int
+    project_id: int
+    status: TestRunStatus
+    total: int
+    passed: int
+    failed: int
+    skipped: int
+    duration_ms: int
 
 
 def _get_webhook_wait_semaphore() -> asyncio.Semaphore:
@@ -102,7 +118,10 @@ def _authenticate_webhook_caller(
         # Fall back to Bearer API token / JWT if it wasn't the shared webhook secret
         if bearer_token:
             principal = resolve_bearer_principal(db, bearer_token, settings=settings)
-            if principal.auth_method == "jwt" and principal.must_change_password:
+            if (
+                principal.auth_method in {"jwt", "api_token"}
+                and principal.must_change_password
+            ):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Password change required before accessing platform APIs",
@@ -115,7 +134,10 @@ def _authenticate_webhook_caller(
 
     if bearer_token:
         principal = resolve_bearer_principal(db, bearer_token, settings=settings)
-        if principal.auth_method == "jwt" and principal.must_change_password:
+        if (
+            principal.auth_method in {"jwt", "api_token"}
+            and principal.must_change_password
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Password change required before accessing platform APIs",
@@ -259,17 +281,31 @@ async def trigger_suite_webhook(
                 detail=str(exc),
             ) from exc
 
+    resolved_suite_id = int(suite.id)
+    resolved_env_id = int(env.id)
     runs_dir = _resolve_runs_dir(settings)
     cases_dir = resolve_cases_dir(settings)
     callback_meta = {
         "trigger_source": payload.trigger_source,
         "ref": payload.ref,
     }
-    try:
-        test_run = await create_and_schedule_suite_run_async(
-            db,
-            suite,
-            env,
+
+    def _prepare(
+        db_thread: Session,
+    ) -> tuple[_PreparedWebhookRun, Callable[[], None] | None]:
+        suite_row = db_thread.get(TestSuite, resolved_suite_id)
+        if suite_row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        env_row = db_thread.get(Environment, resolved_env_id)
+        if env_row is None or env_row.project_id != suite_row.project_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Target environment not found",
+            )
+        test_run, schedule_fn = prepare_suite_run_for_dispatch(
+            db_thread,
+            suite_row,
+            env_row,
             runs_dir=runs_dir,
             cases_dir=cases_dir,
             callback_url=payload.callback_url,
@@ -281,28 +317,49 @@ async def trigger_suite_webhook(
             allow_draft=False,
             settings=settings,
         )
+        prepared = _PreparedWebhookRun(
+            run_id=int(test_run.id),
+            suite_id=int(test_run.suite_id),
+            env_id=int(test_run.env_id) if test_run.env_id is not None else resolved_env_id,
+            project_id=int(suite_row.project_id),
+            status=cast(TestRunStatus, test_run.status),
+            total=int(test_run.total),
+            passed=int(test_run.passed),
+            failed=int(test_run.failed),
+            skipped=int(test_run.skipped),
+            duration_ms=int(test_run.duration_ms),
+        )
+        return prepared, schedule_fn
+
+    # 释放请求线程只读事务，避免线程内独立写事务与 SQLite 读快照升级冲突
+    if db.in_transaction():
+        db.rollback()
+    try:
+        prepared, schedule_fn = await run_in_db_thread(request, _prepare)
     except SuiteRunValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+    if schedule_fn is not None:
+        schedule_fn()
 
-    run_id = int(test_run.id)
-    suite_id = int(test_run.suite_id)
-    env_id = int(env.id)
-    fallback_status = cast(TestRunStatus, test_run.status)
-    fallback_total = int(test_run.total)
-    fallback_passed = int(test_run.passed)
-    fallback_failed = int(test_run.failed)
-    fallback_skipped = int(test_run.skipped)
-    fallback_duration_ms = int(test_run.duration_ms)
+    run_id = prepared.run_id
+    suite_id = prepared.suite_id
+    env_id = prepared.env_id
+    fallback_status = prepared.status
+    fallback_total = prepared.total
+    fallback_passed = prepared.passed
+    fallback_failed = prepared.failed
+    fallback_skipped = prepared.skipped
+    fallback_duration_ms = prepared.duration_ms
 
     record_audit_log(
         db,
         action="webhook.trigger",
         resource_type="test_run",
         resource_id=run_id,
-        project_id=suite.project_id,
+        project_id=prepared.project_id,
         principal=principal,
         detail={"suite_id": suite_id, "env_id": env_id, "ref": payload.ref},
         request=request,

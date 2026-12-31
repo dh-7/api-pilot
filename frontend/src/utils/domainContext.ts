@@ -134,8 +134,19 @@ export function hasDomainContextContent(ctx?: Partial<DomainContextSpec> | null)
 
 export function validateDomainContextSpec(ctx: DomainContextSpec): string | null {
   const normalized = normalizeDomainContext(ctx);
+  // 先校验整体预算，单条超长导致整体超限时仍返回总长度提示
+  const totalChars = estimateDomainContextChars(normalized);
+  if (totalChars > DOMAIN_CONTEXT_MAX_TOTAL_CHARS) {
+    return `领域上下文总长度（${totalChars} 字符）超出上限 ${DOMAIN_CONTEXT_MAX_TOTAL_CHARS} 字符，请精简描述`;
+  }
   if (normalized.business_rules.length > 40) {
     return '业务规则最多允许 40 条';
+  }
+  for (let idx = 0; idx < normalized.business_rules.length; idx += 1) {
+    const rule = normalized.business_rules[idx] ?? '';
+    if (rule.length > 400) {
+      return `第 ${idx + 1} 条业务规则 (business_rules) 单条长度不能超过 400 字符`;
+    }
   }
   if (normalized.state_machines.length > 10) {
     return '业务状态机最多允许 10 个';
@@ -144,6 +155,36 @@ export function validateDomainContextSpec(ctx: DomainContextSpec): string | null
     const sm = normalized.state_machines[idx];
     if (!sm.entity) {
       return `第 ${idx + 1} 个状态机的实体名称不能为空`;
+    }
+    if (sm.entity.length > 80) {
+      return `第 ${idx + 1} 个状态机的实体名称 (entity) 不能超过 80 字符`;
+    }
+    if (sm.states.length > 20) {
+      return `第 ${idx + 1} 个状态机的状态列表 (states) 最多允许 20 条`;
+    }
+    for (let sIdx = 0; sIdx < sm.states.length; sIdx += 1) {
+      if ((sm.states[sIdx] ?? '').length > 60) {
+        return `第 ${idx + 1} 个状态机的第 ${sIdx + 1} 个状态 (states) 不能超过 60 字符`;
+      }
+    }
+    if (sm.transitions.length > 30) {
+      return `第 ${idx + 1} 个状态机的流转规则 (transitions) 最多允许 30 条`;
+    }
+    for (let tIdx = 0; tIdx < sm.transitions.length; tIdx += 1) {
+      if ((sm.transitions[tIdx] ?? '').length > 200) {
+        return `第 ${idx + 1} 个状态机的第 ${tIdx + 1} 条流转规则 (transitions) 不能超过 200 字符`;
+      }
+    }
+    if (sm.forbidden_transitions.length > 30) {
+      return `第 ${idx + 1} 个状态机的禁止流转 (forbidden_transitions) 最多允许 30 条`;
+    }
+    for (let fIdx = 0; fIdx < sm.forbidden_transitions.length; fIdx += 1) {
+      if ((sm.forbidden_transitions[fIdx] ?? '').length > 200) {
+        return `第 ${idx + 1} 个状态机的第 ${fIdx + 1} 条禁止流转 (forbidden_transitions) 不能超过 200 字符`;
+      }
+    }
+    if (sm.notes && sm.notes.length > 500) {
+      return `第 ${idx + 1} 个状态机的说明 (notes) 不能超过 500 字符`;
     }
   }
   if (normalized.error_codes.length > 40) {
@@ -157,16 +198,26 @@ export function validateDomainContextSpec(ctx: DomainContextSpec): string | null
     if (ec.http_status !== null && ec.http_status !== undefined && (ec.http_status < 100 || ec.http_status > 599)) {
       return `第 ${idx + 1} 条错误码的 HTTP 状态码必须在 100~599 之间`;
     }
+    if (ec.code.length > 64) {
+      return `第 ${idx + 1} 条错误码的错误码 (code) 不能超过 64 字符`;
+    }
+    if (ec.meaning.length > 200) {
+      return `第 ${idx + 1} 条错误码的语义说明 (meaning) 不能超过 200 字符`;
+    }
+    if (ec.when && ec.when.length > 250) {
+      return `第 ${idx + 1} 条错误码的适用场景 (when) 不能超过 250 字符`;
+    }
   }
   if (normalized.role_matrix.length > 30) {
     return '角色权限矩阵最多允许 30 条';
   }
+  for (let idx = 0; idx < normalized.role_matrix.length; idx += 1) {
+    if ((normalized.role_matrix[idx] ?? '').length > 300) {
+      return `第 ${idx + 1} 条角色权限矩阵 (role_matrix) 单条长度不能超过 300 字符`;
+    }
+  }
   if (normalized.code_summary && normalized.code_summary.length > DOMAIN_CONTEXT_CODE_SUMMARY_MAX_CHARS) {
     return `代码/接口说明摘要不能超过 ${DOMAIN_CONTEXT_CODE_SUMMARY_MAX_CHARS} 字符`;
-  }
-  const totalChars = estimateDomainContextChars(normalized);
-  if (totalChars > DOMAIN_CONTEXT_MAX_TOTAL_CHARS) {
-    return `领域上下文总长度（${totalChars} 字符）超出上限 ${DOMAIN_CONTEXT_MAX_TOTAL_CHARS} 字符，请精简描述`;
   }
   return null;
 }

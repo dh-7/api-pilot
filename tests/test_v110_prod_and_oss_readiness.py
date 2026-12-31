@@ -15,10 +15,12 @@ from typing import Any
 
 import pytest
 import yaml
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
+from api_pilot.api.deps import require_superadmin
 from api_pilot.cli import main as cli_main
 from api_pilot.core import db as db_mod, migrations as mig_mod
 from api_pilot.core.config import Settings, get_settings
@@ -1122,7 +1124,10 @@ def test_p1_remediation_guards_dsn_auth_yaml_mirror_and_pythonpath(
     principal = auth_service.resolve_bearer_principal(db_session, raw_tok)
     assert principal.auth_method == "api_token"
     assert principal.user_id == admin.id
-    assert principal.is_superadmin is True
+    assert principal.is_superadmin is False
+    with pytest.raises(HTTPException) as exc_info:
+        require_superadmin(principal)
+    assert exc_info.value.status_code == 403
     monkeypatch.undo()
 
     # 3. YAML_MIRROR_ENABLED=false 时 portable_yaml 不建目录不写盘

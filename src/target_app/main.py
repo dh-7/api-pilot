@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 import secrets
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -12,7 +13,16 @@ from threading import RLock
 from typing import Annotated, Any
 
 import jwt
-from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
@@ -345,16 +355,54 @@ class _DefectsToggleRequest(BaseModel):
     enabled: bool = True
 
 
+_INTERNAL_LOOPBACK_CLIENTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+
+
+def _is_internal_caller_allowed(request: Request) -> bool:
+    """内部端点仅放行回环来源，或配置共享令牌且 X-Internal-Token 恒定时间匹配的调用方。"""
+    expected_token = (os.environ.get("TARGET_APP_INTERNAL_TOKEN") or "").strip()
+    provided_token = (request.headers.get("x-internal-token") or "").strip()
+    if expected_token and provided_token and hmac.compare_digest(
+        provided_token.encode("utf-8"), expected_token.encode("utf-8")
+    ):
+        return True
+    client = request.client
+    if client is None:
+        return True
+    raw_host = (client.host or "").strip().lower()
+    if raw_host.startswith("[") and raw_host.endswith("]"):
+        raw_host = raw_host[1:-1]
+    if raw_host in _INTERNAL_LOOPBACK_CLIENTS:
+        return True
+    return raw_host == "::ffff:127.0.0.1"
+
+
+def _require_internal_caller(request: Request) -> None:
+    if not _is_internal_caller_allowed(request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Internal endpoints are restricted to loopback callers",
+        )
+
+
 @app.post("/_internal/reset", include_in_schema=False)
-def internal_reset(defects_enabled: bool | None = None) -> dict[str, str | bool]:
+def internal_reset(
+    request: Request,
+    defects_enabled: bool | None = None,
+) -> dict[str, str | bool]:
     """Internal helper endpoint to reset in-memory state between external subprocess runs."""
+    _require_internal_caller(request)
     reset_state(defects_enabled=defects_enabled)
     return {"status": "reset", "defects_enabled": is_defects_enabled()}
 
 
 @app.post("/_internal/defects", include_in_schema=False)
-def internal_set_defects(payload: _DefectsToggleRequest) -> dict[str, bool]:
+def internal_set_defects(
+    request: Request,
+    payload: _DefectsToggleRequest,
+) -> dict[str, bool]:
     """内部控制端点：在差分评测时切换靶场缺陷/已修复模式（不暴露到 OpenAPI）。"""
+    _require_internal_caller(request)
     return {"defects_enabled": set_defects_enabled(payload.enabled)}
 
 
@@ -1052,17 +1100,6 @@ def demo_graphql_endpoint(
                     }
                 ],
             }
-        if raw_qty <= 0:
-            return {
-                "data": None,
-                "errors": [
-                    {
-                        "message": "Quantity must be greater than 0",
-                        "path": ["createOrder"],
-                        "extensions": {"code": "BAD_USER_INPUT"},
-                    }
-                ],
-            }
         with _store.lock:
             product = _store.products.get(raw_pid)
             if product is None:
@@ -1076,17 +1113,29 @@ def demo_graphql_endpoint(
                         }
                     ],
                 }
-            if raw_qty > product.stock:
-                return {
-                    "data": None,
-                    "errors": [
-                        {
-                            "message": "Insufficient product stock",
-                            "path": ["createOrder"],
-                            "extensions": {"code": "CONFLICT"},
-                        }
-                    ],
-                }
+            if not _store.defects_enabled:
+                if raw_qty <= 0:
+                    return {
+                        "data": None,
+                        "errors": [
+                            {
+                                "message": "Quantity must be greater than 0",
+                                "path": ["createOrder"],
+                                "extensions": {"code": "BAD_USER_INPUT"},
+                            }
+                        ],
+                    }
+                if raw_qty > product.stock:
+                    return {
+                        "data": None,
+                        "errors": [
+                            {
+                                "message": "Insufficient product stock",
+                                "path": ["createOrder"],
+                                "extensions": {"code": "CONFLICT"},
+                            }
+                        ],
+                    }
             product.stock -= raw_qty
             oid = _store.next_order_id
             _store.next_order_id += 1
@@ -1128,7 +1177,41 @@ def demo_graphql_endpoint(
                     }
                 ],
             }
+        requested_user_id = vars_map.get("user_id", vars_map.get("userId"))
+        if requested_user_id is not None and (
+            not isinstance(requested_user_id, int) or isinstance(requested_user_id, bool)
+        ):
+            return {
+                "data": None,
+                "errors": [
+                    {
+                        "message": "Variable user_id must be an integer",
+                        "path": ["myOrders"],
+                        "extensions": {"code": "BAD_USER_INPUT"},
+                    }
+                ],
+            }
         with _store.lock:
+            if (
+                not _store.defects_enabled
+                and requested_user_id is not None
+                and requested_user_id != user.id
+            ):
+                return {
+                    "data": None,
+                    "errors": [
+                        {
+                            "message": "Forbidden: cannot view other users' orders",
+                            "path": ["myOrders"],
+                            "extensions": {"code": "FORBIDDEN"},
+                        }
+                    ],
+                }
+            target_user_id = (
+                requested_user_id
+                if _store.defects_enabled and requested_user_id is not None
+                else user.id
+            )
             rows = [
                 {
                     "id": o.id,
@@ -1138,7 +1221,7 @@ def demo_graphql_endpoint(
                     "status": o.status,
                 }
                 for o in _store.orders.values()
-                if o.user_id == user.id
+                if o.user_id == target_user_id
             ]
         return {"data": {"myOrders": rows}}
 

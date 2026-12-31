@@ -48,6 +48,7 @@ from api_pilot.engine.env_auth import (  # noqa: E402
     _MultiProfileAuthRegistry,
 )
 from api_pilot.engine.http_transport import (  # noqa: E402, F401
+    _STRICT_BASE_ORIGIN_ENV,
     _async_send_bounded_request,
     _bound_persisted_json,
     _disable_cookie_persistence,
@@ -152,6 +153,12 @@ def execute_run(
     stream_path: Path | None = None,
 ) -> dict[str, Any]:
     """Execute an ordered batch of cases with isolated data_check runtime context."""
+    strict_base_origin = bool(input_payload.get("strict_base_origin", False))
+    previous_strict = os.environ.get(_STRICT_BASE_ORIGIN_ENV)
+    if strict_base_origin:
+        os.environ[_STRICT_BASE_ORIGIN_ENV] = "1"
+    else:
+        os.environ.pop(_STRICT_BASE_ORIGIN_ENV, None)
     dc_token = _DATA_CHECK_RUNTIME_VAR.set(
         {
             "enabled": bool(input_payload.get("run_data_checks", True)),
@@ -164,6 +171,10 @@ def execute_run(
         return _execute_run_inner(input_payload, stream_path=stream_path)
     finally:
         _DATA_CHECK_RUNTIME_VAR.reset(dc_token)
+        if previous_strict is None:
+            os.environ.pop(_STRICT_BASE_ORIGIN_ENV, None)
+        else:
+            os.environ[_STRICT_BASE_ORIGIN_ENV] = previous_strict
 
 
 def execute_run_from_files(

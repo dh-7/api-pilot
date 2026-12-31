@@ -67,11 +67,19 @@ def _ensure_foreign_key(
     *,
     ondelete: str = "SET NULL",
 ) -> None:
-    """在 PostgreSQL 在线模式下幂等补齐外键约束，避免与匿名建表外键重复。"""
-    if context.is_offline_mode():
-        return
+    """在 PostgreSQL 在线/离线模式下创建外键约束，避免 SQLite ALTER 限制与重复外键。"""
     bind = op.get_bind()
     if bind.dialect.name != "postgresql":
+        return
+    if context.is_offline_mode():
+        op.create_foreign_key(
+            constraint_name,
+            source_table,
+            referent_table,
+            local_cols,
+            remote_cols,
+            ondelete=ondelete,
+        )
         return
     inspector = inspect(bind)
     if not inspector.has_table(source_table) or not inspector.has_table(referent_table):

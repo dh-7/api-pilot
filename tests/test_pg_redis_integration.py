@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import pytest
-from fastapi import HTTPException
-from sqlalchemy import select
+from fastapi import HTTPException, Request
+from sqlalchemy import event, select
 from sqlalchemy.orm import sessionmaker
 
+from api_pilot.api.cases import batch_delete_cases
 from api_pilot.core.config import Settings
 from api_pilot.core.db import create_db_engine, init_db
 from api_pilot.core.migrations import HEAD_MIGRATION_VERSION, get_migration_status, run_migrations
@@ -27,11 +30,13 @@ from api_pilot.models import (
     TestRun,
     TestSuite,
 )
+from api_pilot.schemas.test_case import TestCaseBatchDeleteRequest
 from api_pilot.services.ai_job_service import (
     _finalize_ai_job,
     claim_next_pending_ai_job,
     reap_expired_ai_job_leases,
 )
+from api_pilot.services.auth_service import AuthPrincipal
 from api_pilot.services.maintenance_service import (
     create_logical_snapshot_backup,
     restore_logical_snapshot_backup,
@@ -295,10 +300,11 @@ def test_real_redis_coordinator_operations() -> None:
         coord.reset()
 
 
-def test_pg_redis_data_checker_readonly_and_batch_delete_for_update() -> None:
+def test_pg_redis_data_checker_readonly_and_batch_delete_for_update(tmp_path: Path) -> None:
     """验证真实 PG16 + Redis7 下 data_checker 只读隔离护栏与套件 FOR UPDATE 行锁。"""
     import redis
 
+    settings = _pg_settings(tmp_path)
     engine = create_db_engine(_PG_URL)
     r_client = redis.Redis.from_url(_REDIS_URL, decode_responses=True)
     redis_key = "apipilot:ci:data_check:smoke"
@@ -491,22 +497,151 @@ def test_pg_redis_data_checker_readonly_and_batch_delete_for_update() -> None:
         assert redis_self_errors and redis_self_results[0]["passed"] is False
         assert "platform Redis" in redis_self_errors[0]
 
-        # 5. PostgreSQL FOR UPDATE 行锁清理套件失效用例引用（与 batch-delete 同构）
-        with factory() as db:
-            locked_suites = db.scalars(
-                select(TestSuite)
-                .where(TestSuite.project_id == proj_id)
-                .with_for_update()
-            ).all()
-            assert len(locked_suites) == 1
-            for s in locked_suites:
-                s.case_ids = [cid for cid in (s.case_ids or []) if cid != c1_id]
-            db.commit()
+        # 5. 真实 batch-delete 路由触发 PostgreSQL FOR UPDATE 行锁与并发写入顺序化
+        (tmp_path / "cases").mkdir(parents=True, exist_ok=True)
+        captured_sql: list[str] = []
+        captured_sql_lock = threading.Lock()
+        delete_thread_id: dict[str, int] = {}
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+        update_blocked = threading.Event()
+        session2_done = threading.Event()
+
+        def _on_before_cursor_execute(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            _parameters: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            if delete_thread_id.get("id") == threading.get_ident():
+                with captured_sql_lock:
+                    captured_sql.append(statement)
+                return
+            if (
+                not release_lock.is_set()
+                and "UPDATE TEST_SUITES" in statement.upper()
+            ):
+                update_blocked.set()
+
+        def _on_after_cursor_execute(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            _parameters: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            if (
+                not lock_acquired.is_set()
+                and delete_thread_id.get("id") == threading.get_ident()
+                and "FOR UPDATE" in statement.upper()
+            ):
+                lock_acquired.set()
+                release_lock.wait(timeout=10.0)
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": f"/api/v1/projects/{proj_id}/cases/batch-delete",
+                "headers": [],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("testserver", 80),
+                "client": ("127.0.0.1", 12345),
+            }
+        )
+        principal = AuthPrincipal(
+            user_id=None,
+            username="pg-ci",
+            is_superadmin=True,
+            auth_method="jwt",
+        )
+        delete_payload = TestCaseBatchDeleteRequest(case_ids=[c1_id])
+        delete_response: list[Any] = []
+        session2_observed: list[list[int]] = []
+        thread_errors: list[Exception] = []
+
+        def _run_batch_delete() -> None:
+            delete_thread_id["id"] = threading.get_ident()
+            try:
+                with factory() as db:
+                    delete_response.append(
+                        batch_delete_cases(
+                            pid=proj_id,
+                            payload=delete_payload,
+                            request=request,
+                            db=db,
+                            settings=settings,
+                            principal=principal,
+                        )
+                    )
+            except Exception as exc:
+                thread_errors.append(exc)
+
+        def _run_concurrent_update() -> None:
+            try:
+                with factory() as db2:
+                    suite2 = db2.get(TestSuite, suite_id)
+                    assert suite2 is not None
+                    suite2.name = "DC ForUpdate Suite Concurrent"
+                    db2.commit()
+                    db2.refresh(suite2)
+                    session2_observed.append(list(suite2.case_ids or []))
+            except Exception as exc:
+                thread_errors.append(exc)
+            finally:
+                session2_done.set()
+
+        t_delete = threading.Thread(target=_run_batch_delete, daemon=True)
+        t_update = threading.Thread(target=_run_concurrent_update, daemon=True)
+        delete_started = False
+        update_started = False
+        event.listen(engine, "before_cursor_execute", _on_before_cursor_execute)
+        event.listen(engine, "after_cursor_execute", _on_after_cursor_execute)
+        try:
+            t_delete.start()
+            delete_started = True
+            assert lock_acquired.wait(timeout=10.0), "应用事务未执行 SELECT ... FOR UPDATE"
+            t_update.start()
+            update_started = True
+            assert update_blocked.wait(timeout=10.0), "第二 Session 未发起并发更新"
+            assert not session2_done.is_set(), "第二 Session 被行锁阻塞前已提前完成"
+            release_lock.set()
+        finally:
+            release_lock.set()
+            if delete_started:
+                t_delete.join(timeout=10.0)
+            if update_started:
+                t_update.join(timeout=10.0)
+            event.remove(engine, "before_cursor_execute", _on_before_cursor_execute)
+            event.remove(engine, "after_cursor_execute", _on_after_cursor_execute)
+        assert not t_delete.is_alive()
+        assert not t_update.is_alive()
+        assert thread_errors == [], thread_errors
+        assert len(delete_response) == 1
+        resp = delete_response[0]
+        assert resp.deleted == 1
+        assert resp.case_ids == [c1_id]
+        assert resp.suites_updated == 1
+        with captured_sql_lock:
+            sql_snapshot = list(captured_sql)
+        assert any(
+            "FOR UPDATE" in statement.upper() and "TEST_SUITES" in statement.upper()
+            for statement in sql_snapshot
+        ), f"未捕获到真实 FOR UPDATE 行锁 SQL: {sql_snapshot}"
+        assert update_blocked.is_set()
+        assert session2_observed == [[c2_id]]
 
         with factory() as db:
             refreshed = db.get(TestSuite, suite_id)
             assert refreshed is not None
-            assert refreshed.case_ids == [c2_id]
+            assert list(refreshed.case_ids or []) == [c2_id]
+            assert refreshed.name == "DC ForUpdate Suite Concurrent"
+            assert db.get(TestCase, c1_id) is None
+            assert db.get(TestCase, c2_id) is not None
     finally:
         r_client.delete(redis_key)
         r_client.close()

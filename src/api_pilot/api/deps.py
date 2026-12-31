@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Iterator
+import logging
+from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from typing import Annotated, Any
 
@@ -14,11 +15,13 @@ from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import get_db, run_in_db_thread
-from api_pilot.core.llm_client import LLMClient
+from api_pilot.core.llm_client import LLMClient, LLMClientError
 from api_pilot.core.redis_coord import get_coordinator
+from api_pilot.core.sec.redact import redact_inline_secret_text
 from api_pilot.core.security import parse_csv_list
 from api_pilot.models import Project
 from api_pilot.schemas.auth import ProjectRole
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
 from api_pilot.services.auth_service import (
     AuthPrincipal,
     assert_project_role,
@@ -26,14 +29,41 @@ from api_pilot.services.auth_service import (
     resolve_bearer_principal,
 )
 
+logger = logging.getLogger(__name__)
+
+_DEFAULT_SERVER_ERROR_DETAIL = "Internal server error"
+_SENSITIVE_5XX_ERROR_MARKERS = ("traceback", "stderr", "stdout")
+
 
 def escape_like(value: str) -> str:
     """转义 LIKE 通配符，防止用户输入触发意外模糊匹配。"""
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _is_valid_db_id(obj_id: Any) -> bool:
+    """校验主键位于 DB Integer 主键正数范围内，防止超大整数绑定溢出触发 500。"""
+    return (
+        isinstance(obj_id, int)
+        and not isinstance(obj_id, bool)
+        and 1 <= obj_id <= MAX_DB_INT32_ID
+    )
+
+
+def _should_redact_5xx_detail(exc: Exception) -> bool:
+    """仅对含子进程 stderr/stdout/traceback 的 5xx 异常隐藏原始消息，兼容既有 502/503 文案。"""
+    if isinstance(exc, RuntimeError) and not isinstance(exc, LLMClientError):
+        return True
+    lowered = str(exc).lower()
+    return any(marker in lowered for marker in _SENSITIVE_5XX_ERROR_MARKERS)
+
+
 def get_or_404[T](db: Session, model: type[T], obj_id: int, label: str) -> T:
-    """按主键读取 ORM 对象，不存在时抛出标准 HTTP 404。"""
+    """按主键读取 ORM 对象，越界或不存在时抛出标准 HTTP 404。"""
+    if not _is_valid_db_id(obj_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
     obj = db.get(model, obj_id)
     if obj is None:
         raise HTTPException(
@@ -44,7 +74,12 @@ def get_or_404[T](db: Session, model: type[T], obj_id: int, label: str) -> T:
 
 
 def get_opaque_or_404[T](db: Session, model: type[T], obj_id: int) -> T:
-    """按主键读取资源；不存在时返回统一防枚举 404（绝不回显资源 ID）。"""
+    """按主键读取资源；越界或不存在时统一返回防枚举 404（绝不回显资源 ID）。"""
+    if not _is_valid_db_id(obj_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
     obj = db.get(model, obj_id)
     if obj is None:
         raise HTTPException(
@@ -81,17 +116,19 @@ def paginate_scalars[T](
     """统一执行 count + 分页查询并写入 X-Total-Count 响应头。"""
     total = int(db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0)
     response.headers["X-Total-Count"] = str(total)
+    if offset < 0 or offset > MAX_DB_INT32_ID or limit < 0 or limit > MAX_DB_INT32_ID:
+        return []
     return list(db.scalars(stmt.limit(limit).offset(offset)).all())
 
 
 @contextmanager
 def map_domain_errors(
-    mapping: dict[type[BaseException], int],
+    mapping: Mapping[type[BaseException], int | tuple[int, str]],
     *,
     dynamic_status_types: tuple[type[BaseException], ...] = (),
     default_status: int = status.HTTP_502_BAD_GATEWAY,
 ) -> Iterator[None]:
-    """将领域异常统一映射为 HTTPException，消除路由层重复 try...except 瀑布。"""
+    """将领域异常统一映射为 HTTPException；5xx 默认脱敏并记录服务端日志。"""
     try:
         yield
     except HTTPException:
@@ -101,21 +138,43 @@ def map_domain_errors(
         # 按 MRO 最具体子类优先匹配（同类同时存在时显式 mapping 优先于 dynamic_status_types）
         best_rank: int | None = None
         best_code: int | None = None
-        for exc_cls, code in mapping.items():
+        best_detail: str | None = None
+        for exc_cls, spec in mapping.items():
             if isinstance(exc, exc_cls):
                 rank = mro.index(exc_cls)
                 if best_rank is None or rank < best_rank:
                     best_rank = rank
-                    best_code = code
+                    if isinstance(spec, tuple):
+                        best_code, best_detail = spec
+                    else:
+                        best_code = spec
+                        best_detail = None
         for exc_cls in dynamic_status_types:
             if isinstance(exc, exc_cls):
                 rank = mro.index(exc_cls)
                 if best_rank is None or rank < best_rank:
                     best_rank = rank
                     best_code = getattr(exc, "status_code", default_status)
-        if best_code is not None:
-            raise HTTPException(status_code=best_code, detail=str(exc)) from exc
-        raise
+                    best_detail = None
+        if best_code is None:
+            raise
+        if best_code >= 500:
+            logger.error(
+                "Domain error %s mapped to HTTP %d: %s",
+                type(exc).__name__,
+                best_code,
+                redact_inline_secret_text(str(exc))[:1000],
+            )
+            if best_detail is not None:
+                detail = best_detail
+            elif best_code == status.HTTP_500_INTERNAL_SERVER_ERROR:
+                detail = _DEFAULT_SERVER_ERROR_DETAIL
+            elif _should_redact_5xx_detail(exc):
+                detail = _DEFAULT_SERVER_ERROR_DETAIL
+            else:
+                detail = str(exc)
+            raise HTTPException(status_code=best_code, detail=detail) from exc
+        raise HTTPException(status_code=best_code, detail=str(exc)) from exc
 
 
 def get_llm_client(settings: Annotated[Settings, Depends(get_settings)]) -> LLMClient:
@@ -155,7 +214,7 @@ def get_current_principal(
             )
         principal = resolve_bearer_principal(db, parts[1], settings=settings)
         if (
-            principal.auth_method == "jwt"
+            principal.auth_method in {"jwt", "api_token"}
             and principal.must_change_password
             and request.url.path not in _MUST_CHANGE_PASSWORD_ALLOWLIST
         ):
@@ -184,6 +243,11 @@ def require_superadmin(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> AuthPrincipal:
     """Ensure the authenticated caller holds platform superadmin privileges."""
+    if principal.auth_method == "api_token":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="API tokens are not allowed for superadmin governance endpoints",
+        )
     if not principal.is_superadmin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -260,7 +324,7 @@ async def get_current_principal_detached(
             lambda db: resolve_bearer_principal(db, raw_token, settings=settings),
         )
         if (
-            principal.auth_method == "jwt"
+            principal.auth_method in {"jwt", "api_token"}
             and principal.must_change_password
             and request.url.path not in _MUST_CHANGE_PASSWORD_ALLOWLIST
         ):
@@ -301,6 +365,11 @@ async def require_superadmin_detached(
         settings=settings,
         authorization=authorization,
     )
+    if principal.auth_method == "api_token":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="API tokens are not allowed for superadmin governance endpoints",
+        )
     if not principal.is_superadmin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

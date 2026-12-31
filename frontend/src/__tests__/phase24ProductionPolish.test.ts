@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
-import { apiClient, ApiClientError } from '@/api/client';
+import { classifyAuthStorageSyncEvent } from '@/App.vue';
+import { AUTH_TOKEN_STORAGE_KEY, apiClient, ApiClientError } from '@/api/client';
 import { exportEnvironmentsYaml } from '@/api/environments';
 import { exportProjectBundle } from '@/api/projects';
 import type { AiGenerationJobRead } from '@/api/types';
@@ -175,7 +176,7 @@ describe('Phase 24 frontend production polish', () => {
     await Promise.all([p1, p2]);
   });
 
-  it('clearAllQuickDebugStorage is safe without sessionStorage and storage filter ignores unrelated keys', () => {
+  it('clearAllQuickDebugStorage is safe without sessionStorage and production auth sync classifies logout/resync/ignore', () => {
     const origDesc = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
     Object.defineProperty(globalThis, 'sessionStorage', { value: undefined, configurable: true });
     try {
@@ -186,14 +187,47 @@ describe('Phase 24 frontend production polish', () => {
       }
     }
 
-    // 与 App.vue handleStorageEvent 保持同一判定契约：仅 authEnabled 且令牌键被移除或清空 storage 触发登出
-    const shouldLogout = (authEnabled: boolean, key: string | null, newValue: string | null) =>
-      authEnabled && ((key === 'apipilot_access_token' && !newValue) || key === null);
-    expect(shouldLogout(true, 'apipilot_theme_dark', null)).toBe(false);
-    expect(shouldLogout(true, 'apipilot_access_token', 'new-tok')).toBe(false);
-    expect(shouldLogout(false, 'apipilot_access_token', null)).toBe(false);
-    expect(shouldLogout(true, 'apipilot_access_token', null)).toBe(true);
-    expect(shouldLogout(true, null, null)).toBe(true);
+    // 直接验证 App.vue handleStorageEvent 共用的生产函数：清空 token/整库登出、令牌替换重同步、其余忽略
+    const authContext = { authEnabled: true, currentToken: 'token-current' };
+    expect(
+      classifyAuthStorageSyncEvent(
+        { key: AUTH_TOKEN_STORAGE_KEY, newValue: null },
+        authContext,
+      ),
+    ).toBe('logout');
+    expect(
+      classifyAuthStorageSyncEvent({ key: AUTH_TOKEN_STORAGE_KEY, newValue: '' }, authContext),
+    ).toBe('logout');
+    expect(classifyAuthStorageSyncEvent({ key: null, newValue: null }, authContext)).toBe(
+      'logout',
+    );
+    expect(
+      classifyAuthStorageSyncEvent(
+        { key: AUTH_TOKEN_STORAGE_KEY, newValue: 'token-replaced' },
+        authContext,
+      ),
+    ).toBe('resync');
+    expect(
+      classifyAuthStorageSyncEvent(
+        { key: AUTH_TOKEN_STORAGE_KEY, newValue: 'token-current' },
+        authContext,
+      ),
+    ).toBe('ignore');
+    expect(
+      classifyAuthStorageSyncEvent({ key: 'apipilot_theme_dark', newValue: null }, authContext),
+    ).toBe('ignore');
+    expect(
+      classifyAuthStorageSyncEvent(
+        { key: AUTH_TOKEN_STORAGE_KEY, newValue: null },
+        { ...authContext, authEnabled: false },
+      ),
+    ).toBe('ignore');
+    expect(
+      classifyAuthStorageSyncEvent(
+        { key: AUTH_TOKEN_STORAGE_KEY, newValue: 'token-replaced' },
+        { ...authContext, sameStorageArea: false },
+      ),
+    ).toBe('ignore');
   });
 
   it('useAiJobsStore stops polling immediately on ApiClientError 403', async () => {

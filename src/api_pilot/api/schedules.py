@@ -33,6 +33,7 @@ from api_pilot.schemas.schedule import (
     ScheduleRead,
     ScheduleUpdate,
 )
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
 from api_pilot.schemas.test_suite import TestSuiteRunResponse
 from api_pilot.services.auth_service import (
     AuthPrincipal,
@@ -54,6 +55,15 @@ from api_pilot.services.scheduler_service import (
 )
 
 router = APIRouter(tags=["schedules"])
+
+
+def _ensure_valid_db_id(value: int) -> None:
+    """越界主键直接返回防枚举 404，杜绝超大整型进入 SQLite/PostgreSQL 绑定。"""
+    if value < 1 or value > MAX_DB_INT32_ID:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
 
 
 @router.get("/projects/{pid}/schedules", response_model=list[ScheduleRead])
@@ -96,6 +106,7 @@ async def test_project_schedule_notify(
     def _authorize_and_resolve_url(db: Session) -> str:
         require_project_access(db, principal, pid, min_role="maintainer")
         if payload.schedule_id is not None:
+            _ensure_valid_db_id(payload.schedule_id)
             sched = db.get(RegressionSchedule, payload.schedule_id)
             if sched is None or sched.project_id != pid:
                 raise HTTPException(
@@ -216,7 +227,10 @@ def create_project_schedule(
 ) -> RegressionSchedule:
     """创建项目下的定时回归任务（maintainer+）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
-    with map_domain_errors({ScheduleValidationError: status.HTTP_400_BAD_REQUEST}):
+    with map_domain_errors({
+        ScheduleNotFoundError: status.HTTP_404_NOT_FOUND,
+        ScheduleValidationError: status.HTTP_400_BAD_REQUEST,
+    }):
         sched = create_schedule(
             db, project_id=pid, name=payload.name, suite_id=payload.suite_id,
             env_id=payload.env_id, cron_expr=payload.cron_expr, timezone=payload.timezone,
@@ -234,6 +248,22 @@ def create_project_schedule(
         request=request,
     )
     return sched
+
+
+@router.get("/schedules/{sid}", response_model=ScheduleRead)
+def get_project_schedule(
+    sid: int,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> ScheduleRead:
+    """查询单个定时回归任务详情（viewer+；只读成员脱敏 Webhook 凭证）。"""
+    sched = get_opaque_or_404(db, RegressionSchedule, sid)
+    require_project_access(db, principal, sched.project_id, min_role="viewer")
+    item = ScheduleRead.model_validate(sched)
+    role = get_effective_project_role(db, principal, sched.project_id)
+    if role == "viewer" and item.notify_webhook_url:
+        item.notify_webhook_url = mask_webhook_url(item.notify_webhook_url)
+    return item
 
 
 @router.put("/schedules/{sid}", response_model=ScheduleRead)

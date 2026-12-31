@@ -8,9 +8,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api_pilot.schemas.test_case import (
+    MAX_DB_INT32_ID,
     CaseType,
     CoverageLevel,
     LoadProfile,
+    PositiveInt32,
     _normalize_optional_text_list,
 )
 
@@ -39,7 +41,7 @@ AiJobStage = Literal[
 class BatchGenerateEndpointsRequest(BaseModel):
     """多选接口受控并发异步批量生成请求载荷。"""
 
-    endpoint_ids: list[int] = Field(min_length=1)
+    endpoint_ids: list[PositiveInt32] = Field(min_length=1)
     strategies: list[CaseType] | None = None
     available_vars: list[str] = Field(default_factory=list)
     coverage_level: CoverageLevel = "standard"
@@ -48,11 +50,11 @@ class BatchGenerateEndpointsRequest(BaseModel):
     load_profile: LoadProfile | None = None
     business_rules: list[str] = Field(default_factory=list)
     role_matrix: list[str] = Field(default_factory=list)
-    env_id: int | None = None
+    env_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
     default_auth_profile: str | None = Field(default=None, max_length=64)
     probe: bool = True
     probe_unsafe_methods: bool = False
-    llm_config_id: int | None = None
+    llm_config_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
     save: bool = True
     concurrency: int | None = Field(default=None, ge=1, le=10)
     create_suite: bool = False
@@ -85,12 +87,12 @@ class BatchGenerateEndpointsRequest(BaseModel):
 class AiGenerationJobItemSummary(BaseModel):
     """批量任务中单个接口的生成明细摘要。"""
 
-    endpoint_id: int
+    endpoint_id: int = Field(ge=1, le=MAX_DB_INT32_ID)
     method: str
     path: str
     status: Literal["completed", "failed", "cancelled"]
     cases_count: int = 0
-    saved_case_ids: list[int] = Field(default_factory=list)
+    saved_case_ids: list[PositiveInt32] = Field(default_factory=list)
     dropped_count: int = 0
     warnings_count: int = 0
     error_msg: str | None = None
@@ -101,9 +103,9 @@ class AiGenerationJobRead(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
-    project_id: int
-    created_by: int | None = None
+    id: int = Field(ge=1, le=MAX_DB_INT32_ID)
+    project_id: int = Field(ge=1, le=MAX_DB_INT32_ID)
+    created_by: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
     job_type: AiJobType
     title: str
     status: AiJobStatus

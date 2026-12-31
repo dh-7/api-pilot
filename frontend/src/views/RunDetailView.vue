@@ -37,6 +37,9 @@ export interface RunDetailStateGuardDeps {
     query: RunDetailResultQuery,
   ) => Promise<{ items: CaseResultRecord[]; total: number }>;
   listEnvironments: (pid: number) => Promise<EnvironmentRecord[]>;
+  compareRun?: (rid: number) => Promise<RunComparisonRecord>;
+  isPolling?: () => boolean;
+  hasRunDetail?: () => boolean;
   caseResultsLoading?: Ref<boolean>;
   notify?: { error?: (message: string) => void };
 }
@@ -59,6 +62,7 @@ export function createRunDetailStateGuards(deps: RunDetailStateGuardDeps) {
   let repairLoadSeq = 0;
   let resultsPageSeq = 0;
   let envLoadSeq = 0;
+  let comparisonSeq = 0;
   let activeRepairCaseId: number | null = null;
 
   const statusFilter = vueRef<RunResultStatusFilter>('all');
@@ -180,9 +184,32 @@ export function createRunDetailStateGuards(deps: RunDetailStateGuardDeps) {
     }
   }
 
+  async function loadComparison(): Promise<void> {
+    const reqRid = deps.getRid();
+    if (
+      !Number.isInteger(reqRid) ||
+      reqRid <= 0 ||
+      deps.isPolling?.() === true ||
+      deps.hasRunDetail?.() === false ||
+      !deps.compareRun
+    ) {
+      return;
+    }
+    const seq = ++comparisonSeq;
+    try {
+      const res = await deps.compareRun(reqRid);
+      if (seq !== comparisonSeq || deps.getRid() !== reqRid) return;
+      comparison.value = res;
+    } catch {
+      if (seq !== comparisonSeq || deps.getRid() !== reqRid) return;
+      comparison.value = null;
+    }
+  }
+
   function resetForRunChange(): void {
     resultsPageSeq += 1;
     repairLoadSeq += 1;
+    comparisonSeq += 1;
     activeRepairCaseId = null;
     drawerVisible.value = false;
     selectedResultId.value = null;
@@ -213,6 +240,7 @@ export function createRunDetailStateGuards(deps: RunDetailStateGuardDeps) {
     loadRepairAndRevisions,
     loadCaseResultsPage,
     loadEnvironments,
+    loadComparison,
     resetForRunChange,
   };
 }
@@ -229,6 +257,7 @@ import {
   NDrawer,
   NDrawerContent,
   NDropdown,
+  NPopconfirm,
   NProgress,
   NRadioButton,
   NRadioGroup,
@@ -348,6 +377,7 @@ const {
   loadRepairAndRevisions,
   loadCaseResultsPage,
   loadEnvironments,
+  loadComparison,
   resetForRunChange,
 } = createRunDetailStateGuards({
   getPid: () => pid.value,
@@ -359,6 +389,9 @@ const {
   listCaseRevisions,
   listRunCaseResults,
   listEnvironments,
+  compareRun,
+  isPolling: () => isPolling.value,
+  hasRunDetail: () => Boolean(runDetail.value),
   caseResultsLoading,
   notify: { error: (msg) => message.error(msg) },
 });
@@ -646,20 +679,6 @@ const canRerunIncomplete = computed<boolean>(() => {
     runDetail.value.status === 'interrupted'
   );
 });
-
-async function loadComparison(): Promise<void> {
-  const reqRid = rid.value;
-  if (!Number.isInteger(reqRid) || reqRid <= 0 || isPolling.value || !runDetail.value) {
-    return;
-  }
-  try {
-    const res = await compareRun(reqRid);
-    if (rid.value !== reqRid) return;
-    comparison.value = res;
-  } catch {
-    if (rid.value === reqRid) comparison.value = null;
-  }
-}
 
 async function handleRerunIncomplete(): Promise<void> {
   await runAction(
@@ -1218,35 +1237,53 @@ onMounted(() => {
                     >
                       {{ prop.status }}
                     </NTag>
-                    <NButton
+                    <NPopconfirm
                       v-if="prop.status === 'draft' || prop.status === 'verification_failed'"
-                      size="tiny"
-                      type="info"
-                      secondary
-                      :loading="repairLoading"
-                      @click="handleVerifyProposal(prop)"
+                      @positive-click="handleVerifyProposal(prop)"
                     >
-                      隔离验证
-                    </NButton>
-                    <NButton
+                      <template #trigger>
+                        <NButton
+                          size="tiny"
+                          type="info"
+                          secondary
+                          :loading="repairLoading"
+                        >
+                          隔离验证
+                        </NButton>
+                      </template>
+                      确认在所选环境执行隔离回归验证？该操作会向目标环境发送回放请求。
+                    </NPopconfirm>
+                    <NPopconfirm
                       v-if="prop.status === 'verified'"
-                      size="tiny"
-                      type="success"
-                      :loading="repairLoading"
-                      @click="handleApplyProposal(prop)"
+                      @positive-click="handleApplyProposal(prop)"
                     >
-                      确认应用
-                    </NButton>
-                    <NButton
+                      <template #trigger>
+                        <NButton
+                          size="tiny"
+                          type="success"
+                          :loading="repairLoading"
+                        >
+                          确认应用
+                        </NButton>
+                      </template>
+                      确认应用提案 #{{ prop.id }}？将更新用例并归档原版本（可随时回滚）。
+                    </NPopconfirm>
+                    <NPopconfirm
                       v-if="prop.status !== 'applied' && prop.status !== 'rejected'"
-                      size="tiny"
-                      type="error"
-                      quaternary
-                      :loading="repairLoading"
-                      @click="handleRejectProposal(prop)"
+                      @positive-click="handleRejectProposal(prop)"
                     >
-                      拒绝
-                    </NButton>
+                      <template #trigger>
+                        <NButton
+                          size="tiny"
+                          type="error"
+                          quaternary
+                          :loading="repairLoading"
+                        >
+                          拒绝
+                        </NButton>
+                      </template>
+                      确认拒绝提案 #{{ prop.id }}？
+                    </NPopconfirm>
                   </NSpace>
                 </template>
                 <pre class="diff-block">{{ prop.unified_diff || '(无文本差异)' }}</pre>
@@ -1257,16 +1294,22 @@ onMounted(() => {
                   历史版本快照 ({{ caseRevisions.length }})
                 </div>
                 <NSpace :size="6" wrap>
-                  <NButton
+                  <NPopconfirm
                     v-for="rev in caseRevisions"
                     :key="rev.id"
-                    size="tiny"
-                    secondary
-                    :loading="repairLoading"
-                    @click="handleRollbackRevision(rev)"
+                    @positive-click="handleRollbackRevision(rev)"
                   >
-                    回滚至 v{{ rev.version }} ({{ rev.source }})
-                  </NButton>
+                    <template #trigger>
+                      <NButton
+                        size="tiny"
+                        secondary
+                        :loading="repairLoading"
+                      >
+                        回滚至 v{{ rev.version }} ({{ rev.source }})
+                      </NButton>
+                    </template>
+                    确认回滚至 v{{ rev.version }}？当前版本将自动归档。
+                  </NPopconfirm>
                 </NSpace>
               </div>
             </NSpace>

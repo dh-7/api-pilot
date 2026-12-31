@@ -41,6 +41,7 @@ from api_pilot.schemas import (
 from api_pilot.schemas.ai_job import AiGenerationJobRead
 from api_pilot.schemas.auth import ProjectRole
 from api_pilot.schemas.schedule import ProjectFlakyReport, ProjectTrendsReport
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
 from api_pilot.services import (
     CaseResultNotFoundError,
     InvalidCaseDiagnosisStateError,
@@ -73,6 +74,10 @@ from api_pilot.services.runner_service import prepare_suite_run_for_dispatch
 
 router = APIRouter(tags=["runs"])
 _DEFAULT_SCHEDULE_SUITE_RUN_ASYNC = create_and_schedule_suite_run_async
+_ALLOWED_CASE_RESULT_STATUSES = frozenset(
+    {"passed", "failed", "error", "skipped", "pending", "running"}
+)
+_MAX_STATUS_FILTER_SEGMENTS = 10
 
 
 _RUN_ERRORS: dict[type[BaseException], int] = {
@@ -89,6 +94,15 @@ _RUN_ERRORS: dict[type[BaseException], int] = {
     InvalidCaseDiagnosisStateError: status.HTTP_400_BAD_REQUEST,
     AiJobValidationError: status.HTTP_400_BAD_REQUEST,
 }
+
+
+def _ensure_valid_db_id(value: int) -> None:
+    """越界主键直接返回防枚举 404，杜绝超大整型进入 SQLite/PostgreSQL 绑定。"""
+    if value < 1 or value > MAX_DB_INT32_ID:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
 
 
 def _assert_run_project_access(
@@ -118,6 +132,7 @@ def get_run_detail(
     ] = True,
 ) -> TestRun | TestRunDetailRead:
     """Fetch a test run summary and optionally its per-case execution results (viewer+)."""
+    _ensure_valid_db_id(rid)
     if include_results:
         stmt = (
             select(TestRun)
@@ -166,24 +181,31 @@ def list_run_case_results(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     result_status: Annotated[
         str | None,
-        Query(alias="status", description="Filter by status (supports comma-separated values)"),
+        Query(
+            alias="status",
+            max_length=200,
+            description="Filter by status (supports comma-separated values)",
+        ),
     ] = None,
     diagnosis_category: Annotated[
         str | None,
-        Query(description="Filter by AI diagnosis category"),
+        Query(max_length=200, description="Filter by AI diagnosis category"),
     ] = None,
     keyword: Annotated[
         str | None,
-        Query(description="Substring filter on case_name or error_msg"),
+        Query(max_length=200, description="Substring filter on case_name or error_msg"),
     ] = None,
     include_payload: Annotated[
         bool,
         Query(description="Include full actual_request and actual_response JSON"),
     ] = False,
     limit: Annotated[int, Query(ge=1, le=200, description="Page size")] = 50,
-    offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
+    offset: Annotated[
+        int, Query(ge=0, le=MAX_DB_INT32_ID, description="Pagination offset")
+    ] = 0,
 ) -> list[CaseResultRead]:
     """Paginated case results query for a run with optional lazy payload loading (viewer+)."""
+    _ensure_valid_db_id(rid)
     test_run = db.get(TestRun, rid)
     if test_run is None:
         raise HTTPException(
@@ -194,7 +216,22 @@ def list_run_case_results(
 
     filters: list[Any] = [CaseResult.run_id == rid]
     if result_status:
-        parts = [p.strip() for p in result_status.split(",") if p.strip()]
+        raw_segments = result_status.split(",")
+        if len(raw_segments) > _MAX_STATUS_FILTER_SEGMENTS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="status filter accepts at most 10 comma-separated values",
+            )
+        parts = [p.strip() for p in raw_segments if p.strip()]
+        invalid = [p for p in parts if p not in _ALLOWED_CASE_RESULT_STATUSES]
+        if invalid:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    "Invalid status filter; allowed: "
+                    + ", ".join(sorted(_ALLOWED_CASE_RESULT_STATUSES))
+                ),
+            )
         if len(parts) == 1:
             filters.append(CaseResult.status == parts[0])
         elif len(parts) > 1:
@@ -288,9 +325,12 @@ def list_project_runs(
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     limit: Annotated[int | None, Query(ge=1, le=500, description="Page size")] = None,
-    offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
+    offset: Annotated[
+        int, Query(ge=0, le=MAX_DB_INT32_ID, description="Pagination offset")
+    ] = 0,
 ) -> list[TestRun]:
     """List historical test runs for a project ordered by run ID descending (viewer+)."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     stmt = (
         select(TestRun)
@@ -310,6 +350,7 @@ def get_project_analytics_trends(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> ProjectTrendsReport:
     """获取项目历史执行通过率与耗时趋势分析报告（viewer+）。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     return get_project_trends(db, pid, days=days, limit=limit)
 
@@ -323,6 +364,7 @@ def get_project_analytics_flaky(
     min_runs: Annotated[int, Query(ge=1, le=20)] = 2,
 ) -> ProjectFlakyReport:
     """获取项目 Flaky 不稳定用例排行榜（viewer+）。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     return get_project_flaky_cases(db, pid, limit=limit, min_runs=min_runs)
 
@@ -335,6 +377,7 @@ def cancel_run(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestRun:
     """Cancel a pending or running test suite execution batch (maintainer+)."""
+    _ensure_valid_db_id(rid)
     test_run = db.get(TestRun, rid)
     if test_run is None:
         raise HTTPException(
@@ -358,6 +401,8 @@ async def rerun_incomplete_run(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal_detached)],
 ) -> TestSuiteRunResponse:
     """仅重跑指定批次中失败/异常/跳过的用例，并自动补齐所需 setup 与 depends_on 前置用例。"""
+    _ensure_valid_db_id(rid)
+
     def _prepare(
         db: Session,
     ) -> tuple[
@@ -555,6 +600,7 @@ async def diagnose_run_failed(
     payload: Annotated[DiagnoseFailedRequest | None, Body()] = None,
 ) -> RunBatchDiagnoseResponse:
     """Batch-diagnose all failed/error CaseResults in a finished run (maintainer+)."""
+    _ensure_valid_db_id(rid)
     test_run = db.get(TestRun, rid)
     if test_run is None:
         raise HTTPException(
@@ -631,6 +677,7 @@ def _load_finished_run_for_report(
     principal: AuthPrincipal,
     rid: int,
 ) -> tuple[TestRun, str | None, str | None]:
+    _ensure_valid_db_id(rid)
     stmt = (
         select(TestRun)
         .options(selectinload(TestRun.case_results))
@@ -682,6 +729,9 @@ def compare_run_with_baseline(
     base_run_id: Annotated[int | None, Query()] = None,
 ) -> RunComparisonRead:
     """对比当前运行批次与同测试集上一终态批次（或指定 base_run_id）的回归差异。"""
+    _ensure_valid_db_id(rid)
+    if base_run_id is not None:
+        _ensure_valid_db_id(base_run_id)
     test_run = db.scalar(
         select(TestRun).options(selectinload(TestRun.case_results)).where(TestRun.id == rid)
     )

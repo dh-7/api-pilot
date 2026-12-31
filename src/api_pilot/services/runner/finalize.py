@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -489,7 +490,7 @@ def finalize_incomplete_run(
     terminal_status: str,
     skip_reason_msg: str,
     planned_items: list[dict[str, Any]] | None = None,
-    expected_status: str | None = None,
+    expected_status: str | Collection[str] | None = "running",
     expected_worker_id: str | None = None,
     require_expired_before: datetime | None = None,
 ) -> bool:
@@ -502,9 +503,18 @@ def finalize_incomplete_run(
             TestRun.status.notin_(list(_TERMINAL_RUN_STATUSES)),
         ]
         if expected_status is not None:
-            conds.append(TestRun.status == expected_status)
+            if isinstance(expected_status, str):
+                conds.append(TestRun.status == expected_status)
+            else:
+                conds.append(TestRun.status.in_(tuple(expected_status)))
         if expected_worker_id is not None:
-            conds.append(TestRun.worker_id == expected_worker_id)
+            conds.append(
+                or_(
+                    TestRun.worker_id.is_(None),
+                    TestRun.worker_id == "",
+                    TestRun.worker_id == expected_worker_id,
+                )
+            )
         if require_expired_before is not None:
             db_before = _db_time(session, require_expired_before)
             conds.append(TestRun.lease_expires_at.is_not(None))

@@ -33,8 +33,12 @@ from api_pilot.engine.extractor import (
     render_template,
 )
 from api_pilot.engine.http_transport import (
+    _MAX_STREAM_EVENTS_JSON_TOTAL_BYTES,
+    _MAX_STREAM_FRAME_JSON_BYTES,
+    _MAX_STREAM_LAST_JSON_BYTES,
     _async_send_bounded_request,
     _bound_persisted_json,
+    _bound_stream_frame_json,
     _disable_cookie_persistence,
     _parse_response_cookies,
     _prepare_request_kwargs,
@@ -237,6 +241,7 @@ def _bound_ws_snapshot(
         return None
     truncated = bool(raw_ws.get("truncated", False))
     messages_out: list[dict[str, Any]] = []
+    ws_json_bytes_used = 0
     raw_messages = raw_ws.get("messages")
     if isinstance(raw_messages, list):
         if len(raw_messages) > _MAX_WS_STORED_MESSAGES:
@@ -250,7 +255,23 @@ def _bound_ws_snapshot(
                 item["data"] = msg_data[:_MAX_WS_MESSAGE_SNAPSHOT_CHARS]
                 truncated = True
             if item.get("json") is not None:
-                item["json"] = _bound_persisted_json(item["json"], str(msg_data or ""))
+                remaining_json = max(
+                    0,
+                    _MAX_STREAM_EVENTS_JSON_TOTAL_BYTES - ws_json_bytes_used,
+                )
+                bounded_json, used_json_bytes, json_truncated = (
+                    _bound_stream_frame_json(
+                        item["json"],
+                        str(msg_data or ""),
+                        max_bytes=_MAX_STREAM_FRAME_JSON_BYTES,
+                        remaining_bytes=remaining_json,
+                    )
+                )
+                item["json"] = bounded_json
+                ws_json_bytes_used += used_json_bytes
+                if json_truncated:
+                    item["json_truncated"] = True
+                    truncated = True
             messages_out.append(item)
     raw_concat = raw_ws.get("concat_text")
     concat_text = str(raw_concat) if raw_concat is not None else fallback_text
@@ -269,6 +290,16 @@ def _bound_ws_snapshot(
         if isinstance(raw_close, int) and not isinstance(raw_close, bool)
         else 1000
     )
+    bounded_last_json, _last_json_bytes, last_json_truncated = (
+        _bound_stream_frame_json(
+            raw_ws.get("last_json"),
+            concat_text,
+            max_bytes=_MAX_STREAM_LAST_JSON_BYTES,
+            remaining_bytes=_MAX_STREAM_LAST_JSON_BYTES,
+        )
+    )
+    if last_json_truncated:
+        truncated = True
     snapshot: dict[str, Any] = {
         "url": str(raw_ws.get("url") or ""),
         "subprotocol": raw_ws.get("subprotocol"),
@@ -277,7 +308,7 @@ def _bound_ws_snapshot(
         "truncated": truncated,
         "messages": messages_out,
         "concat_text": concat_text,
-        "last_json": _bound_persisted_json(raw_ws.get("last_json"), concat_text),
+        "last_json": bounded_last_json,
     }
     ttfb_ms = raw_ws.get("ttfb_ms")
     if isinstance(ttfb_ms, (int, float)) and not isinstance(ttfb_ms, bool):
@@ -1035,12 +1066,21 @@ def _build_case_response_result(
     )
     record_sensitive(local_sens)
 
+    persisted_json = (
+        _bound_persisted_json(
+            resp_json,
+            resp_text_full,
+            max_bytes=_MAX_STREAM_LAST_JSON_BYTES,
+        )
+        if (ws_result is not None or sse_runtime is not None)
+        else _bound_persisted_json(resp_json, resp_text_full)
+    )
     actual_resp: dict[str, Any] = {
         "status_code": resp_status,
         "headers": sanitize_response_headers_snapshot(
             resp_headers, mask_headers=mask_request_headers
         ),
-        "json": _bound_persisted_json(resp_json, resp_text_full),
+        "json": persisted_json,
         "text": resp_text_full[:_MAX_TEXT_PREVIEW],
         "duration_ms": duration_ms,
     }

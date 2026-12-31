@@ -365,6 +365,7 @@ def _apply_h16_template_func_prefix_repair(
     for field_name in (
         "path",
         "headers",
+        "cookies",
         "query",
         "json_body",
         "form_body",
@@ -377,6 +378,55 @@ def _apply_h16_template_func_prefix_repair(
         new_val = _rewrite_missing_dollar_funcs(old_val, repaired, unknown)
         if new_val != old_val:
             req_updates[field_name] = new_val
+
+    gql = spec.request.graphql
+    if gql is not None:
+        new_gql_query = _rewrite_missing_dollar_funcs(gql.query, repaired, unknown)
+        new_gql_vars = _rewrite_missing_dollar_funcs(gql.variables, repaired, unknown)
+        new_gql_op = _rewrite_missing_dollar_funcs(gql.operation_name, repaired, unknown)
+        if (
+            new_gql_query != gql.query
+            or new_gql_vars != gql.variables
+            or new_gql_op != gql.operation_name
+        ):
+            req_updates["graphql"] = gql.model_copy(
+                update={
+                    "query": new_gql_query,
+                    "variables": new_gql_vars,
+                    "operation_name": new_gql_op,
+                }
+            )
+
+    websocket = spec.request.websocket
+    if websocket is not None:
+        new_steps: list[Any] = []
+        ws_changed = False
+        for step in websocket.steps:
+            new_data = _rewrite_missing_dollar_funcs(step.data, repaired, unknown)
+            new_expect = _rewrite_missing_dollar_funcs(
+                step.expect_contains, repaired, unknown
+            )
+            if new_data != step.data or new_expect != step.expect_contains:
+                ws_changed = True
+                new_steps.append(
+                    step.model_copy(
+                        update={"data": new_data, "expect_contains": new_expect}
+                    )
+                )
+            else:
+                new_steps.append(step)
+        new_subprotocols = _rewrite_missing_dollar_funcs(
+            websocket.subprotocols, repaired, unknown
+        )
+        if new_subprotocols != websocket.subprotocols:
+            ws_changed = True
+        if ws_changed:
+            req_updates["websocket"] = websocket.model_copy(
+                update={
+                    "steps": new_steps,
+                    "subprotocols": new_subprotocols,
+                }
+            )
 
     new_assertions: list[AssertionRule] = []
     assert_changed = False

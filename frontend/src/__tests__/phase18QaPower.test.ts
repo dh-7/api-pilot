@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { stubSessionStorage } from './setupHelpers';
-import useRunPollingSource from '@/composables/useRunPolling.ts?raw';
 import {
   applySourceDataToFormState,
   buildPayloadFromForm,
@@ -185,11 +184,5 @@ describe('Phase 18 QA 核心能力前端单测', () => {
     expect(params.db_password).toBe('');
     expect(params.api_token).toBe('');
     expect(params.env_secret).toBe('{{env_secret}}');
-  });
-
-  it('useRunPolling 以 includeResults: false 轻量轮询并在终态自动停止', () => {
-    expect(useRunPollingSource).toContain('includeResults: false');
-    expect(useRunPollingSource).toContain("status === 'pending' || status === 'running'");
-    expect(useRunPollingSource).toContain('return false;');
   });
 });

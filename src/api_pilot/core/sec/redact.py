@@ -270,16 +270,15 @@ def mask_webhook_url(raw_url: str | None) -> str | None:
         return cleaned
     try:
         parts = urlsplit(cleaned)
+        if not parts.scheme or not parts.netloc:
+            return "***"
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        raw_port = parts.port
     except ValueError:
         return "***"
-    if not parts.scheme or not parts.netloc:
-        return "***"
-
-    # 剥离潜在 userinfo
-    host = parts.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    port_suffix = f":{parts.port}" if parts.port is not None else ""
+    port_suffix = f":{raw_port}" if raw_port is not None else ""
     safe_netloc = f"{host}{port_suffix}"
 
     # 脱敏 /hook/<token> 或最后一段长随机路径凭证
@@ -586,6 +585,7 @@ _INLINE_BEARER_OR_BASIC_RE = re.compile(
     r"(?i)\b(Bearer|Basic)\s+((?:\{\{[^{}]*\}\}|[^\s,'\";()\[\]{}])+)"
 )
 _INLINE_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
+_INLINE_AP_LIVE_TOKEN_RE = re.compile(r"\bap_live_[A-Za-z0-9_-]{8,}\b")
 _INLINE_URL_USERINFO_RE = re.compile(r"(://[^:/?#\s]*:)([^@/?#\s]+)(@)")
 _INLINE_AUTH_SCHEME_PREFIXES = frozenset({"bearer", "basic", "token", "apikey"})
 _INLINE_SAFE_AFTER_SCHEME_RE = re.compile(r"^\s+(?:\{\{[^{}]+\}\}(?:$|[\s,'\";}\]&])|\*{3,})")
@@ -949,6 +949,7 @@ def redact_inline_secret_text(text: str) -> str:
     out = _INLINE_MIXED_KV_SECRET_RE.sub(_replace_inline_mixed_kv_secret, out)
     out = _INLINE_BEARER_OR_BASIC_RE.sub(_replace_inline_bearer_or_basic, out)
     out = _INLINE_SK_KEY_RE.sub("***", out)
+    out = _INLINE_AP_LIVE_TOKEN_RE.sub("ap_live_***", out)
     out = _INLINE_KV_SECRET_RE.sub(_replace_inline_kv_secret, out)
     return out
 

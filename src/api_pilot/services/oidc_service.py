@@ -10,6 +10,7 @@ import re
 import secrets
 import threading
 import time
+import weakref
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
@@ -94,6 +95,9 @@ _OIDC_CACHE_LOCK = threading.Lock()
 _DISCOVERY_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _JWKS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _JWKS_FORCE_REFRESH_AT: dict[str, float] = {}
+_JWKS_REFRESH_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
 
 
 def clear_oidc_caches() -> None:
@@ -161,6 +165,27 @@ async def _fetch_oidc_discovery(
     return doc
 
 
+def _mark_jwks_refresh_failure(jwks_uri: str) -> None:
+    """记录失败冷却窗口，防止 IdP 故障期并发/重试刷新风暴。"""
+    with _OIDC_CACHE_LOCK:
+        _JWKS_FORCE_REFRESH_AT[jwks_uri] = time.monotonic()
+
+
+def _get_jwks_refresh_lock(jwks_uri: str) -> asyncio.Lock:
+    """按事件循环与 jwks_uri 分桶获取 single-flight 锁，避免跨 loop 复用 asyncio.Lock。"""
+    loop = asyncio.get_running_loop()
+    with _OIDC_CACHE_LOCK:
+        per_loop = _JWKS_REFRESH_LOCKS.get(loop)
+        if per_loop is None:
+            per_loop = {}
+            _JWKS_REFRESH_LOCKS[loop] = per_loop
+        lock = per_loop.get(jwks_uri)
+        if lock is None:
+            lock = asyncio.Lock()
+            per_loop[jwks_uri] = lock
+        return lock
+
+
 async def _fetch_oidc_jwks_keys(
     jwks_uri: str,
     settings: Settings,
@@ -171,42 +196,64 @@ async def _fetch_oidc_jwks_keys(
     now = time.monotonic()
     with _OIDC_CACHE_LOCK:
         cached = _JWKS_CACHE.get(jwks_uri)
-        if not force_refresh:
-            if cached is not None and (now - cached[0]) < _OIDC_META_CACHE_TTL_SECONDS:
-                return [dict(item) for item in cached[1]]
-        else:
-            last_forced = _JWKS_FORCE_REFRESH_AT.get(jwks_uri)
-            if (
-                cached is not None
-                and last_forced is not None
-                and (now - last_forced) < _JWKS_FORCE_REFRESH_COOLDOWN_SECONDS
-            ):
+        if not force_refresh and cached is not None:
+            if (now - cached[0]) < _OIDC_META_CACHE_TTL_SECONDS:
                 return [dict(item) for item in cached[1]]
 
-    try:
-        async with _build_oidc_http_client(settings, transport=transport) as client:
-            jwks_resp = await client.get(jwks_uri)
-    except httpx.HTTPError as exc:
-        raise OIDCAuthError(f"Failed to fetch OIDC JWKS: {exc}", status_code=502) from exc
-    if jwks_resp.status_code >= 400:
-        raise OIDCAuthError(
-            f"OIDC JWKS endpoint returned HTTP {jwks_resp.status_code}",
-            status_code=502,
-        )
-    try:
-        jwks_data = jwks_resp.json()
-    except ValueError as exc:
-        raise OIDCAuthError(f"OIDC JWKS returned invalid JSON: {exc}", status_code=502) from exc
-    raw_keys = jwks_data.get("keys") if isinstance(jwks_data, dict) else None
-    if not isinstance(raw_keys, list) or not raw_keys:
-        raise OIDCAuthError("OIDC JWKS contains no signing keys", status_code=502)
-    keys = [dict(item) for item in raw_keys if isinstance(item, dict)]
-    now_done = time.monotonic()
-    with _OIDC_CACHE_LOCK:
-        _JWKS_CACHE[jwks_uri] = (now_done, [dict(item) for item in keys])
-        if force_refresh:
-            _JWKS_FORCE_REFRESH_AT[jwks_uri] = now_done
-    return keys
+    lock = _get_jwks_refresh_lock(jwks_uri)
+    async with lock:
+        # 获锁后二次检查缓存与冷却窗口，确保并发协程只触发一次上游刷新
+        now = time.monotonic()
+        with _OIDC_CACHE_LOCK:
+            cached = _JWKS_CACHE.get(jwks_uri)
+            if not force_refresh:
+                if cached is not None and (now - cached[0]) < _OIDC_META_CACHE_TTL_SECONDS:
+                    return [dict(item) for item in cached[1]]
+            last_forced = _JWKS_FORCE_REFRESH_AT.get(jwks_uri)
+            if (
+                last_forced is not None
+                and (now - last_forced) < _JWKS_FORCE_REFRESH_COOLDOWN_SECONDS
+            ):
+                if cached is not None:
+                    return [dict(item) for item in cached[1]]
+                raise OIDCAuthError(
+                    "OIDC JWKS refresh is cooling down after a recent failure",
+                    status_code=502,
+                )
+            if force_refresh:
+                # 请求前即写入冷却时间，上游失败时同样触发冷却，杜绝刷新风暴
+                _JWKS_FORCE_REFRESH_AT[jwks_uri] = now
+
+        try:
+            async with _build_oidc_http_client(settings, transport=transport) as client:
+                jwks_resp = await client.get(jwks_uri)
+        except httpx.HTTPError as exc:
+            _mark_jwks_refresh_failure(jwks_uri)
+            raise OIDCAuthError(f"Failed to fetch OIDC JWKS: {exc}", status_code=502) from exc
+        if jwks_resp.status_code >= 400:
+            _mark_jwks_refresh_failure(jwks_uri)
+            raise OIDCAuthError(
+                f"OIDC JWKS endpoint returned HTTP {jwks_resp.status_code}",
+                status_code=502,
+            )
+        try:
+            jwks_data = jwks_resp.json()
+        except ValueError as exc:
+            _mark_jwks_refresh_failure(jwks_uri)
+            raise OIDCAuthError(
+                f"OIDC JWKS returned invalid JSON: {exc}", status_code=502
+            ) from exc
+        raw_keys = jwks_data.get("keys") if isinstance(jwks_data, dict) else None
+        if not isinstance(raw_keys, list) or not raw_keys:
+            _mark_jwks_refresh_failure(jwks_uri)
+            raise OIDCAuthError("OIDC JWKS contains no signing keys", status_code=502)
+        keys = [dict(item) for item in raw_keys if isinstance(item, dict)]
+        now_done = time.monotonic()
+        with _OIDC_CACHE_LOCK:
+            _JWKS_CACHE[jwks_uri] = (now_done, [dict(item) for item in keys])
+            if force_refresh:
+                _JWKS_FORCE_REFRESH_AT[jwks_uri] = now_done
+        return keys
 
 
 async def build_oidc_authorization_url(

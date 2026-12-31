@@ -173,34 +173,54 @@ def _inspect_case_hygiene_readonly(
     return out
 
 
+def _safe_int(value: Any, default: int) -> int:
+    """将不可信草稿字段安全转为整型，畸形值回退默认值而非中断整批试跑。"""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _sanitize_triage_execution_case(
     raw_case: dict[str, Any],
     *,
     max_ddt_rows: int,
 ) -> dict[str, Any]:
     """对低风险草稿施加防放大与无数据校验边界，安全送入隔离子进程。"""
-    case_dict = copy.deepcopy(raw_case)
+    case_dict = copy.deepcopy(raw_case) if isinstance(raw_case, dict) else {}
     case_dict.pop("load_profile", None)
     case_dict.pop("data_checks", None)
 
-    req = dict(case_dict.get("request") or {})
-    if int(req.get("repeat") or 1) > _MAX_TRIAGE_REPEAT:
-        req["repeat"] = _MAX_TRIAGE_REPEAT
+    raw_req = case_dict.get("request")
+    req = dict(raw_req) if isinstance(raw_req, dict) else {}
+    if "repeat" in req:
+        req["repeat"] = min(_MAX_TRIAGE_REPEAT, max(1, _safe_int(req.get("repeat"), 1)))
     if req.get("delay_before_ms") is not None:
-        req["delay_before_ms"] = min(_MAX_TRIAGE_DELAY_MS, max(0, int(req["delay_before_ms"])))
+        req["delay_before_ms"] = min(
+            _MAX_TRIAGE_DELAY_MS,
+            max(0, _safe_int(req["delay_before_ms"], 0)),
+        )
     if req.get("timeout_ms") is not None:
-        req["timeout_ms"] = min(_MAX_TRIAGE_TIMEOUT_MS, max(100, int(req["timeout_ms"])))
+        req["timeout_ms"] = min(
+            _MAX_TRIAGE_TIMEOUT_MS,
+            max(100, _safe_int(req["timeout_ms"], 100)),
+        )
     retry_cfg = req.get("retry")
     if isinstance(retry_cfg, dict):
         rc = dict(retry_cfg)
-        rc["max_retries"] = min(_MAX_TRIAGE_RETRIES, max(0, int(rc.get("max_retries") or 0)))
+        rc["max_retries"] = min(
+            _MAX_TRIAGE_RETRIES,
+            max(0, _safe_int(rc.get("max_retries"), 0)),
+        )
         req["retry"] = rc
     poll_cfg = req.get("poll_until")
     if isinstance(poll_cfg, dict):
         pc = dict(poll_cfg)
         pc["timeout_ms"] = min(
             _MAX_TRIAGE_POLL_TIMEOUT_MS,
-            max(200, int(pc.get("timeout_ms") or 15_000)),
+            max(200, _safe_int(pc.get("timeout_ms"), 15_000)),
         )
         req["poll_until"] = pc
     case_dict["request"] = req
@@ -210,7 +230,7 @@ def _sanitize_triage_execution_case(
         fe = dict(for_each_cfg)
         fe["max_iterations"] = min(
             _MAX_TRIAGE_FOR_EACH,
-            max(1, int(fe.get("max_iterations") or _MAX_TRIAGE_FOR_EACH)),
+            max(1, _safe_int(fe.get("max_iterations"), _MAX_TRIAGE_FOR_EACH)),
         )
         case_dict["for_each"] = fe
 
@@ -423,32 +443,33 @@ async def run_safe_draft_triage(
             continue
 
         ep_obj = endpoints_by_id.get(tc.endpoint_id) if tc.endpoint_id is not None else None
-        warnings = _inspect_case_hygiene_readonly(
-            tc,
-            endpoint=ep_obj,
-            proj_has_security=proj_has_security,
-            env=env,
-            managed_auth_headers=managed_auth_headers,
-            valid_auth_profiles=valid_auth_profiles,
-            has_default_auth=has_default_auth,
-            profile_managed_map=profile_managed_map,
-            batch_extracted_vars=batch_extracted_vars,
-        )
-
-        if isinstance(tc.load_profile, dict) and tc.load_profile:
-            skipped_load_ids.add(tc.id)
-            warnings.append(
-                TriageQualityWarning(
-                    rule="triage_load_profile_skipped",
-                    severity="severe",
-                    message="包含并发压测配置（load_profile），安全试跑已跳过施压，请人工核查压测参数",
-                )
-            )
-            hygiene_by_cid[tc.id] = warnings
-            continue
-
-        hygiene_by_cid[tc.id] = warnings
+        sanitized_exec: dict[str, Any] = {}
         try:
+            warnings = _inspect_case_hygiene_readonly(
+                tc,
+                endpoint=ep_obj,
+                proj_has_security=proj_has_security,
+                env=env,
+                managed_auth_headers=managed_auth_headers,
+                valid_auth_profiles=valid_auth_profiles,
+                has_default_auth=has_default_auth,
+                profile_managed_map=profile_managed_map,
+                batch_extracted_vars=batch_extracted_vars,
+            )
+
+            if isinstance(tc.load_profile, dict) and tc.load_profile:
+                skipped_load_ids.add(tc.id)
+                warnings.append(
+                    TriageQualityWarning(
+                        rule="triage_load_profile_skipped",
+                        severity="severe",
+                        message="包含并发压测配置（load_profile），安全试跑已跳过施压，请人工核查压测参数",
+                    )
+                )
+                hygiene_by_cid[tc.id] = warnings
+                continue
+
+            hygiene_by_cid[tc.id] = warnings
             raw_exec = load_case_execution_payload(
                 tc,
                 db=db,
@@ -459,18 +480,42 @@ async def run_safe_draft_triage(
                     else None
                 ),
             )
+            sanitized_exec = _sanitize_triage_execution_case(
+                raw_exec,
+                max_ddt_rows=payload.max_ddt_rows,
+            )
         except CaseYamlError as exc:
             load_error_by_cid[tc.id] = f"加载用例数据文件失败：{exc}"
             continue
+        except (TypeError, ValueError) as exc:
+            malformed_msg = f"草稿字段畸形，无法安全试跑：{exc}"
+            hygiene_by_cid[tc.id] = [
+                *hygiene_by_cid.get(tc.id, []),
+                TriageQualityWarning(
+                    rule="triage_malformed_case",
+                    severity="severe",
+                    message=malformed_msg,
+                ),
+            ]
+            load_error_by_cid[tc.id] = malformed_msg
+            continue
 
-        exec_cases_payload.append(
-            _sanitize_triage_execution_case(raw_exec, max_ddt_rows=payload.max_ddt_rows)
-        )
+        exec_cases_payload.append(sanitized_exec)
 
     # 3. 提取环境纯字典并在归还连接池后执行受控隔离子进程试跑
     env_name = str(env.name)
     decrypted_secrets = dict(env.decrypted_secret_vars)
-    sensitive_snapshot = tuple(v for v in decrypted_secrets.values() if v)
+    decrypted_helper_hooks = copy.deepcopy(env.decrypted_helper_hooks)
+    sensitive_vals = [v for v in decrypted_secrets.values() if v]
+    for helper_secret in env.helper_secret_values:
+        if helper_secret not in sensitive_vals:
+            sensitive_vals.append(helper_secret)
+    raw_pre_var_presets = getattr(env, "pre_var_presets", None)
+    pre_var_presets_copy = (
+        copy.deepcopy(dict(raw_pre_var_presets))
+        if isinstance(raw_pre_var_presets, dict)
+        else {}
+    )
     auth_cfg_copy = copy.deepcopy(dict(raw_auth)) if isinstance(raw_auth, dict) else None
     auth_profiles_copy = (
         copy.deepcopy(dict(raw_profiles)) if isinstance(raw_profiles, dict) else {}
@@ -488,12 +533,22 @@ async def run_safe_draft_triage(
             auth_config=auth_cfg_copy,
             auth_profiles=auth_profiles_copy,
             data_sources={},
+            pre_var_presets=pre_var_presets_copy,
+            helper_hooks=decrypted_helper_hooks,
             cases=exec_cases_payload,
             settings=active_settings,
             run_id=0,
             persist_cookies=bool(payload.persist_cookies),
             setup_failure_policy="dependents_only",
         )
+        for extra_sensitive in exec_payload.get("sensitive_values") or []:
+            if (
+                isinstance(extra_sensitive, str)
+                and extra_sensitive
+                and extra_sensitive not in sensitive_vals
+            ):
+                sensitive_vals.append(extra_sensitive)
+    sensitive_snapshot = tuple(sensitive_vals)
 
     if db.in_transaction():
         db.rollback()

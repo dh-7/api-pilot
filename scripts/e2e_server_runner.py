@@ -24,6 +24,76 @@ API_PORT = int(os.environ.get("E2E_API_PORT", "18000"))
 TARGET_PORT = int(os.environ.get("E2E_TARGET_PORT", "18001"))
 _PR_SET_PDEATHSIG = 1
 
+# 仅继承系统运行必需键，阻断宿主 APIPILOT_*/REDIS_URL/DATABASE_URL/OPENAI_API_KEY 等泄漏。
+_BASE_ENV_WHITELIST = (
+    "PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "WINDIR",
+    "HOME",
+    "USERPROFILE",
+    "LANG",
+    "LC_ALL",
+    "PYTHONUTF8",
+    "VIRTUAL_ENV",
+)
+
+
+def _build_base_env() -> dict[str, str]:
+    """从宿主环境提取最小系统白名单。"""
+    env = {key: os.environ[key] for key in _BASE_ENV_WHITELIST if key in os.environ}
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _build_target_env(base_env: dict[str, str]) -> dict[str, str]:
+    """target_app 仅使用最小白名单环境并附加监听主机/端口，绝不继承应用密钥。"""
+    env = dict(base_env)
+    env["TARGET_HOST"] = "127.0.0.1"
+    env["TARGET_PORT"] = str(TARGET_PORT)
+    return env
+
+
+def _build_api_env(
+    base_env: dict[str, str],
+    *,
+    tmp_dir: Path,
+    dist_dir: Path,
+) -> dict[str, str]:
+    """构造 api_pilot 隔离环境：显式强制全部 E2E 参数，避免宿主环境变量或 .env 污染。"""
+    env = dict(base_env)
+    env.update(
+        {
+            "APP_ENV": "dev",
+            "AUTO_MIGRATE_ON_STARTUP": "true",
+            "DATABASE_URL": f"sqlite:///{(tmp_dir / 'e2e.db').as_posix()}",
+            "CASES_DIR": str(tmp_dir / "cases"),
+            "RUNS_DIR": str(tmp_dir / "runs"),
+            "BACKUPS_DIR": str(tmp_dir / "backups"),
+            "FRONTEND_DIST_DIR": str(dist_dir),
+            "AUTH_ENABLED": "true",
+            "INITIAL_ADMIN_USERNAME": "admin",
+            "INITIAL_ADMIN_PASSWORD": "E2eAdminPass2026",
+            "APIPILOT_SECRET_KEY": "e2e-smoke-secret-key-at-least-32-bytes-long",
+            "APIPILOT_ENCRYPTION_KEY": "e2e-smoke-encryption-key-at-least-32-bytes",
+            "ALLOW_PRIVATE_NETWORK_URLS": "true",
+            "ENABLE_SCHEDULER": "false",
+            "REDIS_URL": "",
+            "RUN_DISPATCH_MODE": "embedded",
+            "LLM_MODE": "mock",
+            "WEBHOOK_SECRET": "",
+            "METRICS_AUTH_TOKEN": "",
+            "YAML_MIRROR_ENABLED": "false",
+        }
+    )
+    env["API_HOST"] = "127.0.0.1"
+    env["API_PORT"] = str(API_PORT)
+    return env
+
 
 def _install_parent_death_signal() -> None:
     """在 Linux 上绑定 PR_SET_PDEATHSIG，确保父进程被 SIGKILL 时子进程随同退出。"""
@@ -85,31 +155,9 @@ def main() -> int:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         return 2
 
-    common_env = os.environ.copy()
-    common_env["PYTHONUNBUFFERED"] = "1"
-    common_env["PYTHONDONTWRITEBYTECODE"] = "1"
-
-    api_env = dict(common_env)
-    api_env.update(
-        {
-            "APP_ENV": "dev",
-            "DATABASE_URL": f"sqlite:///{(tmp_dir / 'e2e.db').as_posix()}",
-            "CASES_DIR": str(tmp_dir / "cases"),
-            "RUNS_DIR": str(tmp_dir / "runs"),
-            "BACKUPS_DIR": str(tmp_dir / "backups"),
-            "FRONTEND_DIST_DIR": str(dist_dir),
-            "AUTH_ENABLED": "true",
-            "INITIAL_ADMIN_USERNAME": "admin",
-            "INITIAL_ADMIN_PASSWORD": "E2eAdminPass2026",
-            "APIPILOT_SECRET_KEY": "e2e-smoke-secret-key-at-least-32-bytes-long",
-            "APIPILOT_ENCRYPTION_KEY": "e2e-smoke-encryption-key-at-least-32-bytes",
-            "ALLOW_PRIVATE_NETWORK_URLS": "true",
-            "ENABLE_SCHEDULER": "false",
-            "RUN_DISPATCH_MODE": "embedded",
-            "LLM_MODE": "mock",
-            "YAML_MIRROR_ENABLED": "false",
-        }
-    )
+    common_env = _build_base_env()
+    target_env = _build_target_env(common_env)
+    api_env = _build_api_env(common_env, tmp_dir=tmp_dir, dist_dir=dist_dir)
 
     # 与父进程保持同一进程组，并重定向 stdio 到临时日志文件，杜绝子进程持有 CI 管道挂起
     popen_kwargs: dict[str, object] = {
@@ -153,7 +201,7 @@ def main() -> int:
                 "--log-level",
                 "warning",
             ],
-            env=common_env,
+            env=target_env,
             stdout=target_log_fh,
             stderr=subprocess.STDOUT,
             **popen_kwargs,  # type: ignore[arg-type]

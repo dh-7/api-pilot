@@ -295,14 +295,14 @@ export interface TestCaseRead {
 
 export interface TestCaseBatchReviewRequest {
   case_ids: number[];
-  review_status: CaseReviewStatus;
+  review_status: 'approved' | 'rejected';
   comment?: string | null;
   acknowledge_high_risk?: boolean;
 }
 
 export interface TestCaseBatchReviewResponse {
   updated: number;
-  review_status: CaseReviewStatus;
+  review_status: 'approved' | 'rejected';
   case_ids: number[];
 }
 

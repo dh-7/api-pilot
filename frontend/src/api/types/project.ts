@@ -355,8 +355,7 @@ export interface EnvironmentAuthTestRequest {
   global_vars?: Record<string, unknown> | null;
   secret_vars?: Record<string, string> | null;
   auth_config?: EnvironmentAuthConfig | null;
-  auth_profiles?: Record<string, EnvironmentAuthConfig>;
-  data_sources?: Record<string, DataSourceConfig>;
+  profile_name?: string | null;
 }
 
 export interface EnvironmentAuthTestResponse {

@@ -21,8 +21,14 @@ export function useCaseFormSupport(options: UseCaseFormSupportOptions) {
   const localEndpoints = ref<EndpointRead[]>([]);
   const localDataFiles = ref<DataFileSummary[]>([]);
   const prereqCases = ref<TestCaseRead[]>([]);
-  const prereqTotal = ref(0);
+  // 项目总用例池规模：仅由无关键词全量拉取更新，避免单次搜索返回少量结果后锁死远端搜索
+  const prereqPoolTotal = ref(0);
+  // 当前搜索结果总数（随每次查询响应更新，仅用于展示与调试）
+  const prereqResultTotal = ref(0);
+  const prereqTotal = prereqPoolTotal;
   const prereqLoading = ref(false);
+  let prereqReqSeq = 0;
+  let supportReqSeq = 0;
 
   const effectiveEndpoints = computed(() =>
     options.propEndpoints().length > 0 ? options.propEndpoints() : localEndpoints.value,
@@ -64,6 +70,7 @@ export function useCaseFormSupport(options: UseCaseFormSupportOptions) {
   async function fetchPrereqCases(keyword: string): Promise<void> {
     const pid = options.projectId();
     if (!pid || pid <= 0) return;
+    const seq = ++prereqReqSeq;
     prereqLoading.value = true;
     try {
       const res = await listCasesPaged(pid, {
@@ -71,18 +78,25 @@ export function useCaseFormSupport(options: UseCaseFormSupportOptions) {
         limit: 500,
         offset: 0,
       });
+      if (seq !== prereqReqSeq || options.projectId() !== pid) return;
       prereqCases.value = res.items;
-      prereqTotal.value = res.total;
+      prereqResultTotal.value = res.total;
+      if (keyword === '') {
+        prereqPoolTotal.value = res.total;
+      }
     } catch {
       // 前置候选拉取失败不阻断表单编辑
     } finally {
-      prereqLoading.value = false;
+      if (seq === prereqReqSeq) {
+        prereqLoading.value = false;
+      }
     }
   }
 
   async function loadWorkbenchSupport(): Promise<void> {
     const pid = options.projectId();
     if (!pid || pid <= 0) return;
+    const seq = ++supportReqSeq;
     const tasks: Promise<void>[] = [];
     if (projectStore.projectEnvironments.length === 0) {
       tasks.push(projectStore.loadProjectEnvironments(pid));
@@ -91,6 +105,7 @@ export function useCaseFormSupport(options: UseCaseFormSupportOptions) {
       tasks.push(
         listEndpointsPaged(pid, { limit: 500, offset: 0 })
           .then((res) => {
+            if (seq !== supportReqSeq || options.projectId() !== pid) return;
             localEndpoints.value = res.items;
           })
           .catch(() => {}),
@@ -100,6 +115,7 @@ export function useCaseFormSupport(options: UseCaseFormSupportOptions) {
       tasks.push(
         listDataFiles(pid)
           .then((res) => {
+            if (seq !== supportReqSeq || options.projectId() !== pid) return;
             localDataFiles.value = res;
           })
           .catch(() => {}),
@@ -110,16 +126,21 @@ export function useCaseFormSupport(options: UseCaseFormSupportOptions) {
   }
 
   function handlePrereqSearch(query: string): void {
-    if (prereqTotal.value > 500) {
+    if (prereqPoolTotal.value > 500) {
       void fetchPrereqCases(query);
     }
   }
 
   function resetSupportOnProjectChange(): void {
+    // 立即递增全部请求序号作废在途响应，杜绝旧项目慢请求回写新项目
+    prereqReqSeq += 1;
+    supportReqSeq += 1;
     localEndpoints.value = [];
     localDataFiles.value = [];
     prereqCases.value = [];
-    prereqTotal.value = 0;
+    prereqPoolTotal.value = 0;
+    prereqResultTotal.value = 0;
+    prereqLoading.value = false;
     options.prereqCaseIds.value = [];
   }
 
@@ -127,6 +148,8 @@ export function useCaseFormSupport(options: UseCaseFormSupportOptions) {
     localEndpoints,
     localDataFiles,
     prereqCases,
+    prereqPoolTotal,
+    prereqResultTotal,
     prereqTotal,
     prereqLoading,
     effectiveEndpoints,

@@ -373,11 +373,14 @@ def _format_failure_details(case_item: dict[str, Any]) -> str:
 
 
 def _sanitize_xml_text(value: str) -> str:
-    """Strip XML 1.0 illegal control characters while keeping tab, LF, and CR."""
+    """Strip XML 1.0 illegal chars while keeping tab/LF/CR and supplementary planes."""
     return "".join(
         ch
         for ch in value
-        if ch in {"\t", "\n", "\r"} or (0x20 <= ord(ch) <= 0xD7FF) or (0xE000 <= ord(ch) <= 0xFFFD)
+        if ch in {"\t", "\n", "\r"}
+        or (0x20 <= ord(ch) <= 0xD7FF)
+        or (0xE000 <= ord(ch) <= 0xFFFD)
+        or (0x10000 <= ord(ch) <= 0x10FFFF)
     )
 
 

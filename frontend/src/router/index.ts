@@ -238,6 +238,17 @@ export function createAppRouter(
       };
     }
 
+    if (
+      authStore.authEnabled &&
+      authStore.authenticated &&
+      authStore.user?.must_change_password === true &&
+      to.path !== '/projects' &&
+      to.path !== '/login'
+    ) {
+      // 强制改密账号仅允许落在 /projects（AppShell 展示改密横幅与入口）与 /login，避免深链满屏 403
+      return { path: '/projects', query: { forcePasswordChange: '1' } };
+    }
+
     if (to.meta.requiresSuperadmin && authStore.authEnabled && !authStore.isSuperadmin) {
       return { path: '/projects' };
     }

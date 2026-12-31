@@ -1186,7 +1186,12 @@ async def test_review_round2_fault_injection_orphan_worker_llm_pool_and_executor
     import api_pilot.core.llm_client as llm_mod
     import api_pilot.services.isolated_executor as iso_mod
     import api_pilot.services.runner.background as bg_mod
-    from api_pilot.core.llm_client import LLMClient, LLMInvocationError, ResolvedLLMConfig
+    from api_pilot.core.llm_client import (
+        LLMClient,
+        LLMInvocationError,
+        LLMServiceUnavailableError,
+        ResolvedLLMConfig,
+    )
     from api_pilot.services.runner.finalize import _mark_run_cancelled
     from api_pilot.services.runner.subprocess_exec import _ActiveRunHandle
 
@@ -1304,11 +1309,13 @@ async def test_review_round2_fault_injection_orphan_worker_llm_pool_and_executor
     )
     cb_settings = Settings(
         llm_mode="openai_compatible",
-        llm_circuit_failure_threshold=2,
-        llm_circuit_cooldown_seconds=60,
+        llm_circuit_breaker_threshold=2,
+        llm_circuit_breaker_cooldown_seconds=60,
         llm_max_retries=0,
     )
-    llm_mod._record_circuit_retryable_failure(cfg_cb, cb_settings)
+    assert cb_settings.llm_circuit_breaker_threshold == 2
+    assert cb_settings.llm_circuit_breaker_cooldown_seconds == 60
+    assert llm_mod._record_circuit_retryable_failure(cfg_cb, cb_settings) is False
     key_cb = llm_mod._circuit_key(cfg_cb)
     assert llm_mod._circuit_breakers[key_cb].consecutive_failures == 1
 
@@ -1325,6 +1332,23 @@ async def test_review_round2_fault_injection_orphan_worker_llm_pool_and_executor
         await client_cb.complete_with_config(cfg_cb, [{"role": "user", "content": "hi"}])
     # 失败计数未被 200 空响应清零
     assert llm_mod._circuit_breakers[key_cb].consecutive_failures == 1
+
+    # 第 2 次可重试失败达到阈值后打开断路器，后续调用 503 快失败且不触达下游客户端
+    assert llm_mod._record_circuit_retryable_failure(cfg_cb, cb_settings) is True
+    assert llm_mod._circuit_breakers[key_cb].consecutive_failures == 2
+    downstream_calls: list[int] = []
+
+    def _counting_factory(_resolved: Any) -> Any:
+        downstream_calls.append(1)
+        return _EmptyChoicesClient()
+
+    fast_fail_client = LLMClient(settings=cb_settings, client_factory=_counting_factory)
+    with pytest.raises(LLMServiceUnavailableError) as cb_fast_exc:
+        await fast_fail_client.complete_with_config(
+            cfg_cb, [{"role": "user", "content": "hi"}]
+        )
+    assert cb_fast_exc.value.status_code == 503
+    assert downstream_calls == []
     llm_mod.reset_llm_circuit_breakers()
 
     with factory() as db:

@@ -26,7 +26,10 @@ import CodeEditor from '@/components/common/CodeEditor.vue';
 import KeyValueEditor from '@/components/common/KeyValueEditor.vue';
 import PreVarsEditor from '@/components/common/PreVarsEditor.vue';
 import TemplateInsertPopover from '@/components/common/TemplateInsertPopover.vue';
-import { createDefaultWebSocketSpec } from '@/utils/caseFormHelpers';
+import {
+  createDefaultWebSocketSpec,
+  normalizeExtractSourceSwitch,
+} from '@/utils/caseFormHelpers';
 import {
   BINARY_EXTRACT_OPTIONS,
   EXTRACT_MATCH_MODE_OPTIONS,
@@ -421,15 +424,8 @@ defineExpose({ focusPathInput });
               :value="rule.source ?? 'json'"
               :options="EXTRACT_SOURCE_OPTIONS"
               @update:value="
-                (val) => {
-                  const nextSource = val as ExtractSource;
-                  updateExtractField(idx, {
-                    source: nextSource,
-                    ...(nextSource === 'binary' && !rule.expression
-                      ? { expression: 'sha256' }
-                      : {}),
-                  });
-                }
+                (val) =>
+                  updateExtractField(idx, normalizeExtractSourceSwitch(rule, val as ExtractSource))
               "
             />
             <NInput

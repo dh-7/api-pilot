@@ -72,21 +72,30 @@ def _percentile(sorted_vals: list[float], pct: float) -> float:
 
 _HTTP_STATUS_RE = re.compile(r'status="(\d)\d\d"')
 
+# 单值关键水位指标独立采集，不与多标签状态序列争抢槽位。
+_SINGLE_VALUE_HIGHLIGHT_PREFIXES = (
+    "apipilot_online_workers",
+    "apipilot_active_runs",
+    "apipilot_queued_runs",
+    "apipilot_running_runs",
+    "apipilot_draft_cases_total",
+    "apipilot_llm_requests_processed_total",
+    "apipilot_llm_calls_total",
+    "apipilot_llm_tokens_total",
+)
+# 多标签状态序列按指标族独立限槽，避免 7+7 状态序列挤掉关键水位指标。
+_GROUPED_HIGHLIGHT_LIMITS: tuple[tuple[str, int], ...] = (
+    ("apipilot_test_runs_total", 8),
+    ("apipilot_ai_jobs_total", 8),
+)
+_MAX_SINGLE_HIGHLIGHTS = 16
+
 
 def _extract_prom_highlights(metrics_text: str) -> dict[str, str]:
-    """从 Prometheus 文本输出中优先提取低基数集群水位指标，并按状态码段聚合 HTTP 计数。"""
-    gauge_prefixes = (
-        "apipilot_online_workers",
-        "apipilot_active_runs",
-        "apipilot_queued_runs",
-        "apipilot_running_runs",
-        "apipilot_draft_cases_total",
-        "apipilot_llm_requests_processed_total",
-        "apipilot_test_runs_total",
-        "apipilot_ai_jobs_total",
-        "apipilot_llm_calls_total",
-    )
+    """从 Prometheus 文本输出中提取水位指标，单值指标与多标签状态序列分层限槽。"""
     highlights: dict[str, str] = {}
+    single_count = 0
+    group_counts: dict[str, int] = {}
     http_total = 0.0
     http_by_class: Counter[str] = Counter()
 
@@ -108,9 +117,21 @@ def _extract_prom_highlights(metrics_text: str) -> dict[str, str]:
             if m_status:
                 http_by_class[f"{m_status.group(1)}xx"] += int(val)
             continue
-        if any(metric_key.startswith(prefix) for prefix in gauge_prefixes):
-            if len(highlights) < 16:
+        if any(metric_key.startswith(prefix) for prefix in _SINGLE_VALUE_HIGHLIGHT_PREFIXES):
+            if metric_key not in highlights and single_count < _MAX_SINGLE_HIGHLIGHTS:
                 highlights[metric_key] = raw_val
+                single_count += 1
+            continue
+        for group_prefix, group_limit in _GROUPED_HIGHLIGHT_LIMITS:
+            if not metric_key.startswith(group_prefix):
+                continue
+            if metric_key in highlights:
+                break
+            used = group_counts.get(group_prefix, 0)
+            if used < group_limit:
+                highlights[metric_key] = raw_val
+                group_counts[group_prefix] = used + 1
+            break
 
     if http_total > 0:
         ordered_classes = ", ".join(
@@ -120,6 +141,22 @@ def _extract_prom_highlights(metrics_text: str) -> dict[str, str]:
             f"{int(http_total)} ({ordered_classes})" if ordered_classes else str(int(http_total))
         )
     return highlights
+
+
+def _sampler_failure_counts(
+    samples: list[SampleSnapshot],
+    *,
+    warmup_samples: int = 0,
+) -> tuple[int, int]:
+    """统计非预热采样中 /health/ready 与 /metrics 非 200（含异常/不可达）的次数。"""
+    ready_failures = 0
+    metrics_failures = 0
+    for snap in samples[max(0, warmup_samples):]:
+        if snap.ready_status != 200:
+            ready_failures += 1
+        if snap.metrics_status != 200:
+            metrics_failures += 1
+    return ready_failures, metrics_failures
 
 
 async def _probe_once(
@@ -330,6 +367,7 @@ def render_markdown_report(
     concurrency: int,
     stats: dict[str, EndpointStats],
     samples: list[SampleSnapshot],
+    warmup_samples: int = 0,
 ) -> str:
     """将压测统计与周期探针快照渲染为结构化 Markdown 报告。"""
     total_reqs = sum(s.total for s in stats.values())
@@ -342,6 +380,10 @@ def render_markdown_report(
     p99 = _percentile(all_lat, 99)
     max_lat = max(all_lat) if all_lat else 0.0
     avg_lat = statistics.fmean(all_lat) if all_lat else 0.0
+    ready_failures, metrics_failures = _sampler_failure_counts(
+        samples, warmup_samples=warmup_samples
+    )
+    sampler_failures = ready_failures + metrics_failures
 
     lines = [
         "# ApiPilot 生产长稳压测报告 (Soak Test Report)",
@@ -353,6 +395,9 @@ def render_markdown_report(
         f"(`{error_rate:.3f}%`)",
         f"- 全局延迟: Avg `{avg_lat:.1f}ms` / P50 `{p50:.1f}ms` / P95 `{p95:.1f}ms` / "
         f"P99 `{p99:.1f}ms` / Max `{max_lat:.1f}ms`",
+        f"- 运行态采样: `{len(samples)}` 次 · 采样失败: `{sampler_failures}` 次"
+        f"（`/health/ready`: `{ready_failures}`, `/metrics`: `{metrics_failures}`, "
+        f"预热跳过: `{max(0, warmup_samples)}`）",
         "",
         "## 分接口统计",
         "",
@@ -445,6 +490,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="最大允许错误率百分比，超过则返回非零退出码（默认 1.0）",
     )
     parser.add_argument(
+        "--warmup-samples",
+        type=int,
+        default=0,
+        help="忽略前 N 次预热采样失败（默认 0 严格校验全部采样）",
+    )
+    parser.add_argument(
+        "--ignore-sampler-failures",
+        action="store_true",
+        help="忽略 /health/ready 与 /metrics 采样失败（默认纳入失败门禁）",
+    )
+    parser.add_argument(
         "--report-out",
         default="",
         help="可选 Markdown 报告输出路径（不传则仅打印至标准输出）",
@@ -456,6 +512,7 @@ async def _run_soak(args: argparse.Namespace) -> int:
     base_url = str(args.base_url).rstrip("/")
     duration = max(1.0, float(args.duration_seconds))
     concurrency = max(1, int(args.concurrency))
+    warmup_samples = max(0, int(getattr(args, "warmup_samples", 0)))
     auth_headers = (
         {"Authorization": f"Bearer {str(args.api_token).strip()}"}
         if str(args.api_token).strip()
@@ -513,6 +570,7 @@ async def _run_soak(args: argparse.Namespace) -> int:
         concurrency=concurrency,
         stats=stats,
         samples=samples,
+        warmup_samples=warmup_samples,
     )
     if args.report_out:
         out_path = Path(args.report_out)
@@ -531,6 +589,19 @@ async def _run_soak(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    if not bool(getattr(args, "ignore_sampler_failures", False)):
+        ready_failures, metrics_failures = _sampler_failure_counts(
+            samples, warmup_samples=warmup_samples
+        )
+        sampler_failures = ready_failures + metrics_failures
+        if sampler_failures > 0:
+            print(
+                f"Soak test failed: sampler failures={sampler_failures} "
+                f"(/health/ready={ready_failures}, /metrics={metrics_failures}, "
+                f"warmup_skipped={warmup_samples})",
+                file=sys.stderr,
+            )
+            return 1
     return 0
 
 

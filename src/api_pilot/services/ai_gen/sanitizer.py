@@ -373,10 +373,16 @@ def _merge_accepted_specs(
     *,
     attempt: int,
 ) -> None:
-    """按 case_code 合并已合格用例（缺失 case_code 时按尝试轮次+序号分配唯一键）。"""
+    """按 case_code 合并已合格用例；同批重复 case_code 追加独立键保留，避免静默覆盖。"""
+    batch_occurrences: dict[str, int] = {}
     for idx, spec in enumerate(new_specs):
         code = (spec.case_code or "").strip()
-        key = f"code:{code}" if code else f"anon:{attempt}:{idx}"
+        if not code:
+            accepted_by_key[f"anon:{attempt}:{idx}"] = spec
+            continue
+        occ = batch_occurrences.get(code, 0)
+        batch_occurrences[code] = occ + 1
+        key = f"code:{code}" if occ == 0 else f"code:{code}#dup{occ}"
         accepted_by_key[key] = spec
 
 
@@ -575,6 +581,365 @@ def _error_schema_for_code(err_map: dict[str, Any], code: int) -> dict[str, Any]
     return extract_error_response_schema(err_map, code)
 
 
+_TEMPLATE_PLACEHOLDER_RE = re.compile(r"\{\{\s*([^{}\s]+)\s*\}\}")
+_AUTH_ENDPOINT_PATH_RE = re.compile(
+    r"(?:^|/)(?:login|log-in|signin|sign-in|signup|sign-up|register|auth|authenticate|"
+    r"oauth|oauth2|token|refresh|sso|session|sessions|password|passwords|reset-password)"
+    r"(?:/|$|\.)",
+    re.IGNORECASE,
+)
+_PASSWORD_FIELD_NAMES = frozenset(
+    {"password", "passwd", "pwd", "pass", "passcode", "pin"}
+)
+_AUTH_TOKEN_FIELD_NAMES = frozenset(
+    {
+        "authorization",
+        "proxyauthorization",
+        "xapikey",
+        "apikey",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "idtoken",
+        "sessiontoken",
+        "clientsecret",
+        "secret",
+        "secretkey",
+        "cookie",
+        "cookies",
+        "setcookie",
+        "credential",
+        "credentials",
+        "auth",
+        "authentication",
+    }
+)
+_AUTH_HEADER_FIELD_NAMES = _AUTH_TOKEN_FIELD_NAMES | _PASSWORD_FIELD_NAMES
+_AUTH_ENDPOINT_FIELD_NAMES = _AUTH_HEADER_FIELD_NAMES | frozenset(
+    {"username", "user", "email", "account", "phone", "mobile"}
+)
+
+
+def _normalize_auth_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def _is_auth_endpoint_path(path: str) -> bool:
+    return bool(_AUTH_ENDPOINT_PATH_RE.search((path or "").split("?", 1)[0]))
+
+
+def _is_auth_header_name(name: str) -> bool:
+    norm = _normalize_auth_key(name)
+    if norm in _AUTH_HEADER_FIELD_NAMES:
+        return True
+    if norm.startswith(
+        ("xauth", "xapi", "xsecret", "xpass", "xpwd", "xtoken", "xcsrf", "xsession")
+    ):
+        return True
+    return norm.endswith(("token", "key", "secret", "cookie", "authorization"))
+
+
+def _is_absolute_url_path(path: str) -> bool:
+    lowered = (path or "").strip().lower()
+    return (
+        "http://" in lowered
+        or "https://" in lowered
+        or lowered.startswith("//")
+    )
+
+
+def _is_secret_placeholder_name(name: str, explicit_secret_names: set[str]) -> bool:
+    cleaned = name.strip()
+    if not cleaned:
+        return False
+    return cleaned.lower() in explicit_secret_names or cleaned.lower().startswith("secret_")
+
+
+def _sanitize_secret_tokens(
+    value: str,
+    *,
+    explicit_secret_names: set[str],
+    allow_secret: bool,
+) -> tuple[str, bool]:
+    if allow_secret or "{{" not in value:
+        return value, False
+    replaced = False
+
+    def _sub(match: re.Match[str]) -> str:
+        nonlocal replaced
+        if _is_secret_placeholder_name(match.group(1), explicit_secret_names):
+            replaced = True
+            return "***"
+        return match.group(0)
+
+    cleaned = _TEMPLATE_PLACEHOLDER_RE.sub(_sub, value)
+    return cleaned, replaced
+
+
+def _field_allows_secret(key: str, *, path_is_auth: bool) -> bool:
+    norm = _normalize_auth_key(key)
+    if norm in _AUTH_TOKEN_FIELD_NAMES:
+        return True
+    return path_is_auth and norm in _AUTH_ENDPOINT_FIELD_NAMES
+
+
+def _sanitize_tree_secrets(
+    value: Any,
+    *,
+    explicit_secret_names: set[str],
+    allow_secret: bool,
+    path_is_auth: bool,
+) -> tuple[Any, bool]:
+    if allow_secret:
+        return value, False
+    if isinstance(value, str):
+        return _sanitize_secret_tokens(
+            value,
+            explicit_secret_names=explicit_secret_names,
+            allow_secret=False,
+        )
+    if isinstance(value, list):
+        changed = False
+        out_list: list[Any] = []
+        for item in value:
+            new_item, item_changed = _sanitize_tree_secrets(
+                item,
+                explicit_secret_names=explicit_secret_names,
+                allow_secret=False,
+                path_is_auth=path_is_auth,
+            )
+            out_list.append(new_item)
+            changed = changed or item_changed
+        return (out_list if changed else value), changed
+    if isinstance(value, dict):
+        changed = False
+        out_dict: dict[Any, Any] = {}
+        for key, item in value.items():
+            key_changed = False
+            new_key = key
+            if isinstance(key, str):
+                new_key, key_changed = _sanitize_secret_tokens(
+                    key,
+                    explicit_secret_names=explicit_secret_names,
+                    allow_secret=False,
+                )
+            child_allow = _field_allows_secret(str(key), path_is_auth=path_is_auth)
+            new_item, item_changed = _sanitize_tree_secrets(
+                item,
+                explicit_secret_names=explicit_secret_names,
+                allow_secret=child_allow,
+                path_is_auth=path_is_auth,
+            )
+            out_dict[new_key] = new_item
+            changed = changed or key_changed or item_changed
+        return (out_dict if changed else value), changed
+    return value, False
+
+
+def _append_security_warning(
+    warnings_out: list[dict[str, Any]] | None,
+    *,
+    rule: str,
+    spec: TestCaseSpec,
+    message: str,
+) -> None:
+    if warnings_out is None:
+        return
+    warnings_out.append(
+        {
+            "rule": rule,
+            "case_code": spec.case_code,
+            "case_name": spec.name,
+            "message": message,
+            "auto_fixed": True,
+        }
+    )
+
+
+def sanitize_generated_case_security(
+    specs: Sequence[TestCaseSpec],
+    endpoint: ApiEndpoint | None,
+    *,
+    warnings_out: list[dict[str, Any]] | None = None,
+    secret_var_names: Sequence[str] | None = None,
+) -> list[TestCaseSpec]:
+    """生成后置硬净化：阻断绝对 URL 路径与 secret_* 占位符向业务载荷外泄。"""
+    if not specs:
+        return []
+    explicit_secret_names = {
+        str(name).strip().lower()
+        for name in (secret_var_names or ())
+        if str(name).strip()
+    }
+    cleaned_specs: list[TestCaseSpec] = []
+    for spec in specs:
+        request = spec.request
+        raw_path = request.path
+        safe_path = raw_path
+
+        if _is_absolute_url_path(raw_path):
+            fallback = "/"
+            if endpoint is not None:
+                candidate = str(endpoint.path or "").strip()
+                if candidate.startswith("/") and not _is_absolute_url_path(candidate):
+                    fallback = candidate
+            safe_path = fallback
+            _append_security_warning(
+                warnings_out,
+                rule="P2_046_absolute_url_path_blocked",
+                spec=spec,
+                message=(
+                    f"已拦截模型生成的绝对/协议相对 URL 路径 {raw_path!r}，"
+                    f"并回退至目标端点相对路径 {fallback!r}"
+                ),
+            )
+        sanitized_path, path_secret_changed = _sanitize_secret_tokens(
+            safe_path,
+            explicit_secret_names=explicit_secret_names,
+            allow_secret=False,
+        )
+        if path_secret_changed:
+            safe_path = sanitized_path or "/"
+            _append_security_warning(
+                warnings_out,
+                rule="P2_046_secret_placeholder_leak_sanitized",
+                spec=spec,
+                message="已清理模型生成的请求路径中违规引用的 secret_* 占位符",
+            )
+        if _is_absolute_url_path(safe_path):
+            safe_path = "/"
+        path_is_auth = _is_auth_endpoint_path(safe_path)
+
+        new_query, query_changed = _sanitize_tree_secrets(
+            request.query,
+            explicit_secret_names=explicit_secret_names,
+            allow_secret=False,
+            path_is_auth=path_is_auth,
+        )
+        new_headers: dict[str, Any] = {}
+        headers_changed = False
+        for key, value in request.headers.items():
+            new_key = key
+            key_changed = False
+            if isinstance(key, str) and not _is_auth_header_name(key):
+                new_key, key_changed = _sanitize_secret_tokens(
+                    key,
+                    explicit_secret_names=explicit_secret_names,
+                    allow_secret=False,
+                )
+            if isinstance(key, str) and _is_auth_header_name(key):
+                new_headers[new_key] = value
+                headers_changed = headers_changed or key_changed
+                continue
+            new_value, value_changed = _sanitize_tree_secrets(
+                value,
+                explicit_secret_names=explicit_secret_names,
+                allow_secret=False,
+                path_is_auth=False,
+            )
+            new_headers[new_key] = new_value
+            headers_changed = headers_changed or key_changed or value_changed
+
+        new_json_body, json_changed = _sanitize_tree_secrets(
+            request.json_body,
+            explicit_secret_names=explicit_secret_names,
+            allow_secret=isinstance(request.json_body, str) and path_is_auth,
+            path_is_auth=path_is_auth,
+        )
+        new_form_body, form_changed = _sanitize_tree_secrets(
+            request.form_body,
+            explicit_secret_names=explicit_secret_names,
+            allow_secret=False,
+            path_is_auth=path_is_auth,
+        )
+        new_multipart_body, multipart_changed = _sanitize_tree_secrets(
+            request.multipart_body,
+            explicit_secret_names=explicit_secret_names,
+            allow_secret=False,
+            path_is_auth=path_is_auth,
+        )
+        new_raw_body = request.raw_body
+        raw_changed = False
+        if request.raw_body is not None:
+            new_raw_body, raw_changed = _sanitize_secret_tokens(
+                request.raw_body,
+                explicit_secret_names=explicit_secret_names,
+                allow_secret=path_is_auth,
+            )
+
+        new_graphql = request.graphql
+        graphql_changed = False
+        if request.graphql is not None:
+            gql_query, gql_query_changed = _sanitize_secret_tokens(
+                request.graphql.query,
+                explicit_secret_names=explicit_secret_names,
+                allow_secret=False,
+            )
+            gql_vars, gql_vars_changed = _sanitize_tree_secrets(
+                request.graphql.variables,
+                explicit_secret_names=explicit_secret_names,
+                allow_secret=False,
+                path_is_auth=path_is_auth,
+            )
+            gql_op_name = request.graphql.operation_name
+            gql_op_changed = False
+            if isinstance(gql_op_name, str):
+                gql_op_name, gql_op_changed = _sanitize_secret_tokens(
+                    gql_op_name,
+                    explicit_secret_names=explicit_secret_names,
+                    allow_secret=False,
+                )
+            if gql_query_changed or gql_vars_changed or gql_op_changed:
+                new_graphql = request.graphql.model_copy(
+                    update={
+                        "query": gql_query,
+                        "variables": gql_vars,
+                        "operation_name": gql_op_name,
+                    }
+                )
+                graphql_changed = True
+
+        payload_changed = (
+            query_changed
+            or headers_changed
+            or json_changed
+            or form_changed
+            or multipart_changed
+            or raw_changed
+            or graphql_changed
+        )
+        if safe_path != raw_path or payload_changed:
+            request_updates: dict[str, Any] = {}
+            if safe_path != raw_path:
+                request_updates["path"] = safe_path
+            if query_changed:
+                request_updates["query"] = new_query
+            if headers_changed:
+                request_updates["headers"] = new_headers
+            if json_changed:
+                request_updates["json_body"] = new_json_body
+            if form_changed:
+                request_updates["form_body"] = new_form_body
+            if multipart_changed:
+                request_updates["multipart_body"] = new_multipart_body
+            if raw_changed:
+                request_updates["raw_body"] = new_raw_body
+            if graphql_changed:
+                request_updates["graphql"] = new_graphql
+            spec = spec.model_copy(
+                update={"request": request.model_copy(update=request_updates)}
+            )
+            if payload_changed and not path_secret_changed:
+                _append_security_warning(
+                    warnings_out,
+                    rule="P2_046_secret_placeholder_leak_sanitized",
+                    spec=spec,
+                    message="已清理模型生成请求载荷中违规引用的 secret_* 占位符",
+                )
+        cleaned_specs.append(spec)
+    return cleaned_specs
+
+
 def sanitize_ungrounded_error_assertions(
     specs: list[TestCaseSpec],
     endpoint: ApiEndpoint | None,
@@ -584,6 +949,9 @@ def sanitize_ungrounded_error_assertions(
     """剥离含 4xx/5xx 期望用例中未在契约中接地的响应体 JSONPath 臆测断言。"""
     if not specs:
         return specs
+    specs = sanitize_generated_case_security(
+        specs, endpoint, warnings_out=warnings_out
+    )
     resp_schema = dict(endpoint.response_schema or {}) if endpoint is not None else {}
     error_responses = resp_schema.get("error_responses")
     err_map = error_responses if isinstance(error_responses, dict) else {}
@@ -747,6 +1115,10 @@ def sanitize_ungrounded_success_assertions(
     """基于实测骨架与 2xx 契约剥离 2xx 用例中的臆测 JSONPath 断言，并对可疑提取规则告警。"""
     if not specs:
         return specs, []
+    security_warnings: list[dict[str, Any]] = []
+    specs = sanitize_generated_case_security(
+        specs, endpoint, warnings_out=security_warnings
+    )
 
     allowed_paths, open_prefixes = _collect_endpoint_2xx_schema_paths(endpoint)
     if (
@@ -764,10 +1136,10 @@ def sanitize_ungrounded_success_assertions(
         )
 
     if not allowed_paths:
-        return specs, []
+        return specs, security_warnings
 
     cleaned_specs: list[TestCaseSpec] = []
-    warnings: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = [*security_warnings]
 
     for spec in specs:
         expected_codes: list[int] = []

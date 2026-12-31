@@ -273,7 +273,7 @@ def _make_api_client(
     settings = Settings(
         llm_mode="mock",
         cases_dir=str(cases_dir),
-        allow_private_network_targets=allow_private,
+        allow_private_network_urls=allow_private,
         auth_enabled=True,
     )
 
@@ -893,6 +893,50 @@ def test_graphql_zero_dep_parser_introspection_and_sdl() -> None:
 # ---------------------------------------------------------------------------
 # 6. GraphQL REST 导入（文本/文件/URL+SSRF）与字段级 Diff 影响分析
 # ---------------------------------------------------------------------------
+
+
+def test_url_import_ssrf_toggle_for_private_network(
+    tmp_path: Path,
+    target_server_url: str,
+) -> None:
+    """校验 127.0.0.1 导入在 allow_private=False 被 400 拦截、=True 放行 200。"""
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    engine, session_factory, _ = _make_isolated_db(tmp_path, "p30_url_ssrf_toggle.db")
+    try:
+        blocked_client, blocked_settings = _make_api_client(
+            session_factory, cases_dir, allow_private=False
+        )
+        with session_factory() as db:
+            _user, project, _env, token = _seed_project_and_user(
+                db, base_url=target_server_url, settings=blocked_settings
+            )
+            pid = project.id
+        headers = {"Authorization": f"Bearer {token}"}
+        targets = (
+            (
+                f"/api/v1/projects/{pid}/openapi/import-url",
+                f"{target_server_url}/openapi.json",
+            ),
+            (
+                f"/api/v1/projects/{pid}/graphql/import-url",
+                f"{target_server_url}/graphql",
+            ),
+        )
+
+        for route, url in targets:
+            blocked_resp = blocked_client.post(route, headers=headers, json={"url": url})
+            assert blocked_resp.status_code == 400, blocked_resp.text
+
+        allowed_client, _ = _make_api_client(
+            session_factory, cases_dir, allow_private=True
+        )
+        for route, url in targets:
+            allowed_resp = allowed_client.post(route, headers=headers, json={"url": url})
+            assert allowed_resp.status_code == 200, allowed_resp.text
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
 
 
 def test_graphql_api_import_url_ssrf_and_field_diff_impact(

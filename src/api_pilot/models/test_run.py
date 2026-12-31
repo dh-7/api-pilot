@@ -3,11 +3,11 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from api_pilot.core.db import Base
-from api_pilot.models.base import JsonVariant
+from api_pilot.models.base import JsonVariant, UTCDateTime
 
 if TYPE_CHECKING:
     from api_pilot.models.test_case import TestSuite
@@ -46,10 +46,10 @@ class TestRun(Base):
         index=True,
     )
     worker_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
-    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         nullable=True,
         index=True,
     )
@@ -63,8 +63,8 @@ class TestRun(Base):
     )
     callback_url: Mapped[str | None] = mapped_column(String(2000), nullable=True)
     callback_meta: Mapped[dict[str, Any] | None] = mapped_column(JsonVariant, nullable=True)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
     suite: Mapped["TestSuite"] = relationship(back_populates="runs")
     case_results: Mapped[list["CaseResult"]] = relationship(

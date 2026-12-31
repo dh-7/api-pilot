@@ -1,3 +1,57 @@
+<script lang="ts">
+import type { PreVarPresetConfig as PreVarPresetConfigSpec } from '@/api/types';
+import { collectPreVarsExternalRefs } from '@/utils/templateVars';
+
+export interface EnvVarKeySource {
+  global_vars?: Record<string, unknown>;
+  secret_keys?: string[];
+  service_urls?: Record<string, string>;
+  auth_config?: { export_var?: string } | null;
+  auth_profiles?: Record<string, { export_var?: string }>;
+  pre_var_presets?: Record<string, PreVarPresetConfigSpec>;
+}
+
+/** 当前预览环境已失效（切换项目或环境列表刷新）时回退到新列表首项或 null。 */
+export function resolvePreviewEnvId(
+  currentId: number | null,
+  envs: ReadonlyArray<{ id: number }>,
+): number | null {
+  if (currentId !== null && envs.some((env) => env.id === currentId)) {
+    return currentId;
+  }
+  return envs[0]?.id ?? null;
+}
+
+/** 汇总环境可提供的变量键：全局变量、加密密钥、服务路由、自动登录与多角色身份槽位导出变量。 */
+export function collectEnvironmentVarKeys(env: EnvVarKeySource): string[] {
+  const keys = new Set<string>([
+    ...Object.keys(env.global_vars || {}),
+    ...(env.secret_keys || []),
+  ]);
+  const svcAliases = Object.keys(env.service_urls || {});
+  if (svcAliases.length > 0) {
+    keys.add('service_urls');
+    for (const alias of svcAliases) {
+      keys.add(`service_urls.${alias}`);
+    }
+  }
+  if (env.auth_config) {
+    keys.add(env.auth_config.export_var?.trim() || 'access_token');
+  }
+  for (const profile of Object.values(env.auth_profiles || {})) {
+    if (profile) {
+      keys.add(profile.export_var?.trim() || 'access_token');
+    }
+  }
+  // 环境 auto_apply 预设会在每条用例前自动执行，其无条件产出同样视为可用变量
+  const { produced } = collectPreVarsExternalRefs(undefined, env.pre_var_presets);
+  for (const name of produced) {
+    keys.add(name);
+  }
+  return Array.from(keys);
+}
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Sortable from 'sortablejs';
@@ -20,7 +74,7 @@ import {
 import { AlertTriangle, GripVertical, Plus, Trash2 } from 'lucide-vue-next';
 import { listCasesPaged } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
-import type { EnvironmentRead, TestCaseRead } from '@/api/types';
+import type { EnvironmentRead, PreVarPresetConfig, TestCaseRead } from '@/api/types';
 import { getHttpMethodTagType } from '@/utils/format';
 import { analyzeSuiteDependencies, type SuiteStepDependencyInfo } from '@/utils/templateVars';
 
@@ -50,7 +104,7 @@ const poolPage = ref(1);
 const poolLoading = ref(false);
 const poolError = ref('');
 let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-let poolRequestSeq = 0;
+let poolReqSeq = 0;
 
 const previewEnvId = ref<number | null>(null);
 const sortableContainer = ref<HTMLElement | null>(null);
@@ -69,21 +123,13 @@ const activeEnvVarKeys = computed<string[]>(() => {
   if (!previewEnvId.value) return [];
   const env = props.environments.find((item) => item.id === previewEnvId.value);
   if (!env) return [];
-  const keys = new Set<string>([
-    ...Object.keys(env.global_vars || {}),
-    ...(env.secret_keys || []),
-  ]);
-  const svcAliases = Object.keys(env.service_urls || {});
-  if (svcAliases.length > 0) {
-    keys.add('service_urls');
-    for (const alias of svcAliases) {
-      keys.add(`service_urls.${alias}`);
-    }
-  }
-  if (env.auth_config) {
-    keys.add(env.auth_config.export_var?.trim() || 'access_token');
-  }
-  return Array.from(keys);
+  return collectEnvironmentVarKeys(env);
+});
+
+const activeEnvPresets = computed<Record<string, PreVarPresetConfig> | null>(() => {
+  if (!previewEnvId.value) return null;
+  const env = props.environments.find((item) => item.id === previewEnvId.value);
+  return env?.pre_var_presets ?? null;
 });
 
 // 仅对已命中元数据的步骤计算依赖链，同时映射回原 modelValue 下标，避免未加载/失效占位项导致错位
@@ -97,7 +143,7 @@ const depInfosByIndex = computed<Array<SuiteStepDependencyInfo | null>>(() => {
       resolvedOriginalIndices.push(idx);
     }
   });
-  const analyzed = analyzeSuiteDependencies(resolvedCases, activeEnvVarKeys.value);
+  const analyzed = analyzeSuiteDependencies(resolvedCases, activeEnvVarKeys.value, activeEnvPresets.value);
   const result: Array<SuiteStepDependencyInfo | null> = props.modelValue.map(() => null);
   analyzed.forEach((info, resolvedIdx) => {
     const origIdx = resolvedOriginalIndices[resolvedIdx];
@@ -113,30 +159,37 @@ const missingCount = computed(() =>
 );
 
 async function fetchPoolCases(): Promise<void> {
-  if (!Number.isInteger(props.projectId) || props.projectId <= 0) {
+  const targetPid = props.projectId;
+  if (!Number.isInteger(targetPid) || targetPid <= 0) {
+    poolCases.value = [];
+    poolTotal.value = 0;
+    poolError.value = '';
+    poolLoading.value = false;
     return;
   }
-  const currentSeq = ++poolRequestSeq;
+  const currentSeq = ++poolReqSeq;
   poolLoading.value = true;
   poolError.value = '';
   try {
-    const res = await listCasesPaged(props.projectId, {
+    const res = await listCasesPaged(targetPid, {
       keyword: keyword.value.trim() || undefined,
       limit: POOL_PAGE_SIZE,
       offset: (poolPage.value - 1) * POOL_PAGE_SIZE,
     });
-    if (currentSeq !== poolRequestSeq) {
+    if (currentSeq !== poolReqSeq || targetPid !== props.projectId) {
       return;
     }
     poolCases.value = res.items;
     poolTotal.value = res.total;
   } catch (err) {
-    if (currentSeq !== poolRequestSeq) {
+    if (currentSeq !== poolReqSeq || targetPid !== props.projectId) {
       return;
     }
+    poolCases.value = [];
+    poolTotal.value = 0;
     poolError.value = extractApiErrorMessage(err);
   } finally {
-    if (currentSeq === poolRequestSeq) {
+    if (currentSeq === poolReqSeq && targetPid === props.projectId) {
       poolLoading.value = false;
     }
   }
@@ -196,7 +249,17 @@ function initSortable(): void {
 watch(
   () => props.projectId,
   () => {
+    if (searchDebounceTimer !== null) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+    poolReqSeq += 1;
     poolPage.value = 1;
+    keyword.value = '';
+    poolCases.value = [];
+    poolTotal.value = 0;
+    poolError.value = '';
+    previewEnvId.value = resolvePreviewEnvId(previewEnvId.value, props.environments);
     void fetchPoolCases();
   },
 );
@@ -204,9 +267,7 @@ watch(
 watch(
   () => props.environments,
   (envs) => {
-    if (!previewEnvId.value && envs.length > 0) {
-      previewEnvId.value = envs[0].id;
-    }
+    previewEnvId.value = resolvePreviewEnvId(previewEnvId.value, envs ?? []);
   },
   { immediate: true },
 );

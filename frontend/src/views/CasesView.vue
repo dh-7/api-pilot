@@ -1,3 +1,37 @@
+<script lang="ts">
+export interface LatestRequestGuard<TTarget> {
+  begin(target: TTarget): number;
+  invalidate(): void;
+  isCurrent(token: number, target: TTarget): boolean;
+}
+
+/**
+ * 请求序号守卫：仅最新发起的请求且目标（pid / caseId 等）仍有效时才允许回写状态。
+ * invalidate() 用于切换项目或关闭上下文时立即作废在途响应。
+ */
+export function createLatestRequestGuard<TTarget>(
+  isTargetActive?: (target: TTarget) => boolean,
+): LatestRequestGuard<TTarget> {
+  let seq = 0;
+  let activeTarget: TTarget | undefined;
+  return {
+    begin(target: TTarget): number {
+      seq += 1;
+      activeTarget = target;
+      return seq;
+    },
+    invalidate(): void {
+      seq += 1;
+      activeTarget = undefined;
+    },
+    isCurrent(token: number, target: TTarget): boolean {
+      if (token !== seq || activeTarget !== target) return false;
+      return isTargetActive ? isTargetActive(target) : true;
+    },
+  };
+}
+</script>
+
 <script setup lang="ts">
 import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useAsyncAction } from '@/composables/useAsyncAction';
@@ -184,6 +218,17 @@ const detailCase = ref<TestCaseRead | null>(null);
 const detailYamlText = ref('');
 const detailYamlLoading = ref(false);
 
+const supportSeqGuard = createLatestRequestGuard<number>(
+  (targetPid) => pid.value === targetPid,
+);
+const modulesSeqGuard = createLatestRequestGuard<number>(
+  (targetPid) => pid.value === targetPid,
+);
+const detailSeqGuard = createLatestRequestGuard<number>(
+  (targetCaseId) => detailCase.value?.id === targetCaseId,
+);
+const inspectSeqGuard = createLatestRequestGuard<number>();
+
 const endpointFilterOptions = computed<SelectOption[]>(() =>
   endpoints.value.map((ep) => ({
     label: `${ep.method} ${ep.path}`,
@@ -244,29 +289,37 @@ const { runAction } = useAsyncAction(message);
 const loadError = ref(false);
 
 async function loadSupportData(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) {
-    return;
-  }
+  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
+  const targetPid = pid.value;
+  const token = supportSeqGuard.begin(targetPid);
   try {
     const [epRes, fileList, modList] = await Promise.all([
-      listEndpointsPaged(pid.value, { limit: 500, offset: 0 }),
-      listDataFiles(pid.value),
-      listCaseModules(pid.value),
+      listEndpointsPaged(targetPid, { limit: 500, offset: 0 }),
+      listDataFiles(targetPid),
+      listCaseModules(targetPid),
     ]);
+    if (!supportSeqGuard.isCurrent(token, targetPid)) return;
     endpoints.value = epRes.items;
     dataFiles.value = fileList;
     moduleSummaries.value = modList;
-  } catch {
-    // 辅助下拉列表失败不阻断用例表渲染
+  } catch (error) {
+    if (!supportSeqGuard.isCurrent(token, targetPid)) return;
+    // 辅助下拉列表失败不阻断用例表渲染，但需给出可感知告警
+    message.warning(`用例辅助数据加载失败：${extractApiErrorMessage(error)}`);
   }
 }
 
 async function loadModulesOnly(): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) return;
+  const targetPid = pid.value;
+  const token = modulesSeqGuard.begin(targetPid);
   try {
-    moduleSummaries.value = await listCaseModules(pid.value);
-  } catch {
-    // 非阻断
+    const modList = await listCaseModules(targetPid);
+    if (!modulesSeqGuard.isCurrent(token, targetPid)) return;
+    moduleSummaries.value = modList;
+  } catch (error) {
+    if (!modulesSeqGuard.isCurrent(token, targetPid)) return;
+    message.warning(`用例模块统计加载失败：${extractApiErrorMessage(error)}`);
   }
 }
 
@@ -423,17 +476,29 @@ async function handleConfirmAddToSuite(): Promise<void> {
 }
 
 async function openDetailDrawer(row: TestCaseRead): Promise<void> {
+  const targetCaseId = row.id;
+  const token = detailSeqGuard.begin(targetCaseId);
   detailCase.value = row;
   detailDrawerVisible.value = true;
   detailYamlText.value = '';
-  await runAction(async () => {
-    detailYamlText.value = await getCaseYaml(row.id);
-  }, { loadingRef: detailYamlLoading });
+  detailYamlLoading.value = true;
+  try {
+    const yamlText = await getCaseYaml(targetCaseId);
+    if (!detailSeqGuard.isCurrent(token, targetCaseId)) return;
+    detailYamlText.value = yamlText;
+  } catch (error) {
+    if (!detailSeqGuard.isCurrent(token, targetCaseId)) return;
+    message.error(extractApiErrorMessage(error));
+  } finally {
+    if (detailSeqGuard.isCurrent(token, targetCaseId)) {
+      detailYamlLoading.value = false;
+    }
+  }
 }
 
 async function runBatchReviewRequest(
   caseIds: number[],
-  targetStatus: CaseReviewStatus,
+  targetStatus: 'approved' | 'rejected',
   acknowledgeHighRisk = false,
 ): Promise<void> {
   if (caseIds.length === 0) return;
@@ -499,7 +564,7 @@ async function runBatchReviewRequest(
   }
 }
 
-async function handleBatchReview(targetStatus: CaseReviewStatus): Promise<void> {
+async function handleBatchReview(targetStatus: 'approved' | 'rejected'): Promise<void> {
   if (checkedRowKeys.value.length === 0) return;
   await runBatchReviewRequest([...checkedRowKeys.value], targetStatus, false);
 }
@@ -534,16 +599,21 @@ async function handleRunDraftTriage(useSelectedIds: boolean): Promise<void> {
 }
 
 async function handleInspectTriagedCase(caseId: number, mode: 'debug' | 'edit'): Promise<void> {
+  const targetPid = pid.value;
+  const token = inspectSeqGuard.begin(caseId);
   let target = cases.value.find((c) => c.id === caseId) ?? null;
   if (!target) {
     try {
-      const loaded = await listCasesByIds(pid.value, [caseId]);
+      const loaded = await listCasesByIds(targetPid, [caseId]);
+      if (!inspectSeqGuard.isCurrent(token, caseId) || pid.value !== targetPid) return;
       target = loaded[0] ?? null;
     } catch (error) {
+      if (!inspectSeqGuard.isCurrent(token, caseId) || pid.value !== targetPid) return;
       message.error(extractApiErrorMessage(error));
       return;
     }
   }
+  if (!inspectSeqGuard.isCurrent(token, caseId) || pid.value !== targetPid) return;
   if (!target) {
     message.warning(`未找到用例 #${caseId}，可能已被删除`);
     return;
@@ -564,6 +634,9 @@ async function handleBatchDelete(): Promise<void> {
         `已删除 ${res.deleted} 条用例${res.suites_updated > 0 ? `，同步更新 ${res.suites_updated} 个套件` : ''}`,
       );
       checkedRowKeys.value = [];
+      const remainingOnPage = Math.max(0, cases.value.length - res.deleted);
+      const estimatedTotal = Math.max(0, pagination.itemCount - res.deleted);
+      clampPageIfOutOfRange(estimatedTotal, remainingOnPage);
       await Promise.all([loadCasesPage(), loadModulesOnly()]);
     },
     { loadingRef: batchDeleting },
@@ -824,6 +897,15 @@ const columns = computed<DataTableColumns<TestCaseRead>>(() => [
 ]);
 
 watch(pid, () => {
+  supportSeqGuard.invalidate();
+  modulesSeqGuard.invalidate();
+  detailSeqGuard.invalidate();
+  inspectSeqGuard.invalidate();
+  endpoints.value = [];
+  dataFiles.value = [];
+  moduleSummaries.value = [];
+  detailYamlText.value = '';
+  detailYamlLoading.value = false;
   clearKeywordDebounce();
   pagination.page = 1;
   suppressKeywordWatch = true;

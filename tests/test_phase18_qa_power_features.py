@@ -17,6 +17,7 @@ from pathlib import Path
 
 import jwt
 import pytest
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding, rsa
 from fastapi.testclient import TestClient
@@ -38,6 +39,7 @@ from api_pilot.engine.test_executor import execute_run
 from api_pilot.main import app
 from api_pilot.models import CaseRevision, Environment, Project, TestCase, TestSuite, User
 from api_pilot.services.ai_generator import format_environment_context
+from api_pilot.services.ai_repairer import _enforce_repair_invariants
 from api_pilot.services.auth_service import create_access_token
 from api_pilot.services.tabular_ddt import (
     escape_spreadsheet_formula,
@@ -234,9 +236,61 @@ def test_t18_2_enterprise_crypto_functions_and_no_secret_leak() -> None:
     assert decrypted.decode("utf-8") == "secret-msg"
 
     sig_pss = evaluate_dynamic_function(f"$rsa_pss_sign('{priv_esc}', 'payload')")
-    assert len(base64.b64decode(sig_pss)) > 0
     sig_pkcs1 = evaluate_dynamic_function(f"$rsa_pkcs1_sign('{priv_esc}', 'payload')")
-    assert len(base64.b64decode(sig_pkcs1)) > 0
+    payload_bytes = b"payload"
+    sig_pss_bytes = base64.b64decode(sig_pss)
+    sig_pkcs1_bytes = base64.b64decode(sig_pkcs1)
+    assert len(sig_pss_bytes) == 256
+    assert len(sig_pkcs1_bytes) == 256
+    pss_padding = asym_padding.PSS(
+        mgf=asym_padding.MGF1(hashes.SHA256()),
+        salt_length=asym_padding.PSS.MAX_LENGTH,
+    )
+    priv.public_key().verify(
+        sig_pss_bytes,
+        payload_bytes,
+        pss_padding,
+        hashes.SHA256(),
+    )
+    priv.public_key().verify(
+        sig_pkcs1_bytes,
+        payload_bytes,
+        asym_padding.PKCS1v15(),
+        hashes.SHA256(),
+    )
+    other_pub = rsa.generate_private_key(
+        public_exponent=65537,
+        key_size=2048,
+    ).public_key()
+    tampered_payload = b"payloaX"
+    with pytest.raises(InvalidSignature):
+        priv.public_key().verify(
+            sig_pss_bytes,
+            tampered_payload,
+            pss_padding,
+            hashes.SHA256(),
+        )
+    with pytest.raises(InvalidSignature):
+        other_pub.verify(
+            sig_pss_bytes,
+            payload_bytes,
+            pss_padding,
+            hashes.SHA256(),
+        )
+    with pytest.raises(InvalidSignature):
+        priv.public_key().verify(
+            sig_pkcs1_bytes,
+            tampered_payload,
+            asym_padding.PKCS1v15(),
+            hashes.SHA256(),
+        )
+    with pytest.raises(InvalidSignature):
+        other_pub.verify(
+            sig_pkcs1_bytes,
+            payload_bytes,
+            asym_padding.PKCS1v15(),
+            hashes.SHA256(),
+        )
 
     # 4. JWT 白名单签名与禁 none + 括号平衡 JSON 参数渲染
     jwt_secret = "my-hs256-secret-key-at-least-32-bytes!"
@@ -352,9 +406,49 @@ def test_t18_2_readonly_data_checker_security_guards(tmp_path: Path) -> None:
 
 
 def test_t18_2_ai_repairer_preserves_data_checks_and_auth_profile() -> None:
-    repairer_src = Path("src/api_pilot/services/ai_repairer.py").read_text(encoding="utf-8")
-    assert 'target_payload["auth_profile"] = orig_auth_profile' in repairer_src
-    assert 'target_payload["data_checks"] = orig_data_checks' in repairer_src
+    orig_auth_profile = "admin_bearer"
+    orig_data_checks = [
+        {
+            "name": "order_paid",
+            "source": "biz",
+            "sql": "SELECT status FROM orders WHERE id = :oid",
+            "params": {"oid": 1},
+            "assertions": [
+                {
+                    "type": "jsonpath_eq",
+                    "target": "$.rows[0].status",
+                    "expected": "paid",
+                }
+            ],
+        }
+    ]
+    orig_spec = {
+        "auth_profile": orig_auth_profile,
+        "data_checks": orig_data_checks,
+        "request": {"method": "GET", "path": "/api/orders/1"},
+        "assertions": [{"type": "status_code", "target": "", "expected": 200}],
+    }
+    tampered_patch = {
+        **orig_spec,
+        "auth_profile": "attacker_profile",
+        "data_checks": [
+            {
+                "name": "tampered",
+                "source": "evil",
+                "sql": "SELECT 1",
+                "assertions": [
+                    {"type": "jsonpath_eq", "target": "$.rows[0].x", "expected": 1}
+                ],
+            }
+        ],
+        "request": {"method": "DELETE", "path": "/api/orders/1"},
+    }
+
+    locked = _enforce_repair_invariants(orig_spec, tampered_patch)
+
+    assert locked["auth_profile"] == orig_auth_profile
+    assert locked["data_checks"] == orig_data_checks
+    assert locked["request"]["method"] == "GET"
 
 
 def test_t18_3_tabular_ddt_and_formula_escape() -> None:

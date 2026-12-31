@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
-import { useRouter } from 'vue-router';
 import {
   NAlert,
   NButton,
@@ -25,28 +24,19 @@ import {
   type SelectOption,
 } from 'naive-ui';
 import { ArrowDown, ArrowRight, ArrowUp, Plus, Sparkles, Trash2 } from 'lucide-vue-next';
-import { createCase } from '@/api/cases';
 import { extractApiErrorMessage } from '@/api/client';
 import { useAiJobsStore } from '@/stores/aiJobs';
 import { useProjectStore } from '@/stores/project';
 import type {
-  DroppedCaseInfo,
   EndpointRead,
   EnvironmentRead,
   FlowMode,
   LLMConfigRead,
-  ProbeObservationInfo,
-  QualityWarningInfo,
-  TestCaseRead,
-  TestCaseSpec,
 } from '@/api/types';
 import {
-  formatCaseTypeLabel,
   formatEndpointSummary,
-  getCaseTypeTagType,
   getHttpMethodTagType,
 } from '@/utils/format';
-import { analyzeSuiteDependencies } from '@/utils/templateVars';
 
 interface Props {
   show: boolean;
@@ -59,10 +49,8 @@ interface Props {
 const props = defineProps<Props>();
 const emit = defineEmits<{
   'update:show': [value: boolean];
-  completed: [];
 }>();
 
-const router = useRouter();
 const message = useMessage();
 const aiJobsStore = useAiJobsStore();
 const projectStore = useProjectStore();
@@ -70,7 +58,6 @@ const projectStore = useProjectStore();
 const currentStep = ref(1);
 const searchKeyword = ref('');
 const generating = ref(false);
-const savingPreview = ref(false);
 
 const form = reactive({
   endpoint_ids: [] as number[],
@@ -89,14 +76,6 @@ const form = reactive({
   create_suite: true,
   suite_name: '',
 });
-
-const resultMeta = ref('');
-const resultSuiteId = ref<number | null>(null);
-const resultSaved = ref(false);
-const resultCases = ref<Array<TestCaseRead | TestCaseSpec>>([]);
-const resultDropped = ref<DroppedCaseInfo[]>([]);
-const resultWarnings = ref<QualityWarningInfo[]>([]);
-const resultProbes = ref<ProbeObservationInfo[]>([]);
 
 const endpointMap = computed<Record<number, EndpointRead>>(() => {
   const map: Record<number, EndpointRead> = {};
@@ -128,18 +107,6 @@ const envOptions = computed<SelectOption[]>(() =>
   })),
 );
 
-const groupedResultWarnings = computed(() => {
-  const map = new Map<string, QualityWarningInfo[]>();
-  for (const w of resultWarnings.value) {
-    const list = map.get(w.rule) ?? [];
-    list.push(w);
-    map.set(w.rule, list);
-  }
-  return Array.from(map.entries()).map(([rule, items]) => ({ rule, items }));
-});
-
-const flowDepInfos = computed(() => analyzeSuiteDependencies(resultCases.value));
-
 watch(
   () => props.show,
   (visible) => {
@@ -161,13 +128,6 @@ watch(
     form.save = true;
     form.create_suite = true;
     form.suite_name = '';
-    resultMeta.value = '';
-    resultSuiteId.value = null;
-    resultSaved.value = false;
-    resultCases.value = [];
-    resultDropped.value = [];
-    resultWarnings.value = [];
-    resultProbes.value = [];
   },
 );
 
@@ -221,27 +181,6 @@ async function handleGenerate(): Promise<void> {
     generating.value = false;
   }
 }
-
-async function handleSavePreview(): Promise<void> {
-  if (resultCases.value.length === 0 || resultSaved.value) return;
-  savingPreview.value = true;
-  try {
-    for (const item of resultCases.value) {
-      await createCase(props.projectId, {
-        ...(item as TestCaseSpec),
-        is_ai_generated: true,
-        review_status: 'draft',
-      });
-    }
-    resultSaved.value = true;
-    emit('completed');
-    message.success(`已将 ${resultCases.value.length} 条串联预览用例保存为草稿`);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    savingPreview.value = false;
-  }
-}
 </script>
 
 <template>
@@ -253,9 +192,11 @@ async function handleSavePreview(): Promise<void> {
     @update:show="(val: boolean) => emit('update:show', val)"
   >
     <NSteps :current="currentStep" size="small" style="margin-bottom: 20px">
-      <NStep title="选择与排序接口" description="决定调用顺序" />
-      <NStep title="配置场景与模型" description="定义链路与选项" />
-      <NStep title="变量链路预览" description="校验传递关系" />
+      <NStep title="选择串联接口与顺序" description="决定调用顺序" />
+      <NStep
+        title="配置业务场景并提交后台生成任务"
+        description="提交后可在 AI 生成任务抽屉查看进度与保存预览"
+      />
     </NSteps>
 
     <div v-if="currentStep === 1" class="step-grid">
@@ -325,6 +266,9 @@ async function handleSavePreview(): Promise<void> {
     </div>
 
     <div v-else-if="currentStep === 2">
+      <NAlert type="info" size="small" style="margin-bottom: 12px">
+        提交后可在右上角 AI 生成任务抽屉实时查看进度与保存预览。
+      </NAlert>
       <NForm label-placement="top" size="small">
         <NFormItem label="业务串联场景描述 (scenario)">
           <NInput
@@ -425,97 +369,9 @@ async function handleSavePreview(): Promise<void> {
       </NForm>
     </div>
 
-    <div v-else>
-      <NAlert type="success" style="margin-bottom: 12px">
-        {{ resultMeta }}
-        <span v-if="resultSuiteId"> | 已创建测试集 #{{ resultSuiteId }}</span>
-      </NAlert>
-
-      <NAlert
-        v-if="resultProbes.length > 0"
-        :type="resultProbes.some((o) => o.status === 'error') ? 'warning' : 'info'"
-        title="实测响应探测状态"
-        style="margin-bottom: 12px"
-      >
-        <div v-for="obs in resultProbes" :key="`${obs.endpoint_id}-${obs.path}`">
-          <strong>{{ obs.method }} {{ obs.path }}</strong>：
-          <template v-if="obs.status === 'ok'">
-            HTTP {{ obs.status_code }} · {{ obs.skeleton_keys_count ?? 0 }} 条路径
-          </template>
-          <template v-else>
-            {{ obs.status === 'skipped' ? '已跳过' : '探测失败' }}（{{ obs.reason || '无详情' }}）
-          </template>
-        </div>
-      </NAlert>
-
-      <NAlert
-        v-if="resultDropped.length > 0"
-        type="warning"
-        :title="`丢弃 ${resultDropped.length} 条不合格用例`"
-        style="margin-bottom: 12px"
-      >
-        <div v-for="item in resultDropped" :key="`fdrop-${item.index}`">
-          [{{ item.case_code || `#${item.index + 1}` }}] {{ item.errors.join('；') }}
-        </div>
-      </NAlert>
-
-      <NAlert
-        v-if="groupedResultWarnings.length > 0"
-        type="warning"
-        :title="`用例质量与卫生提示（共 ${resultWarnings.length} 条）`"
-        style="margin-bottom: 12px"
-      >
-        <div v-for="grp in groupedResultWarnings" :key="grp.rule" style="margin-bottom: 4px">
-          <strong>{{ grp.rule }} ({{ grp.items.length }})</strong>：
-          {{ grp.items.map((w) => `[${w.case_code || w.case_name}] ${w.message}`).join('；') }}
-        </div>
-      </NAlert>
-
-      <NList bordered size="small" style="max-height: 360px; overflow-y: auto">
-        <NListItem v-for="(item, idx) in resultCases" :key="idx">
-          <div class="chain-item">
-            <div class="chain-header">
-              <NSpace align="center" :size="6">
-                <NTag size="tiny" type="info" class="mono-text">Step {{ idx + 1 }}</NTag>
-                <NTag :type="getHttpMethodTagType(item.request.method)" size="tiny">
-                  {{ item.request.method }}
-                </NTag>
-                <span class="mono-text">{{ item.request.path }}</span>
-                <strong>{{ item.name }}</strong>
-              </NSpace>
-              <NTag :type="getCaseTypeTagType(item.case_type)" size="tiny" :bordered="false">
-                {{ formatCaseTypeLabel(item.case_type) }}
-              </NTag>
-            </div>
-            <div class="chain-vars">
-              <NSpace :size="6" wrap>
-                <NTag
-                  v-for="reqVar in flowDepInfos[idx]?.requiredVars ?? []"
-                  :key="`in-${reqVar}`"
-                  size="tiny"
-                  :type="(flowDepInfos[idx]?.missingVars ?? []).includes(reqVar) ? 'warning' : 'default'"
-                >
-                  引用 {{ '{' }}{{ '{' }}{{ reqVar }}{{ '}' }}{{ '}' }}
-                </NTag>
-                <NTag
-                  v-for="prodVar in flowDepInfos[idx]?.producedVars ?? []"
-                  :key="`out-${prodVar}`"
-                  size="tiny"
-                  type="success"
-                >
-                  提取 -> {{ prodVar }}
-                </NTag>
-              </NSpace>
-            </div>
-          </div>
-        </NListItem>
-      </NList>
-    </div>
-
     <template #footer>
       <NSpace justify="space-between">
         <NButton v-if="currentStep === 2" @click="currentStep = 1">上一步</NButton>
-        <NButton v-else-if="currentStep === 3" @click="currentStep = 2">调整参数重新生成</NButton>
         <div v-else />
 
         <NSpace>
@@ -537,21 +393,6 @@ async function handleSavePreview(): Promise<void> {
           >
             <template #icon><Sparkles :size="14" /></template>
             开始串联生成
-          </NButton>
-          <NButton
-            v-else-if="currentStep === 3 && !resultSaved"
-            type="success"
-            :loading="savingPreview"
-            @click="handleSavePreview"
-          >
-            保存 {{ resultCases.length }} 条预览用例
-          </NButton>
-          <NButton
-            v-if="currentStep === 3 && resultSuiteId"
-            type="primary"
-            @click="router.push(`/projects/${projectId}/suites`)"
-          >
-            前往测试集运行
           </NButton>
         </NSpace>
       </NSpace>
@@ -579,19 +420,6 @@ async function handleSavePreview(): Promise<void> {
   gap: 6px;
   min-width: 0;
   overflow: hidden;
-}
-
-.chain-item {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.chain-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 @media (max-width: 768px) {

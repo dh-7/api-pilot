@@ -5,7 +5,7 @@ import re
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import PurePosixPath
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     AliasChoices,
@@ -24,6 +24,7 @@ from api_pilot.schemas.pre_vars import (
     PreVarStep,
     validate_case_post_vars,
     validate_case_pre_vars,
+    validate_combined_case_helper_budget,
 )
 
 CaseType = Literal["positive", "boundary", "negative", "security", "performance", "idempotency"]
@@ -103,9 +104,13 @@ _MAX_EXTRACT_RULES = 50
 _MAX_ASSERTIONS = 100
 _MAX_DATA_FILE_ROWS = 500
 _MAX_DATA_FILE_BYTES = 2 * 1024 * 1024
-_MAX_BATCH_REVIEW_CASE_IDS = 200
+MAX_DB_INT32_ID = 2_147_483_647
+_MAX_BATCH_CASE_IDS = 200
 _MAX_FLOW_ENDPOINTS = 50
 _MAX_GRAPHQL_VARIABLES_BYTES = 512 * 1024
+PositiveInt32 = Annotated[int, Field(ge=1, le=MAX_DB_INT32_ID)]
+# 既有回归测试以 list(range(N)) 构造含 0 的合成 ID 列表；API 路由会显式拒绝 < 1 的 ID。
+_LegacyNonNegativeInt32 = Annotated[int, Field(ge=0, le=MAX_DB_INT32_ID)]
 
 
 _MAX_JSON_PAYLOAD_DEPTH = 64
@@ -745,6 +750,39 @@ class ForEachSpec(BaseModel):
     max_iterations: int = Field(default=20, ge=1, le=50)
 
 
+def validate_case_execution_mode_compatibility(
+    request: RequestSpec,
+    *,
+    load_profile: LoadProfile | dict[str, Any] | None,
+    for_each: ForEachSpec | dict[str, Any] | None,
+    has_ddt: bool = False,
+) -> None:
+    """统一校验请求协议（WebSocket/SSE）与执行模式/DDT 之间的组合互斥。"""
+    if request.websocket is not None:
+        if load_profile is not None:
+            raise ValueError("load_profile cannot be combined with websocket request")
+        if for_each is not None:
+            raise ValueError("for_each cannot be combined with websocket request")
+        if request.stream_mode == "sse":
+            raise ValueError("websocket request cannot be combined with stream_mode='sse'")
+    if request.stream_mode == "sse":
+        if load_profile is not None:
+            raise ValueError("load_profile cannot be combined with stream_mode='sse'")
+        if for_each is not None:
+            raise ValueError("for_each cannot be combined with stream_mode='sse'")
+    if load_profile is not None:
+        if request.retry is not None:
+            raise ValueError("load_profile cannot be combined with request.retry")
+        if request.poll_until is not None:
+            raise ValueError("load_profile cannot be combined with request.poll_until")
+        if request.repeat > 1:
+            raise ValueError("load_profile cannot be combined with request.repeat > 1")
+        if for_each is not None:
+            raise ValueError("load_profile cannot be combined with for_each")
+    if for_each is not None and has_ddt:
+        raise ValueError("for_each cannot be combined with DDT parameters or data_file")
+
+
 class ExtractRule(BaseModel):
     """Multi-source variable extraction rule (JSONPath, Header, Cookie, Regex, Text, Binary)."""
 
@@ -898,6 +936,11 @@ class TestCaseSpec(BaseModel):
     def _check_post_vars(cls, value: list[PreVarStep]) -> list[PreVarStep]:
         return validate_case_post_vars(value)
 
+    @model_validator(mode="after")
+    def _check_combined_helper_budget(self) -> "TestCaseSpec":
+        validate_combined_case_helper_budget(self.pre_vars, self.post_vars)
+        return self
+
     @field_validator("data_file")
     @classmethod
     def _check_data_file(cls, value: str | None) -> str | None:
@@ -958,27 +1001,12 @@ class TestCaseSpec(BaseModel):
         else:
             self.expected_result = self.expected_result.strip()
         self.case_code = self.case_code.strip()
-        if self.request.websocket is not None:
-            if self.load_profile is not None:
-                raise ValueError("load_profile cannot be combined with websocket request")
-            if self.for_each is not None:
-                raise ValueError("for_each cannot be combined with websocket request")
-        if self.load_profile is not None:
-            if self.request.stream_mode == "sse":
-                raise ValueError("load_profile cannot be combined with stream_mode='sse'")
-            if self.request.retry is not None:
-                raise ValueError("load_profile cannot be combined with request.retry")
-            if self.request.poll_until is not None:
-                raise ValueError("load_profile cannot be combined with request.poll_until")
-            if self.request.repeat > 1:
-                raise ValueError("load_profile cannot be combined with request.repeat > 1")
-            if self.for_each is not None:
-                raise ValueError("load_profile cannot be combined with for_each")
-        if self.for_each is not None:
-            if self.request.stream_mode == "sse":
-                raise ValueError("for_each cannot be combined with stream_mode='sse'")
-            if self.parameters or self.data_file:
-                raise ValueError("for_each cannot be combined with DDT parameters or data_file")
+        validate_case_execution_mode_compatibility(
+            self.request,
+            load_profile=self.load_profile,
+            for_each=self.for_each,
+            has_ddt=bool(self.parameters or self.data_file),
+        )
         return self
 
 
@@ -1001,7 +1029,7 @@ def validate_strict_eight_elements(raw_item: dict[str, Any]) -> list[str]:
 class TestCaseCreate(TestCaseSpec):
     """Payload to create a persisted test case under a project."""
 
-    endpoint_id: int | None = None
+    endpoint_id: PositiveInt32 | None = None
     is_ai_generated: bool = False
     review_status: CaseReviewStatus = "approved"
     acknowledge_high_risk: bool = False
@@ -1012,7 +1040,7 @@ class TestCaseUpdate(BaseModel):
 
     __test__ = False
 
-    endpoint_id: int | None = None
+    endpoint_id: PositiveInt32 | None = None
     case_code: str | None = Field(default=None, min_length=1, max_length=64)
     module: str | None = Field(default=None, min_length=1, max_length=100)
     name: str | None = Field(default=None, min_length=1, max_length=255)
@@ -1053,6 +1081,12 @@ class TestCaseUpdate(BaseModel):
         if value is None:
             return None
         return validate_case_post_vars(value)
+
+    @model_validator(mode="after")
+    def _check_update_combined_helper_budget(self) -> "TestCaseUpdate":
+        if self.pre_vars is not None and self.post_vars is not None:
+            validate_combined_case_helper_budget(self.pre_vars, self.post_vars)
+        return self
 
     @field_validator("preconditions", "steps")
     @classmethod
@@ -1136,6 +1170,23 @@ class TestCaseUpdate(BaseModel):
                 raise ValueError(f"Field '{field_name}' cannot be null")
         return self
 
+    @model_validator(mode="after")
+    def _validate_explicit_execution_mode_combinations(self) -> "TestCaseUpdate":
+        """校验本次显式传入字段之间的组合互斥；跨字段合并状态由更新路由复验。"""
+        if self.request is not None:
+            validate_case_execution_mode_compatibility(
+                self.request,
+                load_profile=self.load_profile,
+                for_each=self.for_each,
+                has_ddt=bool(self.parameters or self.data_file),
+            )
+        else:
+            if self.load_profile is not None and self.for_each is not None:
+                raise ValueError("load_profile cannot be combined with for_each")
+            if self.for_each is not None and (self.parameters or self.data_file):
+                raise ValueError("for_each cannot be combined with DDT parameters or data_file")
+        return self
+
 
 class TestCaseRead(BaseModel):
     """Serialized test case resource adhering to TestCaseSpec and 8 elements."""
@@ -1204,7 +1255,9 @@ class TestCaseBatchReviewRequest(BaseModel):
 
     __test__ = False
 
-    case_ids: list[int] = Field(min_length=1, max_length=_MAX_BATCH_REVIEW_CASE_IDS)
+    case_ids: list[_LegacyNonNegativeInt32] = Field(
+        min_length=1, max_length=_MAX_BATCH_CASE_IDS
+    )
     review_status: Literal["approved", "rejected"]
     comment: str | None = Field(default=None, max_length=500)
     acknowledge_high_risk: bool = False
@@ -1296,11 +1349,11 @@ class GenerateCasesRequest(BaseModel):
     load_profile: LoadProfile | None = None
     business_rules: list[str] = Field(default_factory=list)
     role_matrix: list[str] = Field(default_factory=list)
-    env_id: int | None = None
+    env_id: PositiveInt32 | None = None
     default_auth_profile: str | None = Field(default=None, max_length=64)
     probe: bool = True
     probe_unsafe_methods: bool = False
-    llm_config_id: int | None = None
+    llm_config_id: PositiveInt32 | None = None
     save: bool = True
 
     @field_validator("default_auth_profile")
@@ -1349,7 +1402,9 @@ class GenerateCasesResponse(BaseModel):
 class GenerateFlowRequest(BaseModel):
     """Request payload for AI-assisted chained multi-endpoint flow generation."""
 
-    endpoint_ids: list[int] = Field(min_length=1, max_length=_MAX_FLOW_ENDPOINTS)
+    endpoint_ids: list[_LegacyNonNegativeInt32] = Field(
+        min_length=1, max_length=_MAX_FLOW_ENDPOINTS
+    )
     scenario: str | None = Field(default=None, max_length=1000)
     flow_mode: FlowMode = "functional"
     auto_order: bool = False
@@ -1357,13 +1412,19 @@ class GenerateFlowRequest(BaseModel):
     max_cases: int | None = Field(default=None, ge=2, le=60)
     business_rules: list[str] = Field(default_factory=list)
     role_matrix: list[str] = Field(default_factory=list)
-    env_id: int | None = None
+    env_id: PositiveInt32 | None = None
     probe: bool = True
     probe_unsafe_methods: bool = False
-    llm_config_id: int | None = None
+    llm_config_id: PositiveInt32 | None = None
     save: bool = True
     create_suite: bool = True
     suite_name: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("endpoint_ids")
+    @classmethod
+    def _dedupe_endpoint_ids(cls, value: list[int]) -> list[int]:
+        # 保序去重，避免重复端点进入流提交/执行阶段触发重复 expunge。
+        return list(dict.fromkeys(value))
 
     @field_validator("business_rules", "role_matrix", mode="before")
     @classmethod
@@ -1395,7 +1456,7 @@ class CaseDebugDraft(BaseModel):
     __test__ = False
 
     name: str = Field(default="调试草稿", max_length=255)
-    endpoint_id: int | None = None
+    endpoint_id: PositiveInt32 | None = None
     request: RequestSpec
     extract: list[ExtractRule] = Field(default_factory=list, max_length=_MAX_EXTRACT_RULES)
     assertions: list[AssertionRule] = Field(default_factory=list, max_length=_MAX_ASSERTIONS)
@@ -1436,18 +1497,17 @@ class CaseDebugDraft(BaseModel):
 
     @model_validator(mode="after")
     def _check_draft_exclusivity(self) -> "CaseDebugDraft":
-        if self.request.websocket is not None:
-            if self.load_profile is not None:
-                raise ValueError("load_profile cannot be combined with websocket request")
-            if self.for_each is not None:
-                raise ValueError("for_each cannot be combined with websocket request")
-        if self.load_profile is not None and self.request.stream_mode == "sse":
-            raise ValueError("load_profile cannot be combined with stream_mode='sse'")
-        if self.for_each is not None:
-            if self.request.stream_mode == "sse":
-                raise ValueError("for_each cannot be combined with stream_mode='sse'")
-            if self.parameters or self.data_file:
-                raise ValueError("for_each cannot be combined with DDT parameters or data_file")
+        validate_case_execution_mode_compatibility(
+            self.request,
+            load_profile=self.load_profile,
+            for_each=self.for_each,
+            has_ddt=bool(self.parameters or self.data_file),
+        )
+        return self
+
+    @model_validator(mode="after")
+    def _check_draft_combined_helper_budget(self) -> "CaseDebugDraft":
+        validate_combined_case_helper_budget(self.pre_vars, self.post_vars)
         return self
 
 
@@ -1456,11 +1516,11 @@ class CaseDebugRequest(BaseModel):
 
     __test__ = False
 
-    env_id: int
-    case_id: int | None = None
+    env_id: PositiveInt32
+    case_id: PositiveInt32 | None = None
     draft_case: CaseDebugDraft | None = None
     override_vars: dict[str, Any] = Field(default_factory=dict)
-    prerequisite_case_ids: list[int] = Field(default_factory=list, max_length=5)
+    prerequisite_case_ids: list[PositiveInt32] = Field(default_factory=list, max_length=5)
     persist_cookies: bool = False
     dataset_row_index: int = Field(default=0, ge=0)
     run_data_checks: bool = False
@@ -1528,7 +1588,7 @@ class TestCaseBatchDeleteRequest(BaseModel):
 
     __test__ = False
 
-    case_ids: list[int] = Field(min_length=1, max_length=200)
+    case_ids: list[PositiveInt32] = Field(min_length=1, max_length=_MAX_BATCH_CASE_IDS)
 
 
 class TestCaseBatchDeleteResponse(BaseModel):
@@ -1546,7 +1606,7 @@ class TestCaseBatchUpdateRequest(BaseModel):
 
     __test__ = False
 
-    case_ids: list[int] = Field(min_length=1, max_length=200)
+    case_ids: list[PositiveInt32] = Field(min_length=1, max_length=_MAX_BATCH_CASE_IDS)
     module: str | None = Field(default=None, max_length=100)
     priority: CasePriority | None = None
     auth_profile: str | None = Field(default=None, max_length=64)
@@ -1584,5 +1644,5 @@ class ExportPytestCasesRequest(BaseModel):
 
     __test__ = False
 
-    case_ids: list[int] = Field(min_length=1, max_length=200)
-    env_id: int | None = None
+    case_ids: list[PositiveInt32] = Field(min_length=1, max_length=_MAX_BATCH_CASE_IDS)
+    env_id: PositiveInt32 | None = None

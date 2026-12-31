@@ -221,11 +221,9 @@ async def _execute_run_in_background(
 ) -> None:
     """Run Pytest subprocess with NDJSON streaming, lease heartbeat, and cancel watch."""
     active_handle = handle or _ActiveRunHandle(run_id=run_id)
-    active_settings = settings or get_settings()
-    coord = get_coordinator(active_settings)
-    sem: AbstractAsyncContextManager[Any] = (
-        _get_run_semaphore(max_concurrent_runs) if use_local_semaphore else nullcontext()
-    )
+    active_settings = settings
+    coord: Any = None
+    sem: AbstractAsyncContextManager[Any] = nullcontext()
     stream_byte_offset = 0
     ingested_count = 0
     stop_monitor = asyncio.Event()
@@ -272,7 +270,7 @@ async def _execute_run_in_background(
             return len(items)
 
     def _check_remote_cancel() -> bool:
-        return bool(coord.is_cancel_signaled(run_id))
+        return coord is not None and bool(coord.is_cancel_signaled(run_id))
 
     async def _monitor_loop() -> None:
         last_hb = time.monotonic()
@@ -318,6 +316,16 @@ async def _execute_run_in_background(
 
     won_terminal_transition = False
     try:
+        active_settings = active_settings or get_settings()
+        active_handle.loop = asyncio.get_running_loop()
+        if active_handle.task is None:
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                active_handle.task = current_task
+        coord = get_coordinator(active_settings)
+        sem = (
+            _get_run_semaphore(max_concurrent_runs) if use_local_semaphore else nullcontext()
+        )
         async with sem:
             if active_handle.cancel_requested or await asyncio.to_thread(_check_remote_cancel):
                 won_terminal_transition = await asyncio.to_thread(
@@ -480,7 +488,7 @@ async def _execute_run_in_background(
                     terminal_status="interrupted",
                     skip_reason_msg="Skipped: worker shutting down",
                     planned_items=planned_items,
-                    expected_status="running",
+                    expected_status=("pending", "running"),
                     expected_worker_id=worker_id,
                 )
                 return
@@ -518,7 +526,7 @@ async def _execute_run_in_background(
                     terminal_status="timed_out",
                     skip_reason_msg=f"Skipped: run timed out after {int(timeout_seconds)}s",
                     planned_items=planned_items,
-                    expected_status="running",
+                    expected_status=("pending", "running"),
                     expected_worker_id=worker_id,
                 )
                 return
@@ -557,7 +565,7 @@ async def _execute_run_in_background(
                             f"Skipped: execution interrupted (executor exited {returncode})"
                         ),
                         planned_items=planned_items,
-                        expected_status="running",
+                        expected_status=("pending", "running"),
                         expected_worker_id=worker_id,
                     )
                 else:
@@ -587,22 +595,29 @@ async def _execute_run_in_background(
                     terminal_status="interrupted",
                     skip_reason_msg="Skipped: worker shutting down",
                     planned_items=planned_items,
-                    expected_status="running",
+                    expected_status=("pending", "running"),
                     expected_worker_id=worker_id,
                 )
             )
         else:
             won_terminal_transition = await asyncio.shield(
                 asyncio.to_thread(
-                    _mark_run_cancelled,
+                    finalize_incomplete_run,
                     session_factory,
                     run_id,
-                    worker_id=worker_id,
+                    terminal_status="cancelled",
+                    skip_reason_msg="Skipped: run cancelled",
                     planned_items=planned_items,
+                    expected_status=("pending", "running"),
+                    expected_worker_id=worker_id,
                 )
             )
-    except Exception:
-        if active_handle.cancel_requested or await asyncio.to_thread(_check_remote_cancel):
+    except Exception as exc:
+        cancelled = active_handle.cancel_requested
+        if not cancelled and coord is not None:
+            with suppress(Exception):
+                cancelled = await asyncio.to_thread(_check_remote_cancel)
+        if cancelled:
             won_terminal_transition = await asyncio.to_thread(
                 _mark_run_cancelled,
                 session_factory,
@@ -611,7 +626,12 @@ async def _execute_run_in_background(
                 planned_items=planned_items,
             )
             return
-        logger.exception("Background suite run %s failed unexpectedly", run_id)
+        logger.error(
+            "Background suite run %s failed unexpectedly: %s",
+            run_id,
+            exc,
+            exc_info=exc,
+        )
         won_terminal_transition = await asyncio.to_thread(
             _mark_run_failed,
             session_factory,
@@ -623,8 +643,9 @@ async def _execute_run_in_background(
         _close_async_subprocess_transport(active_handle.async_proc)
         active_handle.async_proc = None
         _active_runs.pop(run_id, None)
-        with suppress(Exception):
-            await asyncio.to_thread(coord.clear_cancel_signal, run_id)
+        if coord is not None:
+            with suppress(Exception):
+                await asyncio.to_thread(coord.clear_cancel_signal, run_id)
         await asyncio.sleep(0)
         with suppress(Exception):
             await asyncio.to_thread(_sanitize_run_input_file, input_path, secret_keys)

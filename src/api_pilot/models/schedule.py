@@ -2,11 +2,11 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String
+from sqlalchemy import Boolean, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from api_pilot.core.db import Base
-from api_pilot.models.base import utc_now
+from api_pilot.models.base import UTCDateTime, utc_now
 
 
 class RegressionSchedule(Base):
@@ -38,16 +38,16 @@ class RegressionSchedule(Base):
     # 仅保留 TestRun.schedule_id 单向外键，避免两表循环 FK 导致 drop_all 无法排序
     last_run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_triggered_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         nullable=True,
     )
     next_run_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         nullable=True,
         index=True,
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         default=utc_now,
         nullable=False,
     )

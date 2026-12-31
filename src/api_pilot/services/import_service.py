@@ -104,6 +104,20 @@ def _build_request_schema_from_spec(
                 },
             },
         }
+    elif req.raw_body:
+        raw_content_type = next(
+            (
+                str(value).strip()
+                for key, value in req.headers.items()
+                if str(key).lower() == "content-type" and str(value).strip()
+            ),
+            "text/plain",
+        )
+        body = {
+            "required": True,
+            "content_type": raw_content_type,
+            "schema": {"type": "string"},
+        }
     return {
         "path_params": {},
         "query_params": query_params,
@@ -166,6 +180,7 @@ def import_curl_to_project(
                     req=req_spec,
                 )
             ],
+            cases_dir=cases_dir,
         )
         endpoint = summary.endpoints[0] if summary.endpoints else None
 
@@ -230,6 +245,7 @@ def import_postman_to_project(
             db,
             project_id,
             list(unique_endpoints.values()),
+            cases_dir=cases_dir,
         )
         endpoints_created = upsert_res.created
         endpoints_updated = upsert_res.updated
@@ -330,6 +346,7 @@ def import_har_to_project(
             project_id,
             list(unique_endpoints.values()),
             preserve_existing_metadata=True,
+            cases_dir=cases_dir,
         )
         endpoints_created = upsert_res.created
         endpoints_updated = upsert_res.updated

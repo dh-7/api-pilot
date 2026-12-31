@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import combinations
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -207,13 +208,22 @@ def test_pairwise_ipog_and_multipart_form_ddt_synthesis() -> None:
     }
     combos = generate_pairwise_combinations(factors, max_rows=32)
     assert 6 <= len(combos) <= 12  # far fewer than 3*2*3=18 full Cartesian
-    # Verify every 2-way pair is covered
-    for r in factors["role"]:
-        for a in factors["active"]:
-            assert any(c["role"] == r and c["active"] == a for c in combos)
-    for r in factors["role"]:
-        for reg in factors["region"]:
-            assert any(c["role"] == r and c["region"] == reg for c in combos)
+    # Every row stays inside its factor's declared domain and is unique
+    normalized_rows = [tuple(combo[name] for name in factors) for combo in combos]
+    assert len(normalized_rows) == len(set(normalized_rows))
+    for combo in combos:
+        assert set(combo) == set(factors)
+        for name, allowed in factors.items():
+            assert combo[name] in allowed
+    # Verify every 2-way factor pair covers the full Cartesian product
+    for left_name, right_name in combinations(factors.keys(), 2):
+        observed = {(combo[left_name], combo[right_name]) for combo in combos}
+        expected = {
+            (left_value, right_value)
+            for left_value in factors[left_name]
+            for right_value in factors[right_name]
+        }
+        assert observed == expected
 
     # Multipart endpoint with file upload + enum/bool factors
     mp_ep = ApiEndpoint(

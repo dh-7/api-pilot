@@ -17,6 +17,10 @@ from api_pilot.core.security import safe_load_yaml_bounded
 
 MAX_DDT_ROWS = 2000
 MAX_DDT_COLS = 100
+_MAX_CSV_ROW_COLS = 200
+_MAX_CSV_CELL_CHARS = 32_768
+_MAX_YAML_TEXT_CHARS = 4 * 1024 * 1024
+_MAX_YAML_LINES = 50_000
 _MAX_XLSX_ENTRIES = 100
 _MAX_XLSX_SHARED_STRINGS_BYTES = 10 * 1024 * 1024
 _MAX_XLSX_SINGLE_ENTRY_BYTES = 15 * 1024 * 1024
@@ -146,6 +150,27 @@ def _validate_xlsx_zip_safety(raw_bytes: bytes) -> None:
                         raise TabularDdtError("Excel 解压总体积超出安全上限（疑似 Zip Bomb）")
 
 
+def _read_csv_rows_bounded(text: str) -> list[list[str]]:
+    """流式逐行解析 CSV，限制总行数、单行列数与单元格字符长度，防止内存放大。"""
+    rows: list[list[str]] = []
+    try:
+        reader = csv.reader(io.StringIO(text))
+        for row_idx, row in enumerate(reader, start=1):
+            if row_idx > MAX_DDT_ROWS + 1:
+                raise TabularDdtError(f"CSV 数据行数超出上限 ({MAX_DDT_ROWS})")
+            if len(row) > _MAX_CSV_ROW_COLS:
+                raise TabularDdtError(f"CSV 第 {row_idx} 行列数超出上限 ({_MAX_CSV_ROW_COLS})")
+            for cell in row:
+                if len(cell) > _MAX_CSV_CELL_CHARS:
+                    raise TabularDdtError(f"CSV 单元格字符长度超出上限 ({_MAX_CSV_CELL_CHARS})")
+            rows.append(row)
+    except csv.Error as exc:
+        raise TabularDdtError(f"CSV 解析失败: {exc}") from exc
+    except MemoryError as exc:
+        raise TabularDdtError("CSV 文件过大或格式异常") from exc
+    return rows
+
+
 def parse_tabular_ddt_bytes(
     raw_bytes: bytes,
     filename: str,
@@ -159,8 +184,7 @@ def parse_tabular_ddt_bytes(
 
     if ext == ".csv":
         text = _decode_text_bytes(raw_bytes)
-        reader = csv.reader(io.StringIO(text))
-        all_rows = list(reader)
+        all_rows = _read_csv_rows_bounded(text)
         if not all_rows:
             raise TabularDdtError("CSV 文件为空")
         return _rows_from_headers_and_body(all_rows[0], all_rows[1:])
@@ -200,6 +224,10 @@ def parse_tabular_ddt_bytes(
 
     if ext in {".yaml", ".yml"}:
         text = _decode_text_bytes(raw_bytes)
+        if len(text) > _MAX_YAML_TEXT_CHARS:
+            raise TabularDdtError(f"YAML 文本长度超出上限 ({_MAX_YAML_TEXT_CHARS} 字符)")
+        if text.count("\n") + 1 > _MAX_YAML_LINES:
+            raise TabularDdtError(f"YAML 行数超出上限 ({_MAX_YAML_LINES})")
         try:
             loaded = safe_load_yaml_bounded(text)
         except (yaml.YAMLError, ValueError) as exc:

@@ -21,6 +21,11 @@ spec:
       bearerTokenSecret:
         name: apipilot-secrets
         key: METRICS_AUTH_TOKEN
+      # 显式统一抓取结果的 job 标签，与 Grafana job_process 模板变量默认值保持一致
+      relabelings:
+        - action: replace
+          targetLabel: job
+          replacement: apipilot-api-process
 ---
 # 集群级聚合 Gauge 建议使用单目标 static scrape（指向 apipilot-api Service），避免多 Pod 重复上报：
 # scrape_configs:

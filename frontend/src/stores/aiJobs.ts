@@ -36,6 +36,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
   const lastRepairCompletedStamp = ref(0);
   const lastCompletedRepairJob = ref<AiGenerationJobRead | null>(null);
   const pollError = ref<string | null>(null);
+  const initialDiscoveryDone = ref(false);
 
   let generationSeq = 0;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -70,7 +71,12 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     if (typeof document === 'undefined') return;
     if (document.visibilityState === 'hidden') {
       stopPolling();
-    } else if (activeProjectId.value && activeCount.value > 0 && !authStopped && !pollError.value) {
+    } else if (
+      activeProjectId.value &&
+      (activeCount.value > 0 || !initialDiscoveryDone.value) &&
+      !authStopped &&
+      !pollError.value
+    ) {
       void refreshJobs();
       ensurePolling();
     }
@@ -87,14 +93,24 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
       return;
     }
-    if (activeCount.value <= 0 || !activeProjectId.value || authStopped || pollError.value) {
+    if (
+      (activeCount.value <= 0 && initialDiscoveryDone.value) ||
+      !activeProjectId.value ||
+      authStopped ||
+      pollError.value
+    ) {
       stopPolling();
       return;
     }
     if (pollTimer !== null) return;
     pollTimer = setTimeout(() => {
       pollTimer = null;
-      if (activeCount.value <= 0 || !activeProjectId.value || authStopped || pollError.value) {
+      if (
+        (activeCount.value <= 0 && initialDiscoveryDone.value) ||
+        !activeProjectId.value ||
+        authStopped ||
+        pollError.value
+      ) {
         return;
       }
       void refreshJobs();
@@ -173,6 +189,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
         return;
       }
       resetPollCircuit();
+      initialDiscoveryDone.value = true;
       mergeJobsSnapshot(list);
     } catch (err) {
       if (reqSeq !== generationSeq || activeProjectId.value !== pid) {
@@ -198,9 +215,11 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
         if (isInitial) {
           loading.value = false;
         }
+        const discoveryRetryPending =
+          !initialDiscoveryDone.value && consecutiveFailures < MAX_CONSECUTIVE_POLL_FAILURES;
         if (
           activeProjectId.value === pid &&
-          activeCount.value > 0 &&
+          (activeCount.value > 0 || discoveryRetryPending) &&
           !authStopped &&
           !pollError.value &&
           pollTimer === null
@@ -220,6 +239,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     inFlight = false;
     stopPolling();
     resetPollCircuit();
+    initialDiscoveryDone.value = false;
     activeProjectId.value = normalized;
     jobs.value = [];
     unreadDoneCount.value = 0;
@@ -233,6 +253,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     inFlight = false;
     stopPolling();
     resetPollCircuit();
+    initialDiscoveryDone.value = false;
     activeProjectId.value = null;
     jobs.value = [];
     unreadDoneCount.value = 0;
@@ -328,6 +349,7 @@ export const useAiJobsStore = defineStore('aiJobs', () => {
     lastRepairCompletedStamp,
     lastCompletedRepairJob,
     pollError,
+    initialDiscoveryDone,
     activeJobs,
     activeCount,
     badgeCount,

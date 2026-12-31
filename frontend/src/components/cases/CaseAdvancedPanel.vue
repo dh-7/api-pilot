@@ -179,7 +179,7 @@ function toggleLoadProfile(enabled: boolean): void {
 function toggleSseStream(enabled: boolean): void {
   patch({
     sseStream: enabled
-      ? { max_events: 100, stream_timeout_ms: 15000, stop_on_data: '[DONE]' }
+      ? { max_events: 100, stream_timeout_ms: null, stop_on_data: '[DONE]' }
       : null,
   });
 }

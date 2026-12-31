@@ -37,7 +37,7 @@ powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 只有当 `verify.ps1` 返回退出码 `0` 时，才允许在 `docs/TASKS.md` 与 `docs/PROGRESS.md` 中将对应任务标记为 `[x]` 完成。
 
 ## 5. 架构防回潮与运行时避坑红线
-- **巨石模块行数门禁（由契约测试守护，严禁放宽）**：`ai_job_service.py` `< 250` 行、`case_runner.py` `< 800` 行、`pytest_exporter.py` `< 120` 行、`test_executor.py` `< 600` 行（当前 239 行）；新增大段协议或分支逻辑必须下沉至对应子模块，禁止内联塞回主调度文件。
+- **巨石模块行数门禁（由契约测试守护，严禁放宽）**：`ai_job_service.py` `< 250` 行、`case_runner.py` `< 800` 行、`pytest_exporter.py` `< 120` 行、`test_executor.py` `< 600` 行；新增大段协议或分支逻辑必须下沉至对应子模块，禁止内联塞回主调度文件。
 - **包边界红线**：`src/api_pilot/engine/` 下严禁相对导入（保障 `pytest` 与 `python -B -m` 双入口及只读容器）；`src/api_pilot/mcp_server/` 严禁导入 `sqlalchemy` / `core.db` / `models` / `services`；`src/api_pilot/context_sync/` 必须 100% 静态只读，严禁 `import` 或执行目标仓库代码。
 - **断言扩展 8 处强耦合同步**：每新增 `AssertionType` 必须同步更新 `schemas/test_case.py`（枚举/预期文案）、`engine/extraction/assertions.py`、`services/ai_repairer.py`（强度权重与锁定）、`services/pytest_export/templates.py`、`services/hygiene/`、前端 `frontend/src/api/types/common.ts`、`utils/{format,caseFormHelpers,caseFormCodec}.ts` 及对应单测。
 - **运行时测试常识**：ASGI 规范下请求头键名为小写；全局可观测中间件会自动覆写 `X-Request-ID`，测试自定义响应头透传须改用 `X-Trace-Id` 等非保留头。

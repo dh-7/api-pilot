@@ -183,6 +183,8 @@ const availableVariables = computed(() =>
     [],
     [],
     activeTab.value?.preVars ?? [],
+    activeTab.value?.postVars ?? [],
+    activeTab.value?.authProfile ?? null,
   ),
 );
 

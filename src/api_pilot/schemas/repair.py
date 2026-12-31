@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
+
 RepairProposalStatus = Literal[
     "draft",
     "verified",
@@ -18,13 +20,13 @@ RepairTargetScope = Literal["case_spec", "data_file"]
 class CreateRepairProposalRequest(BaseModel):
     """触发为失败 CaseResult 生成受控 AI 修复提案的请求体。"""
 
-    llm_config_id: int | None = None
+    llm_config_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
 
 
 class VerifyRepairProposalRequest(BaseModel):
     """隔离回归验证修复提案请求体（支持前置依赖链路回放与变量覆盖）。"""
 
-    env_id: int
+    env_id: int = Field(ge=1, le=MAX_DB_INT32_ID)
     override_vars: dict[str, Any] = Field(default_factory=dict)
     replay_prerequisites: bool = True
 

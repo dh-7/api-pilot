@@ -1,3 +1,32 @@
+<script lang="ts">
+export interface LoginPostUser {
+  must_change_password?: boolean;
+}
+
+export interface ForcePasswordChangeTarget {
+  path: '/projects';
+  query: { forcePasswordChange: '1' };
+}
+
+export type PostLoginTarget = string | ForcePasswordChangeTarget;
+
+/**
+ * 统一登录成功后的落脚目标：
+ * - 强制改密账号忽略受保护深链 redirect，统一落到 /projects 供 AppShell 引导改密；
+ * - 普通账号仅接受站内单斜杠路径，拒绝协议相对 URL 等开放重定向。
+ */
+export function resolvePostLoginTarget(
+  user: LoginPostUser | null | undefined,
+  rawRedirect: unknown,
+): PostLoginTarget {
+  if (user?.must_change_password) {
+    return { path: '/projects', query: { forcePasswordChange: '1' } };
+  }
+  const redirect = typeof rawRedirect === 'string' ? rawRedirect : '/projects';
+  return redirect.startsWith('/') && !redirect.startsWith('//') ? redirect : '/projects';
+}
+</script>
+
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -14,7 +43,8 @@ import {
 } from 'naive-ui';
 import { CheckCircle2, Compass, Lock, Moon, ShieldAlert, Sun } from 'lucide-vue-next';
 import { exchangeOidcCode, getOidcAuthorizeUrl } from '@/api/auth';
-import { extractApiErrorMessage } from '@/api/client';
+import { ApiClientError, extractApiErrorMessage } from '@/api/client';
+import type { LoginResponse } from '@/api/types';
 import { useAppStore } from '@/stores/app';
 import { useAuthStore } from '@/stores/auth';
 import { useProjectStore } from '@/stores/project';
@@ -33,8 +63,14 @@ const form = reactive({
   password: '',
 });
 const submitting = ref(false);
-const retryingStatus = ref(false);
+const oidcHandling = ref(false);
+const retryingBootstrap = ref(false);
+const oidcRetryAvailable = ref(false);
+const pendingOidcCode = ref('');
 const errorText = ref('');
+const manualLoginLocked = computed(
+  () => submitting.value || oidcHandling.value || retryingBootstrap.value,
+);
 
 const telemetryRows = computed(() => [
   {
@@ -67,19 +103,22 @@ const telemetryRows = computed(() => [
 ]);
 
 async function handleRetryBootstrap(): Promise<void> {
-  retryingStatus.value = true;
+  if (retryingBootstrap.value || oidcHandling.value) {
+    return;
+  }
+  retryingBootstrap.value = true;
   try {
     await authStore.bootstrap(true);
     if (!authStore.bootstrapError && (!authStore.authEnabled || authStore.authenticated)) {
-      await router.replace('/projects');
+      await router.replace(resolvePostLoginTarget(authStore.user, '/projects'));
     }
   } finally {
-    retryingStatus.value = false;
+    retryingBootstrap.value = false;
   }
 }
 
 async function handleSubmit(): Promise<void> {
-  if (submitting.value) {
+  if (manualLoginLocked.value) {
     return;
   }
   if (!form.username.trim() || !form.password) {
@@ -88,15 +127,14 @@ async function handleSubmit(): Promise<void> {
   }
   submitting.value = true;
   errorText.value = '';
+  oidcRetryAvailable.value = false;
   try {
     const user = await authStore.login(form.username.trim(), form.password);
     message.success(t('login.welcomeBack', { username: user.username }));
     if (!user.must_change_password) {
       void projectStore.loadProjects();
     }
-    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/projects';
-    const safeRedirect = redirect.startsWith('/') && !redirect.startsWith('//') ? redirect : '/projects';
-    await router.replace(safeRedirect);
+    await router.replace(resolvePostLoginTarget(user, route.query.redirect));
   } catch (err) {
     errorText.value = extractApiErrorMessage(err);
   } finally {
@@ -105,34 +143,103 @@ async function handleSubmit(): Promise<void> {
 }
 
 function handleSsoLogin(): void {
+  if (manualLoginLocked.value) {
+    return;
+  }
   window.location.assign(getOidcAuthorizeUrl());
 }
 
+function resolveErrorStatus(err: unknown): number {
+  if (err instanceof ApiClientError) {
+    return err.status;
+  }
+  if (err && typeof err === 'object' && 'status' in err) {
+    const status = (err as { status?: unknown }).status;
+    return typeof status === 'number' ? status : 0;
+  }
+  return 0;
+}
+
+function isTerminalOidcExchangeError(err: unknown): boolean {
+  const status = resolveErrorStatus(err);
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+async function exchangeOidcForLogin(code: string): Promise<LoginResponse | null> {
+  try {
+    return await exchangeOidcCode(code);
+  } catch (err) {
+    if (isTerminalOidcExchangeError(err)) {
+      // 终态无效码无法重放，清理 URL 中的 oidc_code；网络抖动或上游 5xx 保留 URL 供刷新/重试
+      pendingOidcCode.value = '';
+      clearOidcCodeFromUrl();
+    } else {
+      oidcRetryAvailable.value = true;
+    }
+    errorText.value = extractApiErrorMessage(err);
+    return null;
+  }
+}
+
+async function runOidcExchange(rawCode: string): Promise<void> {
+  const code = rawCode.trim();
+  if (!code || oidcHandling.value) {
+    return;
+  }
+  oidcHandling.value = true;
+  oidcRetryAvailable.value = false;
+  pendingOidcCode.value = code;
+  errorText.value = '';
+  try {
+    const loginRes = await exchangeOidcForLogin(code);
+    if (!loginRes) {
+      return;
+    }
+    // 一次性交换码已成功换取：立即清理 URL，避免刷新重放
+    pendingOidcCode.value = '';
+    clearOidcCodeFromUrl();
+    try {
+      const user = await authStore.loginWithToken(loginRes.access_token);
+      message.success(t('login.ssoSuccess', { username: loginRes.user.username }));
+      if (!user.must_change_password) {
+        void projectStore.loadProjects();
+      }
+      await router.replace(resolvePostLoginTarget(user, route.query.redirect));
+    } catch (err) {
+      errorText.value = extractApiErrorMessage(err);
+    }
+  } finally {
+    oidcHandling.value = false;
+  }
+}
+
+async function handleRetryOidcExchange(): Promise<void> {
+  if (!pendingOidcCode.value || oidcHandling.value || retryingBootstrap.value) {
+    return;
+  }
+  await runOidcExchange(pendingOidcCode.value);
+}
+
+function clearOidcCodeFromUrl(): void {
+  if (typeof window !== 'undefined') {
+    window.history.replaceState({}, '', '/login');
+  }
+}
+
 onMounted(async () => {
-  await authStore.bootstrap();
+  // 挂载阶段 bootstrap 探测/重试期间锁住手工登录提交，避免与 OIDC 换取并发写 token
+  retryingBootstrap.value = true;
+  try {
+    await authStore.bootstrap();
+  } finally {
+    retryingBootstrap.value = false;
+  }
   const rawOidcCode =
     typeof route.query.oidc_code === 'string' ? route.query.oidc_code.trim() : '';
   if (!rawOidcCode) {
     return;
   }
-  if (typeof window !== 'undefined') {
-    window.history.replaceState({}, '', '/login');
-  }
-  submitting.value = true;
-  errorText.value = '';
-  try {
-    const loginRes = await exchangeOidcCode(rawOidcCode);
-    await authStore.loginWithToken(loginRes.access_token);
-    message.success(t('login.ssoSuccess', { username: loginRes.user.username }));
-    if (!loginRes.user.must_change_password) {
-      void projectStore.loadProjects();
-    }
-    await router.replace('/projects');
-  } catch (err) {
-    errorText.value = extractApiErrorMessage(err);
-  } finally {
-    submitting.value = false;
-  }
+  await runOidcExchange(rawOidcCode);
 });
 </script>
 
@@ -250,7 +357,8 @@ onMounted(async () => {
             size="tiny"
             type="warning"
             secondary
-            :loading="retryingStatus"
+            :loading="retryingBootstrap"
+            :disabled="oidcHandling"
             style="margin-top: 8px"
             @click="handleRetryBootstrap"
           >
@@ -259,7 +367,18 @@ onMounted(async () => {
         </NAlert>
 
         <NAlert v-if="errorText" type="error" :bordered="true" style="margin-bottom: 16px">
-          {{ errorText }}
+          <div>{{ errorText }}</div>
+          <NButton
+            v-if="oidcRetryAvailable"
+            size="tiny"
+            type="error"
+            secondary
+            :loading="oidcHandling"
+            style="margin-top: 8px"
+            @click="handleRetryOidcExchange"
+          >
+            {{ t('fatal.retry') }}
+          </NButton>
         </NAlert>
 
         <NForm label-placement="top" @submit.prevent="handleSubmit">
@@ -285,13 +404,26 @@ onMounted(async () => {
             />
           </NFormItem>
           <NSpace vertical :size="12" style="margin-top: 6px">
-            <NButton type="primary" block size="large" :loading="submitting" @click="handleSubmit">
+            <NButton
+              type="primary"
+              block
+              size="large"
+              :loading="submitting"
+              :disabled="manualLoginLocked"
+              @click="handleSubmit"
+            >
               <template #icon><Lock :size="15" /></template>
               {{ t('login.submitBtn') }}
             </NButton>
             <template v-if="authStore.oidcEnabled">
               <NDivider style="margin: 6px 0">{{ t('login.ssoDivider') }}</NDivider>
-              <NButton secondary block size="large" :disabled="submitting" @click="handleSsoLogin">
+              <NButton
+                secondary
+                block
+                size="large"
+                :disabled="manualLoginLocked"
+                @click="handleSsoLogin"
+              >
                 {{ t('login.ssoButton', { provider: authStore.oidcProviderName }) }}
               </NButton>
             </template>

@@ -8,13 +8,14 @@ import binascii
 import codecs
 import http.cookiejar
 import json
+import os
 import random
 import re
 import time
 import urllib.request
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 
@@ -38,6 +39,11 @@ _MAX_SSE_EVENT_DATA_SNAPSHOT_CHARS = 2048
 _MAX_SSE_CONCAT_SNAPSHOT_CHARS = 16_384
 # RFC 9110 tchar 规则：避免冒号、空白、分隔符与控制字符触发 h11 LocalProtocolError
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_STRICT_BASE_ORIGIN_ENV = "APIPILOT_STRICT_BASE_ORIGIN"
+_STRICT_ORIGIN_ERROR = (
+    "Strict base origin enabled: cross-origin or cross-port target URL is forbidden"
+)
+_ABSOLUTE_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
 
 
 def _sanitize_http_header_name(raw_key: Any) -> str | None:
@@ -105,17 +111,59 @@ class _AsyncBorrowedTransport(httpx.AsyncBaseTransport):
         return None
 
 
+def _strict_base_origin_enabled(explicit: bool | None = None) -> bool:
+    """解析严格同源模式：显式入参优先，否则读取运行时环境变量开关。"""
+    if explicit is not None:
+        return explicit
+    return os.environ.get(_STRICT_BASE_ORIGIN_ENV) == "1"
+
+
+def _url_origin_key(url: str) -> tuple[str, str, int] | None:
+    """返回 http(s) URL 的 (scheme, hostname.lower(), effective_port)，畸形返回 None。"""
+    try:
+        parsed = urlsplit((url or "").strip())
+        scheme = (parsed.scheme or "").lower()
+        hostname = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return None
+    if scheme not in {"http", "https"} or not hostname:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return scheme, hostname, effective_port
+
+
+def _looks_like_absolute_url(path: str) -> bool:
+    """判断路径是否为含 scheme 的绝对 URL 或协议相对 URL（//host）。"""
+    candidate = path.strip()
+    if candidate.startswith("//"):
+        return True
+    return bool(_ABSOLUTE_URL_SCHEME_RE.match(candidate))
+
+
+def _assert_strict_same_origin(base_url: str, target_url: str) -> None:
+    """严格同源模式下校验目标与基准 URL 的 scheme/host/effective_port 完全一致。"""
+    base_origin = _url_origin_key(base_url)
+    target_origin = _url_origin_key(target_url)
+    if base_origin is None or target_origin is None or base_origin != target_origin:
+        raise SSRFBlockedError(_STRICT_ORIGIN_ERROR)
+
+
 def _build_target_url(
     base_url: str,
     path: str,
     *,
     service_urls: dict[str, Any] | None = None,
+    strict_base_origin: bool | None = None,
 ) -> str:
     """Join base_url (or @service_alias base) and rendered request path cleanly."""
+    strict = _strict_base_origin_enabled(strict_base_origin)
     clean_input_path = path.split("#", 1)[0]
+    if strict and _looks_like_absolute_url(clean_input_path):
+        raise SSRFBlockedError(_STRICT_ORIGIN_ERROR)
     if clean_input_path.startswith(("http://", "https://")):
-        return clean_input_path
-    if clean_input_path.startswith("@"):
+        target = clean_input_path
+    elif clean_input_path.startswith("@"):
         raw_after = clean_input_path[1:]
         split_idx = len(raw_after)
         for sep in ("/", "?"):
@@ -131,18 +179,25 @@ def _build_target_url(
             )
         svc_base = str(service_urls[alias]).rstrip("/")
         if not rest:
-            return svc_base
-        if rest.startswith(("?", "/")):
-            return f"{svc_base}{rest}"
-        return f"{svc_base}/{rest}"
-    clean_base = base_url.rstrip("/")
-    clean_path = clean_input_path.lstrip("/")
-    return f"{clean_base}/{clean_path}" if clean_path else clean_base
+            target = svc_base
+        elif rest.startswith(("?", "/")):
+            target = f"{svc_base}{rest}"
+        else:
+            target = f"{svc_base}/{rest}"
+    else:
+        clean_base = base_url.rstrip("/")
+        clean_path = clean_input_path.lstrip("/")
+        target = f"{clean_base}/{clean_path}" if clean_path else clean_base
+    if strict:
+        _assert_strict_same_origin(base_url, target)
+    return target
 
 
 _MAX_MULTIPART_B64_CHARS = 14_000_000
 _MAX_PERSISTED_JSON_CHARS = 512 * 1024
-
+_MAX_STREAM_FRAME_JSON_BYTES = 4096
+_MAX_STREAM_EVENTS_JSON_TOTAL_BYTES = 32_768
+_MAX_STREAM_LAST_JSON_BYTES = 16_384
 
 _MAX_PERSISTED_JSON_DEPTH = 64
 
@@ -169,19 +224,91 @@ def _exceeds_json_depth(value: Any, *, max_depth: int = _MAX_PERSISTED_JSON_DEPT
     return False
 
 
-def _bound_persisted_json(response_json: Any, resp_text_full: str) -> Any:
-    """限制入库 actual_response['json'] 体积与深度，超限时降级为预览摘要以防 DB/OOM 膨胀。"""
+def _serialized_json_bytes(value: Any) -> int:
+    """计算 JSON 序列化后的 UTF-8 字节数；不可序列化时返回 -1。"""
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError, RecursionError):
+        return -1
+    return len(encoded.encode("utf-8", errors="replace"))
+
+
+def _truncated_json_preview(
+    preview_text: str,
+    *,
+    max_bytes: int,
+    initial_chars: int = 4096,
+) -> dict[str, Any] | None:
+    """构造不超过 max_bytes 的截断 JSON 摘要；预算过小时返回 None。"""
+    summary: dict[str, Any] = {"_truncated": True, "preview": ""}
+    if max_bytes <= 0 or _serialized_json_bytes(summary) > max_bytes:
+        return None
+    preview = preview_text[:initial_chars]
+    summary["preview"] = preview
+    while preview and _serialized_json_bytes(summary) > max_bytes:
+        preview = preview[: len(preview) // 2]
+        summary["preview"] = preview
+    if _serialized_json_bytes(summary) > max_bytes:
+        return None
+    return summary
+
+
+def _bound_persisted_json(
+    response_json: Any,
+    resp_text_full: str = "",
+    *,
+    max_bytes: int = _MAX_PERSISTED_JSON_CHARS,
+) -> Any:
+    """限制入库 actual_response['json'] 体积与深度，超限时降级为受控预览摘要。"""
     if response_json is None:
         return None
     if _exceeds_json_depth(response_json):
-        return {"_truncated": True, "preview": resp_text_full[:4096]}
+        return _truncated_json_preview(resp_text_full, max_bytes=max_bytes)
     try:
         encoded = json.dumps(response_json, ensure_ascii=False)
     except (TypeError, ValueError, RecursionError):
-        return {"_truncated": True, "preview": resp_text_full[:4096]}
-    if len(encoded) > _MAX_PERSISTED_JSON_CHARS:
-        return {"_truncated": True, "preview": resp_text_full[:4096]}
+        return _truncated_json_preview(resp_text_full, max_bytes=max_bytes)
+    if len(encoded.encode("utf-8", errors="replace")) > max_bytes:
+        preview_source = resp_text_full if resp_text_full else encoded
+        return _truncated_json_preview(preview_source, max_bytes=max_bytes)
     return response_json
+
+
+def _bound_stream_frame_json(
+    value: Any,
+    raw_text: str,
+    *,
+    max_bytes: int = _MAX_STREAM_FRAME_JSON_BYTES,
+    remaining_bytes: int = _MAX_STREAM_EVENTS_JSON_TOTAL_BYTES,
+) -> tuple[Any, int, bool]:
+    """裁剪流式帧/事件 JSON 预览，返回 ``(值, 占用字节数, 是否截断)``。"""
+    if value is None:
+        return None, 0, False
+    limit = min(max_bytes, remaining_bytes)
+    if limit <= 0:
+        return None, 0, True
+    if _exceeds_json_depth(value):
+        summary = _truncated_json_preview(raw_text, max_bytes=limit)
+        if summary is None:
+            return None, 0, True
+        return summary, _serialized_json_bytes(summary), True
+    try:
+        encoded = json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        summary = _truncated_json_preview(raw_text, max_bytes=limit)
+        if summary is None:
+            return None, 0, True
+        return summary, _serialized_json_bytes(summary), True
+    size = len(encoded.encode("utf-8", errors="replace"))
+    if size <= limit:
+        return value, size, False
+    summary = _truncated_json_preview(
+        raw_text if raw_text else encoded,
+        max_bytes=limit,
+    )
+    if summary is None:
+        return None, 0, True
+    return summary, _serialized_json_bytes(summary), True
 
 
 def _decode_multipart_file_item(
@@ -457,8 +584,11 @@ def _advance_redirect(
     """校验重定向目标 URL，剥离跨源敏感头与 Cookie，并按 301/302/303 语义降级为 GET。"""
     if status_code not in _REDIRECT_STATUSES or not location:
         return False, current_url, False
+    next_url = urljoin(current_url, location.strip())
+    if _strict_base_origin_enabled():
+        _assert_strict_same_origin(current_url, next_url)
     next_url = validate_outbound_url(
-        urljoin(current_url, location.strip()),
+        next_url,
         allow_private_networks=allow_private_networks,
         allowed_hosts=allowed_target_hosts,
     )
@@ -827,8 +957,24 @@ def _send_sse_bounded_request(
         if resp.status_code >= 400:
             err_chunks: list[bytes] = []
             err_total = 0
-            for chunk in resp.iter_bytes():
-                err_total = _append_bounded_chunk(err_chunks, err_total, chunk, max_response_bytes)
+            err_truncated_reason: str | None = None
+            if time.monotonic() >= deadline:
+                err_truncated_reason = "timeout"
+            else:
+                try:
+                    for chunk in resp.iter_bytes():
+                        if time.monotonic() >= deadline:
+                            err_truncated_reason = "timeout"
+                            break
+                        if chunk:
+                            err_total = _append_bounded_chunk(
+                                err_chunks, err_total, chunk, max_response_bytes
+                            )
+                        if time.monotonic() >= deadline:
+                            err_truncated_reason = "timeout"
+                            break
+                except (httpx.TimeoutException, TimeoutError):
+                    err_truncated_reason = "timeout"
             decoded = _build_decoded_response(resp, err_chunks)
             empty_snap: dict[str, Any] = {
                 "ttfb_ms": headers_ms,
@@ -836,7 +982,8 @@ def _send_sse_bounded_request(
                 "event_count": 0,
                 "bytes_read": err_total,
                 "stopped_by_sentinel": False,
-                "truncated_reason": None,
+                "truncated": err_truncated_reason is not None,
+                "truncated_reason": err_truncated_reason,
                 "last_event_id": None,
                 "concat_text": "",
                 "last_event_json": None,
@@ -863,6 +1010,8 @@ def _send_sse_bounded_request(
         truncated_reason: str | None = None
         all_events: list[dict[str, Any]] = []
         stored_events: list[dict[str, Any]] = []
+        stored_json_bytes_used = 0
+        stored_json_truncated = False
         concat_parts: list[str] = []
         last_event_json: Any = None
         frame_index = 0
@@ -870,6 +1019,7 @@ def _send_sse_bounded_request(
         def _handle_events(frames: list[dict[str, Any]], offset_ms: int) -> bool:
             nonlocal first_event_ms, event_count, stopped_by_sentinel
             nonlocal truncated_reason, last_event_json, frame_index
+            nonlocal stored_json_bytes_used, stored_json_truncated
             for frame in frames:
                 ev_data = str(frame["data"])
                 ev_type = str(frame["event"])
@@ -914,17 +1064,32 @@ def _send_sse_bounded_request(
                     }
                 )
                 if len(stored_events) < _MAX_SSE_STORED_EVENTS:
-                    stored_events.append(
-                        {
-                            "index": frame_index,
-                            "event": ev_type,
-                            "id": ev_id,
-                            "data": ev_data[:_MAX_SSE_EVENT_DATA_SNAPSHOT_CHARS],
-                            "json": _bound_persisted_json(parsed_json, ev_data),
-                            "offset_ms": offset_ms,
-                            "is_sentinel": False,
-                        }
+                    remaining_json = max(
+                        0,
+                        _MAX_STREAM_EVENTS_JSON_TOTAL_BYTES - stored_json_bytes_used,
                     )
+                    bounded_json, used_json_bytes, json_truncated = (
+                        _bound_stream_frame_json(
+                            parsed_json,
+                            ev_data,
+                            max_bytes=_MAX_STREAM_FRAME_JSON_BYTES,
+                            remaining_bytes=remaining_json,
+                        )
+                    )
+                    stored_json_bytes_used += used_json_bytes
+                    stored_frame: dict[str, Any] = {
+                        "index": frame_index,
+                        "event": ev_type,
+                        "id": ev_id,
+                        "data": ev_data[:_MAX_SSE_EVENT_DATA_SNAPSHOT_CHARS],
+                        "json": bounded_json,
+                        "offset_ms": offset_ms,
+                        "is_sentinel": False,
+                    }
+                    if json_truncated:
+                        stored_frame["json_truncated"] = True
+                        stored_json_truncated = True
+                    stored_events.append(stored_frame)
                 frame_index += 1
                 if event_count >= eff_max_events:
                     truncated_reason = "max_events"
@@ -958,16 +1123,26 @@ def _send_sse_bounded_request(
 
         eff_ttfb = headers_ms if ttfb_ms is None else ttfb_ms
         full_concat = "".join(concat_parts)
+        bounded_last_event_json, _last_bytes, last_json_truncated = (
+            _bound_stream_frame_json(
+                last_event_json,
+                full_concat,
+                max_bytes=_MAX_STREAM_LAST_JSON_BYTES,
+                remaining_bytes=_MAX_STREAM_LAST_JSON_BYTES,
+            )
+        )
+        json_budget_truncated = stored_json_truncated or last_json_truncated
         snapshot: dict[str, Any] = {
             "ttfb_ms": eff_ttfb,
             "first_event_ms": first_event_ms,
             "event_count": event_count,
             "bytes_read": total_bytes,
             "stopped_by_sentinel": stopped_by_sentinel,
+            "truncated": bool(json_budget_truncated or truncated_reason is not None),
             "truncated_reason": truncated_reason,
             "last_event_id": decoder.last_event_id,
             "concat_text": full_concat[:_MAX_SSE_CONCAT_SNAPSHOT_CHARS],
-            "last_event_json": _bound_persisted_json(last_event_json, full_concat),
+            "last_event_json": bounded_last_event_json,
             "events_stored": len(stored_events),
             "events": stored_events,
         }
@@ -1222,12 +1397,17 @@ __all__ = [
     "_DEFAULT_SSE_MAX_EVENTS",
     "_DEFAULT_SSE_TIMEOUT_MS",
     "_MAX_EXECUTOR_REDIRECTS",
+    "_MAX_STREAM_EVENTS_JSON_TOTAL_BYTES",
+    "_MAX_STREAM_FRAME_JSON_BYTES",
+    "_MAX_STREAM_LAST_JSON_BYTES",
     "_NON_IDEMPOTENT_METHODS",
     "_NoStoreCookiePolicy",
     "_REDIRECT_STATUSES",
+    "_STRICT_BASE_ORIGIN_ENV",
     "_SseFrameDecoder",
     "_async_send_bounded_request",
     "_bound_persisted_json",
+    "_bound_stream_frame_json",
     "_build_multipart_payload",
     "_build_target_url",
     "_decode_multipart_file_item",

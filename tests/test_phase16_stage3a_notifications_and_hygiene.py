@@ -16,6 +16,7 @@ from sqlalchemy.orm import sessionmaker
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.core.llm_client import LLMClient, LLMInvocationError, ResolvedLLMConfig
+from api_pilot.core.redis_coord import reset_coordinator
 from api_pilot.core.security import (
     SSRFBlockedError,
     mask_webhook_url,
@@ -447,19 +448,31 @@ def test_schedule_test_notify_idor_viewer_masking_and_rate_limit(
         assert body["provider_code"] == "19001"
         assert "internal secret token dump" not in ok_resp.text
 
-        # 独立 10 次/分限流校验（前面已用 1 次 + 1 次 IDOR 404 后第 2 次起计数）
+        # 独立 10 次/分限流校验：清空窗口后验证 IDOR 404 不消耗计数，
+        # 再精确断言第 1~10 次合法请求均返回 200、第 11 次严格触发 429。
         _ = ResolvedLLMConfig
-        got_429 = False
-        for _ in range(12):
+        reset_coordinator()
+        idor_after_reset = client.post(
+            f"/api/v1/projects/{p1}/schedules/test-notify",
+            json={"schedule_id": sched2["id"]},
+            headers=admin_hdrs,
+        )
+        assert idor_after_reset.status_code == 404
+        for attempt in range(1, 11):
             r = client.post(
                 f"/api/v1/projects/{p1}/schedules/test-notify",
                 json={"webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/demo123456"},
                 headers=admin_hdrs,
             )
-            if r.status_code == 429:
-                got_429 = True
-                break
-        assert got_429 is True
+            assert r.status_code == 200, (
+                f"第 {attempt} 次合法请求应返回 200，实际 {r.status_code}: {r.text}"
+            )
+        throttled = client.post(
+            f"/api/v1/projects/{p1}/schedules/test-notify",
+            json={"webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/demo123456"},
+            headers=admin_hdrs,
+        )
+        assert throttled.status_code == 429, throttled.text
     finally:
         client.close()
         app.dependency_overrides.clear()

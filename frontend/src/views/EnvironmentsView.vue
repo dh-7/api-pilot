@@ -1,3 +1,78 @@
+<script lang="ts">
+import { ref as vueRef, type Ref } from 'vue';
+import type { EnvironmentRead as EnvironmentReadRecord } from '@/api/types';
+
+export interface EnvironmentsLoadControllerDeps {
+  getPid: () => number;
+  listEnvironments: (pid: number) => Promise<EnvironmentReadRecord[]>;
+  onError?: (error: unknown) => void;
+}
+
+export interface EnvironmentsLoadController {
+  loading: Ref<boolean>;
+  environments: Ref<EnvironmentReadRecord[]>;
+  error: Ref<unknown>;
+  loadEnvironments: () => Promise<void>;
+  resetForProjectChange: () => void;
+}
+
+/**
+ * 环境列表加载控制器：以递增序号 + 目标项目 ID 双重守卫隔离并发与跨项目切换，
+ * 仅当前请求可写入列表、记录错误或关闭共享 loading；过期失败静默丢弃不触发提示。
+ */
+export function createEnvironmentsLoadController(
+  deps: EnvironmentsLoadControllerDeps,
+): EnvironmentsLoadController {
+  const loading = vueRef(false);
+  const environments = vueRef<EnvironmentReadRecord[]>([]);
+  const error = vueRef<unknown>(null);
+  let currentSeq = 0;
+  let targetPid: number | null = null;
+
+  function isCurrent(seq: number, pid: number): boolean {
+    return seq === currentSeq && targetPid === pid && deps.getPid() === pid;
+  }
+
+  async function loadEnvironments(): Promise<void> {
+    const pid = deps.getPid();
+    if (!Number.isInteger(pid) || pid <= 0) return;
+    const seq = ++currentSeq;
+    targetPid = pid;
+    loading.value = true;
+    try {
+      const list = await deps.listEnvironments(pid);
+      if (!isCurrent(seq, pid)) return;
+      environments.value = list;
+      error.value = null;
+    } catch (err) {
+      if (!isCurrent(seq, pid)) return;
+      error.value = err;
+      deps.onError?.(err);
+    } finally {
+      if (isCurrent(seq, pid)) {
+        loading.value = false;
+      }
+    }
+  }
+
+  function resetForProjectChange(): void {
+    currentSeq += 1;
+    targetPid = null;
+    loading.value = false;
+    environments.value = [];
+    error.value = null;
+  }
+
+  return {
+    loading,
+    environments,
+    error,
+    loadEnvironments,
+    resetForProjectChange,
+  };
+}
+</script>
+
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
@@ -22,6 +97,7 @@ import {
   type UploadCustomRequestOptions,
 } from 'naive-ui';
 import { Download, Globe, Plus, RefreshCw, Upload } from 'lucide-vue-next';
+import { extractApiErrorMessage } from '@/api/client';
 import { useAsyncAction } from '@/composables/useAsyncAction';
 import { useWindowWidth } from '@/composables/useWindowWidth';
 import {
@@ -55,14 +131,22 @@ const RESERVED_AUTH_PROFILES = new Set(['default', 'none']);
 
 const route = useRoute();
 const message = useMessage();
-const loading = ref(false);
 const { runAction } = useAsyncAction(message);
 const projectStore = useProjectStore();
 const windowWidth = useWindowWidth();
 const isActionsFixed = computed(() => windowWidth.value >= 768);
 
 const pid = computed(() => Number(route.params.pid));
-const environments = ref<EnvironmentRead[]>([]);
+const {
+  loading,
+  environments,
+  loadEnvironments,
+  resetForProjectChange: resetEnvironmentsLoadController,
+} = createEnvironmentsLoadController({
+  getPid: () => pid.value,
+  listEnvironments,
+  onError: (error) => message.error(extractApiErrorMessage(error)),
+});
 
 const modalVisible = ref(false);
 const modalTab = ref('basic');
@@ -120,17 +204,7 @@ const stringServiceUrls = computed<Record<string, string>>(() =>
 
 const isEditMode = computed(() => editingEnvId.value !== null);
 
-async function loadEnvironments(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
-  await runAction(
-    async () => {
-      environments.value = await listEnvironments(pid.value);
-    },
-    { loadingRef: loading },
-  );
-}
-
-function openCreateModal(): void {
+function resetEnvironmentForm(): void {
   editingEnvId.value = null;
   form.name = '';
   form.base_url = 'http://127.0.0.1:8001';
@@ -147,6 +221,10 @@ function openCreateModal(): void {
   newProfileName.value = '';
   selectedProfileName.value = null;
   modalTab.value = 'basic';
+}
+
+function openCreateModal(): void {
+  resetEnvironmentForm();
   modalVisible.value = true;
 }
 
@@ -454,6 +532,10 @@ const columns = computed<DataTableColumns<EnvironmentRead>>(() => [
 ]);
 
 watch(pid, () => {
+  resetEnvironmentsLoadController();
+  modalVisible.value = false;
+  editingEnvId.value = null;
+  resetEnvironmentForm();
   void loadEnvironments();
 });
 

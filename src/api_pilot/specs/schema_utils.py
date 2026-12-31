@@ -336,15 +336,21 @@ def compute_contract_hash(
     response_schema: dict[str, Any] | None,
 ) -> str:
     """Compute a deterministic 16-hex-char fingerprint for an endpoint's OpenAPI contract."""
-    canonical = json.dumps(
-        {
-            "request_schema": request_schema or {},
-            "response_schema": response_schema or {},
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    try:
+        canonical = json.dumps(
+            {
+                "request_schema": request_schema or {},
+                "response_schema": response_schema or {},
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Contract payload is not JSON-serializable: {exc}"
+        ) from exc
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 

@@ -54,14 +54,22 @@ from api_pilot.schemas import (
     TestCaseUpdate,
     TestCaseYamlImportResult,
 )
-from api_pilot.schemas.pre_vars import dump_pre_var_step
+from api_pilot.schemas.pre_vars import (
+    dump_pre_var_step,
+    validate_combined_case_helper_budget,
+)
 from api_pilot.schemas.test_case import (
+    _MAX_EXPECTED_RESULT_CHARS,
+    MAX_DB_INT32_ID,
+    AssertionRule,
     RequestSpec,
+    build_default_expected_result,
     build_default_test_data,
     dump_extract_rule,
     dump_request_spec,
     is_default_test_data,
     normalize_module_path,
+    validate_case_execution_mode_compatibility,
 )
 from api_pilot.services import (
     CaseYamlError,
@@ -111,6 +119,15 @@ def _get_case_or_404(db: Session, case_id: int) -> TestCase:
     return get_opaque_or_404(db, TestCase, case_id)
 
 
+def _ensure_valid_db_id(value: int) -> None:
+    """越界主键直接返回防枚举 404，杜绝超大整型进入 SQLite/PostgreSQL 绑定。"""
+    if value < 1 or value > MAX_DB_INT32_ID:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+
+
 def _read_data_file_rows(
     db: Session, pid: int, filename: str, settings: Settings
 ) -> list[dict[str, Any]]:
@@ -129,6 +146,11 @@ def _read_data_file_rows(
 
 def _validate_endpoint_ownership(db: Session, project_id: int, endpoint_id: int) -> None:
     """Verify an endpoint exists and belongs to the given project."""
+    if endpoint_id < 1 or endpoint_id > MAX_DB_INT32_ID:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Endpoint {endpoint_id} not found in project {project_id}",
+        )
     endpoint = db.get(ApiEndpoint, endpoint_id)
     if endpoint is None or endpoint.project_id != project_id:
         raise HTTPException(
@@ -138,7 +160,7 @@ def _validate_endpoint_ownership(db: Session, project_id: int, endpoint_id: int)
 
 
 _MAX_CASE_IDS_PER_QUERY = 200
-_PG_INT4_MAX = 2_147_483_647
+_PG_INT4_MAX = MAX_DB_INT32_ID
 
 
 def _escape_like(value: str) -> str:
@@ -186,6 +208,7 @@ def list_case_modules(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> list[CaseModuleSummary]:
     """按归一化模块路径聚合项目全量用例总数及审核状态计数（viewer+）。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     stmt = (
         select(
@@ -238,7 +261,10 @@ def list_cases(
     response: Response,
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
-    endpoint_id: Annotated[int | None, Query(description="Filter by endpoint ID")] = None,
+    endpoint_id: Annotated[
+        int | None,
+        Query(ge=1, le=MAX_DB_INT32_ID, description="Filter by endpoint ID"),
+    ] = None,
     module: Annotated[
         str | None,
         Query(max_length=100, description="Filter by normalized module name or prefix"),
@@ -261,12 +287,15 @@ def list_cases(
         Query(max_length=200, description="Filter by code, module or name"),
     ] = None,
     limit: Annotated[int | None, Query(ge=1, le=500, description="Page size")] = None,
-    offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
+    offset: Annotated[
+        int, Query(ge=0, le=MAX_DB_INT32_ID, description="Pagination offset")
+    ] = 0,
     hydrate_yaml: Annotated[
         bool, Query(description="Hydrate each case from disk YAML")
     ] = True,
 ) -> list[TestCaseRead]:
     """List test cases belonging to a project with optional pagination (viewer+)."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     base_where: list[Any] = [TestCase.project_id == pid]
     if ids is not None:
@@ -352,7 +381,20 @@ def _fetch_project_cases_by_ids(
     *,
     preserve_order: bool = False,
 ) -> tuple[list[int], list[TestCase]]:
-    """去重批量查询并强校验用例全部归属于目标项目，缺失则抛 HTTP 404。"""
+    """去重批量查询并强校验用例 ID 范围与项目归属，缺失则抛 HTTP 404。"""
+    invalid_ids = [
+        cid
+        for cid in case_ids
+        if not isinstance(cid, int)
+        or isinstance(cid, bool)
+        or cid < 1
+        or cid > MAX_DB_INT32_ID
+    ]
+    if invalid_ids:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="case_ids must contain positive 32-bit integers",
+        )
     unique_ids = list(dict.fromkeys(case_ids))
     rows = list(
         db.scalars(
@@ -405,6 +447,7 @@ def batch_review_cases(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestCaseBatchReviewResponse:
     """批量审批或驳回测试用例（需项目 maintainer+ 权限并写入审计日志）。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     unique_ids, rows = _fetch_project_cases_by_ids(db, pid, payload.case_ids)
 
@@ -494,6 +537,7 @@ def batch_delete_cases(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestCaseBatchDeleteResponse:
     """批量删除测试用例并加行锁清理同项目套件中的失效引用（maintainer+）。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     unique_ids, rows = _fetch_project_cases_by_ids(db, pid, payload.case_ids)
 
@@ -540,8 +584,27 @@ def batch_update_cases(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestCaseBatchUpdateResponse:
     """批量修改模块/优先级/角色槽位/公共请求头，自动补齐基线与更新后版本快照（maintainer+）。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     updates = payload.model_dump(exclude_unset=True)
+    remove_lower = {k.strip().lower() for k in (payload.remove_header_keys or []) if k.strip()}
+    add_headers = {
+        str(k).strip(): str(v)
+        for k, v in (payload.add_headers or {}).items()
+        if str(k).strip()
+    }
+    has_effective_update = (
+        ("module" in updates and payload.module is not None)
+        or ("priority" in updates and payload.priority is not None)
+        or "auth_profile" in updates
+        or bool(remove_lower)
+        or bool(add_headers)
+    )
+    if not has_effective_update:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least one field must be provided for batch update",
+        )
     unique_ids, rows = _fetch_project_cases_by_ids(db, pid, payload.case_ids)
 
     from api_pilot.services.case_risk import assess_cases_risk_with_db
@@ -551,13 +614,6 @@ def batch_update_cases(
         tc.id
         for tc in rows
         if orig_risk_map.get(tc.id) and orig_risk_map[tc.id].risk_level == "high"
-    }
-
-    remove_lower = {k.strip().lower() for k in (payload.remove_header_keys or []) if k.strip()}
-    add_headers = {
-        str(k).strip(): str(v)
-        for k, v in (payload.add_headers or {}).items()
-        if str(k).strip()
     }
 
     for tc in rows:
@@ -663,6 +719,7 @@ def export_selected_cases_pytest(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> Response:
     """将选中的测试用例打包导出为独立可执行 pytest + httpx ZIP（viewer+，上限 200 条）。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     _, ordered_cases = _fetch_project_cases_by_ids(
         db, pid, payload.case_ids, preserve_order=True
@@ -703,6 +760,7 @@ def create_case(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestCaseRead:
     """Create a standardized 8-element test case and persist it to YAML + DB (maintainer+)."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     if payload.endpoint_id is not None:
         _validate_endpoint_ownership(db, pid, payload.endpoint_id)
@@ -758,7 +816,13 @@ async def triage_draft_cases_endpoint(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> DraftTriageResponse:
     """安全草稿批量试跑分流审核（maintainer+，复用隔离子进程并严格跳过 R1~R3 高危用例）。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
+    _ensure_valid_db_id(payload.env_id)
+    if payload.endpoint_id is not None:
+        _ensure_valid_db_id(payload.endpoint_id)
+    for case_id in payload.case_ids or []:
+        _ensure_valid_db_id(case_id)
     if db.in_transaction():
         db.rollback()
     await enforce_debug_rate_limit_async(request, principal, settings)
@@ -781,6 +845,11 @@ async def triage_draft_cases_endpoint(
             status_code=exc.status_code,
             detail=str(exc),
         ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"草稿数据校验失败：{exc}",
+        ) from exc
 
 
 @router.post("/projects/{pid}/cases/debug", response_model=CaseDebugResponse)
@@ -794,6 +863,7 @@ async def debug_case_endpoint(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> CaseDebugResponse:
     """在受控隔离子进程中即时调试单条用例或未保存草稿（maintainer+）。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     if db.in_transaction():
         db.rollback()
@@ -941,6 +1011,7 @@ def export_project_cases_as_yaml(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> Response:
     """Export all test cases of a project as a single UTF-8 YAML document (viewer+)."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     stmt = select(TestCase).where(TestCase.project_id == pid).order_by(TestCase.id)
     cases = list(db.scalars(stmt).all())
@@ -963,6 +1034,7 @@ def import_project_cases_from_yaml(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> TestCaseYamlImportResult:
     """Import one or more 8-element test cases from an uploaded YAML file (maintainer+)."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
@@ -1060,8 +1132,6 @@ def update_case(
                 )
             else:
                 test_case.test_data = {}
-    if "expected_result" in updates and payload.expected_result is not None:
-        test_case.expected_result = payload.expected_result.strip()
     if "parameters" in updates and payload.parameters is not None:
         test_case.parameters = [dict(row) for row in payload.parameters]
     if "data_file" in updates:
@@ -1099,17 +1169,14 @@ def update_case(
             if payload.post_vars is not None
             else []
         )
-    if getattr(test_case, "for_each", None) is not None:
-        if test_case.parameters or test_case.data_file:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="for_each cannot be combined with DDT parameters or data_file",
-            )
-        if test_case.load_profile is not None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="for_each cannot be combined with load_profile",
-            )
+    try:
+        validate_combined_case_helper_budget(test_case.pre_vars, test_case.post_vars)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
     if "request" in updates and payload.request is not None:
         test_case.request_data = dump_request_spec(payload.request)
         explicit_custom_td = (
@@ -1117,24 +1184,59 @@ def update_case(
         )
         if not explicit_custom_td and old_test_data_was_default:
             test_case.test_data = build_default_test_data(payload.request)
-    if test_case.load_profile is not None:
-        req_map = test_case.request_data or {}
-        if (
-            req_map.get("retry") is not None
-            or req_map.get("poll_until") is not None
-            or int(req_map.get("repeat") or 1) > 1
-        ):
+    # 在 request/load_profile/for_each/DDT 全部合并后再统一复验组合互斥，避免顺序漏洞。
+    if payload.request is not None:
+        merged_request = payload.request
+    elif test_case.request_data:
+        try:
+            merged_request = RequestSpec.model_validate(test_case.request_data)
+        except ValueError as exc:
+            db.rollback()
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=(
-                    "load_profile cannot be combined with request retry, "
-                    "poll_until, or repeat > 1"
-                ),
-            )
+                detail="Stored request specification is invalid",
+            ) from exc
+    else:
+        merged_request = RequestSpec(method="GET", path="/")
+    try:
+        validate_case_execution_mode_compatibility(
+            merged_request,
+            load_profile=test_case.load_profile,
+            for_each=test_case.for_each,
+            has_ddt=bool(test_case.parameters or test_case.data_file),
+        )
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
     if "extract" in updates and payload.extract is not None:
         test_case.extract_rules = [dump_extract_rule(rule) for rule in payload.extract]
     if "assertions" in updates and payload.assertions is not None:
         test_case.assertions = [rule.model_dump() for rule in payload.assertions]
+    if "expected_result" in updates and payload.expected_result is not None:
+        cleaned_expected = payload.expected_result.strip()
+        if cleaned_expected:
+            test_case.expected_result = cleaned_expected
+        else:
+            # 显式空白值按最新断言重新推导，避免写入空串破坏 min_length=1 契约
+            source_assertions = payload.assertions
+            if source_assertions is None:
+                source_assertions = [
+                    AssertionRule.model_validate(item)
+                    for item in (test_case.assertions or [])
+                ]
+            derived_expected = build_default_expected_result(source_assertions)
+            test_case.expected_result = derived_expected[:_MAX_EXPECTED_RESULT_CHARS]
+    elif (
+        "assertions" in updates
+        and payload.assertions is not None
+        and not (test_case.expected_result or "").strip()
+    ):
+        # 原预期为空且本次更新了断言时，同步补齐默认预期摘要
+        derived_expected = build_default_expected_result(payload.assertions)
+        test_case.expected_result = derived_expected[:_MAX_EXPECTED_RESULT_CHARS]
     if "is_ai_generated" in updates and payload.is_ai_generated is not None:
         test_case.is_ai_generated = payload.is_ai_generated
     high_risk_acked = False
@@ -1190,6 +1292,7 @@ def list_data_files(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> list[DataFileSummary]:
     """List DDT YAML data files under a project's data/ directory (viewer+)."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     with map_domain_errors(_CASE_ERRORS):
         items = list_project_data_files(pid, db=db, cases_dir=resolve_cases_dir(settings))
@@ -1229,6 +1332,7 @@ def import_data_file(
     overwrite: Annotated[bool, Query()] = True,
 ) -> DataFileRead:
     """导入 .csv / .xlsx / .yaml DDT 数据文件并归一化存入 DB SSOT（maintainer+）。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     upload_name = file.filename or "dataset.yaml"
@@ -1253,6 +1357,7 @@ def export_data_file(
     format: Annotated[str, Query(pattern=r"^(yaml|csv|xlsx)$")] = "yaml",
 ) -> Response:
     """导出项目 DDT 数据文件为 yaml / csv / xlsx（CSV 与 Excel 自动防公式注入，viewer+）。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     rows = _read_data_file_rows(db, pid, filename, settings)
     content, media_type, dl_name = export_ddt_rows(
@@ -1274,6 +1379,7 @@ def get_data_file(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> DataFileRead:
     """Read rows of a project's DDT YAML data file (viewer+)."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     rows = _read_data_file_rows(db, pid, filename, settings)
     return DataFileRead(
@@ -1292,6 +1398,7 @@ def upsert_data_file(
     overwrite: Annotated[bool, Query()] = True,
 ) -> DataFileRead:
     """Create or replace a project's DDT YAML data file (maintainer+)."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     with map_domain_errors(_CASE_ERRORS):
         if not overwrite:
@@ -1311,6 +1418,7 @@ def remove_data_file(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> dict[str, Any]:
     """Delete a project's DDT YAML data file (maintainer+)."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     with map_domain_errors(_CASE_ERRORS):
         deleted = delete_project_data_file(

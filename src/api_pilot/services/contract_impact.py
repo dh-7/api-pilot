@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import re
+import json
 from collections.abc import Sequence
 from typing import Any
 
@@ -57,6 +57,136 @@ def _is_constraint_tightened(key: str, old_val: Any, new_val: Any) -> bool:
     return bool(old_val != new_val)
 
 
+def _flatten_all_of_schema(schema: dict[str, Any], *, depth: int = 0) -> dict[str, Any]:
+    """展平 allOf 分支并合并 properties/required，供字段级递归比对使用。"""
+    raw_parts = schema.get("allOf")
+    if depth > 8 or not isinstance(raw_parts, list):
+        return schema
+    merged: dict[str, Any] = {k: v for k, v in schema.items() if k != "allOf"}
+    raw_props = merged.get("properties")
+    merged_props: dict[str, Any] = dict(raw_props) if isinstance(raw_props, dict) else {}
+    raw_req = merged.get("required")
+    merged_req: list[Any] = list(raw_req) if isinstance(raw_req, list) else []
+    for part in raw_parts:
+        if not isinstance(part, dict):
+            continue
+        sub = _flatten_all_of_schema(part, depth=depth + 1)
+        sub_props = sub.get("properties")
+        if isinstance(sub_props, dict):
+            for prop_name, prop_schema in sub_props.items():
+                merged_props[str(prop_name)] = prop_schema
+        sub_req = sub.get("required")
+        if isinstance(sub_req, list):
+            for req_name in sub_req:
+                if req_name not in merged_req:
+                    merged_req.append(req_name)
+        for key, value in sub.items():
+            if key in {"properties", "required"}:
+                continue
+            if key not in merged:
+                merged[key] = value
+    if merged_props:
+        merged["properties"] = merged_props
+        merged.setdefault("type", "object")
+    if merged_req:
+        merged["required"] = merged_req
+    return merged
+
+
+def _schema_signature(schema: Any) -> str:
+    normalized = _flatten_all_of_schema(schema) if isinstance(schema, dict) else schema
+    try:
+        return json.dumps(
+            normalized,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+    except (TypeError, ValueError):
+        return repr(normalized)
+
+
+def _additional_properties_tightened(old_val: Any, new_val: Any) -> bool:
+    old_allows_any = old_val is True
+    new_allows_any = new_val is True
+    if old_allows_any:
+        return not new_allows_any
+    if new_allows_any or old_val is False:
+        return False
+    if new_val is False:
+        return True
+    return True
+
+
+def _diff_variant_sets(
+    old_variants: list[Any],
+    new_variants: list[Any],
+    *,
+    combinator: str,
+    location: str,
+    prefix: str,
+    is_request: bool,
+    changes: list[ContractChangeDetail],
+    depth: int,
+) -> None:
+    old_sigs = [_schema_signature(item) for item in old_variants]
+    new_sigs = [_schema_signature(item) for item in new_variants]
+    if set(old_sigs) == set(new_sigs):
+        return
+    removed = set(old_sigs) - set(new_sigs)
+    if is_request:
+        if not old_variants and new_variants:
+            breaking = True
+        elif old_variants and not new_variants:
+            breaking = False
+        else:
+            breaking = bool(removed)
+    else:
+        breaking = True
+    variant_path = f"{prefix}.{combinator}" if prefix else combinator
+    changes.append(
+        ContractChangeDetail(
+            change_type="variant_changed",
+            location=location,
+            field_path=variant_path,
+            before=old_variants or None,
+            after=new_variants or None,
+            breaking=breaking,
+            summary=f"字段 {prefix or '$'} 的 {combinator} 变体集合发生变更",
+        )
+    )
+    used_new = [False] * len(new_variants)
+    unmatched_old: list[int] = []
+    for old_idx, old_sig in enumerate(old_sigs):
+        matched_idx = next(
+            (
+                new_idx
+                for new_idx, new_sig in enumerate(new_sigs)
+                if not used_new[new_idx] and new_sig == old_sig
+            ),
+            None,
+        )
+        if matched_idx is None:
+            unmatched_old.append(old_idx)
+        else:
+            used_new[matched_idx] = True
+    unmatched_new = [idx for idx, used in enumerate(used_new) if not used]
+    for old_idx, new_idx in zip(unmatched_old, unmatched_new, strict=False):
+        old_variant = old_variants[old_idx]
+        new_variant = new_variants[new_idx]
+        if isinstance(old_variant, dict) and isinstance(new_variant, dict):
+            _diff_json_schema(
+                old_variant,
+                new_variant,
+                location=location,
+                prefix=prefix,
+                is_request=is_request,
+                changes=changes,
+                depth=depth + 1,
+            )
+
+
 def _diff_json_schema(
     old_schema: dict[str, Any] | None,
     new_schema: dict[str, Any] | None,
@@ -70,14 +200,33 @@ def _diff_json_schema(
     """递归对比两版 JSON Schema 对象，产出字段级变更明细。"""
     if depth > 8:
         return
-    old_s = old_schema if isinstance(old_schema, dict) else {}
-    new_s = new_schema if isinstance(new_schema, dict) else {}
+    old_s = _flatten_all_of_schema(old_schema) if isinstance(old_schema, dict) else {}
+    new_s = _flatten_all_of_schema(new_schema) if isinstance(new_schema, dict) else {}
     if not old_s and not new_s:
         return
 
+    has_variants = False
+    for combinator in ("oneOf", "anyOf"):
+        raw_old_variants = old_s.get(combinator)
+        raw_new_variants = new_s.get(combinator)
+        old_variants = raw_old_variants if isinstance(raw_old_variants, list) else []
+        new_variants = raw_new_variants if isinstance(raw_new_variants, list) else []
+        if old_variants or new_variants:
+            has_variants = True
+            _diff_variant_sets(
+                old_variants,
+                new_variants,
+                combinator=combinator,
+                location=location,
+                prefix=prefix,
+                is_request=is_request,
+                changes=changes,
+                depth=depth,
+            )
+
     old_type = resolve_schema_type(old_s) if old_s else ""
     new_type = resolve_schema_type(new_s) if new_s else ""
-    if old_type and new_type and old_type != new_type:
+    if not has_variants and old_type and new_type and old_type != new_type:
         changes.append(
             ContractChangeDetail(
                 change_type="field_type_changed",
@@ -209,6 +358,40 @@ def _diff_json_schema(
             depth=depth + 1,
         )
 
+    # additionalProperties 布尔/子 Schema 变更
+    raw_old_ap = old_s.get("additionalProperties")
+    raw_new_ap = new_s.get("additionalProperties")
+    old_ap = True if raw_old_ap is None else raw_old_ap
+    new_ap = True if raw_new_ap is None else raw_new_ap
+    if old_ap != new_ap:
+        ap_path = f"{prefix}.additionalProperties" if prefix else "additionalProperties"
+        tightened = _additional_properties_tightened(old_ap, new_ap)
+        breaking = tightened if is_request else (raw_old_ap is not None and old_ap != new_ap)
+        changes.append(
+            ContractChangeDetail(
+                change_type="constraint_changed",
+                location=location,
+                field_path=ap_path,
+                before=old_ap,
+                after=new_ap,
+                breaking=breaking,
+                summary=(
+                    f"字段 {prefix or '$'} 的 additionalProperties "
+                    f"从 {old_ap!r} 变更为 {new_ap!r}"
+                ),
+            )
+        )
+        if isinstance(old_ap, dict) and isinstance(new_ap, dict):
+            _diff_json_schema(
+                old_ap,
+                new_ap,
+                location=location,
+                prefix=ap_path,
+                is_request=is_request,
+                changes=changes,
+                depth=depth + 1,
+            )
+
 
 def _diff_param_map(
     old_params: dict[str, Any],
@@ -308,24 +491,94 @@ def _flatten_dict_paths(obj: Any, prefix: str = "") -> set[str]:
     return paths
 
 
+def _read_jsonpath_bracket(expr: str, start: int) -> tuple[str | None, int] | None:
+    """解析单个方括号片段：支持数字下标、[*] 与单/双引号键名。"""
+    quote: str | None = None
+    escaped = False
+    end = -1
+    for idx in range(start + 1, len(expr)):
+        ch = expr[idx]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+        elif ch == "]":
+            end = idx
+            break
+    if end == -1:
+        return None
+    inner = expr[start + 1 : end].strip()
+    if inner == "*" or inner.isdigit():
+        return "[]", end + 1
+    if len(inner) >= 2 and inner[0] in {"'", '"'} and inner[-1] == inner[0]:
+        raw_key = inner[1:-1]
+        chars: list[str] = []
+        pos = 0
+        while pos < len(raw_key):
+            if raw_key[pos] == "\\" and pos + 1 < len(raw_key):
+                chars.append(raw_key[pos + 1])
+                pos += 2
+            else:
+                chars.append(raw_key[pos])
+                pos += 1
+        key = "".join(chars).strip()
+        return (key or None), end + 1
+    return None, end + 1
+
+
 def _extract_jsonpath_segments(expr: str) -> set[str]:
-    """从 JSONPath（如 $.data.order_id）中提取规范化点路径用于与契约字段匹配。"""
+    """从 JSONPath（点路径与引号括号键）中提取规范化路径用于与契约字段匹配。"""
     cleaned = expr.strip()
-    if cleaned.startswith("$."):
-        cleaned = cleaned[2:]
-    elif cleaned.startswith("$"):
-        cleaned = cleaned[1:]
-    cleaned = re.sub(r"\[\d+\]", "[]", cleaned)
-    cleaned = cleaned.replace("[*]", "[]").strip(".")
     if not cleaned:
         return set()
-    segs = cleaned.split(".")
+    pos = 1 if cleaned.startswith("$") else 0
+    length = len(cleaned)
+    segments: list[str] = []
+    while pos < length:
+        ch = cleaned[pos]
+        if ch == ".":
+            pos += 1
+            if pos < length and cleaned[pos] == ".":
+                pos += 1
+                continue
+            start = pos
+            while pos < length and cleaned[pos] not in ".[]":
+                pos += 1
+            key = cleaned[start:pos].strip()
+            if key:
+                segments.append(key)
+        elif ch == "[":
+            parsed = _read_jsonpath_bracket(cleaned, pos)
+            if parsed is None:
+                break
+            bracket, pos = parsed
+            if bracket == "[]" and segments:
+                segments[-1] = f"{segments[-1]}[]"
+            elif bracket:
+                segments.append(bracket)
+        elif ch.isspace():
+            pos += 1
+        else:
+            start = pos
+            while pos < length and cleaned[pos] not in ".[]":
+                pos += 1
+            key = cleaned[start:pos].strip()
+            if key:
+                segments.append(key)
     out: set[str] = set()
-    cur = ""
-    for seg in segs:
-        cur = f"{cur}.{seg}" if cur else seg
-        out.add(cur)
-        out.add(seg.replace("[]", ""))
+    current = ""
+    for seg in segments:
+        current = f"{current}.{seg}" if current else seg
+        out.add(current)
+        stripped = seg.replace("[]", "")
+        if stripped:
+            out.add(stripped)
     return out
 
 

@@ -3,8 +3,12 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_ALLOWED_APP_ENVS = frozenset(
+    {"dev", "development", "test", "testing", "staging", "prod", "production"}
+)
 
 
 class Settings(BaseSettings):
@@ -115,6 +119,23 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @field_validator("app_env", mode="before")
+    @classmethod
+    def _validate_app_env(cls, value: object) -> str:
+        """规范化 APP_ENV 大小写/空白并拒绝未知拼写，避免生产判定被静默绕过。"""
+        if not isinstance(value, str):
+            raise ValueError("APP_ENV must be a string")
+        normalized = value.strip().lower()
+        if normalized not in _ALLOWED_APP_ENVS:
+            allowed = ", ".join(sorted(_ALLOWED_APP_ENVS))
+            raise ValueError(f"APP_ENV must be one of: {allowed}")
+        return normalized
+
+    @property
+    def is_production_env(self) -> bool:
+        """单一生产环境判定入口，供启动基线、文档隐藏与安全响应头共用。"""
+        return self.app_env in {"prod", "production"}
 
 
 @lru_cache

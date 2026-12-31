@@ -3,11 +3,11 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from api_pilot.core.db import Base
-from api_pilot.models.base import JsonVariant, utc_now
+from api_pilot.models.base import JsonVariant, UTCDateTime, utc_now
 
 
 class ProjectDataFile(Base):
@@ -31,7 +31,7 @@ class ProjectDataFile(Base):
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         default=utc_now,
         onupdate=utc_now,
         nullable=False,

@@ -31,6 +31,7 @@ from api_pilot.schemas import (
     ProjectRead,
     ProjectUpdate,
 )
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
 from api_pilot.services import (
     PortableYamlError,
     delete_project_cases_dir,
@@ -55,6 +56,15 @@ from api_pilot.services.domain_context import (
 from api_pilot.services.llm_usage_service import get_llm_usage_summary
 
 router = APIRouter(prefix="/projects", tags=["projects"])
+
+
+def _ensure_valid_db_id(value: int) -> None:
+    """越界主键直接返回防枚举 404，杜绝超大整型进入 SQLite/PostgreSQL 绑定。"""
+    if value < 1 or value > MAX_DB_INT32_ID:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
 
 
 def _assert_can_create_project(principal: AuthPrincipal) -> None:
@@ -156,6 +166,7 @@ def get_project(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> Project:
     """Get a single project by ID (viewer+)."""
+    _ensure_valid_db_id(pid)
     return require_project_access(db, principal, pid, min_role="viewer")
 
 
@@ -169,6 +180,7 @@ def update_project(
 ) -> Project:
     """Update an existing project's name or description (project admin)."""
     forbid_api_token(principal, "project configuration update")
+    _ensure_valid_db_id(pid)
     project = require_project_access(db, principal, pid, min_role="admin")
     updates = payload.model_dump(exclude_unset=True)
     if "name" in updates and payload.name is not None:
@@ -201,6 +213,7 @@ def get_project_domain_context(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> ProjectDomainContextRead:
     """获取项目级持久化结构化领域业务上下文（viewer+）。"""
+    _ensure_valid_db_id(pid)
     project = require_project_access(db, principal, pid, min_role="viewer")
     spec = parse_domain_context(getattr(project, "domain_context", None))
     return ProjectDomainContextRead(
@@ -219,6 +232,7 @@ def update_project_domain_context(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> ProjectDomainContextRead:
     """更新项目级持久化结构化领域业务上下文（maintainer+，写入审计日志）。"""
+    _ensure_valid_db_id(pid)
     project = require_project_access(db, principal, pid, min_role="maintainer")
     project.domain_context = dump_domain_context_for_storage(payload)
     db.commit()
@@ -259,6 +273,7 @@ def export_bundle(
     ] = True,
 ) -> Response:
     """Export an entire project (environments, data files, cases, suites) as YAML (viewer+)."""
+    _ensure_valid_db_id(pid)
     project = require_project_access(db, principal, pid, min_role="viewer")
     effective_role = get_effective_project_role(db, principal, pid)
     effective_mask = mask_secrets
@@ -288,6 +303,7 @@ def get_project_llm_usage(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> ProjectLLMUsageSummary:
     """Return project-level LLM token usage ledger and daily quota summary (viewer+)."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     return get_llm_usage_summary(db, project_id=pid, days=days, limit=limit, settings=settings)
 
@@ -302,6 +318,7 @@ def delete_project(
 ) -> DeleteResponse:
     """Delete a project, its cascade-owned resources, and its YAML cases directory (admin)."""
     forbid_api_token(principal, "project deletion")
+    _ensure_valid_db_id(pid)
     project = require_project_access(db, principal, pid, min_role="admin")
     project_name = project.name
     db.delete(project)

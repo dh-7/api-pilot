@@ -14,7 +14,7 @@ import anyio
 import httpcore
 import httpx
 
-from api_pilot.core.sec.redact import UploadSizeExceededError
+from api_pilot.core.sec.redact import UploadSizeExceededError, is_sensitive_key_name
 
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _BLOCKED_METADATA_HOSTS = frozenset(
@@ -30,10 +30,26 @@ _CROSS_ORIGIN_STRIP_HEADERS = frozenset(
         "authorization",
         "proxy-authorization",
         "cookie",
+        "set-cookie",
         "x-api-key",
         "api-key",
         "x-auth-token",
         "x-access-token",
+        "x-webhook-token",
+        "x-apipilot-mock-token",
+        "x-csrf-token",
+        "x-xsrf-token",
+        "x-secret-key",
+        "x-api-secret",
+        "x-session-token",
+        "x-token",
+        "x-auth",
+        "x-pass",
+        "x-pwd",
+        "x-credential",
+        "x-session",
+        "x-client-secret",
+        "x-refresh-token",
     }
 )
 _ALWAYS_BLOCKED_NETWORKS = (
@@ -280,13 +296,22 @@ def validate_static_outbound_url(
 ) -> str:
     """无网络 I/O 的静态 URL 安全预检（防元数据/保留 IP 与非法协议，不阻塞内网域名）。"""
     cleaned = (url or "").strip()
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise SSRFBlockedError(f"Invalid outbound URL: {url!r}") from exc
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         raise SSRFBlockedError(f"Invalid outbound URL (expected http/https): {url!r}")
-
-    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    try:
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    except ValueError as exc:
+        raise SSRFBlockedError(f"Invalid outbound URL: {url!r}") from exc
     if not hostname:
         raise SSRFBlockedError(f"Outbound URL missing hostname: {url!r}")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise SSRFBlockedError(f"Invalid port in outbound URL: {url!r}") from exc
     if hostname in _BLOCKED_METADATA_HOSTS:
         raise SSRFBlockedError(f"Blocked metadata host: {hostname!r}")
 
@@ -319,11 +344,13 @@ def validate_outbound_url(
 ) -> str:
     """Validate an outbound HTTP(S) URL against SSRF and cloud metadata targets (Fail-Closed)."""
     cleaned = (url or "").strip()
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    except ValueError as exc:
+        raise SSRFBlockedError(f"Invalid outbound URL: {url!r}") from exc
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         raise SSRFBlockedError(f"Invalid outbound URL (expected http/https): {url!r}")
-
-    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
         raise SSRFBlockedError(f"Outbound URL missing hostname: {url!r}")
     try:
@@ -506,26 +533,32 @@ def create_ssrf_safe_async_httpx_client(
 
 
 def is_same_origin(url_a: str, url_b: str) -> bool:
-    """判断两个 URL 是否属于同一 Origin（scheme/host/port 全一致）。"""
-    pa = urlsplit((url_a or "").strip())
-    pb = urlsplit((url_b or "").strip())
-    sa = pa.scheme.lower()
-    sb = pb.scheme.lower()
-    ha = (pa.hostname or "").strip().lower().rstrip(".")
-    hb = (pb.hostname or "").strip().lower().rstrip(".")
-    porta = pa.port or (443 if sa == "https" else 80)
-    portb = pb.port or (443 if sb == "https" else 80)
+    """判断两个 URL 是否属于同一 Origin（scheme/host/port 全一致，畸形 URL 返回 False）。"""
+    try:
+        pa = urlsplit((url_a or "").strip())
+        pb = urlsplit((url_b or "").strip())
+        sa = pa.scheme.lower()
+        sb = pb.scheme.lower()
+        ha = (pa.hostname or "").strip().lower().rstrip(".")
+        hb = (pb.hostname or "").strip().lower().rstrip(".")
+        porta = pa.port or (443 if sa == "https" else 80)
+        portb = pb.port or (443 if sb == "https" else 80)
+    except ValueError:
+        return False
     return bool(sa and sb and sa == sb and ha == hb and porta == portb)
 
 
 def strip_cross_origin_headers(headers: dict[str, Any] | None) -> dict[str, Any]:
-    """跨源重定向时剥离 Authorization、Cookie、Proxy-Authorization 等敏感认证头。"""
+    """跨源重定向时剥离认证头与任意敏感键名头（保留普通业务头）。"""
     if not isinstance(headers, dict):
         return {}
     return {
         k: v
         for k, v in headers.items()
-        if str(k).strip().lower() not in _CROSS_ORIGIN_STRIP_HEADERS
+        if (
+            str(k).strip().lower() not in _CROSS_ORIGIN_STRIP_HEADERS
+            and not is_sensitive_key_name(str(k))
+        )
     }
 
 
@@ -638,25 +671,38 @@ async def post_json_with_safe_redirects(
                         continue
                 chunks: list[bytes] = []
                 total = 0
+                truncated = False
                 async for chunk in response.aiter_bytes():
                     remaining = cap - total
                     if remaining <= 0:
+                        truncated = True
                         break
                     if len(chunk) > remaining:
                         chunks.append(chunk[:remaining])
                         total += remaining
+                        truncated = True
                         break
                     chunks.append(chunk)
                     total += len(chunk)
                 safe_headers = {
                     k: v
                     for k, v in response.headers.items()
-                    if k.lower() not in {"content-length", "content-encoding", "transfer-encoding"}
+                    if k.lower() not in {
+                        "content-length",
+                        "content-encoding",
+                        "transfer-encoding",
+                        "x-apipilot-truncated",
+                    }
                 }
+                extensions: dict[str, Any] = {}
+                if truncated:
+                    extensions["apipilot_truncated"] = True
+                    safe_headers["X-ApiPilot-Truncated"] = "1"
                 return httpx.Response(
                     status_code=response.status_code,
                     headers=safe_headers,
                     content=b"".join(chunks),
                     request=response.request,
+                    extensions=extensions,
                 )
     raise SSRFBlockedError(f"Too many redirects (>{max_redirects}) while posting to {url!r}")

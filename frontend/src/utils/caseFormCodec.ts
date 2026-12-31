@@ -280,7 +280,7 @@ export function applySourceDataToFormState(
       !hasWebsocket && req?.stream_mode === 'sse'
         ? {
             max_events: req.max_events ?? 100,
-            stream_timeout_ms: req.stream_timeout_ms ?? 15000,
+            stream_timeout_ms: req.stream_timeout_ms ?? null,
             stop_on_data: req.stop_on_data ?? '',
           }
         : null,
@@ -452,6 +452,7 @@ export function buildRequestAndRulesFromForm(form: CaseFormState) {
   const pollUntil = wsEnabled ? null : toPollConfigPayload(form.advanced.pollUntil);
   const hasCookies = Object.keys(form.advanced.cookies || {}).length > 0;
   const sse = wsEnabled ? null : form.advanced.sseStream;
+  const sseTimeoutMs: number | null | undefined = sse ? sse.stream_timeout_ms : null;
 
   const request = wsEnabled
     ? {
@@ -484,7 +485,9 @@ export function buildRequestAndRulesFromForm(form: CaseFormState) {
           ? {
               stream_mode: 'sse' as const,
               ...(sse.max_events !== null ? { max_events: sse.max_events } : {}),
-              ...(sse.stream_timeout_ms !== null ? { stream_timeout_ms: sse.stream_timeout_ms } : {}),
+              ...(sseTimeoutMs !== null && sseTimeoutMs !== undefined
+                ? { stream_timeout_ms: sseTimeoutMs }
+                : {}),
               ...(sse.stop_on_data.trim() ? { stop_on_data: sse.stop_on_data.trim() } : {}),
             }
           : {}),

@@ -31,7 +31,12 @@ from api_pilot.schemas.ai_job import (
     AiJobType,
     BatchGenerateEndpointsRequest,
 )
-from api_pilot.schemas.test_case import GenerateCasesRequest, GenerateFlowRequest, TestCaseSpec
+from api_pilot.schemas.test_case import (
+    MAX_DB_INT32_ID,
+    GenerateCasesRequest,
+    GenerateFlowRequest,
+    TestCaseSpec,
+)
 from api_pilot.services.ai_job_service import (
     AiJobActiveLimitError,
     AiJobAuthProfileError,
@@ -172,6 +177,8 @@ def _resolve_preview_endpoint_id(db: Session, job: AiGenerationJob) -> int | Non
     payload = job.request_payload or {}
     raw_ep_id = payload.get("endpoint_id")
     if isinstance(raw_ep_id, bool) or not isinstance(raw_ep_id, int):
+        return None
+    if raw_ep_id < 1 or raw_ep_id > MAX_DB_INT32_ID:
         return None
     endpoint = db.get(ApiEndpoint, raw_ep_id)
     if endpoint is None or endpoint.project_id != job.project_id:
@@ -343,7 +350,7 @@ def list_project_ai_jobs(
     status_filter: Annotated[AiJobStatus | None, Query(alias="status")] = None,
     job_type: Annotated[AiJobType | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    offset: Annotated[int, Query(ge=0, le=MAX_DB_INT32_ID)] = 0,
 ) -> list[AiGenerationJob]:
     """分页查询项目 AI 生成任务列表（viewer+）。"""
     require_project_access(db, principal, pid, min_role="viewer")

@@ -4,29 +4,31 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
+
 
 class ScheduleCreate(BaseModel):
     """创建定时回归任务的请求体。"""
 
     name: str = Field(min_length=1, max_length=200)
-    suite_id: int
-    env_id: int
+    suite_id: int = Field(ge=1, le=MAX_DB_INT32_ID)
+    env_id: int = Field(ge=1, le=MAX_DB_INT32_ID)
     cron_expr: str = Field(min_length=9, max_length=100)
     timezone: str = Field(default="UTC", min_length=1, max_length=64)
     enabled: bool = True
-    notify_webhook_url: str | None = Field(default=None, max_length=2000)
+    notify_webhook_url: str | None = Field(default=None, max_length=1000)
 
 
 class ScheduleUpdate(BaseModel):
     """更新定时回归任务的请求体。"""
 
     name: str | None = Field(default=None, min_length=1, max_length=200)
-    suite_id: int | None = None
-    env_id: int | None = None
+    suite_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
+    env_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
     cron_expr: str | None = Field(default=None, min_length=9, max_length=100)
     timezone: str | None = Field(default=None, min_length=1, max_length=64)
     enabled: bool | None = None
-    notify_webhook_url: str | None = Field(default=None, max_length=2000)
+    notify_webhook_url: str | None = Field(default=None, max_length=1000)
 
 
 class ScheduleRead(BaseModel):
@@ -34,10 +36,10 @@ class ScheduleRead(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: int
-    project_id: int
-    suite_id: int
-    env_id: int
+    id: int = Field(ge=1, le=MAX_DB_INT32_ID)
+    project_id: int = Field(ge=1, le=MAX_DB_INT32_ID)
+    suite_id: int = Field(ge=1, le=MAX_DB_INT32_ID)
+    env_id: int = Field(ge=1, le=MAX_DB_INT32_ID)
     name: str
     cron_expr: str
     timezone: str = "UTC"
@@ -53,7 +55,7 @@ class ScheduleNotifyTestRequest(BaseModel):
     """发送测试通知卡片请求体（仅接受目标 URL 或已存任务 ID，禁止自定义正文防开放代理）。"""
 
     webhook_url: str | None = Field(default=None, max_length=2000)
-    schedule_id: int | None = Field(default=None, ge=1)
+    schedule_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
 
     @model_validator(mode="after")
     def _check_exclusive(self) -> "ScheduleNotifyTestRequest":

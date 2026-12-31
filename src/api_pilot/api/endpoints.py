@@ -61,6 +61,7 @@ from api_pilot.schemas import (
     TestCaseSpec,
     TestSuiteRead,
 )
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
 from api_pilot.services import (
     OpenAPIUrlFetchError,
     diff_graphql_for_project,
@@ -101,6 +102,15 @@ router = APIRouter(prefix="/projects/{pid}", tags=["endpoints"])
 endpoint_actions_router = APIRouter(tags=["endpoints"])
 
 
+def _ensure_valid_db_id(value: int) -> None:
+    """越界主键直接返回防枚举 404，杜绝超大整型进入 SQLite/PostgreSQL 绑定。"""
+    if value < 1 or value > MAX_DB_INT32_ID:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+
+
 @router.post("/openapi/import", response_model=OpenAPIImportResult)
 def import_openapi(
     pid: int,
@@ -116,6 +126,7 @@ def import_openapi(
     ] = False,
 ) -> OpenAPIImportResult:
     """Import an OpenAPI 3.x or Swagger 2.0 file (JSON/YAML/ZIP) and upsert endpoints."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
 
@@ -157,6 +168,7 @@ async def import_openapi_from_url_route(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> OpenAPIImportResult:
     """Import an OpenAPI 3.x or Swagger 2.0 spec from a remote HTTP(S) URL."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     if db.in_transaction():
         db.rollback()
@@ -202,6 +214,7 @@ def diff_openapi_file(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> OpenAPIDiffResult:
     """Preview added, changed, and deprecated endpoints against an uploaded spec file."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
@@ -223,6 +236,7 @@ async def diff_openapi_url(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> OpenAPIDiffResult:
     """Preview added, changed, and deprecated endpoints against a remote OpenAPI/Swagger URL."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     if db.in_transaction():
         db.rollback()
@@ -257,6 +271,7 @@ def import_graphql_file(
     remove_deprecated: Annotated[bool, Query()] = False,
 ) -> OpenAPIImportResult:
     """上传 GraphQL Introspection JSON 或 SDL（.graphql/.gql）文件导入为标准化端点资产。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
@@ -296,6 +311,7 @@ def import_graphql_text_route(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> OpenAPIImportResult:
     """粘贴 GraphQL Introspection JSON 或 SDL 文本导入端点资产。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     try:
         result = import_graphql_text_for_project(
@@ -335,6 +351,7 @@ async def import_graphql_url_route(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> OpenAPIImportResult:
     """向远端 GraphQL 端点执行受控 Introspection 查询并同步端点资产。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     if db.in_transaction():
         db.rollback()
@@ -382,6 +399,7 @@ def diff_graphql_file_route(
     endpoint_path: Annotated[str, Query(max_length=300)] = "/graphql",
 ) -> OpenAPIDiffResult:
     """上传 GraphQL Introspection JSON 或 SDL 预览字段级 Diff 与受影响用例分析。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
@@ -401,6 +419,7 @@ def diff_graphql_text_route(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> OpenAPIDiffResult:
     """粘贴 GraphQL Introspection JSON 或 SDL 预览字段级 Diff 与受影响用例分析。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     try:
         return diff_graphql_text_for_project(
@@ -426,6 +445,7 @@ def import_curl_command_route(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> CurlImportResponse:
     """Parse a cURL command and save it as a standardized TestCase (and optional Endpoint)."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     if db.in_transaction():
         db.rollback()
@@ -468,6 +488,7 @@ def import_postman_collection_route(
     suite_name: Annotated[str | None, Query()] = None,
 ) -> PostmanImportResponse:
     """Import a Postman Collection v2.0/v2.1 JSON into endpoints, cases, and optional suite."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
@@ -516,6 +537,7 @@ def import_har_archive_route(
     max_entries: Annotated[int, Query(ge=1, le=1000)] = 200,
 ) -> HarImportResponse:
     """导入 HAR 1.2 浏览器录制流量，清洗噪声后生成接口资产、用例与回归套件。"""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     raw_bytes = read_upload_bytes_limited(file, max_bytes=settings.max_upload_bytes)
     try:
@@ -555,12 +577,21 @@ def list_endpoints(
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     method: Annotated[str | None, Query(description="Filter by HTTP method")] = None,
-    tag: Annotated[str | None, Query(description="Filter by OpenAPI tag")] = None,
-    keyword: Annotated[str | None, Query(description="Filter by path or summary keyword")] = None,
+    tag: Annotated[
+        str | None,
+        Query(max_length=200, description="Filter by OpenAPI tag"),
+    ] = None,
+    keyword: Annotated[
+        str | None,
+        Query(max_length=200, description="Filter by path or summary keyword"),
+    ] = None,
     limit: Annotated[int | None, Query(ge=1, le=500, description="Page size")] = None,
-    offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
+    offset: Annotated[
+        int, Query(ge=0, le=MAX_DB_INT32_ID, description="Pagination offset")
+    ] = 0,
 ) -> list[ApiEndpoint]:
     """List imported OpenAPI endpoints for a project with optional filters & pagination."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     items, total_count = list_project_endpoints_paginated(
         db,
@@ -587,6 +618,7 @@ def get_project_coverage(
     ] = False,
 ) -> ProjectCoverageReport:
     """Analyze multi-dimensional contract coverage across all endpoints in a project."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="viewer")
     return evaluate_project_coverage(
         db,
@@ -702,8 +734,8 @@ async def generate_cases_for_endpoint(
     req = payload or GenerateCasesRequest()
     env_row: Environment | None = None
     if req.env_id is not None:
-        env_row = db.get(Environment, req.env_id)
-        if env_row is None or env_row.project_id != endpoint.project_id:
+        env_row = get_opaque_or_404(db, Environment, req.env_id)
+        if env_row.project_id != endpoint.project_id:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Environment {req.env_id} not found in project {endpoint.project_id}",
@@ -776,6 +808,7 @@ async def generate_flow_for_project(
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
 ) -> GenerateFlowResponse:
     """Generate an ordered, variable-chained multi-endpoint test flow and optional suite."""
+    _ensure_valid_db_id(pid)
     require_project_access(db, principal, pid, min_role="maintainer")
     rows = list(
         db.scalars(
@@ -794,8 +827,8 @@ async def generate_flow_for_project(
         ordered_endpoints.append(ep)
 
     if payload.env_id is not None:
-        env_row = db.get(Environment, payload.env_id)
-        if env_row is None or env_row.project_id != pid:
+        env_row = get_opaque_or_404(db, Environment, payload.env_id)
+        if env_row.project_id != pid:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Environment {payload.env_id} not found in project {pid}",

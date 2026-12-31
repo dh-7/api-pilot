@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import Settings, get_settings
+from api_pilot.core.sec.redact import is_pure_placeholder, is_sensitive_key_name
 from api_pilot.core.security import (
     mask_webhook_url,
     parse_csv_list,
@@ -215,6 +216,64 @@ def build_run_planned_items(
     return build_planned_items(lightweight_cases)
 
 
+def _collect_sensitive_override_values(
+    override_vars: dict[str, Any],
+    existing_secret_keys: set[str],
+) -> tuple[list[str], list[str]]:
+    """收集覆写变量中敏感键或既有密钥键的新明文值，防止覆盖后脱敏集合遗漏。"""
+    secret_key_names: list[str] = []
+    sensitive_vals: list[str] = []
+    seen_values: set[str] = set()
+
+    def _append_scalar(value: Any) -> None:
+        if isinstance(value, bool) or value is None:
+            return
+        if isinstance(value, (str, int, float)):
+            raw = str(value).strip()
+        else:
+            return
+        if len(raw) < 4 or is_pure_placeholder(raw):
+            return
+        if raw not in seen_values:
+            seen_values.add(raw)
+            sensitive_vals.append(raw)
+
+    def _collect_scalars(node: Any) -> None:
+        if isinstance(node, (str, int, float)) and not isinstance(node, bool):
+            _append_scalar(node)
+        elif isinstance(node, dict):
+            for child in node.values():
+                _collect_scalars(child)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                _collect_scalars(child)
+
+    def _walk_nested(node: Any) -> None:
+        if isinstance(node, dict):
+            for child_key, child_val in node.items():
+                child_key_str = str(child_key)
+                if (
+                    child_key_str in existing_secret_keys
+                    or is_sensitive_key_name(child_key_str)
+                ):
+                    _collect_scalars(child_val)
+                else:
+                    _walk_nested(child_val)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                _walk_nested(child)
+
+    for raw_key, raw_value in override_vars.items():
+        key_str = str(raw_key)
+        if key_str in existing_secret_keys or is_sensitive_key_name(key_str):
+            if key_str not in secret_key_names:
+                secret_key_names.append(key_str)
+            _collect_scalars(raw_value)
+        else:
+            _walk_nested(raw_value)
+    return secret_key_names, sensitive_vals
+
+
 def build_run_execution_context(
     db: Session,
     suite: TestSuite,
@@ -275,7 +334,7 @@ def build_run_execution_context(
 
     runtime_settings = settings or get_settings()
     decrypted_secrets = env.decrypted_secret_vars
-    secret_keys_tuple = tuple(sorted(decrypted_secrets.keys()))
+    secret_keys_set = set(decrypted_secrets.keys())
     effective_global = (
         {**dict(env.effective_global_vars or {}), **extra_global_vars}
         if extra_global_vars
@@ -300,6 +359,16 @@ def build_run_execution_context(
     for hsv in env.helper_secret_values:
         if hsv not in all_sensitive_values:
             all_sensitive_values.append(hsv)
+    if extra_global_vars:
+        extra_secret_keys, extra_sensitive_values = _collect_sensitive_override_values(
+            extra_global_vars,
+            secret_keys_set,
+        )
+        secret_keys_set.update(extra_secret_keys)
+        for extra_value in extra_sensitive_values:
+            if extra_value not in all_sensitive_values:
+                all_sensitive_values.append(extra_value)
+    secret_keys_tuple = tuple(sorted(secret_keys_set))
 
     input_payload: dict[str, Any] = {
         "run_id": run_id,

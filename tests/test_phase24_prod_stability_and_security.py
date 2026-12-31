@@ -328,18 +328,24 @@ async def test_wp1_slow_maintenance_does_not_block_heartbeat_refresh(
     )
     engine, factory = init_isolated_db(settings, with_admin=True)
     try:
+        loop = asyncio.get_running_loop()
         hb_calls: list[float] = []
+        maint_times: dict[str, float] = {}
         orig_write = worker_service._write_worker_health_file
         stop_evt = asyncio.Event()
         maint_started = asyncio.Event()
+        maint_finished = asyncio.Event()
 
         def _spy_write(path: Path, *, worker_id: str) -> None:
-            hb_calls.append(time.monotonic())
+            hb_calls.append(time.perf_counter())
             orig_write(path, worker_id=worker_id)
 
         def _slow_tick(self: Any, _sf: Any, **_kw: Any) -> dict[str, bool]:
-            maint_started.set()
-            time.sleep(0.35)
+            maint_times["start"] = time.perf_counter()
+            loop.call_soon_threadsafe(maint_started.set)
+            time.sleep(3.0)
+            maint_times["end"] = time.perf_counter()
+            loop.call_soon_threadsafe(maint_finished.set)
             return {"backup": False, "retention": False}
 
         monkeypatch.setattr(worker_service, "_write_worker_health_file", _spy_write)
@@ -356,10 +362,17 @@ async def test_wp1_slow_maintenance_does_not_block_heartbeat_refresh(
             )
         )
         await asyncio.wait_for(maint_started.wait(), timeout=3.0)
-        # 在慢维护阻塞期间主循环与心跳文件仍正常完成初始化与响应退出
-        await asyncio.sleep(0.1)
-        assert len(hb_calls) >= 1
+        await asyncio.wait_for(maint_finished.wait(), timeout=5.0)
+        # 慢维护阻塞期间事件循环仍须按心跳周期刷新健康文件，而非被拖延到维护结束
         assert health_path.is_file()
+        assert len(hb_calls) >= 2
+        t_maint_start = maint_times["start"]
+        t_maint_end = maint_times["end"]
+        t_hb2 = hb_calls[1]
+        assert t_maint_start < t_hb2 < t_maint_end, (
+            f"第二次心跳未落在慢维护窗口内：start={t_maint_start}, "
+            f"hb2={t_hb2}, end={t_maint_end}"
+        )
         stop_evt.set()
         await asyncio.wait_for(worker_task, timeout=5.0)
     finally:
@@ -1221,7 +1234,8 @@ def test_wp6_export_redaction_api_token_governance_and_diff_url_rbac(tmp_path: P
         assert cfg["auth_profiles"]["admin"]["client_secret"] == "***"
         assert cfg["auth_config"]["extract_expr"] == "$.token"
         exported_req = cases_data[0]["request"]
-        assert exported_req["cookies"]["JSESSIONID"] == "***"
+        assert exported_req["cookies"]["JSESSIONID"] == "{{cookie_jsessionid}}"
+        assert "cookie_jsessionid" in cfg["secret_keys"]
         assert exported_req["cookies"]["lang"] == "zh"
         assert exported_req["query"]["api_key"] == "***"
         assert exported_req["raw_body"] == "***"

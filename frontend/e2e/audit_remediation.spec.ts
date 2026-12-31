@@ -26,7 +26,75 @@ test.describe('全栈审计修复浏览器 E2E 回归（P0-4 / P0-5 / P1-21 / P2
   }) => {
     let prematureProjectsCalls = 0;
     let exchangedCode: string | null = null;
-    let sawAppShellDuringBootstrap = false;
+
+    // 导航前注入 MutationObserver 持续追踪 .ap-shell 瞬时出现次数，封堵两次采样间的闪烁漏检
+    await page.addInitScript(() => {
+      const flashGlobal = window as Window & { __apShellFlashCount?: number };
+      flashGlobal.__apShellFlashCount = 0;
+
+      const hasShellInNode = (node: Node): boolean => {
+        if (node.nodeType !== Node.ELEMENT_NODE) return false;
+        const element = node as Element;
+        return element.matches('.ap-shell') || element.querySelector('.ap-shell') !== null;
+      };
+
+      const bumpFlashCount = (): void => {
+        flashGlobal.__apShellFlashCount = (flashGlobal.__apShellFlashCount ?? 0) + 1;
+      };
+
+      let observer: MutationObserver | null = null;
+
+      const installObserver = (): boolean => {
+        const root = document.documentElement;
+        if (!root) return false;
+        if (observer) return true;
+        observer = new MutationObserver((records) => {
+          let sawShell = false;
+          for (const record of records) {
+            if (record.type === 'childList') {
+              for (const addedNode of record.addedNodes) {
+                if (hasShellInNode(addedNode)) {
+                  sawShell = true;
+                  break;
+                }
+              }
+            } else if (
+              record.type === 'attributes' &&
+              record.target instanceof Element &&
+              (record.target.matches('.ap-shell') ||
+                record.target.closest('.ap-shell') !== null)
+            ) {
+              sawShell = true;
+            }
+            if (sawShell) break;
+          }
+          if (sawShell || root.querySelector('.ap-shell') !== null) {
+            bumpFlashCount();
+          }
+        });
+        observer.observe(root, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['class'],
+        });
+        // 初始 DOM 若已存在 AppShell 同样计入瞬时出现
+        if (root.querySelector('.ap-shell') !== null) {
+          bumpFlashCount();
+        }
+        return true;
+      };
+
+      if (installObserver()) return;
+
+      // <html> 尚未解析时先监听 document，待 documentElement 就绪后立即挂载观察器
+      const bootstrapObserver = new MutationObserver(() => {
+        if (installObserver()) {
+          bootstrapObserver.disconnect();
+        }
+      });
+      bootstrapObserver.observe(document, { childList: true, subtree: true });
+    });
 
     await page.route('**/api/v1/projects**', async (route) => {
       prematureProjectsCalls += 1;
@@ -53,16 +121,13 @@ test.describe('全栈审计修复浏览器 E2E 回归（P0-4 / P0-5 / P1-21 / P2
     });
     await navPromise;
 
-    // 在 /auth/status 尚未返回期间检查 DOM 不得出现 AppShell 或 /admin
-    const shellCount = await page.locator('.ap-shell').count();
-    if (shellCount > 0) {
-      sawAppShellDuringBootstrap = true;
-    }
-
     await expect.poll(() => exchangedCode, { timeout: 10_000 }).toBe('test_oidc_code_999');
-    expect(sawAppShellDuringBootstrap).toBe(false);
     expect(prematureProjectsCalls).toBe(0);
     await expect(page.locator('.ap-shell')).toHaveCount(0);
+    const apShellFlashCount = await page.evaluate(
+      () => (window as Window & { __apShellFlashCount?: number }).__apShellFlashCount,
+    );
+    expect(apShellFlashCount).toBe(0);
   });
 
   test('P0-5 & P1-21 & P2-13: 尾页删空自动回退第 1 页、命令面板防 IME 误执行、重置筛选零双发', async ({
@@ -105,7 +170,9 @@ test.describe('全栈审计修复浏览器 E2E 回归（P0-4 / P0-5 / P1-21 / P2
 
     await page.locator('tbody .n-data-table-tr .n-checkbox').first().click();
     await page.getByRole('button', { name: /批量删除/ }).click();
-    await page.getByRole('button', { name: /确认删除|确定|确认/ }).last().click();
+    const deleteConfirm = page.locator('.n-popconfirm').last();
+    await expect(deleteConfirm).toBeVisible();
+    await deleteConfirm.getByRole('button', { name: /^(确认|确定)$/ }).click();
 
     await expect(page.getByText('当前项目暂无测试用例')).toHaveCount(0);
     await expect(page.locator('tbody .n-data-table-tr')).toHaveCount(20);

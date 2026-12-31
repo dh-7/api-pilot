@@ -71,7 +71,7 @@ assertions:
 * **参数化 / 数据驱动（DDT）**：用例支持可选 `parameters`（内联参数行列表 `list[dict]`）与 `data_file`（相对 `{CASES_DIR}/project_{project_id}/` 的 YAML 数据集路径，如 `data/orders.yaml`）；运行期按行展开执行（变量优先级：`行参数 row_vars` > `提取上下文 context_vars` > `环境 global_vars`），支持 `assertions[].expected` / `target` 使用 `{{var}}` 动态渲染；`exhaustive` 模式可基于深层 Schema 遍历与 IPOG Pairwise 算法自动合成涵盖 Header/Cookie/Query/Body/Form/Multipart 与嵌套字段变异的 DDT 矩阵。
 * **YAML 持久化路径与原子写入**：单条用例以独立 `.yaml` 文件存储于 `{CASES_DIR}/project_{project_id}/{case_code}_{id}.yaml`（默认 `CASES_DIR=./cases`，同项目 `case_code` 冲突自动递增后缀消歧）；项目数据文件位于 `{CASES_DIR}/project_{project_id}/data/*.yaml`；环境、测试集与展开契约快照同步至 `environments.yaml`、`suites.yaml` 与 `contracts.yaml`。所有 YAML/DDT 文件采用同目录临时文件 + `os.replace` 原子写入。
 
-## 3. 数据库表设计（SQLite / PostgreSQL 16 + SQLAlchemy 2.0，当前 Alembic 单轨基线 `V018`）
+## 3. 数据库表设计（SQLite / PostgreSQL 16 + SQLAlchemy 2.0，当前 Alembic 单轨基线 `V018`，最新前向迁移 `0012_v018_audit_remediation_hardening.py`）
 > 以下为核心业务基础 11 表；生产认证/RBAC/审计/用量/DDT/异步 AI 任务/契约 Mock/任务级 LLM 路由等企业扩展表见第 4 节与 `alembic/versions/`（总计 V001~V018）。
 1. `projects`: `id`, `name`, `description`, `created_at`
 2. `environments`: `id`, `project_id`(FK), `name`, `base_url`, `global_vars`(JSON), `created_at`
@@ -79,10 +79,10 @@ assertions:
 4. `api_endpoints`: `id`, `project_id`(FK), `method`, `path`, `summary`, `description`(Text 可空，不参与 `contract_hash`), `tags`(JSON), `request_schema`(JSON), `response_schema`(JSON), `is_deprecated`(bool), `is_spec_deprecated`(bool), `contract_hash`, `contract_version`, `created_at`；唯一约束 `(project_id, method, path)`
 5. `test_cases`: `id`, `project_id`(FK), `endpoint_id`(FK), `case_code`, `module`, `name`, `case_type`, `priority`, `phase`(`setup|main|teardown`), `preconditions`(JSON), `steps`(JSON), `test_data`(JSON), `expected_result`, `parameters`(JSON), `data_file`, `load_profile`(JSON 可空), `coverage_points`(JSON), `depends_on`(JSON), `version`(int), `contract_fingerprint`, `yaml_path`, `request_data`(JSON), `extract_rules`(JSON), `assertions`(JSON), `is_ai_generated`(bool), `updated_at`（作为索引与外键关联表，并与磁盘 `.yaml` 文件双向同步）
 6. `test_suites`: `id`, `project_id`(FK), `name`, `case_ids`(JSON 有序列表), `created_at`
-7. `test_runs`: `id`, `suite_id`(FK), `env_id`(FK), `status`(`pending|running|completed|failed|cancelled`), `total`, `passed`, `failed`, `skipped`, `duration_ms`, `trigger_source`(`manual|webhook|schedule|cli`), `schedule_id`(FK 可空), `started_at`, `finished_at`（满足 `total == passed + failed + skipped` 四态对齐口径）
+7. `test_runs`: `id`, `suite_id`(FK), `env_id`(FK), `status`(`pending|running|completed|failed|cancelled|timed_out|interrupted`), `total`, `passed`, `failed`, `skipped`, `duration_ms`, `trigger_source`(`manual|webhook|schedule|cli`), `schedule_id`(FK 可空), `started_at`, `finished_at`（满足 `total == passed + failed + skipped` 四态对齐口径）
 8. `case_results`: `id`, `run_id`(FK), `case_id`(FK), `case_name`, `status`(`passed|failed|error|skipped`), `duration_ms`, `actual_request`(JSON), `actual_response`(JSON), `assertion_results`(JSON), `coverage_points`(JSON), `attempts`(int), `dataset_row_index`(int 可空), `error_msg`, `ai_diagnosis`, `diagnosis_category`
 9. `case_revisions`: `id`, `case_id`(FK CASCADE), `version`, `snapshot_json`(JSON), `change_summary`, `source`, `created_at`（测试用例历史版本快照，用于审计追踪与一键回滚）
-10. `case_repair_proposals`: `id`, `case_result_id`(FK CASCADE), `case_id`(FK CASCADE), `diagnosis_category`, `status`(`draft|verified|applied|rejected`), `target_scope`(`case_spec|ddt_row`), `dataset_row_index`(int 可空), `summary`, `patch_json`(JSON), `unified_diff`, `verification_result`(JSON 可空), `audit_log`(JSON), `created_at`, `updated_at`（受控 AI 自愈提案与审核验证审计记录）
+10. `case_repair_proposals`: `id`, `case_result_id`(FK CASCADE), `case_id`(FK CASCADE), `diagnosis_category`, `status`(`draft|verified|verification_failed|applied|rejected`), `target_scope`(`case_spec|data_file`), `dataset_row_index`(int 可空), `summary`, `patch_json`(JSON), `unified_diff`, `verification_result`(JSON 可空), `audit_log`(JSON), `created_at`, `updated_at`（受控 AI 自愈提案与审核验证审计记录）
 11. `regression_schedules`: `id`, `project_id`(FK CASCADE), `suite_id`(FK CASCADE), `env_id`(FK CASCADE), `name`, `cron_expr`, `enabled`(bool), `notify_webhook_url`, `last_run_id`, `last_triggered_at`, `next_run_at`, `created_at`（轻量单机 5 段 Cron 定时回归配置）
 
 ### 3.1 表字段约束与外键语义补充
@@ -407,9 +407,9 @@ assertions:
   - 前端提供 `PreVarsEditor.vue`（编排 + 只读预览）、`PreVarPresetsEditor.vue`、`HelperHooksEditor.vue`（含连通性自检），接入环境管理 4 分区 Tab、用例表单/详情只读抽屉与快速调试台（`sessionStorage` 脱敏保存），并修复嵌套占位符变量依赖分析。
 
 ### 4.24 Phase 30 协议边界克制扩展——原生 SSE 流式 HTTP 与轻量 GraphQL 支持（零迁移，ADR-044）
-- **零数据库迁移、零新增第三方依赖**：复用既有 `TestCase.request_data`、`ApiEndpoint.request_schema` 与 `CaseResult.actual_response` JSON 列，数据库保持纯 Alembic 单轨 `V016`。
+- **零数据库迁移、零新增第三方依赖**：复用既有 `TestCase.request_data`、`ApiEndpoint.request_schema` 与 `CaseResult.actual_response` JSON 列，数据库保持纯 Alembic 单轨基线 `V016`（当阶段基线，未新增迁移）。
 - **阶段 A — SSE（Server-Sent Events / 流式 HTTP）原生支持**：
-  - `RequestSpec` 扩展 `stream_mode: "sse"`、`max_events`（1~1000，默认 100）、`stream_timeout_ms`（100~300000，默认 30000）、`stop_on_data`（如 `[DONE]`）；未设 `stream_mode="sse"` 禁止设置子参数；在 `RequestSpec`、`TestCaseSpec`、`CaseDebugDraft` 统一拦截与 `load_profile` / `for_each` / `poll_until` / `repeat > 1` 互斥。
+  - `RequestSpec` 扩展 `stream_mode: "sse"`、`max_events`（1~500，默认 100）、`stream_timeout_ms`（200~300000，默认 30000）、`stop_on_data`（如 `[DONE]`）；未设 `stream_mode="sse"` 禁止设置子参数；在 `RequestSpec`、`TestCaseSpec`、`CaseDebugDraft` 统一拦截与 `load_profile` / `for_each` / `poll_until` / `repeat > 1` 互斥。
   - `engine/http_transport.py` 基于 `httpx.stream()` 实现增量 UTF-8 按行 SSE 帧解析器 `_SseFrameDecoder`（标准 `event`/`data`/`id`、忽略注释行、零无界缓存），在逐跳 SSRF IP Pinning、跨源剥头与 `max_response_bytes` 字节上限内准确采集 `ttfb_ms`、`first_event_ms`、`event_count`、`bytes_read`、`stopped_by_sentinel`、`truncated_reason`（`max_events` / `timeout`）、聚合文本与末帧 JSON；支持 401 刷新重连与 `stream_timeout_ms` 超时优雅截断。
   - `AssertionType` 扩至 38 类（原有 33 类零改动），新增 5 类流式断言：`ttfb_lt`、`sse_event_count_gte`、`sse_any_data_contains`、`sse_concat_contains`、`sse_last_jsonpath_eq`；支持 `source="text", expression="sse_concat"` 提取聚合文本与 `source="json"` 提取末帧 JSON；`actual_response["sse"]` 限制前 50 帧 / 单帧 2048 字符 / 聚合 16384 字符，且对内嵌 JSON 字符串帧、`concat_text` 与 `text` 预览执行全链路敏感脱敏。
   - 同步适配 `debug_service`（调试封顶 `max_events <= 50`、`stream_timeout_ms <= 15s`、脱敏 cURL 追加 `-N`）、`pytest_exporter`（内置流式消费与 5 类 SSE 断言可离线运行）、`ai_repairer`（权重登记 + 锁定 `stream_mode`）与 `H3`/`H8` 自动跳过 SSE；内置 `target_app` 新增 `include_in_schema=False` 的 `/events/stream` 与 JWT 鉴权 `/events/secure-stream`。
@@ -429,7 +429,7 @@ assertions:
 - **契约回归与防回潮门禁**：`tests/test_phase31_strangler_contracts.py` 校验门面符号对象身份、引擎模块零相对导入、内嵌导出模板 `ast.parse` 合法，并强制行数预算：`ai_job_service.py < 250`、`case_runner.py < 800`、`pytest_exporter.py < 120`。
 
 ### 4.26 Phase 32 原生 WebSocket 全链路与可选 gRPC Unary 适配器（零迁移，ADR-046）
-- **零数据库迁移**：复用既有 `TestCase.request_data` / `ApiEndpoint.request_schema` / `CaseResult.actual_response` JSON 列，不引入新迁移（当前基线 `V017`）。
+- **零数据库迁移**：复用既有 `TestCase.request_data` / `ApiEndpoint.request_schema` / `CaseResult.actual_response` JSON 列，不引入新迁移（当时基线 `V016`）。
 - **原生 WebSocket 契约与执行**：
   - `RequestSpec` 新增 `websocket: WebSocketSpec`，强制 `method="GET"`，与 4 种请求体、`stream_mode`、`poll_until`、`repeat > 1` 严格互斥；步骤模型 `WebSocketStepSpec` 支持 `send_text`、`send_json`、`recv`、`wait_ms`，并约束步骤数 `<= 50`、`max_messages <= 200`、`max_message_bytes <= 1 MiB`、子协议 token 白名单、连接/接收超时（`connect_timeout_ms` 200~60000ms）。
   - `engine/ws_transport.py` 基于 `websockets 17.4` 同步客户端，100% 复用 `core/sec/ssrf.py` 逐跳 SSRF 校验与建连期 IP Pinning，强制 `proxy=None`、禁止跟随 3xx 重定向（作为握手失败结果记录并脱敏）。
@@ -437,7 +437,7 @@ assertions:
 - **可选依赖组 `api-pilot[grpc]`**：`pyproject.toml` 新增可选依赖组 `grpc = ["grpcio>=1.68.0", "grpcio-reflection>=1.68.0", "protobuf>=5.28.0"]`；`specs/grpc_reflection.py` 支持 Proto Descriptor JSON 解析与可选 Server Reflection 拉取，明确仅映射 Unary 方法并忽略流式 RPC；`engine/grpc_transport.py` 提供 Unary 调用适配、目标地址 SSRF 校验、metadata 脱敏与结构化错误返回（未安装可选依赖时返回 `GRPC_OPTIONAL_DEPENDENCY_MISSING` 提示）。
 
 ### 4.27 Phase 33 无侵入流量录制增强与 MCP 协同闭环（零迁移，ADR-047）
-- **零数据库迁移、零新增依赖**：录制代理、串联合成与 ASGI 中间件均复用 `starlette` + `uvicorn` + `httpx`；数据库保持 `V017`。
+- **零数据库迁移、零新增依赖**：录制代理、串联合成与 ASGI 中间件均复用 `starlette` + `uvicorn` + `httpx`；数据库保持当时基线 `V016`。
 - **正向多目标代理与安全边界**：`api-pilot record --mode forward` 强制仅监听本机回环地址，仅接受明文 HTTP 绝对请求 URI；目标主机默认仅允许回环，其他主机须通过 `--allow-host`（host / `host:port` / 通配域名 / CIDR）显式放行，永久封禁云元数据主机与转发自环；`CONNECT` 方法统一返回 `501 Not Implemented`，不生成/劫持自签 CA 证书。
 - **跨请求自动串联与 ASGI 中间件**：`recorder/flow_synthesizer.py` 从前序 `2xx JSON` 响应识别动态令牌/主键并生成带 `ExtractRule` 与 `depends_on` 的依赖链用例，CLI 支持 `--synthesize-flow [output.json]`；`recorder/asgi_middleware.py` 提供 `ApiPilotRecorderMiddleware`（`sample_rate`、`exclude_paths`、`max_body_bytes`、`har_out` 原子导出与共享 `TrafficRecorderStore`）。
 - **HAR 一键转 Mock API 契约**：新增 `POST /api/v1/projects/{pid}/import/har-to-mocks`（`201 Created`、`maintainer+`，支持 `multipart/form-data file` 或 `application/json` 的 `har_text`；缺必要字段返回 `422`、非法 Content-Type 返回 `415`、非法 HAR 返回 `400`）。最多处理 500 条记录，仅保留 `2xx` 响应，动态路径段归一化为 `{id}`/`{uuid}`，响应头按安全白名单过滤，按 `(method, path_pattern)` 幂等 upsert 并写入审计日志；响应体 `{created, updated, skipped, stubs}`。`api-pilot record --as-mock` 直接推送该接口；MCP 第 9 个工具 `import_recorded_har` 支持 `target="cases"|"mocks"` 并强制 `preserve_existing_metadata=True`。
@@ -461,7 +461,7 @@ assertions:
 - **PEP 517 发行与前端双语底座**：`pyproject.toml` 使用 `hatchling>=1.27.0` + PEP 639 元数据，Wheel 内嵌 `api_pilot/_alembic_assets/` 实现脱离源码树运行 CLI 与迁移（前端完整 Web UI 随 Docker 镜像或源码构建交付）；CLI 顶层支持 `-V`/`--version`；前端补齐 44 项动态函数并接入 `vue-i18n` 实现登录页、核心导航壳层、环境切换器、AI 任务抽屉与项目广场中英双语实时切换。
 
 ### 4.30 V018 审计加固前向迁移与安全基线收敛（V018，ADR-050）
-- **前向单轨迁移**：新增 `0012_v018_audit_remediation_hardening.py`（`down_revision="V017"`，前向不可假回滚），双库离线 `--sql` 与在线升级均保持幂等可重放；PostgreSQL 执行列宽扩宽，SQLite 依赖动态类型并跳过 `ALTER COLUMN`。
+- **前向单轨迁移**：新增 `0012_v018_audit_remediation_hardening.py`（`down_revision="V017"`，前向不可假回滚），为当前最新前向迁移基线 `V018`，双库离线 `--sql` 与在线升级均保持幂等可重放；PostgreSQL 执行列宽扩宽，SQLite 依赖动态类型并跳过 `ALTER COLUMN`。
 - **列宽与唯一索引演进**：同步 `users.username`/`email` 与审计、配置、回调字段的列宽契约（`audit_logs.resource_id` 扩宽至 `VARCHAR(512)`、`llm_configs.api_key` 扩宽至 `VARCHAR(1024)`、`test_runs.callback_url` 扩宽至 `VARCHAR(2000)`）；新增 `uq_case_revisions_case_id_version`（`case_revisions(case_id, version)`）、`uq_test_cases_project_case_code`（`test_cases(project_id, case_code)` 非空部分唯一索引，豁免 `case_code = ''`）与 `uq_llm_configs_single_default`（`llm_configs` 单一默认配置部分唯一索引 `WHERE is_default`，SQLite `is_default = 1` / PostgreSQL `is_default IS TRUE`）。
 - **脏库幂等去重与 JSON 语义清洗**：在线升级建索引前幂等收敛同项目重复非空 `case_code`（保留一条并以 `__dup_<id>` 截断至 64 字符）、重复 `case_revisions(case_id, version)`（保留最大 `id`）与多条 `llm_configs.is_default`（仅最大 `id` 保持默认）；`JsonVariant(none_as_null=True)` 全模型启用，清洗历史 `JSON 'null'`：可空列还原 SQL `NULL`，非空列表列回填 `'[]'`，非空字典列回填 `'{}'`。离线模式仅输出 DDL，不执行数据回填。
 - **安全基线收敛**：高危写操作继续强制 `409 HIGH_RISK_CASES_REQUIRE_ACK` 人工二次确认门禁；项目资源查询对不存在资源与非项目成员统一返回防枚举 `404`，不泄露资源是否存在或归属信息。

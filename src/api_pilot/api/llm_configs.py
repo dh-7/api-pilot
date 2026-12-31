@@ -2,11 +2,13 @@
 
 import asyncio
 import inspect
-from contextlib import suppress
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
@@ -39,13 +41,41 @@ from api_pilot.schemas import (
     LLMTaskRouteRead,
     LLMTaskRoutesUpdateRequest,
 )
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
 from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
 
 router = APIRouter(prefix="/llm-configs", tags=["llm-configs"])
 
+_DEFAULT_LLM_CONFIG_ADVISORY_LOCK_KEY = 741852963
+_default_llm_config_thread_lock = threading.Lock()
+
+
+@contextmanager
+def _acquire_default_llm_config_lock(db: Session) -> Iterator[None]:
+    """串行化默认 LLM 配置切换：PG 事务级咨询锁 + 进程内互斥锁，提交或回滚后释放。"""
+    with _default_llm_config_thread_lock:
+        bind = db.get_bind()
+        dialect_name = getattr(getattr(bind, "dialect", None), "name", "")
+        if dialect_name == "postgresql":
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(:lock_key)"),
+                {"lock_key": _DEFAULT_LLM_CONFIG_ADVISORY_LOCK_KEY},
+            )
+        yield
+
+
+def _ensure_valid_db_id(value: int) -> None:
+    """越界主键直接返回防枚举 404，杜绝超大整型进入 SQLite/PostgreSQL 绑定。"""
+    if value < 1 or value > MAX_DB_INT32_ID:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+
 
 def _get_llm_config_or_404(db: Session, cid: int) -> LLMConfig:
     """Fetch an LLM configuration by ID or raise HTTP 404."""
+    _ensure_valid_db_id(cid)
     cfg = db.get(LLMConfig, cid)
     if cfg is None:
         raise HTTPException(
@@ -85,9 +115,6 @@ def create_llm_config(
             detail=str(exc),
         ) from exc
 
-    if payload.is_default:
-        db.execute(update(LLMConfig).values(is_default=False))
-
     cfg = LLMConfig(
         name=payload.name,
         provider=payload.provider,
@@ -100,8 +127,14 @@ def create_llm_config(
         max_tokens=payload.max_tokens,
         temperature=payload.temperature,
     )
-    db.add(cfg)
-    db.commit()
+    if payload.is_default:
+        with _acquire_default_llm_config_lock(db):
+            db.execute(update(LLMConfig).values(is_default=False))
+            db.add(cfg)
+            db.commit()
+    else:
+        db.add(cfg)
+        db.commit()
     db.refresh(cfg)
     record_audit_log(
         db,
@@ -145,11 +178,8 @@ def update_llm_task_routes(
                 detail=f"Duplicate task_type in request: {item.task_type}",
             )
         seen_types.add(item.task_type)
-        if item.llm_config_id is not None and db.get(LLMConfig, item.llm_config_id) is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"LLM config {item.llm_config_id} not found",
-            )
+        if item.llm_config_id is not None:
+            _get_llm_config_or_404(db, item.llm_config_id)
 
     existing_by_type = {
         str(row.task_type): row
@@ -268,12 +298,17 @@ def update_llm_config(
             updates["api_key"] = encrypt_secret_value(str(raw_key), force=True)
 
     if updates.get("is_default") is True:
-        db.execute(update(LLMConfig).where(LLMConfig.id != cid).values(is_default=False))
-
-    for field, value in updates.items():
-        setattr(cfg, field, value)
-
-    db.commit()
+        with _acquire_default_llm_config_lock(db):
+            db.execute(
+                update(LLMConfig).where(LLMConfig.id != cid).values(is_default=False)
+            )
+            for field, value in updates.items():
+                setattr(cfg, field, value)
+            db.commit()
+    else:
+        for field, value in updates.items():
+            setattr(cfg, field, value)
+        db.commit()
     db.refresh(cfg)
     record_audit_log(
         db,

@@ -1,3 +1,132 @@
+<script lang="ts">
+import { ref as vueRef, type Ref } from 'vue';
+import type {
+  SetupFailurePolicy as SuiteFailurePolicy,
+  TestCaseRead as TestCaseRecord,
+  TestSuiteCreate as TestSuiteCreateRecord,
+  TestSuiteRead as TestSuiteReadRecord,
+} from '@/api/types';
+
+export interface SuiteFormState {
+  name: string;
+  case_ids: number[];
+  setup_suite_id: number | null;
+  persist_cookies: boolean;
+  setup_failure_policy: SuiteFailurePolicy;
+  parallelism: number;
+}
+
+export function createDefaultSuiteForm(): SuiteFormState {
+  return {
+    name: '',
+    case_ids: [],
+    setup_suite_id: null,
+    persist_cookies: false,
+    setup_failure_policy: 'fail_fast',
+    parallelism: 1,
+  };
+}
+
+export function hydrateSuiteFormFromRow(row: TestSuiteReadRecord): SuiteFormState {
+  return {
+    name: row.name,
+    case_ids: [...row.case_ids],
+    setup_suite_id: row.setup_suite_id ?? null,
+    persist_cookies: row.persist_cookies ?? false,
+    setup_failure_policy: row.setup_failure_policy ?? 'fail_fast',
+    parallelism: row.parallelism ?? 1,
+  };
+}
+
+export function buildSuiteSubmitPayload(form: SuiteFormState): TestSuiteCreateRecord {
+  return {
+    name: form.name.trim(),
+    case_ids: [...form.case_ids],
+    setup_suite_id: form.setup_suite_id,
+    persist_cookies: form.persist_cookies,
+    setup_failure_policy: form.setup_failure_policy,
+    parallelism: form.parallelism,
+  };
+}
+
+export interface HydrateCaseIdsGuardDeps {
+  getPid: () => number;
+  hasCachedCase: (id: number) => boolean;
+  listCasesByIds: (pid: number, ids: number[]) => Promise<TestCaseRecord[]>;
+  mergeCasesIntoCache: (items: TestCaseRecord[]) => void;
+  onError?: (error: unknown) => void;
+}
+
+export interface HydrateCaseIdsGuard {
+  hydratingCaseIds: Ref<boolean>;
+  hydrateCaseIds: (ids: number[]) => Promise<void>;
+  resetOnProjectChange: () => void;
+}
+
+/**
+ * 用例 ID 补齐竞态守卫：
+ * - 递增序号 hydrateSeq + targetPid 校验，仅当前项目最新请求可写入缓存；
+ * - activeHydrateCount 记录同项目并发在途请求，较早请求先返回时不提前解锁保存按钮；
+ * - 切换项目立即递增序号、清空在途计数并解除锁定，旧项目迟到响应既不写缓存也不影响新项目锁态。
+ */
+export function createHydrateCaseIdsGuard(deps: HydrateCaseIdsGuardDeps): HydrateCaseIdsGuard {
+  let hydrateSeq = 0;
+  let resetEpoch = 0;
+  let activeHydrateCount = 0;
+  let targetPid: number | null = null;
+  const hydratingCaseIds = vueRef(false);
+
+  function resetOnProjectChange(): void {
+    hydrateSeq += 1;
+    resetEpoch += 1;
+    activeHydrateCount = 0;
+    targetPid = null;
+    hydratingCaseIds.value = false;
+  }
+
+  async function hydrateCaseIds(ids: number[]): Promise<void> {
+    const currentPid = deps.getPid();
+    if (!Number.isInteger(currentPid) || currentPid <= 0) {
+      return;
+    }
+    const missing = Array.from(
+      new Set(
+        ids.filter(
+          (id) => Number.isInteger(id) && id > 0 && !deps.hasCachedCase(id),
+        ),
+      ),
+    );
+    if (missing.length === 0) {
+      return;
+    }
+    const seq = ++hydrateSeq;
+    const epoch = resetEpoch;
+    targetPid = currentPid;
+    activeHydrateCount += 1;
+    hydratingCaseIds.value = true;
+    try {
+      const fetched = await deps.listCasesByIds(currentPid, missing);
+      if (seq === hydrateSeq && deps.getPid() === targetPid) {
+        deps.mergeCasesIntoCache(fetched);
+      }
+    } catch (error) {
+      if (seq === hydrateSeq && deps.getPid() === targetPid) {
+        deps.onError?.(error);
+      }
+    } finally {
+      if (epoch === resetEpoch) {
+        activeHydrateCount = Math.max(0, activeHydrateCount - 1);
+        if (activeHydrateCount === 0 || seq === hydrateSeq) {
+          hydratingCaseIds.value = false;
+        }
+      }
+    }
+  }
+
+  return { hydratingCaseIds, hydrateCaseIds, resetOnProjectChange };
+}
+</script>
+
 <script setup lang="ts">
 import { computed, h, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -39,7 +168,7 @@ import {
   runSuite,
   updateSuite,
 } from '@/api/suites';
-import type { EnvironmentRead, SetupFailurePolicy, TestCaseRead, TestSuiteRead } from '@/api/types';
+import type { EnvironmentRead, TestCaseRead, TestSuiteRead } from '@/api/types';
 import EmptyState from '@/components/common/EmptyState.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
 import SuiteCaseSorter from '@/components/suites/SuiteCaseSorter.vue';
@@ -57,7 +186,6 @@ const setupSuites = ref<TestSuiteRead[]>([]);
 const setupSuitesLoading = ref(false);
 const setupSuitesLoadedPid = ref<number | null>(null);
 const referencedCasesMap = ref<Record<number, TestCaseRead>>({});
-const hydratingCaseIds = ref(false);
 const environments = ref<EnvironmentRead[]>([]);
 
 const { pagination, loading, offset, clampPageIfOutOfRange, bindHandlers } = useTablePage();
@@ -70,14 +198,7 @@ const isActionsFixed = computed(() => windowWidth.value >= 768);
 const modalVisible = ref(false);
 const saving = ref(false);
 const editingSuiteId = ref<number | null>(null);
-const suiteForm = reactive({
-  name: '',
-  case_ids: [] as number[],
-  setup_suite_id: null as number | null,
-  persist_cookies: false,
-  setup_failure_policy: 'fail_fast' as SetupFailurePolicy,
-  parallelism: 1,
-});
+const suiteForm = reactive<SuiteFormState>(createDefaultSuiteForm());
 
 const setupFailurePolicyOptions: SelectOption[] = [
   { label: 'fail_fast（快速失败，任一前置失败跳过后续）', value: 'fail_fast' },
@@ -117,35 +238,17 @@ function mergeCasesIntoCache(items: TestCaseRead[]): void {
   referencedCasesMap.value = next;
 }
 
-async function hydrateCaseIds(ids: number[]): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) {
-    return;
-  }
-  const missing = Array.from(
-    new Set(
-      ids.filter(
-        (id) => Number.isInteger(id) && id > 0 && referencedCasesMap.value[id] === undefined,
-      ),
-    ),
-  );
-  if (missing.length === 0) {
-    return;
-  }
-  const targetPid = pid.value;
-  hydratingCaseIds.value = true;
-  try {
-    const fetched = await listCasesByIds(targetPid, missing);
-    if (pid.value === targetPid) {
-      mergeCasesIntoCache(fetched);
-    }
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    if (pid.value === targetPid) {
-      hydratingCaseIds.value = false;
-    }
-  }
-}
+const {
+  hydratingCaseIds,
+  hydrateCaseIds,
+  resetOnProjectChange: resetHydrateCaseIdsGuard,
+} = createHydrateCaseIdsGuard({
+  getPid: () => pid.value,
+  hasCachedCase: (id) => referencedCasesMap.value[id] !== undefined,
+  listCasesByIds,
+  mergeCasesIntoCache,
+  onError: (error) => message.error(extractApiErrorMessage(error)),
+});
 
 async function ensureSetupSuitesLoaded(requiredSuiteId?: number | null): Promise<void> {
   if (!Number.isInteger(pid.value) || pid.value <= 0) {
@@ -265,24 +368,14 @@ const { handlePageChange, handlePageSizeChange } = bindHandlers(loadSuitesPageOn
 
 function openCreateModal(): void {
   editingSuiteId.value = null;
-  suiteForm.name = '';
-  suiteForm.case_ids = [];
-  suiteForm.setup_suite_id = null;
-  suiteForm.persist_cookies = false;
-  suiteForm.setup_failure_policy = 'fail_fast';
-  suiteForm.parallelism = 1;
+  Object.assign(suiteForm, createDefaultSuiteForm());
   modalVisible.value = true;
   void ensureSetupSuitesLoaded(null);
 }
 
 function openEditModal(row: TestSuiteRead): void {
   editingSuiteId.value = row.id;
-  suiteForm.name = row.name;
-  suiteForm.case_ids = [...row.case_ids];
-  suiteForm.setup_suite_id = row.setup_suite_id ?? null;
-  suiteForm.persist_cookies = row.persist_cookies ?? false;
-  suiteForm.setup_failure_policy = row.setup_failure_policy ?? 'fail_fast';
-  suiteForm.parallelism = row.parallelism ?? 1;
+  Object.assign(suiteForm, hydrateSuiteFormFromRow(row));
   modalVisible.value = true;
   void ensureSetupSuitesLoaded(row.setup_suite_id ?? null);
   void hydrateCaseIds(suiteForm.case_ids);
@@ -293,27 +386,14 @@ async function handleSaveSuite(): Promise<void> {
     message.warning('请输入测试集名称');
     return;
   }
+  const payload = buildSuiteSubmitPayload(suiteForm);
   saving.value = true;
   try {
     if (isEditMode.value && editingSuiteId.value !== null) {
-      await updateSuite(editingSuiteId.value, {
-        name: suiteForm.name.trim(),
-        case_ids: suiteForm.case_ids,
-        setup_suite_id: suiteForm.setup_suite_id,
-        persist_cookies: suiteForm.persist_cookies,
-        setup_failure_policy: suiteForm.setup_failure_policy,
-        parallelism: suiteForm.parallelism,
-      });
+      await updateSuite(editingSuiteId.value, payload);
       message.success('测试集已更新');
     } else {
-      await createSuite(pid.value, {
-        name: suiteForm.name.trim(),
-        case_ids: suiteForm.case_ids,
-        setup_suite_id: suiteForm.setup_suite_id,
-        persist_cookies: suiteForm.persist_cookies,
-        setup_failure_policy: suiteForm.setup_failure_policy,
-        parallelism: suiteForm.parallelism,
-      });
+      await createSuite(pid.value, payload);
       message.success('测试集已创建');
     }
     modalVisible.value = false;
@@ -498,6 +578,7 @@ const columns = computed<DataTableColumns<TestSuiteRead>>(() => [
 
 watch(pid, () => {
   pagination.page = 1;
+  resetHydrateCaseIdsGuard();
   referencedCasesMap.value = {};
   setupSuites.value = [];
   setupSuitesLoadedPid.value = null;

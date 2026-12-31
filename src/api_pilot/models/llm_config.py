@@ -6,7 +6,6 @@ from typing import Any
 
 from sqlalchemy import (
     Boolean,
-    DateTime,
     Float,
     ForeignKey,
     Index,
@@ -25,7 +24,7 @@ from api_pilot.core.security import (
     encrypt_secret_value,
     is_encrypted_secret,
 )
-from api_pilot.models.base import utc_now
+from api_pilot.models.base import UTCDateTime, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +62,7 @@ class LLMConfig(Base):
     max_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     temperature: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         default=utc_now,
         nullable=False,
     )
@@ -130,7 +129,7 @@ class LLMTaskRoute(Base):
     max_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     temperature: Mapped[float | None] = mapped_column(Float, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         default=utc_now,
         onupdate=utc_now,
         nullable=False,

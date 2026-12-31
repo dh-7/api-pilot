@@ -4,6 +4,7 @@ from collections.abc import Callable
 from typing import Annotated, NoReturn
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
@@ -63,7 +64,7 @@ from api_pilot.services.ai_repairer import (
 )
 from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
 from api_pilot.services.case_risk import assess_single_case_risk_with_db
-from api_pilot.services.case_storage import resolve_cases_dir
+from api_pilot.services.case_storage import CaseYamlError, resolve_cases_dir
 
 router = APIRouter(tags=["repairs"])
 
@@ -74,10 +75,25 @@ _REPAIR_ERRORS: dict[type[BaseException], int] = {
     RepairNotFoundError: status.HTTP_404_NOT_FOUND,
     LLMConfigNotFoundError: status.HTTP_404_NOT_FOUND,
     RepairNotAllowedError: status.HTTP_400_BAD_REQUEST,
+    CaseYamlError: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    ValidationError: status.HTTP_422_UNPROCESSABLE_CONTENT,
 }
 _VERIFY_REPAIR_ERRORS: dict[type[BaseException], int] = {
     **_REPAIR_ERRORS,
     RuntimeError: status.HTTP_500_INTERNAL_SERVER_ERROR,
+}
+_VERIFY_REPAIR_SAFE_DETAIL = (
+    "Repair verification executor failed; check server logs for details"
+)
+# 仅验证路由使用脱敏静态文案，保持 _VERIFY_REPAIR_ERRORS 的既有公开形态兼容。
+_VERIFY_REPAIR_ROUTE_ERRORS: dict[type[BaseException], int | tuple[int, str]] = {
+    **_VERIFY_REPAIR_ERRORS,
+    CaseYamlError: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    ValidationError: status.HTTP_422_UNPROCESSABLE_CONTENT,
+    RuntimeError: (
+        status.HTTP_500_INTERNAL_SERVER_ERROR,
+        _VERIFY_REPAIR_SAFE_DETAIL,
+    ),
 }
 
 
@@ -251,7 +267,7 @@ async def verify_repair_proposal_route(
     if db.in_transaction():
         db.rollback()
     await enforce_debug_rate_limit_async(request, principal, settings)
-    with map_domain_errors(_VERIFY_REPAIR_ERRORS):
+    with map_domain_errors(_VERIFY_REPAIR_ROUTE_ERRORS):
         return await verify_repair_proposal(
             db, pid, env_id=payload.env_id, override_vars=payload.override_vars,
             replay_prerequisites=payload.replay_prerequisites,

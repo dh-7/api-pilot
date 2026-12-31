@@ -24,6 +24,7 @@ from api_pilot.services.pytest_export.sanitizer import (
     _IDENT_SANITIZE_RE,
     _case_to_export_dict,
     _collect_secret_keys_from_cases,
+    _collect_secret_keys_from_structure,
     _sanitize_headers,
     sanitize_test_func_name,
 )
@@ -243,9 +244,16 @@ _CRYPTO_DYNAMIC_FUNCTIONS = frozenset(
         "aes_gcm_decrypt",
         "aes_cbc_encrypt",
         "aes_cbc_decrypt",
+        "sm4_cbc_encrypt",
+        "sm4_cbc_decrypt",
         "rsa_oaep_encrypt",
         "rsa_pss_sign",
         "rsa_pkcs1_sign",
+        "hmac_sha1",
+        "hmac_sha256",
+        "hmac_sha512",
+        "hmac_sha256_b64",
+        "hmac_sha512_b64",
         # RS/ES JWT 签名运行期依赖 cryptography，需与 PyJWT 一并声明
         "jwt_sign",
     }
@@ -277,6 +285,15 @@ def _contains_json_schema_assertion(node: Any) -> bool:
     return False
 
 
+def _contains_websocket_request(exported_cases: list[dict[str, Any]]) -> bool:
+    for item in exported_cases:
+        req = item.get("request")
+        if isinstance(req, dict) and isinstance(req.get("websocket"), dict):
+            if req["websocket"]:
+                return True
+    return False
+
+
 def _build_requirements_txt(
     exported_cases: list[dict[str, Any]],
     config_payload: dict[str, Any],
@@ -291,6 +308,8 @@ def _build_requirements_txt(
         lines.append("cryptography>=42.0.0")
     if "jwt_sign" in func_names:
         lines.append("PyJWT>=2.9.0")
+    if _contains_websocket_request(exported_cases):
+        lines.append("websockets>=12.0")
     return "\n".join(lines) + "\n"
 
 
@@ -302,10 +321,19 @@ def export_cases_as_pytest_zip(
     bundle_name: str = "apipilot_pytest_bundle",
     cases_dir: Path | None = None,
     setup_failure_policy: str = "fail_fast",
+    persist_cookies: bool = False,
 ) -> tuple[bytes, str]:
     """将测试用例列表打包为自包含可执行 pytest + httpx ZIP 字节流。"""
-    exported_cases = [_case_to_export_dict(tc, db, cases_dir=cases_dir) for tc in cases]
-    secret_keys = _collect_secret_keys_from_cases(exported_cases, env)
+    registry_secret_keys: set[str] = set()
+    exported_cases = [
+        _case_to_export_dict(
+            tc,
+            db,
+            cases_dir=cases_dir,
+            secret_keys=registry_secret_keys,
+        )
+        for tc in cases
+    ]
 
     # 校验 hooks.py、helpers.py 与 conftest.py 自身语法
     ast.parse(_HOOKS_PY, filename="hooks.py")
@@ -343,7 +371,10 @@ def export_cases_as_pytest_zip(
             h_copy = {k: v for k, v in h_cfg.items() if k != "secret_headers"}
             if isinstance(h_copy.get("url"), str):
                 h_copy["url"] = mask_webhook_url(h_copy["url"])
-            h_copy["headers"] = _sanitize_headers(h_copy.get("headers") or {})
+            h_copy["headers"] = _sanitize_headers(
+                h_copy.get("headers") or {},
+                secret_keys=registry_secret_keys,
+            )
             raw_sec_hdrs = h_cfg.get("secret_headers")
             if isinstance(raw_sec_hdrs, dict) and raw_sec_hdrs:
                 placeholder_sec_hdrs: dict[str, str] = {}
@@ -356,32 +387,51 @@ def export_cases_as_pytest_zip(
                 h_copy["secret_headers"] = placeholder_sec_hdrs
             exported_helper_hooks[str(h_name)] = h_copy
 
-    all_secret_keys = sorted(set(secret_keys) | helper_secret_env_keys)
+    exported_global_vars = (
+        _mask_sensitive_mapping(dict(env.global_vars or {}), mask_secrets=True)
+        if env is not None
+        else {}
+    )
+    exported_service_urls = (
+        {
+            str(alias): _mask_url_for_export(str(url))
+            for alias, url in dict(getattr(env, "service_urls", None) or {}).items()
+        }
+        if env is not None
+        else {}
+    )
+    exported_default_headers = (
+        _sanitize_headers(
+            getattr(env, "default_headers", None) or {},
+            secret_keys=registry_secret_keys,
+        )
+        if env is not None
+        else {}
+    )
+    config_secret_keys = _collect_secret_keys_from_structure(
+        {
+            "default_headers": exported_default_headers,
+            "service_urls": exported_service_urls,
+            "global_vars": exported_global_vars,
+        }
+    )
+    base_secret_keys = _collect_secret_keys_from_cases(exported_cases, env)
+    all_secret_keys = sorted(
+        set(base_secret_keys)
+        | registry_secret_keys
+        | set(config_secret_keys)
+        | helper_secret_env_keys
+    )
 
     config_payload: dict[str, Any] = {
         "base_url": (
             _mask_url_for_export(env.base_url) if env is not None else ""
         ),
         "verify_tls": bool(env.verify_tls) if env is not None else True,
-        "global_vars": (
-            _mask_sensitive_mapping(dict(env.global_vars or {}), mask_secrets=True)
-            if env is not None
-            else {}
-        ),
+        "global_vars": exported_global_vars,
         "secret_keys": all_secret_keys,
-        "service_urls": (
-            {
-                str(alias): _mask_url_for_export(str(url))
-                for alias, url in dict(getattr(env, "service_urls", None) or {}).items()
-            }
-            if env is not None
-            else {}
-        ),
-        "default_headers": (
-            _sanitize_headers(getattr(env, "default_headers", None) or {})
-            if env is not None
-            else {}
-        ),
+        "service_urls": exported_service_urls,
+        "default_headers": exported_default_headers,
         "auth_config": (
             _mask_sensitive_mapping(
                 getattr(env, "auth_config", None),
@@ -410,6 +460,7 @@ def export_cases_as_pytest_zip(
             if setup_failure_policy in {"fail_fast", "dependents_only"}
             else "fail_fast"
         ),
+        "persist_cookies": bool(persist_cookies),
     }
 
     env_example_lines = [
@@ -481,4 +532,5 @@ def export_suite_as_pytest_zip(
         setup_failure_policy=(
             getattr(suite, "setup_failure_policy", "fail_fast") or "fail_fast"
         ),
+        persist_cookies=bool(getattr(suite, "persist_cookies", False)),
     )

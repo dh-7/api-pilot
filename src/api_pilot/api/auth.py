@@ -42,11 +42,13 @@ from api_pilot.schemas import (
     UserRead,
     UserUpdate,
 )
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
 from api_pilot.services.auth_service import (
     ROLE_LEVELS,
     AuthPrincipal,
     authenticate_user,
     bump_user_token_version,
+    count_active_superadmins,
     create_access_token,
     ensure_initial_admin,
     forbid_api_token,
@@ -69,12 +71,30 @@ _OIDC_BIND_COOKIE = "apipilot_oidc_bind"
 _OIDC_COOKIE_PATH = "/api/v1/auth/oidc"
 
 
+def _is_valid_db_id(value: object) -> bool:
+    """校验主键位于 DB Integer 正数范围内，防止越界值进入 SQLite/PostgreSQL 绑定。"""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= MAX_DB_INT32_ID
+    )
+
+
+def _ensure_valid_db_id(value: int) -> None:
+    """越界主键直接返回防枚举 404。"""
+    if value < 1 or value > MAX_DB_INT32_ID:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+
+
 def _resolve_actor_user(
     db: Session,
     principal: AuthPrincipal,
     settings: Settings,
 ) -> User:
-    if principal.user_id is not None:
+    if _is_valid_db_id(principal.user_id):
         user = db.get(User, principal.user_id)
         if user is not None:
             return user
@@ -108,7 +128,7 @@ def get_auth_status(
                 oidc_provider_name=settings.oidc_provider_name,
                 user=None,
             )
-        user = db.get(User, principal.user_id) if principal.user_id is not None else None
+        user = db.get(User, principal.user_id) if _is_valid_db_id(principal.user_id) else None
         return AuthStatusResponse(
             auth_enabled=settings.auth_enabled,
             authenticated=True,
@@ -446,7 +466,9 @@ def list_users(
     db: Annotated[Session, Depends(get_db)],
     _principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
     limit: Annotated[int | None, Query(ge=1, le=500, description="Page size")] = None,
-    offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
+    offset: Annotated[
+        int, Query(ge=0, le=MAX_DB_INT32_ID, description="Pagination offset")
+    ] = 0,
 ) -> list[User]:
     """List all platform user accounts with optional pagination (superadmin only)."""
     total_count = int(db.scalar(select(func.count(User.id))) or 0)
@@ -547,6 +569,12 @@ def update_user(
     for field, val in updates.items():
         setattr(user, field, val)
     db.flush()
+    if will_lose_superadmin and count_active_superadmins(db) < 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot demote or disable the last active superadmin",
+        )
     if revoke_tokens:
         bump_user_token_version(db, user.id)
 
@@ -578,7 +606,8 @@ def delete_user(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot delete your own currently logged-in account",
         )
-    if user.is_superadmin and user.is_active:
+    is_active_superadmin = bool(user.is_superadmin and user.is_active)
+    if is_active_superadmin:
         active_superadmins = lock_active_superadmins(db, target_user_id=uid)
         refreshed = db.scalars(
             select(User).where(User.id == uid).execution_options(populate_existing=True)
@@ -590,7 +619,8 @@ def delete_user(
                 detail=f"User {uid} not found",
             )
         user = refreshed
-        if user.is_superadmin and user.is_active and len(active_superadmins) <= 1:
+        is_active_superadmin = bool(user.is_superadmin and user.is_active)
+        if is_active_superadmin and len(active_superadmins) <= 1:
             db.rollback()
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -598,6 +628,13 @@ def delete_user(
             )
     username = user.username
     db.delete(user)
+    db.flush()
+    if is_active_superadmin and count_active_superadmins(db) < 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot delete the last active superadmin",
+        )
     db.commit()
     record_audit_log(
         db,
@@ -627,6 +664,46 @@ def _serialize_member(member: ProjectMember, user: User) -> ProjectMemberRead:
         is_superadmin=bool(user.is_superadmin),
         role=role_val,  # type: ignore[arg-type]
         created_at=member.created_at,
+    )
+
+
+def _lock_active_project_admin_ids(db: Session, project_id: int) -> list[int]:
+    """读取项目显式活跃 admin 成员 ID，PostgreSQL 下加行锁防并发互删/降级。"""
+    stmt = (
+        select(ProjectMember.id)
+        .join(User, User.id == ProjectMember.user_id)
+        .where(
+            ProjectMember.project_id == project_id,
+            ProjectMember.role == "admin",
+            User.is_active.is_(True),
+        )
+        .order_by(ProjectMember.id.asc())
+    )
+    if db.get_bind().dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    return [int(row[0]) for row in db.execute(stmt).all()]
+
+
+def _ensure_not_last_active_project_admin(
+    db: Session,
+    *,
+    principal: AuthPrincipal,
+    project_id: int,
+    target_member_id: int,
+) -> None:
+    """阻止非超管移除或降级项目最后一名显式活跃 admin，避免项目管理员入口被锁死。"""
+    if principal.is_superadmin:
+        return
+    active_admin_ids = _lock_active_project_admin_ids(db, project_id)
+    if target_member_id not in active_admin_ids or len(active_admin_ids) > 1:
+        return
+    # 平台存在活跃超管时项目不会失去管理员入口（超管隐式具备全项目 admin 权限）
+    if count_active_superadmins(db) > 0:
+        return
+    db.rollback()
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Cannot remove or demote the last active project admin",
     )
 
 
@@ -664,6 +741,7 @@ def add_project_member(
     require_project_access(db, principal, pid, min_role="admin")
     target_user: User | None = None
     if payload.user_id is not None:
+        _ensure_valid_db_id(payload.user_id)
         target_user = db.get(User, payload.user_id)
     elif payload.username:
         target_user = db.scalars(
@@ -688,6 +766,13 @@ def add_project_member(
     ).first()
     downgraded_tokens = 0
     if existing is not None:
+        if existing.role == "admin" and payload.role != "admin":
+            _ensure_not_last_active_project_admin(
+                db,
+                principal=principal,
+                project_id=pid,
+                target_member_id=existing.id,
+            )
         existing.role = payload.role
         member = existing
         # 已有成员角色变更时同步收紧其项目关联 ApiToken 权限，防止高权令牌残留
@@ -728,6 +813,8 @@ def add_project_member(
 
 
 def _get_member_or_404(db: Session, project_id: int, user_id: int) -> ProjectMember:
+    _ensure_valid_db_id(project_id)
+    _ensure_valid_db_id(user_id)
     member = db.scalars(
         select(ProjectMember).where(
             ProjectMember.project_id == project_id,
@@ -756,6 +843,13 @@ def update_project_member(
     require_project_access(db, principal, pid, min_role="admin")
     member = _get_member_or_404(db, pid, uid)
     target_user = get_or_404(db, User, uid, "User")
+    if member.role == "admin" and payload.role != "admin":
+        _ensure_not_last_active_project_admin(
+            db,
+            principal=principal,
+            project_id=pid,
+            target_member_id=member.id,
+        )
     member.role = payload.role
     role_levels_str: dict[str, int] = {str(k): v for k, v in ROLE_LEVELS.items()}
     new_level = role_levels_str.get(payload.role, 1)
@@ -804,6 +898,13 @@ def remove_project_member(
     forbid_api_token(principal, "project member management")
     require_project_access(db, principal, pid, min_role="admin")
     member = _get_member_or_404(db, pid, uid)
+    if member.role == "admin":
+        _ensure_not_last_active_project_admin(
+            db,
+            principal=principal,
+            project_id=pid,
+            target_member_id=member.id,
+        )
     member_id = member.id
     del_tokens_res = db.execute(
         delete(ApiToken).where(
@@ -919,6 +1020,8 @@ def revoke_project_token(
     """Revoke a project-scoped API token immediately (project admin only)."""
     forbid_api_token(principal, "project token management")
     require_project_access(db, principal, pid, min_role="admin")
+    _ensure_valid_db_id(pid)
+    _ensure_valid_db_id(tid)
     token_row = db.get(ApiToken, tid)
     if token_row is None or token_row.project_id != pid:
         raise HTTPException(

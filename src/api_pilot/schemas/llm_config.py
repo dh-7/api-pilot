@@ -3,7 +3,9 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
 
 ReasoningEffort = Literal["none", "low", "medium", "high"]
 LLMTaskType = Literal[
@@ -28,6 +30,21 @@ LLM_TASK_LABELS: dict[LLMTaskType, str] = {
     "repair": "AI 受控自愈提案",
 }
 
+# enc:v2 密文长度 = 7 + ceil((utf8_bytes + 28) / 3) * 4；
+# 340 字节明文加密后最多 499 字符，确保不会超出数据库列宽。
+_MAX_API_KEY_UTF8_BYTES = 340
+
+
+def _validate_api_key_utf8_bytes(value: str) -> str:
+    """限制明文 api_key 的 UTF-8 字节数，避免加密后密文超出数据库列宽。"""
+    encoded_len = len(value.encode("utf-8"))
+    if encoded_len > _MAX_API_KEY_UTF8_BYTES:
+        raise ValueError(
+            f"api_key UTF-8 byte length ({encoded_len}) exceeds "
+            f"{_MAX_API_KEY_UTF8_BYTES} bytes"
+        )
+    return value
+
 
 class LLMConfigCreate(BaseModel):
     """Payload to register a new LLM provider configuration."""
@@ -35,13 +52,18 @@ class LLMConfigCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     provider: str = Field(min_length=1, max_length=100)
     base_url: str = Field(min_length=1, max_length=500)
-    api_key: str = Field(min_length=1, max_length=500)
+    api_key: str = Field(min_length=1, max_length=_MAX_API_KEY_UTF8_BYTES)
     model: str = Field(min_length=1, max_length=200)
     is_default: bool = False
     timeout_seconds: int | None = Field(default=None, ge=10, le=600)
     reasoning_effort: ReasoningEffort | None = None
     max_tokens: int | None = Field(default=None, ge=256, le=65536)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+
+    @field_validator("api_key")
+    @classmethod
+    def _check_api_key_bytes(cls, value: str) -> str:
+        return _validate_api_key_utf8_bytes(value)
 
 
 class LLMConfigUpdate(BaseModel):
@@ -50,13 +72,20 @@ class LLMConfigUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     provider: str | None = Field(default=None, min_length=1, max_length=100)
     base_url: str | None = Field(default=None, min_length=1, max_length=500)
-    api_key: str | None = Field(default=None, max_length=500)
+    api_key: str | None = Field(default=None, max_length=_MAX_API_KEY_UTF8_BYTES)
     model: str | None = Field(default=None, min_length=1, max_length=200)
     is_default: bool | None = None
     timeout_seconds: int | None = Field(default=None, ge=10, le=600)
     reasoning_effort: ReasoningEffort | None = None
     max_tokens: int | None = Field(default=None, ge=256, le=65536)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+
+    @field_validator("api_key")
+    @classmethod
+    def _check_api_key_bytes(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_api_key_utf8_bytes(value)
 
     @model_validator(mode="after")
     def _reject_explicit_null_non_nullable(self) -> "LLMConfigUpdate":
@@ -103,7 +132,7 @@ class LLMTaskRouteItemUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     task_type: LLMTaskType
-    llm_config_id: int | None = Field(default=None, ge=1)
+    llm_config_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
     timeout_seconds: int | None = Field(default=None, ge=10, le=600)
     reasoning_effort: ReasoningEffort | None = None
     max_tokens: int | None = Field(default=None, ge=256, le=65536)

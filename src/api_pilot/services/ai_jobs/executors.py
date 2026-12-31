@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from api_pilot.core.config import Settings, get_settings
@@ -178,13 +178,18 @@ def _load_project_endpoints_ordered(
         rows = list(db.scalars(select(ApiEndpoint).where(ApiEndpoint.id.in_(set(ep_ids)))).all())
         by_id = {ep.id: ep for ep in rows}
         ordered: list[ApiEndpoint] = []
+        seen_ids: set[int] = set()
         for eid in ep_ids:
+            if eid in seen_ids:
+                continue
+            seen_ids.add(eid)
             ep = by_id.get(eid)
             if ep is None or ep.project_id != project_id:
                 raise AiJobResourceNotFoundError(
                     f"Endpoint {eid} not found in project {project_id}"
                 )
-            db.expunge(ep)
+            if inspect(ep).session is db:
+                db.expunge(ep)
             ordered.append(ep)
         return ordered
 
@@ -924,6 +929,35 @@ async def _finalize_cancelled_job(
     )
 
 
+async def _finalize_failed_job(
+    session_factory: sessionmaker[Session],
+    job_id: int,
+    *,
+    worker_id: str,
+    exc: Exception,
+) -> None:
+    """将异常终止的 AI 任务标记为 failed 终态，防止任务滞留 pending/running。"""
+    try:
+        await asyncio.shield(
+            asyncio.to_thread(
+                _finalize_ai_job,
+                session_factory,
+                job_id,
+                status="failed",
+                stage="done",
+                stage_message=f"生成失败：{str(exc)[:200]}",
+                error_msg=str(exc),
+                expected_worker_id=worker_id,
+            )
+        )
+    except Exception as finalize_exc:
+        logger.warning(
+            "Failed to mark AI job %s as failed after error: %s",
+            job_id,
+            finalize_exc,
+        )
+
+
 async def execute_ai_generation_job(
     session_factory: sessionmaker[Session],
     job_id: int,
@@ -939,30 +973,13 @@ async def execute_ai_generation_job(
     active_settings = settings or get_settings()
     active_cases_dir = cases_dir or resolve_cases_dir(active_settings)
     active_client = llm_client or LLMClient(settings=active_settings)
-    coord = get_coordinator(active_settings)
 
     local_handle = handle or _ActiveAiJobHandle(job_id=job_id, cancel_event=asyncio.Event())
     if local_handle.cancel_event is None:
         local_handle.cancel_event = asyncio.Event()
-    _active_ai_jobs[job_id] = local_handle
 
-    snapshot = await asyncio.to_thread(_load_job_snapshot, session_factory, job_id)
-    if snapshot is None:
-        _active_ai_jobs.pop(job_id, None)
-        return
-    project_id, job_type, payload, initial_status = snapshot
-    if initial_status in _TERMINAL_AI_JOB_STATUSES:
-        _active_ai_jobs.pop(job_id, None)
-        return
-
-    sem: AbstractAsyncContextManager[Any] = (
-        _get_ai_job_semaphore(active_settings.max_concurrent_ai_jobs)
-        if use_local_semaphore
-        else nullcontext()
-    )
-    persist_lock: AbstractAsyncContextManager[Any] = _DistributedProjectPersistLock(
-        project_id, active_settings
-    )
+    coord: Any = None
+    job_type = ""
 
     def _is_cancelled() -> bool:
         return bool(local_handle.cancel_requested)
@@ -978,23 +995,57 @@ async def execute_ai_generation_job(
             message=message,
         )
 
+    # 快照尚未加载即被取消时的兜底上下文，保证仍走 _finalize_cancelled_job 写入终态
     ctx = _JobExecutionContext(
         session_factory=session_factory,
         job_id=job_id,
         worker_id=worker_id,
-        project_id=project_id,
-        payload=payload,
+        project_id=0,
+        payload={},
         settings=active_settings,
         llm_client=active_client,
         cases_dir=active_cases_dir,
         handle=local_handle,
-        persist_lock=persist_lock,
+        persist_lock=nullcontext(),
         on_stage=_on_stage,
         is_cancelled=_is_cancelled,
-        diag_run_id=int(payload.get("run_id") or 0),
     )
 
     try:
+        _active_ai_jobs[job_id] = local_handle
+        coord = get_coordinator(active_settings)
+        snapshot = await asyncio.to_thread(_load_job_snapshot, session_factory, job_id)
+        if snapshot is None:
+            return
+        project_id, job_type, payload, initial_status = snapshot
+        if initial_status in _TERMINAL_AI_JOB_STATUSES:
+            return
+
+        sem: AbstractAsyncContextManager[Any] = (
+            _get_ai_job_semaphore(active_settings.max_concurrent_ai_jobs)
+            if use_local_semaphore
+            else nullcontext()
+        )
+        persist_lock: AbstractAsyncContextManager[Any] = _DistributedProjectPersistLock(
+            project_id, active_settings
+        )
+
+        ctx = _JobExecutionContext(
+            session_factory=session_factory,
+            job_id=job_id,
+            worker_id=worker_id,
+            project_id=project_id,
+            payload=payload,
+            settings=active_settings,
+            llm_client=active_client,
+            cases_dir=active_cases_dir,
+            handle=local_handle,
+            persist_lock=persist_lock,
+            on_stage=_on_stage,
+            is_cancelled=_is_cancelled,
+            diag_run_id=int(payload.get("run_id") or 0),
+        )
+
         async with sem:
             if _is_cancelled() or await asyncio.to_thread(
                 coord.is_ai_job_cancel_signaled, job_id
@@ -1033,18 +1084,16 @@ async def execute_ai_generation_job(
         await _finalize_cancelled_job(ctx, job_type)
     except Exception as exc:
         logger.exception("AI generation job %s failed", job_id)
-        await asyncio.to_thread(
-            _finalize_ai_job,
+        await _finalize_failed_job(
             session_factory,
             job_id,
-            status="failed",
-            stage="done",
-            stage_message=f"生成失败：{str(exc)[:200]}",
-            error_msg=str(exc),
-            expected_worker_id=worker_id,
+            worker_id=worker_id,
+            exc=exc,
         )
     finally:
         # 先弹出本地活跃句柄再清理远端取消信号，避免 Redis 异常导致 _active_ai_jobs 永久泄漏
-        _active_ai_jobs.pop(job_id, None)
-        with suppress(Exception):
-            await asyncio.to_thread(coord.clear_ai_job_cancel_signal, job_id)
+        if _active_ai_jobs.get(job_id) is local_handle:
+            _active_ai_jobs.pop(job_id, None)
+        if coord is not None:
+            with suppress(Exception):
+                await asyncio.to_thread(coord.clear_ai_job_cancel_signal, job_id)

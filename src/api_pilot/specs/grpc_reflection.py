@@ -10,12 +10,15 @@
 from __future__ import annotations
 
 import copy
-import importlib
+import importlib.util
+import inspect
+import sys
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
 from api_pilot.core.sec.redact import JsonDepthLimitError, bounded_json_loads
-from api_pilot.core.sec.ssrf import SSRFBlockedError, validate_outbound_url
+from api_pilot.core.sec.ssrf import SSRFBlockedError, resolve_and_pin_host_ips
 from api_pilot.specs.schema_utils import compute_contract_hash
 
 GRPC_OPTIONAL_DEPENDENCY_MISSING = "GRPC_OPTIONAL_DEPENDENCY_MISSING"
@@ -31,6 +34,15 @@ _DEFAULT_GRPC_PORTS: dict[str, int] = {
     "http": 80,
     "https": 443,
 }
+MAX_REFLECTION_SERVICES = 200
+MAX_REFLECTION_FILES = 500
+MAX_SINGLE_DESCRIPTOR_BYTES = 2 * 1024 * 1024
+MAX_TOTAL_DESCRIPTOR_BYTES = 16 * 1024 * 1024
+_GRPC_REQUIRED_MODULES: tuple[str, ...] = (
+    "grpc",
+    "google.protobuf",
+    "grpc_reflection.v1alpha",
+)
 
 _PROTO_TYPE_NUMBERS: dict[int, str] = {
     1: "TYPE_DOUBLE",
@@ -90,14 +102,18 @@ class GrpcOptionalDependencyError(ImportError):
         super().__init__(message)
 
 
-def is_grpc_extra_installed() -> bool:
-    """检测可选依赖 ``grpc`` 与 ``google.protobuf`` 是否已安装（不触发网络访问）。"""
+def _is_module_available(module_name: str) -> bool:
+    """检查模块是否可导入；对 sys.modules 中的测试替身保持兼容。"""
     try:
-        importlib.import_module("grpc")
-        importlib.import_module("google.protobuf")
+        return importlib.util.find_spec(module_name) is not None
     except Exception:
-        return False
-    return True
+        return sys.modules.get(module_name) is not None
+
+
+def is_grpc_extra_installed() -> bool:
+    """检测可选依赖 grpc、google.protobuf 与 grpc_reflection.v1alpha 是否均可用。"""
+    availability = [_is_module_available(name) for name in _GRPC_REQUIRED_MODULES]
+    return all(availability)
 
 
 def _parse_grpc_target(target: str) -> tuple[str, bool, str, int, str]:
@@ -147,13 +163,92 @@ def _validate_grpc_target(
     allowed_hosts: tuple[str, ...] = (),
 ) -> tuple[str, bool]:
     """执行 SSRF 目标校验（含元数据/私网拦截与端口合法性）并返回 channel 目标。"""
-    channel_target, secure, _host, _port, validation_url = _parse_grpc_target(target)
-    validate_outbound_url(
-        validation_url,
+    channel_target, secure, host, port, _validation_url = _parse_grpc_target(target)
+    resolve_and_pin_host_ips(
+        host,
+        port,
         allow_private_networks=allow_private_networks,
         allowed_hosts=allowed_hosts,
     )
     return channel_target, secure
+
+
+def _format_pinned_grpc_target(pinned_ip: str, port: int) -> str:
+    """将固定 IP 格式化为 gRPC C-core 可识别的 ipv4/ipv6 连接目标。"""
+    if ":" in pinned_ip:
+        return f"ipv6:[{pinned_ip}]:{port}"
+    return f"ipv4:{pinned_ip}:{port}"
+
+
+def _build_grpc_channel_options(
+    *,
+    host: str,
+    port: int,
+    pinned_ip: str,
+    secure: bool,
+) -> list[tuple[str, Any]]:
+    """构造禁用环境代理并保持原始 authority/SNI 的 gRPC channel options。"""
+    options: list[tuple[str, Any]] = [("grpc.enable_http_proxy", 0)]
+    if host and host != pinned_ip:
+        options.append(("grpc.default_authority", f"{host}:{port}"))
+    if secure:
+        options.append(("grpc.ssl_target_name_override", host))
+    return options
+
+
+def _supports_channel_options(factory: Any) -> bool:
+    """判断 channel 工厂是否接受 options 关键字（兼容仅接收基础参数的测试替身）。"""
+    try:
+        signature = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return True
+    return any(
+        param.name == "options" or param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in signature.parameters.values()
+    )
+
+
+def _create_grpc_channel(
+    grpc: Any,
+    *,
+    channel_target: str,
+    secure: bool,
+    options: list[tuple[str, Any]],
+) -> Any:
+    """以固定 IP 目标与安全 options 创建 gRPC channel。"""
+    if secure:
+        credentials = grpc.ssl_channel_credentials()
+        if _supports_channel_options(grpc.secure_channel):
+            return grpc.secure_channel(channel_target, credentials, options=options)
+        return grpc.secure_channel(channel_target, credentials)
+    if _supports_channel_options(grpc.insecure_channel):
+        return grpc.insecure_channel(channel_target, options=options)
+    return grpc.insecure_channel(channel_target)
+
+
+def _resolve_pinned_grpc_channel(
+    target: str,
+    *,
+    allow_private_networks: bool = True,
+    allowed_hosts: tuple[str, ...] = (),
+) -> tuple[str, bool, list[tuple[str, Any]]]:
+    """解析目标并执行 SSRF 全量校验与 IP Pinning，返回固定 IP 目标、TLS 标志与 options。"""
+    _channel_target, secure, host, port, _validation_url = _parse_grpc_target(target)
+    pinned_ips = resolve_and_pin_host_ips(
+        host,
+        port,
+        allow_private_networks=allow_private_networks,
+        allowed_hosts=allowed_hosts,
+    )
+    pinned_ip = pinned_ips[0]
+    pinned_target = _format_pinned_grpc_target(pinned_ip, port)
+    options = _build_grpc_channel_options(
+        host=host,
+        port=port,
+        pinned_ip=pinned_ip,
+        secure=secure,
+    )
+    return pinned_target, secure, options
 
 
 def _normalize_proto_type(raw_type: Any) -> str:
@@ -588,6 +683,64 @@ def _load_json_text(text: str) -> Any:
         raise GrpcDescriptorParseError(f"gRPC descriptor JSON 解析失败: {exc}") from exc
 
 
+def _load_reflection_runtime() -> tuple[Any, Any, Any, Any, Any]:
+    """延迟导入 gRPC 反射可选依赖，缺失时统一转换为可选依赖错误。"""
+    try:
+        import grpc
+        from google.protobuf import descriptor_pb2, json_format
+        from grpc_reflection.v1alpha import reflection_pb2, reflection_pb2_grpc
+    except Exception as exc:
+        raise GrpcOptionalDependencyError() from exc
+    return grpc, descriptor_pb2, json_format, reflection_pb2, reflection_pb2_grpc
+
+
+def _remaining_reflection_timeout(deadline: float) -> float:
+    """返回反射总超时预算的剩余秒数，预算耗尽时抛出领域解析错误。"""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise GrpcDescriptorParseError("gRPC 反射拉取超时（超过总超时预算）")
+    return remaining
+
+
+def _ensure_reflection_budget(deadline: float) -> None:
+    """在每个反射响应到达后复核总超时预算，防止逐服务超时累计绕过。"""
+    if time.monotonic() > deadline:
+        raise GrpcDescriptorParseError("gRPC 反射拉取超时（超过总超时预算）")
+
+
+def _coerce_descriptor_bytes(raw_proto: Any) -> bytes:
+    """将反射返回的原始描述符字节统一为 bytes，非法类型直接拒绝。"""
+    if isinstance(raw_proto, bytes):
+        return raw_proto
+    if isinstance(raw_proto, (bytearray, memoryview)):
+        return bytes(raw_proto)
+    raise GrpcDescriptorParseError("gRPC 反射描述符数据必须为 bytes")
+
+
+def _convert_reflection_exception(
+    exc: Exception,
+    *,
+    timeout_s: float,
+) -> GrpcDescriptorParseError:
+    """将 gRPC/protobuf 底层异常统一转换为领域解析错误。"""
+    is_timeout = isinstance(exc, TimeoutError)
+    code_getter = getattr(exc, "code", None)
+    if not is_timeout and callable(code_getter):
+        try:
+            code_obj = code_getter()
+        except Exception:
+            code_obj = None
+        code_name = str(getattr(code_obj, "name", code_obj) or "").upper()
+        is_timeout = "DEADLINE_EXCEEDED" in code_name
+    if is_timeout:
+        return GrpcDescriptorParseError(
+            f"gRPC 反射拉取超时（总超时预算 {timeout_s:g}s）"
+        )
+    return GrpcDescriptorParseError(
+        f"gRPC 反射调用或描述符解析失败: {type(exc).__name__}"
+    )
+
+
 def fetch_grpc_reflection_descriptors(
     target: str,
     *,
@@ -598,53 +751,96 @@ def fetch_grpc_reflection_descriptors(
     allowed_target_hosts: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
     """通过 gRPC Server Reflection 拉取描述符并解析为 Unary ApiEndpoint 列表。"""
-    if not is_grpc_extra_installed():
-        raise GrpcOptionalDependencyError()
-    channel_target, secure = _validate_grpc_target(
+    channel_target, secure, channel_options = _resolve_pinned_grpc_channel(
         target,
         allow_private_networks=allow_private_networks,
         allowed_hosts=tuple(allowed_hosts) + tuple(allowed_target_hosts),
     )
-    try:
-        import grpc
-        from google.protobuf import descriptor_pb2, json_format
-        from grpc_reflection.v1alpha import reflection_pb2, reflection_pb2_grpc
-    except Exception as exc:
-        raise GrpcOptionalDependencyError() from exc
+    if not is_grpc_extra_installed():
+        raise GrpcOptionalDependencyError()
+    (
+        grpc,
+        descriptor_pb2,
+        json_format,
+        reflection_pb2,
+        reflection_pb2_grpc,
+    ) = _load_reflection_runtime()
 
     timeout_s = max(0.1, float(timeout_seconds))
-    channel = (
-        grpc.secure_channel(channel_target, grpc.ssl_channel_credentials())
-        if secure
-        else grpc.insecure_channel(channel_target)
-    )
+    deadline = time.monotonic() + timeout_s
+    channel: Any = None
     descriptor_dict: Any = {}
     try:
+        channel = _create_grpc_channel(
+            grpc,
+            channel_target=channel_target,
+            secure=secure,
+            options=channel_options,
+        )
         stub = reflection_pb2_grpc.ServerReflectionStub(channel)
         list_request = reflection_pb2.ServerReflectionRequest(list_services="*")
         service_names: list[str] = []
-        for response in stub.ServerReflectionInfo(iter([list_request]), timeout=timeout_s):
+        seen_services: set[str] = set()
+        for response in stub.ServerReflectionInfo(
+            iter([list_request]),
+            timeout=_remaining_reflection_timeout(deadline),
+        ):
+            _ensure_reflection_budget(deadline)
             list_resp = getattr(response, "list_services_response", None)
             if list_resp is None:
                 continue
             for svc in getattr(list_resp, "service", []):
                 name = str(getattr(svc, "name", "") or "")
-                if name and "ServerReflection" not in name:
-                    service_names.append(name)
+                if not name or "ServerReflection" in name or name in seen_services:
+                    continue
+                if len(service_names) >= MAX_REFLECTION_SERVICES:
+                    raise GrpcDescriptorParseError(
+                        f"gRPC 反射服务数量超过安全上限（{MAX_REFLECTION_SERVICES}）"
+                    )
+                seen_services.add(name)
+                service_names.append(name)
 
         file_protos: dict[str, Any] = {}
-        for service_name in dict.fromkeys(service_names):
+        total_descriptor_bytes = 0
+        for service_name in service_names:
             request = reflection_pb2.ServerReflectionRequest(
                 file_containing_symbol=service_name
             )
-            for response in stub.ServerReflectionInfo(iter([request]), timeout=timeout_s):
+            for response in stub.ServerReflectionInfo(
+                iter([request]),
+                timeout=_remaining_reflection_timeout(deadline),
+            ):
+                _ensure_reflection_budget(deadline)
                 fd_resp = getattr(response, "file_descriptor_response", None)
                 if fd_resp is None:
                     continue
                 for raw_proto in getattr(fd_resp, "file_descriptor_proto", []):
+                    raw_bytes = _coerce_descriptor_bytes(raw_proto)
+                    if len(raw_bytes) > MAX_SINGLE_DESCRIPTOR_BYTES:
+                        raise GrpcDescriptorParseError(
+                            "gRPC 反射单个文件描述符字节数超过安全上限"
+                        )
+                    total_descriptor_bytes += len(raw_bytes)
+                    if total_descriptor_bytes > MAX_TOTAL_DESCRIPTOR_BYTES:
+                        raise GrpcDescriptorParseError(
+                            "gRPC 反射累计文件描述符字节数超过安全上限"
+                        )
                     proto = descriptor_pb2.FileDescriptorProto()
-                    proto.ParseFromString(raw_proto)
-                    file_protos[str(proto.name or "")] = proto
+                    try:
+                        proto.ParseFromString(raw_bytes)
+                    except Exception as exc:
+                        raise GrpcDescriptorParseError(
+                            "gRPC 反射返回非法 Protobuf 描述符字节"
+                        ) from exc
+                    proto_name = str(proto.name or "")
+                    if (
+                        proto_name not in file_protos
+                        and len(file_protos) >= MAX_REFLECTION_FILES
+                    ):
+                        raise GrpcDescriptorParseError(
+                            f"gRPC 反射文件数超过安全上限（{MAX_REFLECTION_FILES}）"
+                        )
+                    file_protos[proto_name] = proto
         descriptor_set = descriptor_pb2.FileDescriptorSet()
         for name in sorted(file_protos):
             if name:
@@ -653,10 +849,15 @@ def fetch_grpc_reflection_descriptors(
             descriptor_set,
             preserving_proto_field_name=True,
         )
+    except GrpcDescriptorParseError:
+        raise
+    except Exception as exc:
+        raise _convert_reflection_exception(exc, timeout_s=timeout_s) from exc
     finally:
-        close_fn = getattr(channel, "close", None)
-        if callable(close_fn):
-            close_fn()
+        if channel is not None:
+            close_fn = getattr(channel, "close", None)
+            if callable(close_fn):
+                close_fn()
     if not isinstance(descriptor_dict, dict):
         return []
     return parse_grpc_descriptor_json(descriptor_dict, service_prefix=service_prefix)
@@ -667,6 +868,10 @@ __all__ = [
     "GRPC_OPTIONAL_DEPENDENCY_MISSING",
     "GrpcDescriptorParseError",
     "GrpcOptionalDependencyError",
+    "MAX_REFLECTION_FILES",
+    "MAX_REFLECTION_SERVICES",
+    "MAX_SINGLE_DESCRIPTOR_BYTES",
+    "MAX_TOTAL_DESCRIPTOR_BYTES",
     "fetch_grpc_reflection_descriptors",
     "is_grpc_extra_installed",
     "parse_grpc_descriptor_json",

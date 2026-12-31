@@ -50,6 +50,7 @@ from api_pilot.schemas import (
     dump_pre_var_preset_config,
 )
 from api_pilot.schemas.auth import ProjectRole
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
 from api_pilot.services import (
     DebugResourceNotFoundError,
     DebugValidationError,
@@ -71,6 +72,21 @@ from api_pilot.services.auth_service import (
 router = APIRouter(prefix="/projects/{pid}/environments", tags=["environments"])
 
 
+def _ensure_valid_db_id(value: int) -> None:
+    """越界主键直接返回防枚举 404，杜绝超大整型进入 SQLite/PostgreSQL 绑定。"""
+    if value < 1 or value > MAX_DB_INT32_ID:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+
+
+def _validate_payload_env_id(env_id: int | None) -> None:
+    """请求体携带环境 ID 时前置校验范围，越界直接 404 不触达数据库。"""
+    if env_id is not None:
+        _ensure_valid_db_id(env_id)
+
+
 def _get_environment_or_404(
     db: Session,
     principal: AuthPrincipal,
@@ -80,6 +96,8 @@ def _get_environment_or_404(
     min_role: ProjectRole = "viewer",
 ) -> Environment:
     """Fetch an environment ensuring project RBAC access and ownership."""
+    _ensure_valid_db_id(project_id)
+    _ensure_valid_db_id(env_id)
     require_project_access(db, principal, project_id, min_role=min_role)
     env = db.get(Environment, env_id)
     if env is None or env.project_id != project_id:
@@ -481,6 +499,7 @@ async def test_project_environment_auth(
 ) -> EnvironmentAuthTestResponse:
     """在受控隔离子进程中测试环境自动鉴权配置连通性（maintainer+）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
+    _validate_payload_env_id(payload.env_id)
     if db.in_transaction():
         db.rollback()
     await enforce_debug_rate_limit_async(request, principal, settings)
@@ -505,6 +524,7 @@ async def test_project_environment_helper(
 ) -> EnvironmentHelperTestResponse:
     """在受控隔离子进程中测试外部 HTTP Helper Hook 连通性（maintainer+）。"""
     require_project_access(db, principal, pid, min_role="maintainer")
+    _validate_payload_env_id(payload.env_id)
     if db.in_transaction():
         db.rollback()
     await enforce_debug_rate_limit_async(request, principal, settings)
@@ -515,6 +535,39 @@ async def test_project_environment_helper(
         default_status=status.HTTP_400_BAD_REQUEST,
     ):
         return await test_environment_helper(db, pid, payload, settings=settings)
+
+
+@router.get("/{eid}", response_model=EnvironmentRead)
+def get_environment(
+    pid: int,
+    eid: int,
+    db: Annotated[Session, Depends(get_db)],
+    principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+) -> EnvironmentRead:
+    """获取单个环境详情（viewer+；只读成员脱敏凭据）。"""
+    env = _get_environment_or_404(db, principal, pid, eid, min_role="viewer")
+    item = EnvironmentRead.model_validate(env)
+    effective_role = get_effective_project_role(db, principal, pid)
+    is_viewer_only = not principal.is_superadmin and (
+        effective_role is None or ROLE_LEVELS.get(effective_role, 0) < ROLE_LEVELS["maintainer"]
+    )
+    if not is_viewer_only:
+        return item
+    return item.model_copy(
+        update={
+            "base_url": mask_url_userinfo(item.base_url) or item.base_url,
+            "service_urls": _mask_viewer_service_urls(item.service_urls),
+            "auth_config": _mask_viewer_auth_config(item.auth_config),
+            "auth_profiles": _mask_viewer_auth_profiles(item.auth_profiles),
+            "data_sources": _mask_viewer_data_sources(item.data_sources),
+            "global_vars": _mask_viewer_global_vars(item.global_vars),
+            "default_headers": sanitize_headers_snapshot(
+                item.default_headers, mask_headers=True
+            ),
+            "pre_var_presets": _mask_viewer_pre_var_presets(item.pre_var_presets),
+            "helper_hooks": _mask_viewer_helper_hooks(item.helper_hooks),
+        }
+    )
 
 
 @router.put("/{eid}", response_model=EnvironmentRead)

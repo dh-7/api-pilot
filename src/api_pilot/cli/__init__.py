@@ -8,7 +8,14 @@
 from __future__ import annotations
 
 import argparse
+import json
+import sys
+import tarfile
 from typing import Any
+
+import httpx
+from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 
 from api_pilot import __version__
 from api_pilot.cli.common import (
@@ -18,6 +25,7 @@ from api_pilot.cli.common import (
     EXIT_TIMEOUT_OR_CANCELLED,
     RunTimeoutError,
     _execute_run_with_timeout,
+    _format_cli_error,
     _parse_cli_vars,
     _write_optional_outputs,
     _write_text_file,
@@ -54,6 +62,7 @@ from api_pilot.cli.yaml_cmd import (
     _resolve_contract_response_schema,
     _run_project_yaml_dir as _raw_run_project_yaml_dir,
 )
+from api_pilot.mcp_server.config import McpConfigError
 
 
 def _cmd_run_db(args: argparse.Namespace) -> int:
@@ -178,8 +187,23 @@ def build_parser() -> argparse.ArgumentParser:
         "rotate-key",
         help="Re-encrypt all DB secrets (llm_configs & environments) to a new key",
     )
-    rotate_p.add_argument("--old-key", required=True, type=str)
-    rotate_p.add_argument("--new-key", required=True, type=str)
+    rotate_p.add_argument(
+        "--old-key",
+        type=str,
+        default=None,
+        help="Previous encryption key (prefer --stdin or APIPILOT_OLD_ENCRYPTION_KEY)",
+    )
+    rotate_p.add_argument(
+        "--new-key",
+        type=str,
+        default=None,
+        help="New encryption key (prefer --stdin or APIPILOT_NEW_ENCRYPTION_KEY)",
+    )
+    rotate_p.add_argument(
+        "--stdin",
+        action="store_true",
+        help="Read old and new encryption keys from the first two lines of stdin",
+    )
     rotate_p.add_argument("--database-url", type=str, default=None)
 
     imp_legacy_p = sub.add_parser(
@@ -278,10 +302,8 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Entrypoint for `api-pilot` CLI and `python -m api_pilot.cli`."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def _dispatch_command(args: argparse.Namespace) -> int:
+    """按子命令分发处理器，异常统一由 main 收敛为脱敏错误与退出码。"""
     if args.command == "run":
         return _cmd_run_db(args)
     if args.command == "run-yaml":
@@ -317,6 +339,33 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "sync-context":
         return _cmd_sync_context(args)
     return EXIT_CONFIG_ERROR
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entrypoint for `api-pilot` CLI and `python -m api_pilot.cli`."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return _dispatch_command(args)
+    except KeyboardInterrupt:
+        print("Error: interrupted by user", file=sys.stderr)
+        return 130
+    except (
+        ValueError,
+        json.JSONDecodeError,
+        OSError,
+        LookupError,
+        SQLAlchemyError,
+        tarfile.TarError,
+        httpx.HTTPError,
+        ValidationError,
+        McpConfigError,
+    ) as exc:
+        print(f"Error: {_format_cli_error(exc)}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+    except Exception as exc:
+        print(f"Error: {_format_cli_error(exc)}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
 
 
 __all__ = [

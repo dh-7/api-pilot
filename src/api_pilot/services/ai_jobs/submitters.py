@@ -217,6 +217,13 @@ def _validate_common_submit_preconditions(
     check_daily_token_quota(db, project_id=project_id, settings=settings)
 
 
+async def _clear_remote_cancel_signal(settings: Settings, job_id: int) -> None:
+    """任务句柄兜底清理时非阻塞清除远端取消信号，避免残留键阻塞后续同 ID 任务。"""
+    with suppress(Exception):
+        coord = get_coordinator(settings)
+        await asyncio.to_thread(coord.clear_ai_job_cancel_signal, job_id)
+
+
 def build_embedded_ai_job_scheduler(
     db: Session,
     job_id: int,
@@ -245,7 +252,20 @@ def build_embedded_ai_job_scheduler(
         )
         handle.outer_task = task
         _background_ai_tasks.add(task)
-        task.add_done_callback(_background_ai_tasks.discard)
+
+        def _cleanup_after_task(done: asyncio.Task[None]) -> None:
+            _background_ai_tasks.discard(done)
+            # 幂等保底：仅当注册表仍指向本句柄时移除，防协程未启动即取消导致句柄泄漏
+            if _active_ai_jobs.get(job_id) is handle:
+                _active_ai_jobs.pop(job_id, None)
+            with suppress(Exception):
+                cleanup_task = asyncio.get_running_loop().create_task(
+                    _clear_remote_cancel_signal(settings, job_id)
+                )
+                _background_ai_tasks.add(cleanup_task)
+                cleanup_task.add_done_callback(_background_ai_tasks.discard)
+
+        task.add_done_callback(_cleanup_after_task)
 
     return _schedule
 
@@ -401,11 +421,19 @@ def submit_flow_generation_job(
 ) -> AiGenerationJob:
     """提交多接口串联场景流异步 AI 生成任务。"""
     active_settings = settings or get_settings()
+    unique_ids = list(dict.fromkeys(req.endpoint_ids))
+    max_eps = max(1, int(active_settings.ai_batch_max_endpoints))
+    if not unique_ids:
+        raise AiJobValidationError("endpoint_ids must not be empty")
+    if len(unique_ids) > max_eps:
+        raise AiJobValidationError(
+            f"Flow step count {len(unique_ids)} exceeds max allowed endpoints ({max_eps})"
+        )
     _validate_common_submit_preconditions(
         db, project_id=project_id, env_id=req.env_id,
         llm_config_id=req.llm_config_id, settings=active_settings,
     )
-    _assert_project_endpoints(db, project_id, req.endpoint_ids)
+    _assert_project_endpoints(db, project_id, unique_ids)
     with _project_submit_lock(project_id, active_settings, db) as submit_lock:
         _assert_project_active_job_limit(
             db, project_id=project_id, settings=active_settings
@@ -415,9 +443,9 @@ def submit_flow_generation_job(
             project_id=project_id,
             created_by=created_by,
             job_type="flow",
-            title=f"串联流生成（{req.flow_mode} · {len(req.endpoint_ids)} 个步骤）",
+            title=f"串联流生成（{req.flow_mode} · {len(unique_ids)} 个步骤）",
             request_payload={
-                "endpoint_ids": list(req.endpoint_ids),
+                "endpoint_ids": unique_ids,
                 "scenario": req.scenario,
                 "flow_mode": req.flow_mode,
                 "auto_order": req.auto_order,

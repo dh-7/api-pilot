@@ -1,6 +1,6 @@
 <script lang="ts">
-import { ref as vueRef } from 'vue';
-import { extractApiErrorMessage } from '@/api/client';
+import { ref as vueRef, type Ref } from 'vue';
+import { ApiClientError, extractApiErrorMessage } from '@/api/client';
 import type {
   ApiTokenRead as ApiTokenRecord,
   AuditLogRead as AuditLogRecord,
@@ -22,7 +22,64 @@ export interface ProjectAccessControllerDeps {
   listTokens: (pid: number) => Promise<ApiTokenRecord[]>;
   updateMemberRole: (pid: number, userId: number, role: ProjectRoleValue) => Promise<unknown>;
   removeMember: (pid: number, userId: number) => Promise<unknown>;
+  /** 可选权限谓词；缺省视为允许管理（兼容既有单测与未开启鉴权场景）。 */
+  canManageAccess?: () => boolean;
   notify?: ProjectAccessNotify;
+}
+
+export interface ProjectAccessIdentity {
+  authEnabled: boolean;
+  isSuperadmin: boolean;
+  userId: number | null | undefined;
+}
+
+export interface ProjectAccessPermissions {
+  currentProjectRole: ProjectRoleValue | null;
+  canManageAccess: boolean;
+}
+
+/** 根据鉴权开关、超管身份与当前项目成员表推导有效项目角色及管理权限。 */
+export function resolveProjectAccessPermissions(
+  identity: ProjectAccessIdentity,
+  members: ReadonlyArray<Pick<ProjectMemberRecord, 'user_id' | 'role'>>,
+): ProjectAccessPermissions {
+  if (!identity.authEnabled) {
+    return { currentProjectRole: 'admin', canManageAccess: true };
+  }
+  if (identity.isSuperadmin) {
+    return { currentProjectRole: 'admin', canManageAccess: true };
+  }
+  const matched =
+    identity.userId === null || identity.userId === undefined
+      ? undefined
+      : members.find((member) => member.user_id === identity.userId);
+  const currentProjectRole = matched?.role ?? null;
+  return {
+    currentProjectRole,
+    canManageAccess: currentProjectRole === 'admin',
+  };
+}
+
+/** 识别 HTTP 403 权限拒绝，兼容 ApiClientError、axios 原始错误与普通状态对象。 */
+export function isForbiddenAccessError(error: unknown): boolean {
+  if (error instanceof ApiClientError) return error.status === 403;
+  if (typeof error !== 'object' || error === null) return false;
+  const candidate = error as { status?: unknown; response?: { status?: unknown } };
+  return candidate.status === 403 || candidate.response?.status === 403;
+}
+
+/** 将布尔 ref 作为提交锁执行异步任务：已锁定直接忽略，结束（含异常）时自动释放。 */
+export async function runWithRefLock<T>(
+  lock: Ref<boolean>,
+  task: () => Promise<T>,
+): Promise<T | undefined> {
+  if (lock.value) return undefined;
+  lock.value = true;
+  try {
+    return await task();
+  } finally {
+    lock.value = false;
+  }
 }
 
 /**
@@ -37,12 +94,14 @@ export function createProjectAccessController(deps: ProjectAccessControllerDeps)
   const auditLogs = vueRef<AuditLogRecord[]>([]);
   const llmUsage = vueRef<ProjectLLMUsageSummaryRecord | null>(null);
   const newlyIssuedToken = vueRef('');
+  const tokensForbidden = vueRef(false);
 
   function resetForProjectChange(): void {
     loadSeq += 1;
     loading.value = false;
     members.value = [];
     tokens.value = [];
+    tokensForbidden.value = false;
     auditLogs.value = [];
     llmUsage.value = null;
     newlyIssuedToken.value = '';
@@ -64,12 +123,27 @@ export function createProjectAccessController(deps: ProjectAccessControllerDeps)
       members.value = mRes;
       auditLogs.value = aRes;
       llmUsage.value = uRes;
-      try {
-        const tokenList = await deps.listTokens(reqPid);
-        if (isStale()) return;
-        tokens.value = tokenList;
-      } catch {
-        if (!isStale()) tokens.value = [];
+      const canManageTokens = deps.canManageAccess?.() ?? true;
+      if (!canManageTokens) {
+        // 非项目管理员请求必得 403：直接进入只读提示态，避免伪造成“暂无 Token”
+        tokens.value = [];
+        tokensForbidden.value = true;
+      } else {
+        tokensForbidden.value = false;
+        try {
+          const tokenList = await deps.listTokens(reqPid);
+          if (isStale()) return;
+          tokens.value = tokenList;
+        } catch (error) {
+          if (isStale()) return;
+          tokens.value = [];
+          if (isForbiddenAccessError(error)) {
+            tokensForbidden.value = true;
+          } else {
+            tokensForbidden.value = false;
+            deps.notify?.error?.(extractApiErrorMessage(error));
+          }
+        }
       }
     } catch (error) {
       if (!isStale()) deps.notify?.error?.(extractApiErrorMessage(error));
@@ -89,6 +163,7 @@ export function createProjectAccessController(deps: ProjectAccessControllerDeps)
   ): Promise<boolean> {
     const currentPid = deps.getPid();
     if (loading.value || row.project_id !== currentPid) return false;
+    if (deps.canManageAccess && !deps.canManageAccess()) return false;
     loading.value = true;
     try {
       await deps.updateMemberRole(currentPid, row.user_id, role);
@@ -107,6 +182,7 @@ export function createProjectAccessController(deps: ProjectAccessControllerDeps)
   async function handleRemoveMember(row: ProjectMemberRecord): Promise<boolean> {
     const currentPid = deps.getPid();
     if (loading.value || row.project_id !== currentPid) return false;
+    if (deps.canManageAccess && !deps.canManageAccess()) return false;
     loading.value = true;
     try {
       await deps.removeMember(currentPid, row.user_id);
@@ -129,6 +205,7 @@ export function createProjectAccessController(deps: ProjectAccessControllerDeps)
     auditLogs,
     llmUsage,
     newlyIssuedToken,
+    tokensForbidden,
     loadAll,
     resetForProjectChange,
     handleProjectChange,
@@ -174,6 +251,7 @@ import {
   upsertProjectMember,
 } from '@/api/auth';
 import { useAsyncAction } from '@/composables/useAsyncAction';
+import { useAuthStore } from '@/stores/auth';
 import type {
   ApiTokenRead,
   AuditLogRead,
@@ -185,6 +263,7 @@ import { formatDateTime } from '@/utils/format';
 
 const route = useRoute();
 const message = useMessage();
+const authStore = useAuthStore();
 const { runAction } = useAsyncAction(message);
 
 const pid = computed(() => Number(route.params.pid));
@@ -197,6 +276,7 @@ const {
   auditLogs,
   llmUsage,
   newlyIssuedToken,
+  tokensForbidden,
   loadAll,
   handleProjectChange,
   handleChangeMemberRole,
@@ -209,11 +289,25 @@ const {
   listTokens: listProjectTokens,
   updateMemberRole: updateProjectMemberRole,
   removeMember: removeProjectMember,
+  canManageAccess: () => canManageAccess.value,
   notify: {
     success: (msg) => message.success(msg),
     error: (msg) => message.error(msg),
   },
 });
+
+const accessPermissions = computed(() =>
+  resolveProjectAccessPermissions(
+    {
+      authEnabled: authStore.authEnabled,
+      isSuperadmin: authStore.isSuperadmin,
+      userId: authStore.user?.id,
+    },
+    members.value,
+  ),
+);
+const currentProjectRole = computed(() => accessPermissions.value.currentProjectRole);
+const canManageAccess = computed(() => accessPermissions.value.canManageAccess);
 
 const memberModalOpen = ref(false);
 const memberForm = reactive<{ username: string; role: ProjectRole }>({
@@ -227,6 +321,7 @@ const tokenForm = reactive<{ name: string; role: ProjectRole; expires_in_days: n
   role: 'maintainer',
   expires_in_days: 90,
 });
+const creatingToken = ref(false);
 
 const roleOptions = [
   { label: 'Admin（项目管理员）', value: 'admin' },
@@ -241,6 +336,10 @@ function roleTagType(role: string): 'error' | 'info' | 'default' {
 }
 
 async function handleAddMember(): Promise<void> {
+  if (!canManageAccess.value) {
+    message.warning('仅项目管理员或超级管理员可管理项目成员');
+    return;
+  }
   if (!memberForm.username.trim()) {
     message.warning('请输入用户名');
     return;
@@ -260,27 +359,38 @@ async function handleAddMember(): Promise<void> {
 }
 
 async function handleCreateToken(): Promise<void> {
+  if (creatingToken.value) return;
+  if (!canManageAccess.value) {
+    message.warning('仅项目管理员或超级管理员可签发 API Token');
+    return;
+  }
   if (!tokenForm.name.trim()) {
     message.warning('请输入 Token 名称');
     return;
   }
-  await runAction(
-    async () => {
-      const issued = await createProjectToken(pid.value, {
-        name: tokenForm.name.trim(),
-        role: tokenForm.role,
-        expires_in_days: tokenForm.expires_in_days,
-      });
-      newlyIssuedToken.value = issued.raw_token;
-      tokenForm.name = '';
-      tokenModalOpen.value = false;
-      await loadAll();
-    },
-    { successMessage: 'API Token 已签发，请立即妥善保存' },
-  );
+  await runWithRefLock(creatingToken, async () => {
+    await runAction(
+      async () => {
+        const issued = await createProjectToken(pid.value, {
+          name: tokenForm.name.trim(),
+          role: tokenForm.role,
+          expires_in_days: tokenForm.expires_in_days,
+        });
+        newlyIssuedToken.value = issued.raw_token;
+        tokenForm.name = '';
+        tokenModalOpen.value = false;
+        await loadAll();
+      },
+      { successMessage: 'API Token 已签发，请立即妥善保存' },
+    );
+  });
 }
 
 async function handleRevokeToken(tid: number): Promise<void> {
+  if (!canManageAccess.value) {
+    message.warning('仅项目管理员或超级管理员可吊销 API Token');
+    return;
+  }
   await runAction(
     async () => {
       await revokeProjectToken(pid.value, tid);
@@ -311,8 +421,10 @@ const memberColumns: DataTableColumns<ProjectMemberRead> = [
         size: 'small',
         value: row.role,
         options: roleOptions,
+        disabled: !canManageAccess.value,
         style: { width: '190px' },
         onUpdateValue: (val: ProjectRole) => {
+          if (!canManageAccess.value) return;
           void handleChangeMemberRole(row, val);
         },
       }),
@@ -329,13 +441,21 @@ const memberColumns: DataTableColumns<ProjectMemberRead> = [
     render: (row) =>
       h(
         NPopconfirm,
-        { onPositiveClick: () => void handleRemoveMember(row) },
+        {
+          disabled: !canManageAccess.value,
+          onPositiveClick: () => void handleRemoveMember(row),
+        },
         {
           default: () => `确认将 ${row.username} 移出本项目？`,
           trigger: () =>
             h(
               NButton,
-              { size: 'small', type: 'error', quaternary: true },
+              {
+                size: 'small',
+                type: 'error',
+                quaternary: true,
+                disabled: !canManageAccess.value,
+              },
               { icon: () => h(Trash2, { size: 14 }), default: () => '移除' },
             ),
         },
@@ -360,13 +480,21 @@ const tokenColumns: DataTableColumns<ApiTokenRead> = [
     render: (row) =>
       h(
         NPopconfirm,
-        { onPositiveClick: () => void handleRevokeToken(row.id) },
+        {
+          disabled: !canManageAccess.value,
+          onPositiveClick: () => void handleRevokeToken(row.id),
+        },
         {
           default: () => `吊销 Token "${row.name}" 后使用该 Token 的 CI 任务将立即失效，确认？`,
           trigger: () =>
             h(
               NButton,
-              { size: 'small', type: 'error', quaternary: true },
+              {
+                size: 'small',
+                type: 'error',
+                quaternary: true,
+                disabled: !canManageAccess.value,
+              },
               { default: () => '吊销' },
             ),
         },
@@ -428,13 +556,17 @@ watch(pid, () => {
       </NSpace>
     </NAlert>
 
+    <NAlert v-if="!canManageAccess" type="info" :bordered="false">
+      当前账号在本项目中的角色为 {{ currentProjectRole ?? '未授权成员' }}（只读），仅项目管理员（admin）或超级管理员可添加/调整/移除成员以及签发/吊销 API Token。
+    </NAlert>
+
     <div class="ap-surface">
       <NTabs v-model:value="activeTab" type="line" animated>
         <NTabPane name="members" tab="项目成员 (RBAC)">
           <NSpace vertical :size="12">
             <NSpace justify="space-between" align="center" wrap>
               <NText depth="3">支持 admin（完全管理）、maintainer（用例与运行）、viewer（只读查看）三级角色隔离。</NText>
-              <NButton type="primary" size="small" @click="memberModalOpen = true">
+              <NButton type="primary" size="small" :disabled="!canManageAccess" @click="memberModalOpen = true">
                 <template #icon><Plus :size="14" /></template>
                 添加成员
               </NButton>
@@ -447,12 +579,15 @@ watch(pid, () => {
           <NSpace vertical :size="12">
             <NSpace justify="space-between" align="center" wrap>
               <NText depth="3">仅作用于本项目的长期 CI 凭据，数据库仅存 SHA-256 摘要，可用于 api-pilot trigger --api-token。</NText>
-              <NButton type="primary" size="small" @click="tokenModalOpen = true">
+              <NButton type="primary" size="small" :disabled="!canManageAccess" @click="tokenModalOpen = true">
                 <template #icon><KeyRound :size="14" /></template>
                 签发 Token
               </NButton>
             </NSpace>
-            <NDataTable :columns="tokenColumns" :data="tokens" :bordered="false" size="small" />
+            <NAlert v-if="tokensForbidden" type="warning" :bordered="false">
+              仅项目管理员可查看与管理 API Token。
+            </NAlert>
+            <NDataTable v-else :columns="tokenColumns" :data="tokens" :bordered="false" size="small" />
           </NSpace>
         </NTabPane>
 
@@ -498,7 +633,7 @@ watch(pid, () => {
         </NFormItem>
         <NSpace justify="end">
           <NButton @click="memberModalOpen = false">取消</NButton>
-          <NButton type="primary" @click="handleAddMember">保存</NButton>
+          <NButton type="primary" :disabled="!canManageAccess" @click="handleAddMember">保存</NButton>
         </NSpace>
       </NForm>
     </NModal>
@@ -519,7 +654,14 @@ watch(pid, () => {
         </NFormItem>
         <NSpace justify="end">
           <NButton @click="tokenModalOpen = false">取消</NButton>
-          <NButton type="primary" @click="handleCreateToken">立即签发</NButton>
+          <NButton
+            type="primary"
+            :loading="creatingToken"
+            :disabled="creatingToken || !canManageAccess"
+            @click="handleCreateToken"
+          >
+            立即签发
+          </NButton>
         </NSpace>
       </NForm>
     </NModal>

@@ -552,6 +552,7 @@ async def generate_test_cases_for_endpoint(
         )
 
         pending_disk_writes: list[tuple[Path, str, Path | None]] = []
+        mirror_enabled = active_settings.yaml_mirror_enabled
         try:
             async with AsyncExitStack() as stack:
                 active_lock: Any
@@ -584,6 +585,7 @@ async def generate_test_cases_for_endpoint(
                         matrix.rows,
                         db=db,
                         cases_dir=cases_dir,
+                        write_yaml_mirror=mirror_enabled,
                         commit=False,
                     )
                     if matrix_write is not None:
@@ -595,6 +597,7 @@ async def generate_test_cases_for_endpoint(
                     [endpoint.id] * len(specs),
                     specs,
                     cases_dir=cases_dir,
+                    write_yaml_mirror=mirror_enabled,
                     commit=False,
                 )
                 pending_disk_writes.extend(case_writes)

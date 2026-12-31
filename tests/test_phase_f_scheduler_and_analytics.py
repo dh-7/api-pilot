@@ -332,7 +332,7 @@ def test_scheduler_concurrent_dispatch_from_two_sessions_creates_single_run(
     )
     fixed_now = datetime(2026, 6, 1, 10, 2, 0, tzinfo=UTC)
     old_next = fixed_now - timedelta(minutes=2)
-    expected_next = datetime(2026, 6, 1, 10, 5, 0)
+    expected_next = datetime(2026, 6, 1, 10, 5, 0, tzinfo=UTC)
     with session_factory() as db:
         proj = Project(name="ConcurrentSchedulerProj")
         db.add(proj)
@@ -410,4 +410,4 @@ def test_scheduler_concurrent_dispatch_from_two_sessions_creates_single_run(
         assert s_row is not None
         assert s_row.next_run_at is not None
         assert s_row.next_run_at == expected_next
-        assert s_row.next_run_at - old_next.replace(tzinfo=None) == timedelta(minutes=5)
+        assert s_row.next_run_at - old_next == timedelta(minutes=5)

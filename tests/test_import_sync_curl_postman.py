@@ -23,6 +23,8 @@ from api_pilot.specs import (
     parse_swagger_or_openapi_bytes,
 )
 
+_CAPTURED_SPEC_HEADERS: list[dict[str, str]] = []
+
 
 def _build_spec_host_app() -> FastAPI:
     """Serve OpenAPI 3.0 v1/v2 and Swagger 2.0 docs on localhost for URL import/diff tests."""
@@ -121,6 +123,27 @@ def _build_spec_host_app() -> FastAPI:
         if x_doc_token == "require-secret":
             return JSONResponse({"detail": "unauthorized"}, status_code=401)
         return JSONResponse(v1_doc)
+
+    @host.get("/protected/openapi.json")
+    def get_protected(
+        x_doc_token: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+        x_custom_trace: str | None = Header(default=None),
+    ) -> JSONResponse:
+        _CAPTURED_SPEC_HEADERS.append(
+            {
+                "x-doc-token": x_doc_token or "",
+                "authorization": authorization or "",
+                "x-custom-trace": x_custom_trace or "",
+            }
+        )
+        if x_doc_token != "allow-secret" or authorization != "Bearer doc-bearer-secret":
+            return JSONResponse({"detail": "unauthorized"}, status_code=401)
+        return JSONResponse(v1_doc)
+
+    @host.get("/unavailable/openapi.json")
+    def get_unavailable() -> JSONResponse:
+        return JSONResponse({"detail": "upstream exploded"}, status_code=500)
 
     @host.get("/v2/openapi.json")
     def get_v2() -> JSONResponse:
@@ -359,6 +382,84 @@ async def test_url_import_diff_sync_and_deprecated_lifecycle(
     tc_after = await client.get(f"/api/v1/cases/{tc_id}")
     assert tc_after.status_code == 200
     assert tc_after.json()["endpoint_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_url_import_diff_remote_errors_sanitization_and_auth_header_passthrough(
+    client: httpx.AsyncClient,
+    spec_host_url: str,
+) -> None:
+    """Remote 401/500 map to 400 without leaking secrets; auth headers pass through."""
+    _CAPTURED_SPEC_HEADERS.clear()
+    proj_resp = await client.post("/api/v1/projects", json={"name": "Remote Auth Project"})
+    assert proj_resp.status_code == 201
+    pid = proj_resp.json()["id"]
+
+    secret_headers = {
+        "X-Doc-Token": "require-secret",
+        "Authorization": "Bearer super-secret-doc-header",
+    }
+    secret_markers = ("require-secret", "super-secret-doc-header")
+
+    # 1. 远端 401/500 -> 平台 400，detail 不得回显传入的自定义敏感头值
+    remote_cases = [
+        ("/v1/openapi.json", "HTTP 401"),
+        ("/unavailable/openapi.json", "HTTP 500"),
+    ]
+    for route in ("import-url", "diff-url"):
+        for path, status_marker in remote_cases:
+            resp = await client.post(
+                f"/api/v1/projects/{pid}/openapi/{route}",
+                json={"url": f"{spec_host_url}{path}", "headers": secret_headers},
+            )
+            assert resp.status_code == 400
+            detail = resp.json()["detail"]
+            assert status_marker in detail
+            for marker in secret_markers:
+                assert marker not in detail
+
+    # 2. 401 路径下 URL userinfo 凭据同样不得回显（若源码拒绝 userinfo 也须 400 且不泄露）
+    host_port = spec_host_url.removeprefix("http://")
+    userinfo_url = (
+        f"http://doc_user_credential:doc_password_secret@{host_port}/v1/openapi.json"
+    )
+    for route in ("import-url", "diff-url"):
+        resp_ui = await client.post(
+            f"/api/v1/projects/{pid}/openapi/{route}",
+            json={"url": userinfo_url, "headers": {"X-Doc-Token": "require-secret"}},
+        )
+        assert resp_ui.status_code == 400
+        detail_ui = resp_ui.json()["detail"]
+        assert "doc_user_credential" not in detail_ui
+        assert "doc_password_secret" not in detail_ui
+
+    # 3. 正确自定义鉴权头必须透传到受保护远端端点并成功返回 200
+    valid_headers = {
+        "X-Doc-Token": "allow-secret",
+        "Authorization": "Bearer doc-bearer-secret",
+        "X-Custom-Trace": "trace-abc-123",
+    }
+    expected_capture = {
+        "x-doc-token": "allow-secret",
+        "authorization": "Bearer doc-bearer-secret",
+        "x-custom-trace": "trace-abc-123",
+    }
+    imp_ok = await client.post(
+        f"/api/v1/projects/{pid}/openapi/import-url",
+        json={"url": f"{spec_host_url}/protected/openapi.json", "headers": valid_headers},
+    )
+    assert imp_ok.status_code == 200
+    assert imp_ok.json()["created"] == 2
+    assert _CAPTURED_SPEC_HEADERS[-1] == expected_capture
+
+    diff_ok = await client.post(
+        f"/api/v1/projects/{pid}/openapi/diff-url",
+        json={"url": f"{spec_host_url}/protected/openapi.json", "headers": valid_headers},
+    )
+    assert diff_ok.status_code == 200
+    assert diff_ok.json()["total_incoming"] == 2
+    assert _CAPTURED_SPEC_HEADERS[-1] == expected_capture
+    assert len(_CAPTURED_SPEC_HEADERS) == 2
 
 
 @pytest.mark.asyncio

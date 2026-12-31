@@ -35,7 +35,24 @@ from api_pilot.services.portable_yaml import (
 
 _IDENT_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9_]")
 _PLACEHOLDER_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}")
+_VAR_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _SENSITIVE_HEADER_KEYS = _SENSITIVE_HEADER_NAMES
+_EXTRA_SENSITIVE_VAR_TOKENS = frozenset(
+    {
+        "authorization",
+        "cookie",
+        "auth",
+        "credential",
+        "credentials",
+        "bearer",
+        "session",
+        "pass",
+        "pwd",
+    }
+)
+_PLAIN_SECRET_VAR_NAMES = frozenset(
+    {"key", "keys", "token", "secret", "password", "passwd"}
+)
 _SENSITIVE_COOKIE_KEY_RE = re.compile(
     r"(session|sid|jsessionid|phpsessid|csrf|xsrf|auth|token|jwt|secret|password|key)",
     re.IGNORECASE,
@@ -65,6 +82,70 @@ def sanitize_test_func_name(case_code: str, case_id: int, used: set[str]) -> str
         suffix += 1
     used.add(candidate)
     return candidate
+
+
+def _is_export_secret_var_name(name: str) -> bool:
+    """判定占位符变量名是否应登记进 secret_keys 与 .env.example。"""
+    cleaned = name.strip()
+    if not cleaned:
+        return False
+    if is_sensitive_key_name(cleaned):
+        return True
+    lowered = cleaned.lower()
+    if lowered in _PLAIN_SECRET_VAR_NAMES:
+        return True
+    tokens = [t for t in _VAR_TOKEN_SPLIT_RE.split(lowered) if t]
+    if any(token in _EXTRA_SENSITIVE_VAR_TOKENS for token in tokens):
+        return True
+    return any(
+        keyword in lowered
+        for keyword in (
+            "authorization",
+            "cookie",
+            "credential",
+            "bearer",
+            "session",
+        )
+    )
+
+
+def _collect_placeholder_vars(value: Any, keys: set[str]) -> None:
+    """递归扫描任意结构字符串中的敏感 {{var}} 占位符并登记变量名。"""
+    if isinstance(value, dict):
+        for child in value.values():
+            _collect_placeholder_vars(child, keys)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_placeholder_vars(item, keys)
+    elif isinstance(value, str):
+        for var_name in _PLACEHOLDER_VAR_RE.findall(value):
+            if _is_export_secret_var_name(var_name):
+                keys.add(var_name)
+
+
+def _collect_secret_keys_from_structure(obj: Any) -> list[str]:
+    """从任意导出结构（如 config_payload 片段）提取敏感占位符变量名。"""
+    keys: set[str] = set()
+    _collect_placeholder_vars(obj, keys)
+    return sorted(keys)
+
+
+def _register_placeholder_vars(value: Any, secret_keys: set[str] | None) -> None:
+    if secret_keys is not None:
+        _collect_placeholder_vars(value, secret_keys)
+
+
+def _header_placeholder_var(name: str) -> str:
+    normalized = _IDENT_SANITIZE_RE.sub(
+        "_", name.strip().lower().replace("-", "_")
+    )
+    return normalized.strip("_") or "authorization"
+
+
+def _cookie_placeholder_var(name: str) -> str:
+    separated = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name.strip())
+    normalized = _IDENT_SANITIZE_RE.sub("_", separated.lower()).strip("_")
+    return f"cookie_{normalized or 'value'}"
 
 
 def _collect_sensitive_keys_from_rows(obj: Any, keys: set[str]) -> None:
@@ -106,12 +187,21 @@ def _collect_secret_keys_from_cases(
                 raw_env[attr_name] = attr_value
     raw = json.dumps({"cases": cases, "env": raw_env}, ensure_ascii=False)
     for var_name in _PLACEHOLDER_VAR_RE.findall(raw):
-        if is_sensitive_key_name(var_name):
+        if _is_export_secret_var_name(var_name):
             keys.add(var_name)
+    if env is not None:
+        _collect_placeholder_vars(
+            _sanitize_headers(getattr(env, "default_headers", None) or {}),
+            keys,
+        )
     return sorted(keys)
 
 
-def _sanitize_headers(headers: dict[str, Any] | None) -> dict[str, str]:
+def _sanitize_headers(
+    headers: dict[str, Any] | None,
+    *,
+    secret_keys: set[str] | None = None,
+) -> dict[str, str]:
     out: dict[str, str] = {}
     for k, v in (headers or {}).items():
         ks = str(k)
@@ -119,24 +209,40 @@ def _sanitize_headers(headers: dict[str, Any] | None) -> dict[str, str]:
         if ks.lower() in _SENSITIVE_HEADER_KEYS or is_sensitive_key_name(ks):
             if is_placeholder_auth_or_token(vs):
                 out[ks] = vs
+                _register_placeholder_vars(vs, secret_keys)
             else:
-                out[ks] = f"{{{{{ks.lower().replace('-', '_')}}}}}"
+                var_name = _header_placeholder_var(ks)
+                out[ks] = f"{{{{{var_name}}}}}"
+                if secret_keys is not None:
+                    secret_keys.add(var_name)
         else:
-            out[ks] = redact_inline_secret_text(vs)
+            redacted = redact_inline_secret_text(vs)
+            out[ks] = redacted
+            _register_placeholder_vars(redacted, secret_keys)
     return out
 
 
-def _sanitize_cookies(cookies: dict[str, Any] | None) -> dict[str, Any]:
+def _sanitize_cookies(
+    cookies: dict[str, Any] | None,
+    *,
+    secret_keys: set[str] | None = None,
+) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in (cookies or {}).items():
         ks = str(k)
         vs = str(v) if v is not None else ""
-        if (
+        is_sensitive_cookie = bool(
             _SENSITIVE_COOKIE_KEY_RE.search(ks) or is_sensitive_key_name(ks)
-        ) and not is_pure_placeholder(vs):
-            out[ks] = "***"
+        )
+        if is_sensitive_cookie and not is_pure_placeholder(vs):
+            var_name = _cookie_placeholder_var(ks)
+            out[ks] = f"{{{{{var_name}}}}}"
+            if secret_keys is not None:
+                secret_keys.add(var_name)
         elif isinstance(v, str):
-            out[ks] = redact_inline_secret_text(v)
+            redacted = redact_inline_secret_text(v)
+            out[ks] = redacted
+            _register_placeholder_vars(redacted, secret_keys)
         else:
             out[ks] = v
     return out
@@ -175,11 +281,17 @@ def _sanitize_ws_step_data(data: Any) -> Any:
     return data
 
 
-def _sanitize_websocket_config(websocket: dict[str, Any]) -> dict[str, Any]:
+def _sanitize_websocket_config(
+    websocket: dict[str, Any],
+    *,
+    secret_keys: set[str] | None = None,
+) -> dict[str, Any]:
     """脱敏导出的 request.websocket 配置，重点清洗 steps 的发送数据与期望片段。"""
     ws_copy = dict(websocket)
     if isinstance(ws_copy.get("headers"), dict):
-        ws_copy["headers"] = _sanitize_headers(ws_copy["headers"])
+        ws_copy["headers"] = _sanitize_headers(
+            ws_copy["headers"], secret_keys=secret_keys
+        )
     raw_steps = ws_copy.get("steps")
     if isinstance(raw_steps, list):
         sanitized_steps: list[Any] = []
@@ -347,6 +459,7 @@ def _case_to_export_dict(
     db: Session,
     *,
     cases_dir: Path | None = None,
+    secret_keys: set[str] | None = None,
 ) -> dict[str, Any]:
     dataset_rows: list[dict[str, Any]] = list(case.parameters or [])
     if case.data_file:
@@ -382,9 +495,9 @@ def _case_to_export_dict(
 
     req = dict(case.request_data or {})
     if isinstance(req.get("headers"), dict):
-        req["headers"] = _sanitize_headers(req["headers"])
+        req["headers"] = _sanitize_headers(req["headers"], secret_keys=secret_keys)
     if isinstance(req.get("cookies"), dict):
-        req["cookies"] = _sanitize_cookies(req["cookies"])
+        req["cookies"] = _sanitize_cookies(req["cookies"], secret_keys=secret_keys)
     for mapping_key in ("query", "json_body", "form_body"):
         if mapping_key in req and req[mapping_key] is not None:
             req[mapping_key] = _mask_sensitive_mapping(req[mapping_key], mask_secrets=True)
@@ -404,7 +517,9 @@ def _case_to_export_dict(
             gql_copy["query"] = redact_inline_secret_text(gql_copy["query"])
         req["graphql"] = gql_copy
     if isinstance(req.get("websocket"), dict):
-        req["websocket"] = _sanitize_websocket_config(req["websocket"])
+        req["websocket"] = _sanitize_websocket_config(
+            req["websocket"], secret_keys=secret_keys
+        )
 
     raw_data_checks = list(getattr(case, "data_checks", None) or [])
     sanitized_checks = _mask_data_checks_for_export(raw_data_checks)

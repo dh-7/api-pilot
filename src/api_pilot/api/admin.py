@@ -174,7 +174,7 @@ def list_platform_audit_logs(
     db: Annotated[Session, Depends(get_db)],
     _principal: Annotated[AuthPrincipal, Depends(require_superadmin)],
     action: Annotated[str | None, Query(max_length=100)] = None,
-    project_id: Annotated[int | None, Query()] = None,
+    project_id: Annotated[int | None, Query(ge=1, le=2_147_483_647)] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> list[AuditLog]:
     """Query platform-wide audit logs (superadmin only)."""

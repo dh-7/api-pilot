@@ -6,6 +6,7 @@ import type {
   SkipCondition,
   WebSocketSpec,
 } from '@/api/types';
+import { resolveStorage, safeGetItem, safeSetItem } from '@/utils/safeStorage';
 
 export const MAX_QUICK_DEBUG_TABS = 10;
 export const MAX_QUICK_DEBUG_HISTORY = 30;
@@ -519,18 +520,20 @@ export function sanitizeDraftForSession(draft: QuickDebugTabDraft): QuickDebugTa
 }
 
 export function clearAllQuickDebugStorage(): void {
-  if (typeof sessionStorage === 'undefined') return;
+  const storage = resolveStorage('session');
+  if (!storage) return;
   try {
     // 先收集全部匹配前缀的键再统一删除，防止边遍历索引边删除导致漏删
     const keysToRemove: string[] = [];
-    for (let i = 0; i < sessionStorage.length; i += 1) {
-      const key = sessionStorage.key(i);
+    const total = typeof storage.length === 'number' ? storage.length : 0;
+    for (let i = 0; i < total; i += 1) {
+      const key = typeof storage.key === 'function' ? storage.key(i) : null;
       if (key && key.startsWith(QUICK_DEBUG_KEY_PREFIX)) {
         keysToRemove.push(key);
       }
     }
     for (const key of keysToRemove) {
-      sessionStorage.removeItem(key);
+      storage.removeItem(key);
     }
   } catch {
     // 忽略存储受限异常
@@ -546,10 +549,9 @@ function historyStorageKey(pid: number): string {
 }
 
 export function loadQuickDebugTabs(pid: number): QuickDebugTabDraft[] {
-  if (typeof sessionStorage === 'undefined') return [];
+  const raw = safeGetItem('session', tabsStorageKey(pid));
+  if (!raw) return [];
   try {
-    const raw = sessionStorage.getItem(tabsStorageKey(pid));
-    if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     return Array.isArray(parsed)
       ? (parsed.slice(0, MAX_QUICK_DEBUG_TABS) as QuickDebugTabDraft[]).map((draft) =>
@@ -562,12 +564,11 @@ export function loadQuickDebugTabs(pid: number): QuickDebugTabDraft[] {
 }
 
 export function saveQuickDebugTabs(pid: number, tabs: QuickDebugTabDraft[]): void {
-  if (typeof sessionStorage === 'undefined') return;
   const sanitized = tabs.slice(0, MAX_QUICK_DEBUG_TABS).map(sanitizeDraftForSession);
   try {
-    sessionStorage.setItem(tabsStorageKey(pid), JSON.stringify(sanitized));
+    safeSetItem('session', tabsStorageKey(pid), JSON.stringify(sanitized));
   } catch {
-    // 忽略配额异常
+    // 忽略序列化或配额异常
   }
 }
 
@@ -580,10 +581,9 @@ function sanitizeHistoryEntryForSession(entry: QuickDebugHistoryEntry): QuickDeb
 }
 
 export function loadQuickDebugHistory(pid: number): QuickDebugHistoryEntry[] {
-  if (typeof sessionStorage === 'undefined') return [];
+  const raw = safeGetItem('session', historyStorageKey(pid));
+  if (!raw) return [];
   try {
-    const raw = sessionStorage.getItem(historyStorageKey(pid));
-    if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     return Array.isArray(parsed)
       ? (parsed.slice(0, MAX_QUICK_DEBUG_HISTORY) as QuickDebugHistoryEntry[]).map((entry) =>
@@ -605,12 +605,10 @@ export function appendQuickDebugHistory(
     0,
     MAX_QUICK_DEBUG_HISTORY,
   );
-  if (typeof sessionStorage !== 'undefined') {
-    try {
-      sessionStorage.setItem(historyStorageKey(pid), JSON.stringify(next));
-    } catch {
-      // 忽略配额异常
-    }
+  try {
+    safeSetItem('session', historyStorageKey(pid), JSON.stringify(next));
+  } catch {
+    // 忽略序列化或配额异常
   }
   return next;
 }

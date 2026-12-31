@@ -30,6 +30,7 @@ from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import create_db_engine, get_db, init_db
 from api_pilot.core.migrations import HEAD_MIGRATION_VERSION
 from api_pilot.core.sec.crypto import is_encrypted_secret
+from api_pilot.core.sec.redact import mask_sensitive_value
 from api_pilot.engine.extraction.templates import render_template
 from api_pilot.engine.functions import TemplateFunctionError, evaluate_dynamic_function
 from api_pilot.engine.test_executor import execute_run
@@ -489,9 +490,30 @@ def test_pre_vars_chained_signing_presets_and_sensitive_redaction(
     assert first["extracted_vars"]["sig_b64"]["value"] == "***"
     assert first["extracted_vars"]["sig_b64"]["source"] == "pre_var"
     assert first["extracted_vars"]["req_ts"]["masked"] is False
-    assert first["actual_request"]["headers"]["X-Signature"] != (
-        first["actual_response"]["json"].get("raw")
-    )
+    assert first["extracted_vars"]["req_nonce"]["masked"] is False
+
+    request_headers = first["actual_request"]["headers"]
+    ts_value = request_headers["X-Timestamp"]
+    nonce_value = request_headers["X-Nonce"]
+    assert ts_value == first["extracted_vars"]["req_ts"]["value"]
+    assert nonce_value == first["extracted_vars"]["req_nonce"]["value"]
+    assert ts_value not in {"", "***", "****"}
+    assert nonce_value not in {"", "***", "****"}
+
+    # 按靶标同一 HMAC 公式计算真实派生签名；请求快照按 mask_sensitive_value 首3后4脱敏，
+    # 完整结果快照中不得出现派生签名明文。
+    expected_base = f"POST|/api/signed-order|{ts_value}|{nonce_value}|amount=100&sku=BOOK-1"
+    expected_hex = hmac.new(
+        secret_val.encode("utf-8"),
+        expected_base.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    expected_sig = base64.b64encode(bytes.fromhex(expected_hex)).decode("ascii")
+    assert expected_sig not in serialized_first
+    assert expected_hex not in serialized_first
+    masked_signature = request_headers["X-Signature"]
+    assert masked_signature == mask_sensitive_value(expected_sig)
+    assert masked_signature != expected_sig
     # 服务端回显的 echo_sig 也被敏感值全链路脱敏
     assert first["actual_response"]["json"]["echo_sig"] == "***"
 

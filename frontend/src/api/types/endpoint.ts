@@ -167,16 +167,16 @@ export interface MockStubCreate {
 
 export interface MockStubUpdate {
   endpoint_id?: number | null;
-  name?: string | null;
-  method?: string | null;
-  path_pattern?: string | null;
-  status_code?: number | null;
-  delay_ms?: number | null;
-  enabled?: boolean | null;
-  match_query?: Record<string, string> | null;
-  match_headers?: Record<string, string> | null;
-  response_headers?: Record<string, string> | null;
-  response_body?: unknown;
+  name?: string;
+  method?: string;
+  path_pattern?: string;
+  status_code?: number;
+  delay_ms?: number;
+  enabled?: boolean;
+  match_query?: Record<string, string>;
+  match_headers?: Record<string, string>;
+  response_headers?: Record<string, string>;
+  response_body?: unknown | null;
 }
 
 export interface MockStubRead {

@@ -39,6 +39,7 @@ from api_pilot.schemas import (
     TestSuiteUpdate,
     TestSuiteYamlImportResult,
 )
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
 from api_pilot.services import (
     PortableYamlError,
     SuiteRunValidationError,
@@ -54,12 +55,23 @@ from api_pilot.services.pytest_exporter import export_suite_as_pytest_zip
 router = APIRouter(tags=["suites"])
 
 
+def _ensure_valid_db_id(value: int) -> None:
+    """越界主键直接返回防枚举 404，杜绝超大整型进入 SQLite/PostgreSQL 绑定。"""
+    if value < 1 or value > MAX_DB_INT32_ID:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+
+
 def _get_suite_or_404(db: Session, suite_id: int) -> TestSuite:
     """Fetch a test suite by ID or raise a uniform anti-enumeration 404."""
     return get_opaque_or_404(db, TestSuite, suite_id)
 
 
 def _get_env_in_project_or_404(db: Session, project_id: int, env_id: int) -> Environment:
+    _ensure_valid_db_id(project_id)
+    _ensure_valid_db_id(env_id)
     env = db.get(Environment, env_id)
     if env is None or env.project_id != project_id:
         raise HTTPException(
@@ -73,6 +85,12 @@ def _validate_suite_case_ids(db: Session, project_id: int, case_ids: list[int]) 
     """Ensure every referenced case ID exists and belongs to the target project."""
     if not case_ids:
         return
+    for cid in case_ids:
+        if cid < 0 or cid > MAX_DB_INT32_ID:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Test case {cid} not found",
+            )
     rows = list(db.scalars(select(TestCase).where(TestCase.id.in_(set(case_ids)))).all())
     cases_by_id = {case.id: case for case in rows}
 
@@ -99,7 +117,9 @@ def list_suites(
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
     limit: Annotated[int | None, Query(ge=1, le=500, description="Page size")] = None,
-    offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
+    offset: Annotated[
+        int, Query(ge=0, le=MAX_DB_INT32_ID, description="Pagination offset")
+    ] = 0,
 ) -> list[TestSuite]:
     """List all test suites belonging to a project with optional pagination (viewer+)."""
     require_project_access(db, principal, pid, min_role="viewer")
@@ -348,7 +368,10 @@ def export_suite_pytest(
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
-    env_id: Annotated[int | None, Query(description="可选环境 ID（不导明文密钥）")] = None,
+    env_id: Annotated[
+        int | None,
+        Query(ge=1, le=MAX_DB_INT32_ID, description="可选环境 ID（不导明文密钥）"),
+    ] = None,
 ) -> Response:
     """按 setup_suite 拓扑展开套件并导出独立可执行 pytest + httpx ZIP 包（viewer+）。"""
     suite = _get_suite_or_404(db, sid)

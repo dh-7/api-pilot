@@ -24,6 +24,28 @@ from api_pilot.core.sec.ssrf import SSRFBlockedError, create_ssrf_safe_httpx_cli
 from api_pilot.mcp_server.config import McpConfigError, validate_apipilot_server_url
 
 _PATH_PARAM_RE = re.compile(r"\{[^}/]+\}")
+_INLINE_API_TOKEN_RE = re.compile(r"\bap_live_[A-Za-z0-9_-]{4,}\b")
+
+
+def _redact_inline_for_display(value: str) -> str:
+    """脱敏内联凭据与斜杠分段中的 `key=value` 凭据，避免路径键或错误摘要泄露。"""
+
+    def _mask(text: str) -> str:
+        return _INLINE_API_TOKEN_RE.sub("***", _redact_inline_secret_text(text))
+
+    redacted = _mask(value)
+    if "/" not in redacted:
+        return redacted
+    return "/".join(_mask(part) for part in redacted.split("/"))
+
+
+def _sanitize_string(value: str, *, secret_values: tuple[str, ...]) -> str:
+    redacted = redact_sensitive_payload(
+        value,
+        sensitive_values=secret_values,
+        mask_sensitive_keys=False,
+    )
+    return _redact_inline_for_display(str(redacted))
 
 
 def register_context_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -78,18 +100,14 @@ def _sanitize_output(
 ) -> Any:
     """对内存输出/落盘/打印结果统一执行脱敏，绝不回显 Token 或内联凭据。
 
-    仅处理字符串值而不按字典键名掩码，避免形如 `GET /auth/token` 的路由键被误判为敏感字段。
+    对字典键与值均执行内联凭据模式脱敏（不做敏感键名掩码），避免形如 `GET /auth/token`
+    的普通路由键被误判，同时擦除键内嵌的明文凭据。
     """
 
     if _depth > max_depth:
         return "[TRUNCATED_DEPTH]"
     if isinstance(value, str):
-        stripped = redact_sensitive_payload(
-            value,
-            sensitive_values=secret_values,
-            mask_sensitive_keys=False,
-        )
-        return _redact_inline_secret_text(str(stripped))
+        return _sanitize_string(value, secret_values=secret_values)
     if isinstance(value, list):
         return [
             _sanitize_output(
@@ -102,7 +120,11 @@ def _sanitize_output(
         ]
     if isinstance(value, dict):
         return {
-            key: _sanitize_output(
+            (
+                _sanitize_string(key, secret_values=secret_values)
+                if isinstance(key, str)
+                else key
+            ): _sanitize_output(
                 item,
                 secret_values=secret_values,
                 _depth=_depth + 1,
@@ -125,7 +147,7 @@ def _write_json_file(path_str: str, payload: Any) -> None:
 
 def _path_signature(path: str) -> str:
     normalized = normalize_route_path("", path)
-    return _PATH_PARAM_RE.sub("{}", normalized)
+    return _PATH_PARAM_RE.sub("{}", _redact_inline_for_display(normalized))
 
 
 def _lookup_endpoint_context(
@@ -134,15 +156,20 @@ def _lookup_endpoint_context(
     contexts: dict[str, Any],
 ) -> tuple[str | None, dict[str, Any] | None]:
     method_u = str(method or "").strip().upper()
-    normalized = normalize_route_path("", str(path or ""))
+    raw_path = str(path or "")
+    normalized = normalize_route_path("", raw_path)
+    display_raw = _redact_inline_for_display(raw_path)
+    display_normalized = _redact_inline_for_display(normalized)
     direct_candidates = [
-        f"{method_u} {path}",
+        f"{method_u} {raw_path}",
         f"{method_u} {normalized}",
+        f"{method_u} {display_raw}",
+        f"{method_u} {display_normalized}",
     ]
     for candidate in direct_candidates:
         if candidate in contexts and isinstance(contexts[candidate], dict):
             return candidate, contexts[candidate]
-    signature = _path_signature(path)
+    signature = _path_signature(raw_path)
     for key, value in contexts.items():
         if not isinstance(value, dict) or " " not in key:
             continue
@@ -163,13 +190,20 @@ def _parse_endpoints_response(data: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _check_response(resp: httpx.Response, *, action: str) -> Any:
+def _check_response(
+    resp: httpx.Response,
+    *,
+    action: str,
+    secret_values: tuple[str, ...] = (),
+) -> Any:
     if resp.status_code in {301, 302, 303, 307, 308}:
         raise RuntimeError(
             f"{action} 返回重定向 HTTP {resp.status_code}，为防止 Token 泄露已阻断跳转"
         )
     if resp.status_code >= 400:
-        snippet = resp.text[:400]
+        # 必须先在完整响应文本上脱敏，再截断展示，杜绝跨 400 字符边界的 Token 前缀泄露
+        redacted_full = _sanitize_string(resp.text, secret_values=secret_values)
+        snippet = redacted_full[:400]
         raise RuntimeError(f"{action} 失败（HTTP {resp.status_code}）: {snippet}")
     text = resp.text
     if not text or not text.strip():
@@ -227,10 +261,18 @@ def sync_context_to_server(
                 f"/api/v1/projects/{project_id}/domain-context",
                 json=project_context,
             )
-            _check_response(project_resp, action="同步项目级领域上下文")
+            _check_response(
+                project_resp,
+                action="同步项目级领域上下文",
+                secret_values=secret_values,
+            )
             endpoints_resp = client.get(f"/api/v1/projects/{project_id}/endpoints")
             endpoints = _parse_endpoints_response(
-                _check_response(endpoints_resp, action="查询项目端点列表")
+                _check_response(
+                    endpoints_resp,
+                    action="查询项目端点列表",
+                    secret_values=secret_values,
+                )
             )
             updated_endpoint_ids: list[int] = []
             matched_keys: set[str] = set()
@@ -250,14 +292,23 @@ def sync_context_to_server(
                     f"/api/v1/endpoints/{endpoint_id}/domain-context",
                     json=context,
                 )
-                _check_response(ep_resp, action=f"同步端点 #{endpoint_id} 领域上下文")
+                _check_response(
+                    ep_resp,
+                    action=f"同步端点 #{endpoint_id} 领域上下文",
+                    secret_values=secret_values,
+                )
                 if endpoint_id not in updated_endpoint_ids:
                     updated_endpoint_ids.append(endpoint_id)
     except SSRFBlockedError as exc:
         safe_error = _sanitize_output(str(exc), secret_values=secret_values)
         raise RuntimeError(f"同步领域上下文被 SSRF 安全策略拦截: {safe_error}") from exc
 
-    unmatched_keys = sorted(set(endpoint_contexts) - matched_keys)
+    unmatched_keys = sorted(
+        {
+            _sanitize_string(str(key), secret_values=secret_values)
+            for key in set(endpoint_contexts) - matched_keys
+        }
+    )
     return {
         "project_id": project_id,
         "project_context_updated": True,

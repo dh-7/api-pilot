@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -43,6 +44,7 @@ from api_pilot.services.ai_gen.models import (
 )
 from api_pilot.services.case_risk import assess_single_case_risk_with_db
 from api_pilot.services.case_storage import (
+    CaseYamlError,
     apply_spec_to_case,
     build_yaml_payload,
     load_case_execution_payload,
@@ -180,11 +182,741 @@ _ASSERTION_STRENGTH_WEIGHT: dict[str, int] = {
 }
 
 
+def _normalize_schema_target(target: Any) -> str:
+    cleaned = str(target or "").strip()
+    return "$" if cleaned in {"", "$"} else cleaned
+
+
+def _inline_json_schema(rule: dict[str, Any]) -> dict[str, Any] | None:
+    expected = rule.get("expected")
+    return expected if isinstance(expected, dict) and expected else None
+
+
+_SCHEMA_MAX_DEPTH = 32
+_SCHEMA_LOWER_BOUND_CONSTRAINTS = (
+    "minimum",
+    "minLength",
+    "minItems",
+    "minProperties",
+)
+_SCHEMA_UPPER_BOUND_CONSTRAINTS = (
+    "maximum",
+    "maxLength",
+    "maxItems",
+    "maxProperties",
+)
+
+
+def _schema_guard_error(where: str, reason: str) -> RepairNotAllowedError:
+    return RepairNotAllowedError(
+        "Anti-weakening guard rejected patch: "
+        f"json_schema assertion at {where} {reason}"
+    )
+
+
+def _schema_type_set(raw_type: Any) -> set[str] | None:
+    if isinstance(raw_type, str):
+        cleaned = raw_type.strip()
+        return {cleaned} if cleaned else None
+    if isinstance(raw_type, list):
+        names = {
+            item.strip()
+            for item in raw_type
+            if isinstance(item, str) and item.strip()
+        }
+        return names or None
+    return None
+
+
+def _schema_effective_types(node: dict[str, Any]) -> set[str] | None:
+    types = _schema_type_set(node.get("type"))
+    if types is not None and node.get("nullable") is True:
+        types.add("null")
+    return types
+
+
+def _is_json_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    return True
+
+
+def _json_values_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return (
+            isinstance(left, bool)
+            and isinstance(right, bool)
+            and bool(left == right)
+        )
+    if _is_json_number(left) and _is_json_number(right):
+        return bool(left == right)
+    if isinstance(left, dict) and isinstance(right, dict):
+        if left.keys() != right.keys():
+            return False
+        return all(_json_values_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _json_values_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return bool(left == right)
+
+
+def _json_list_contains(values: list[Any], target: Any) -> bool:
+    return any(_json_values_equal(item, target) for item in values)
+
+
+def _is_positive_integer_multiple(value: Any, base: Any) -> bool:
+    if not (_is_json_number(value) and _is_json_number(base)):
+        return False
+    if value <= 0 or base <= 0:
+        return False
+    if isinstance(value, int) and isinstance(base, int):
+        return bool(value % base == 0)
+    try:
+        quotient = float(value) / float(base)
+    except (OverflowError, ValueError):
+        return False
+    if not math.isfinite(quotient):
+        return False
+    rounded = round(quotient)
+    return rounded >= 1 and math.isclose(
+        quotient,
+        float(rounded),
+        rel_tol=1e-9,
+        abs_tol=1e-9,
+    )
+
+
+def _validate_schema_type_and_nullable(
+    orig_node: dict[str, Any],
+    new_node: dict[str, Any],
+    *,
+    where: str,
+) -> None:
+    orig_raw_types = _schema_type_set(orig_node.get("type"))
+    if (
+        new_node.get("nullable") is True
+        and orig_node.get("nullable") is not True
+        and "null" not in (orig_raw_types or set())
+    ):
+        raise _schema_guard_error(where, "cannot add nullable to widen type")
+    orig_types = _schema_effective_types(orig_node)
+    if orig_types is None:
+        return
+    new_types = _schema_effective_types(new_node)
+    if new_types is None:
+        raise _schema_guard_error(where, "cannot remove type")
+    if new_types - orig_types:
+        raise _schema_guard_error(where, "cannot widen type")
+
+
+def _validate_schema_exclusive_bound(
+    orig_node: dict[str, Any],
+    new_node: dict[str, Any],
+    key: str,
+    *,
+    where: str,
+    lower: bool,
+) -> None:
+    if key not in orig_node or orig_node[key] is None:
+        return
+    if key not in new_node or new_node[key] is None:
+        raise _schema_guard_error(where, f"cannot remove '{key}' constraint")
+    orig_val = orig_node[key]
+    new_val = new_node[key]
+    if isinstance(orig_val, bool):
+        if not isinstance(new_val, bool):
+            raise _schema_guard_error(where, f"cannot loosen '{key}' constraint")
+        if orig_val and new_val is not True:
+            raise _schema_guard_error(where, f"cannot loosen '{key}' constraint")
+        return
+    if _is_json_number(orig_val):
+        if not _is_json_number(new_val):
+            raise _schema_guard_error(where, f"cannot loosen '{key}' constraint")
+        if lower and new_val < orig_val:
+            raise _schema_guard_error(where, f"cannot loosen '{key}' constraint")
+        if not lower and new_val > orig_val:
+            raise _schema_guard_error(where, f"cannot loosen '{key}' constraint")
+        return
+    if not _json_values_equal(new_val, orig_val):
+        raise _schema_guard_error(where, f"cannot change '{key}' constraint")
+
+
+def _validate_schema_scalar_constraints(
+    orig_node: dict[str, Any],
+    new_node: dict[str, Any],
+    *,
+    where: str,
+) -> None:
+    if "const" in orig_node:
+        if "const" not in new_node:
+            raise _schema_guard_error(where, "cannot remove 'const' constraint")
+        if not _json_values_equal(orig_node["const"], new_node["const"]):
+            raise _schema_guard_error(where, "cannot change 'const' constraint")
+
+    if "enum" in orig_node and orig_node["enum"] is not None:
+        orig_enum = orig_node["enum"]
+        new_has_enum = "enum" in new_node and new_node["enum"] is not None
+        new_has_const = "const" in new_node
+        if not new_has_enum:
+            if not (
+                new_has_const
+                and isinstance(orig_enum, list)
+                and _json_list_contains(orig_enum, new_node["const"])
+            ):
+                raise _schema_guard_error(where, "cannot remove 'enum' constraint")
+        else:
+            new_enum = new_node["enum"]
+            if not isinstance(new_enum, list) or not new_enum:
+                raise _schema_guard_error(where, "cannot weaken 'enum' constraint")
+            if isinstance(orig_enum, list):
+                if any(
+                    not _json_list_contains(orig_enum, item) for item in new_enum
+                ):
+                    raise _schema_guard_error(where, "cannot widen 'enum' constraint")
+                if new_has_const and not _json_list_contains(
+                    orig_enum, new_node["const"]
+                ):
+                    raise _schema_guard_error(where, "cannot widen 'enum' constraint")
+            elif not _json_values_equal(new_enum, orig_enum):
+                raise _schema_guard_error(where, "cannot weaken 'enum' constraint")
+
+    for key in ("format", "pattern"):
+        if key not in orig_node or orig_node[key] is None:
+            continue
+        if key not in new_node or new_node[key] is None:
+            raise _schema_guard_error(where, f"cannot remove '{key}' constraint")
+        if not _json_values_equal(orig_node[key], new_node[key]):
+            raise _schema_guard_error(where, f"cannot change '{key}' constraint")
+
+    if "multipleOf" in orig_node and orig_node["multipleOf"] is not None:
+        orig_val = orig_node["multipleOf"]
+        if "multipleOf" not in new_node or new_node["multipleOf"] is None:
+            raise _schema_guard_error(where, "cannot remove 'multipleOf' constraint")
+        new_val = new_node["multipleOf"]
+        if _is_json_number(orig_val) and orig_val > 0:
+            if not _is_positive_integer_multiple(new_val, orig_val):
+                raise _schema_guard_error(
+                    where, "cannot loosen 'multipleOf' constraint"
+                )
+        elif not _json_values_equal(new_val, orig_val):
+            raise _schema_guard_error(where, "cannot change 'multipleOf' constraint")
+
+    if (
+        orig_node.get("uniqueItems") is True
+        and new_node.get("uniqueItems") is not True
+    ):
+        raise _schema_guard_error(where, "cannot relax 'uniqueItems' constraint")
+
+    for key in _SCHEMA_LOWER_BOUND_CONSTRAINTS:
+        if key not in orig_node or orig_node[key] is None:
+            continue
+        if key not in new_node or new_node[key] is None:
+            raise _schema_guard_error(where, f"cannot remove '{key}' constraint")
+        orig_val = orig_node[key]
+        new_val = new_node[key]
+        if _is_json_number(orig_val) and _is_json_number(new_val):
+            if new_val < orig_val:
+                raise _schema_guard_error(where, f"cannot loosen '{key}' constraint")
+        elif not _json_values_equal(new_val, orig_val):
+            raise _schema_guard_error(where, f"cannot loosen '{key}' constraint")
+
+    for key in _SCHEMA_UPPER_BOUND_CONSTRAINTS:
+        if key not in orig_node or orig_node[key] is None:
+            continue
+        if key not in new_node or new_node[key] is None:
+            raise _schema_guard_error(where, f"cannot remove '{key}' constraint")
+        orig_val = orig_node[key]
+        new_val = new_node[key]
+        if _is_json_number(orig_val) and _is_json_number(new_val):
+            if new_val > orig_val:
+                raise _schema_guard_error(where, f"cannot loosen '{key}' constraint")
+        elif not _json_values_equal(new_val, orig_val):
+            raise _schema_guard_error(where, f"cannot loosen '{key}' constraint")
+
+    _validate_schema_exclusive_bound(
+        orig_node, new_node, "exclusiveMinimum", where=where, lower=True
+    )
+    _validate_schema_exclusive_bound(
+        orig_node, new_node, "exclusiveMaximum", where=where, lower=False
+    )
+
+
+def _validate_schema_substructures(
+    orig_node: dict[str, Any],
+    new_node: dict[str, Any],
+    *,
+    where: str,
+    depth: int,
+) -> None:
+    orig_required = orig_node.get("required")
+    if isinstance(orig_required, list):
+        new_required = new_node.get("required")
+        new_required_names: set[str] = (
+            {str(x) for x in new_required} if isinstance(new_required, list) else set()
+        )
+        missing_required = {str(x) for x in orig_required} - new_required_names
+        if missing_required:
+            raise _schema_guard_error(where, "cannot shrink required fields")
+
+    orig_props = orig_node.get("properties")
+    if isinstance(orig_props, dict) and orig_props:
+        new_props = new_node.get("properties")
+        if not isinstance(new_props, dict) or not new_props:
+            raise _schema_guard_error(where, "cannot empty existing properties")
+        for prop_name, orig_prop in orig_props.items():
+            if prop_name not in new_props:
+                raise _schema_guard_error(
+                    where, f"cannot remove property '{prop_name}'"
+                )
+            new_prop = new_props[prop_name]
+            if new_prop is None:
+                raise _schema_guard_error(
+                    where, f"property '{prop_name}' cannot be emptied"
+                )
+            _validate_schema_node_not_weakened(
+                orig_prop,
+                new_prop,
+                where=f"{where}.properties.{prop_name}",
+                depth=depth + 1,
+            )
+
+    orig_pattern_props = orig_node.get("patternProperties")
+    if isinstance(orig_pattern_props, dict) and orig_pattern_props:
+        new_pattern_props = new_node.get("patternProperties")
+        if not isinstance(new_pattern_props, dict) or not new_pattern_props:
+            raise _schema_guard_error(
+                where, "cannot empty existing patternProperties"
+            )
+        for pattern, orig_child in orig_pattern_props.items():
+            if pattern not in new_pattern_props:
+                raise _schema_guard_error(
+                    where, f"cannot remove patternProperties pattern '{pattern}'"
+                )
+            new_child = new_pattern_props[pattern]
+            if new_child is None:
+                raise _schema_guard_error(
+                    where, f"patternProperties pattern '{pattern}' cannot be emptied"
+                )
+            _validate_schema_node_not_weakened(
+                orig_child,
+                new_child,
+                where=f"{where}.patternProperties.{pattern}",
+                depth=depth + 1,
+            )
+
+    orig_items = orig_node.get("items")
+    if "items" in orig_node and orig_items is not None:
+        if "items" not in new_node or new_node["items"] is None:
+            raise _schema_guard_error(where, "cannot remove 'items' constraint")
+        new_items = new_node["items"]
+        if isinstance(orig_items, dict):
+            if new_items is False:
+                pass
+            elif isinstance(new_items, dict):
+                _validate_schema_node_not_weakened(
+                    orig_items,
+                    new_items,
+                    where=f"{where}.items",
+                    depth=depth + 1,
+                )
+            else:
+                raise _schema_guard_error(where, "cannot weaken 'items' constraint")
+        elif isinstance(orig_items, list):
+            if not isinstance(new_items, list) or len(new_items) < len(orig_items):
+                raise _schema_guard_error(where, "cannot shorten 'items' tuple")
+            for index, orig_item in enumerate(orig_items):
+                _validate_schema_node_not_weakened(
+                    orig_item,
+                    new_items[index],
+                    where=f"{where}.items[{index}]",
+                    depth=depth + 1,
+                )
+            orig_ai = orig_node.get("additionalItems")
+            if len(new_items) > len(orig_items) and "additionalItems" in orig_node:
+                if orig_ai is False:
+                    raise _schema_guard_error(
+                        where,
+                        "cannot extend 'items' tuple when additionalItems is false",
+                    )
+                if isinstance(orig_ai, dict):
+                    for index in range(len(orig_items), len(new_items)):
+                        _validate_schema_node_not_weakened(
+                            orig_ai,
+                            new_items[index],
+                            where=f"{where}.items[{index}]",
+                            depth=depth + 1,
+                        )
+        else:
+            _validate_schema_node_not_weakened(
+                orig_items,
+                new_items,
+                where=f"{where}.items",
+                depth=depth + 1,
+            )
+
+    orig_ai_node = orig_node.get("additionalItems")
+    if "additionalItems" in orig_node and orig_ai_node is not None:
+        new_ai_present = "additionalItems" in new_node
+        new_ai = new_node.get("additionalItems")
+        if orig_ai_node is False:
+            if not new_ai_present or new_ai is not False:
+                raise _schema_guard_error(
+                    where, "cannot relax 'additionalItems' constraint"
+                )
+        elif isinstance(orig_ai_node, dict):
+            if not new_ai_present:
+                raise _schema_guard_error(
+                    where, "cannot remove 'additionalItems' constraint"
+                )
+            if new_ai is False:
+                pass
+            elif isinstance(new_ai, dict):
+                _validate_schema_node_not_weakened(
+                    orig_ai_node,
+                    new_ai,
+                    where=f"{where}.additionalItems",
+                    depth=depth + 1,
+                )
+            else:
+                raise _schema_guard_error(
+                    where, "cannot relax 'additionalItems' constraint"
+                )
+
+    orig_prefix_items = orig_node.get("prefixItems")
+    if isinstance(orig_prefix_items, list):
+        if "prefixItems" not in new_node:
+            raise _schema_guard_error(where, "cannot remove 'prefixItems'")
+        new_prefix_items = new_node["prefixItems"]
+        if (
+            not isinstance(new_prefix_items, list)
+            or len(new_prefix_items) < len(orig_prefix_items)
+        ):
+            raise _schema_guard_error(where, "cannot shorten 'prefixItems'")
+        for index, orig_item in enumerate(orig_prefix_items):
+            _validate_schema_node_not_weakened(
+                orig_item,
+                new_prefix_items[index],
+                where=f"{where}.prefixItems[{index}]",
+                depth=depth + 1,
+            )
+
+    # 跨键不变量：新增或延长 prefixItems 时不得绕过原 items 约束（false 或子 Schema）
+    new_prefix_any = new_node.get("prefixItems")
+    if isinstance(new_prefix_any, list) and "items" in orig_node and orig_items is not None:
+        orig_prefix_len = len(orig_prefix_items) if isinstance(orig_prefix_items, list) else 0
+        if len(new_prefix_any) > orig_prefix_len:
+            if orig_items is False:
+                raise _schema_guard_error(
+                    where, "cannot extend 'prefixItems' when items is false"
+                )
+            if isinstance(orig_items, dict):
+                for index in range(orig_prefix_len, len(new_prefix_any)):
+                    _validate_schema_node_not_weakened(
+                        orig_items,
+                        new_prefix_any[index],
+                        where=f"{where}.prefixItems[{index}]",
+                        depth=depth + 1,
+                    )
+
+    orig_contains = orig_node.get("contains")
+    if "contains" in orig_node and orig_contains is not None:
+        if "contains" not in new_node or new_node["contains"] is None:
+            raise _schema_guard_error(where, "cannot remove 'contains' constraint")
+        _validate_schema_node_not_weakened(
+            orig_contains,
+            new_node["contains"],
+            where=f"{where}.contains",
+            depth=depth + 1,
+        )
+
+    orig_ap = orig_node.get("additionalProperties")
+    if "additionalProperties" in orig_node and orig_ap is not None:
+        new_ap_present = "additionalProperties" in new_node
+        new_ap = new_node.get("additionalProperties")
+        if orig_ap is False:
+            if not new_ap_present or new_ap is not False:
+                raise _schema_guard_error(
+                    where, "cannot relax 'additionalProperties' constraint"
+                )
+        elif isinstance(orig_ap, dict):
+            if not new_ap_present:
+                raise _schema_guard_error(
+                    where, "cannot remove 'additionalProperties' constraint"
+                )
+            if new_ap is False:
+                pass
+            elif isinstance(new_ap, dict):
+                _validate_schema_node_not_weakened(
+                    orig_ap,
+                    new_ap,
+                    where=f"{where}.additionalProperties",
+                    depth=depth + 1,
+                )
+            else:
+                raise _schema_guard_error(
+                    where, "cannot relax 'additionalProperties' constraint"
+                )
+
+        # 跨键不变量：新增 properties/patternProperties 不得绕过原 additionalProperties 约束
+        orig_prop_keys = set(orig_props.keys()) if isinstance(orig_props, dict) else set()
+        new_props_map = new_node.get("properties")
+        if isinstance(new_props_map, dict):
+            for prop_name, new_prop in new_props_map.items():
+                if prop_name in orig_prop_keys:
+                    continue
+                if orig_ap is False:
+                    raise _schema_guard_error(
+                        where,
+                        f"cannot add property '{prop_name}' when additionalProperties is false",
+                    )
+                if isinstance(orig_ap, dict):
+                    _validate_schema_node_not_weakened(
+                        orig_ap,
+                        new_prop,
+                        where=f"{where}.properties.{prop_name}",
+                        depth=depth + 1,
+                    )
+
+        orig_pat_keys = (
+            set(orig_pattern_props.keys()) if isinstance(orig_pattern_props, dict) else set()
+        )
+        new_pat_map = new_node.get("patternProperties")
+        if isinstance(new_pat_map, dict):
+            for pattern, new_child in new_pat_map.items():
+                if pattern in orig_pat_keys:
+                    continue
+                if orig_ap is False:
+                    raise _schema_guard_error(
+                        where,
+                        f"cannot add patternProperties '{pattern}' "
+                        "when additionalProperties is false",
+                    )
+                if isinstance(orig_ap, dict):
+                    _validate_schema_node_not_weakened(
+                        orig_ap,
+                        new_child,
+                        where=f"{where}.patternProperties.{pattern}",
+                        depth=depth + 1,
+                    )
+
+
+def _has_perfect_bipartite_matching(adj: list[list[int]], right_size: int) -> bool:
+    """检查二分图是否存在覆盖全部左顶点的完美匹配（用于 oneOf 严格一一双射校验）。"""
+    matched_right: list[int] = [-1] * right_size
+
+    def _dfs(left_idx: int, seen: list[bool]) -> bool:
+        for right_idx in adj[left_idx]:
+            if seen[right_idx]:
+                continue
+            seen[right_idx] = True
+            if matched_right[right_idx] == -1 or _dfs(matched_right[right_idx], seen):
+                matched_right[right_idx] = left_idx
+                return True
+        return False
+
+    for left_idx in range(len(adj)):
+        if not _dfs(left_idx, [False] * right_size):
+            return False
+    return True
+
+
+def _validate_schema_combinators(
+    orig_node: dict[str, Any],
+    new_node: dict[str, Any],
+    *,
+    where: str,
+    depth: int,
+) -> None:
+    orig_all_of = orig_node.get("allOf")
+    if isinstance(orig_all_of, list):
+        new_all_of = new_node.get("allOf")
+        if not isinstance(new_all_of, list):
+            raise _schema_guard_error(where, "cannot remove 'allOf' constraint")
+        if len(new_all_of) < len(orig_all_of):
+            raise _schema_guard_error(where, "cannot shorten 'allOf' branches")
+        for index, orig_branch in enumerate(orig_all_of):
+            matched = False
+            for new_branch in new_all_of:
+                try:
+                    _validate_schema_node_not_weakened(
+                        orig_branch,
+                        new_branch,
+                        where=f"{where}.allOf[{index}]",
+                        depth=depth + 1,
+                    )
+                except RepairNotAllowedError:
+                    continue
+                matched = True
+                break
+            if not matched:
+                raise _schema_guard_error(where, "cannot weaken 'allOf' branch")
+
+    orig_any_of = orig_node.get("anyOf")
+    if isinstance(orig_any_of, list):
+        new_any_of = new_node.get("anyOf")
+        if not isinstance(new_any_of, list):
+            raise _schema_guard_error(where, "cannot remove 'anyOf' constraint")
+        if not new_any_of:
+            raise _schema_guard_error(where, "cannot empty 'anyOf' constraint")
+        if len(new_any_of) > len(orig_any_of):
+            raise _schema_guard_error(where, "cannot widen 'anyOf' branches")
+        for index, new_branch in enumerate(new_any_of):
+            matched = False
+            for orig_branch in orig_any_of:
+                try:
+                    _validate_schema_node_not_weakened(
+                        orig_branch,
+                        new_branch,
+                        where=f"{where}.anyOf[{index}]",
+                        depth=depth + 1,
+                    )
+                except RepairNotAllowedError:
+                    continue
+                matched = True
+                break
+            if not matched:
+                raise _schema_guard_error(where, "cannot weaken 'anyOf' branch")
+
+    orig_one_of = orig_node.get("oneOf")
+    if isinstance(orig_one_of, list):
+        new_one_of = new_node.get("oneOf")
+        if not isinstance(new_one_of, list):
+            raise _schema_guard_error(where, "cannot remove 'oneOf' constraint")
+        if not new_one_of:
+            raise _schema_guard_error(where, "cannot empty 'oneOf' constraint")
+        if len(new_one_of) != len(orig_one_of):
+            # 排他 oneOf 删除重叠分支会放行原同时命中多分支的非法值，须保持分支数严格一致
+            raise _schema_guard_error(
+                where, "cannot add or remove 'oneOf' branches"
+            )
+        adj: list[list[int]] = []
+        for index, new_branch in enumerate(new_one_of):
+            candidates: list[int] = []
+            for orig_idx, orig_branch in enumerate(orig_one_of):
+                try:
+                    _validate_schema_node_not_weakened(
+                        orig_branch,
+                        new_branch,
+                        where=f"{where}.oneOf[{index}]",
+                        depth=depth + 1,
+                    )
+                except RepairNotAllowedError:
+                    continue
+                candidates.append(orig_idx)
+            adj.append(candidates)
+        if not _has_perfect_bipartite_matching(adj, len(orig_one_of)):
+            raise _schema_guard_error(where, "cannot weaken or collapse 'oneOf' branches")
+
+    orig_not = orig_node.get("not")
+    if "not" in orig_node and orig_not is not None:
+        if "not" not in new_node or new_node["not"] is None:
+            raise _schema_guard_error(where, "cannot remove 'not' constraint")
+        new_not = new_node["not"]
+        if not isinstance(new_not, (dict, bool)):
+            raise _schema_guard_error(where, "cannot relax 'not' constraint")
+        _validate_schema_node_not_weakened(
+            new_not,
+            orig_not,
+            where=f"{where}.not",
+            depth=depth + 1,
+        )
+
+
+def _validate_schema_node_not_weakened(
+    orig_node: Any,
+    new_node: Any,
+    *,
+    where: str,
+    depth: int = 0,
+) -> None:
+    """递归拦截 json_schema 节点删除约束、放宽边界或扩大允许值集合。"""
+    if depth > _SCHEMA_MAX_DEPTH:
+        raise _schema_guard_error(
+            where, f"exceeds maximum nesting depth ({_SCHEMA_MAX_DEPTH})"
+        )
+    if isinstance(orig_node, bool):
+        if orig_node is False:
+            if new_node is not False:
+                raise _schema_guard_error(where, "cannot relax false schema")
+        elif not isinstance(new_node, (dict, bool)):
+            raise _schema_guard_error(where, "must remain a schema")
+        return
+    if not isinstance(orig_node, dict):
+        if new_node is None or not _json_values_equal(orig_node, new_node):
+            raise _schema_guard_error(where, "cannot change schema")
+        return
+    if new_node is False:
+        return
+    if not isinstance(new_node, dict):
+        raise _schema_guard_error(where, "cannot replace schema with non-object")
+
+    _validate_schema_type_and_nullable(orig_node, new_node, where=where)
+    _validate_schema_scalar_constraints(orig_node, new_node, where=where)
+    _validate_schema_substructures(
+        orig_node, new_node, where=where, depth=depth
+    )
+    _validate_schema_combinators(
+        orig_node, new_node, where=where, depth=depth
+    )
+
+
+def _validate_json_schema_not_weakened(
+    orig_assertions: list[dict[str, Any]],
+    new_assertions: list[dict[str, Any]],
+) -> None:
+    """禁止把内联 json_schema 缩水为空壳，或删减 required/properties 与属性约束。"""
+    orig_schemas = [
+        rule
+        for rule in orig_assertions
+        if rule.get("type") == "json_schema" and _inline_json_schema(rule) is not None
+    ]
+    if not orig_schemas:
+        return
+    new_schemas_by_target: dict[str, dict[str, Any]] = {}
+    for rule in new_assertions:
+        if rule.get("type") != "json_schema":
+            continue
+        schema = _inline_json_schema(rule)
+        if schema is None:
+            continue
+        key = _normalize_schema_target(rule.get("target"))
+        new_schemas_by_target.setdefault(key, schema)
+
+    for rule in orig_schemas:
+        orig_schema = _inline_json_schema(rule)
+        assert orig_schema is not None
+        key = _normalize_schema_target(rule.get("target"))
+        patched_schema = new_schemas_by_target.get(key)
+        if patched_schema is None:
+            raise RepairNotAllowedError(
+                "Anti-weakening guard rejected patch: "
+                "cannot remove or empty existing json_schema assertion"
+            )
+        _validate_schema_node_not_weakened(
+            orig_schema,
+            patched_schema,
+            where=key,
+        )
+
+
+def _max_strength_by_target(assertions: list[dict[str, Any]]) -> dict[str, int]:
+    strengths: dict[str, int] = {}
+    for rule in assertions:
+        target = str(rule.get("target") or "").strip()
+        weight = _ASSERTION_STRENGTH_WEIGHT.get(str(rule.get("type") or ""), 1)
+        if weight > strengths.get(target, 0):
+            strengths[target] = weight
+    return strengths
+
+
 def validate_no_assertion_weakening(
     original_spec: TestCaseSpec,
     patched_spec: TestCaseSpec,
 ) -> None:
-    """反放宽护栏：严禁清空断言、删除 json_schema 断言、放宽 4xx/2xx 或清空全部高强度结构校验。"""
+    """反放宽护栏：严禁清空断言、删除/缩水 schema、逐目标降级强度、放宽 4xx/2xx 或清空强断言。"""
     orig_assertions = [r.model_dump() for r in original_spec.assertions]
     new_assertions = [r.model_dump() for r in patched_spec.assertions]
 
@@ -200,6 +932,8 @@ def validate_no_assertion_weakening(
             "Anti-weakening guard rejected patch: cannot delete existing json_schema assertion"
         )
 
+    _validate_json_schema_not_weakened(orig_assertions, new_assertions)
+
     orig_strong_count = sum(
         1
         for a in orig_assertions
@@ -214,6 +948,25 @@ def validate_no_assertion_weakening(
         raise RepairNotAllowedError(
             "Anti-weakening guard rejected patch: "
             "cannot strip all content/contract assertions down to status/latency only"
+        )
+
+    orig_strength = _max_strength_by_target(orig_assertions)
+    new_strength = _max_strength_by_target(new_assertions)
+    for target, orig_weight in orig_strength.items():
+        if orig_weight < 2:
+            continue
+        new_weight = new_strength.get(target)
+        if new_weight is not None and new_weight < orig_weight:
+            raise RepairNotAllowedError(
+                "Anti-weakening guard rejected patch: "
+                f"assertion strength for target '{target}' cannot downgrade "
+                f"from {orig_weight} to {new_weight}"
+            )
+    if new_strong_count < orig_strong_count:
+        raise RepairNotAllowedError(
+            "Anti-weakening guard rejected patch: "
+            "cannot downgrade or remove strong content/contract assertions "
+            f"({orig_strong_count} -> {new_strong_count})"
         )
 
     orig_codes = _extract_expected_status_codes(orig_assertions)
@@ -416,6 +1169,77 @@ def _build_patched_risk_probe(
     )
 
 
+def _parse_case_spec_for_repair(
+    raw_spec: dict[str, Any],
+    *,
+    context: str,
+) -> TestCaseSpec:
+    """将历史畸形用例的 Pydantic 校验失败转为明确领域异常，避免路由返回 500。"""
+    try:
+        return TestCaseSpec.model_validate(raw_spec)
+    except ValidationError as exc:
+        raise RepairNotAllowedError(
+            f"Cannot repair {context}: linked case spec failed validation ({exc})"
+        ) from exc
+
+
+def _read_data_file_for_repair(
+    project_id: int,
+    filename: str,
+    *,
+    db: Session,
+    cases_dir: Path,
+) -> list[dict[str, Any]]:
+    """读取 DDT 数据文件并将缺失/畸形的 CaseYamlError 转为明确领域异常。"""
+    try:
+        return read_project_data_file(
+            project_id,
+            filename,
+            db=db,
+            cases_dir=cases_dir,
+        )
+    except CaseYamlError as exc:
+        raise RepairNotAllowedError(
+            f"Cannot repair case: data file '{filename}' is missing or malformed ({exc})"
+        ) from exc
+
+
+def _load_case_payload_for_repair(
+    test_case: TestCase,
+    *,
+    db: Session,
+    cases_dir: Path,
+    endpoint_response_schema: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """组装执行载荷并将数据文件读取异常转为明确领域异常。"""
+    try:
+        return load_case_execution_payload(
+            test_case,
+            db=db,
+            cases_dir=cases_dir,
+            endpoint_response_schema=endpoint_response_schema,
+        )
+    except CaseYamlError as exc:
+        raise RepairNotAllowedError(
+            f"Cannot repair case {test_case.id}: "
+            f"data file is missing or malformed ({exc})"
+        ) from exc
+
+
+def _require_patch_mapping(
+    proposal: CaseRepairProposal,
+    key: str,
+) -> dict[str, Any]:
+    """校验提案 patch_json 中的目标对象形态，避免畸形历史数据触发 500。"""
+    raw_patch = proposal.patch_json if isinstance(proposal.patch_json, dict) else {}
+    value = raw_patch.get(key)
+    if not isinstance(value, dict):
+        raise RepairNotAllowedError(
+            f"Repair proposal {proposal.id} is missing valid '{key}' object"
+        )
+    return dict(value)
+
+
 async def generate_repair_proposal(
     db: Session,
     crid: int,
@@ -488,7 +1312,10 @@ async def generate_repair_proposal(
 
     active_cases_dir = cases_dir or resolve_cases_dir()
     orig_spec_dict = _case_to_spec_dict(hydrated_case)
-    orig_spec = TestCaseSpec.model_validate(orig_spec_dict)
+    orig_spec = _parse_case_spec_for_repair(
+        orig_spec_dict,
+        context=f"case result {crid}",
+    )
 
     # 判断是否命中 DDT 外部数据文件行级修复边界
     target_scope = "case_spec"
@@ -496,7 +1323,7 @@ async def generate_repair_proposal(
     target_data_row: dict[str, Any] | None = None
     if hydrated_case.data_file and case_result.dataset_row_index is not None:
         fname = _normalize_data_filename(hydrated_case.data_file)
-        rows = read_project_data_file(
+        rows = _read_data_file_for_repair(
             hydrated_case.project_id,
             fname,
             db=db,
@@ -869,7 +1696,7 @@ async def verify_repair_proposal(
 
     execution_cases: list[dict[str, Any]] = []
     for pre_tc in prereq_cases:
-        pre_payload = load_case_execution_payload(
+        pre_payload = _load_case_payload_for_repair(
             pre_tc,
             db=db,
             cases_dir=active_cases_dir,
@@ -882,7 +1709,7 @@ async def verify_repair_proposal(
         execution_cases.append(pre_payload)
 
     # 构造内存态补丁后的目标用例载荷（不碰 DB / 文件系统）
-    target_payload = load_case_execution_payload(
+    target_payload = _load_case_payload_for_repair(
         test_case,
         db=db,
         cases_dir=active_cases_dir,
@@ -894,11 +1721,11 @@ async def verify_repair_proposal(
     )
     risk_probe: Any = None
     if proposal.target_scope == "data_file":
-        patched_row = dict(proposal.patch_json.get("dataset_row_patch") or {})
+        patched_row = _require_patch_mapping(proposal, "dataset_row_patch")
         target_payload["dataset_rows"] = [patched_row]
         probe_rows = [dict(patched_row)]
         if test_case.data_file:
-            existing_rows = read_project_data_file(
+            existing_rows = _read_data_file_for_repair(
                 test_case.project_id,
                 test_case.data_file,
                 db=db,
@@ -911,12 +1738,18 @@ async def verify_repair_proposal(
         risk_probe = _build_patched_risk_probe(test_case, patched_rows=probe_rows)
     else:
         orig_spec_dict = _case_to_spec_dict(test_case)
-        orig_spec = TestCaseSpec.model_validate(orig_spec_dict)
+        orig_spec = _parse_case_spec_for_repair(
+            orig_spec_dict,
+            context=f"repair proposal {proposal_id}",
+        )
         locked_verify_patch = _enforce_repair_invariants(
             orig_spec_dict,
-            dict(proposal.patch_json.get("patched_case") or {}),
+            _require_patch_mapping(proposal, "patched_case"),
         )
-        patched_spec = TestCaseSpec.model_validate(locked_verify_patch)
+        patched_spec = _parse_case_spec_for_repair(
+            locked_verify_patch,
+            context=f"repair proposal {proposal_id} patched_case",
+        )
         validate_no_assertion_weakening(orig_spec, patched_spec)
         from api_pilot.schemas.test_case import dump_extract_rule, dump_request_spec
 
@@ -938,7 +1771,7 @@ async def verify_repair_proposal(
         rebuilt_rows: list[dict[str, Any]] = []
         if patched_spec.data_file:
             rebuilt_rows.extend(
-                read_project_data_file(
+                _read_data_file_for_repair(
                     test_case.project_id,
                     patched_spec.data_file,
                     db=db,
@@ -1150,7 +1983,7 @@ def apply_repair_proposal(
             if not hydrated_case.data_file or proposal.dataset_row_index is None:
                 raise RepairNotAllowedError("Invalid data_file scope metadata on proposal")
             fname = _normalize_data_filename(hydrated_case.data_file)
-            rows = read_project_data_file(
+            rows = _read_data_file_for_repair(
                 hydrated_case.project_id,
                 fname,
                 db=db,
@@ -1180,7 +2013,7 @@ def apply_repair_proposal(
                     data_file_row=old_row,
                     dataset_row_index=idx,
                 )
-            new_row = dict(proposal.patch_json.get("dataset_row_patch") or {})
+            new_row = _require_patch_mapping(proposal, "dataset_row_patch")
             updated_rows = list(rows)
             updated_rows[idx] = new_row
             # 先在内存中评估修改后的风险等级，避免先落库/写盘后再回滚残留脏状态
@@ -1226,12 +2059,18 @@ def apply_repair_proposal(
             )
         else:
             orig_spec_dict = _case_to_spec_dict(hydrated_case)
-            orig_spec = TestCaseSpec.model_validate(orig_spec_dict)
+            orig_spec = _parse_case_spec_for_repair(
+                orig_spec_dict,
+                context=f"repair proposal {proposal_id}",
+            )
             locked_apply_patch = _enforce_repair_invariants(
                 orig_spec_dict,
-                dict(proposal.patch_json.get("patched_case") or {}),
+                _require_patch_mapping(proposal, "patched_case"),
             )
-            patched_spec = TestCaseSpec.model_validate(locked_apply_patch)
+            patched_spec = _parse_case_spec_for_repair(
+                locked_apply_patch,
+                context=f"repair proposal {proposal_id} patched_case",
+            )
             validate_no_assertion_weakening(orig_spec, patched_spec)
             if existing_rev is None:
                 _create_revision_snapshot(
@@ -1405,7 +2244,10 @@ def rollback_case_to_version(
         raise RepairNotAllowedError(f"Revision v{target_version} contains invalid snapshot")
 
     was_approved = test_case.review_status == "approved"
-    restored_spec = TestCaseSpec.model_validate(raw_spec)
+    restored_spec = _parse_case_spec_for_repair(
+        raw_spec,
+        context=f"case {case_id} revision v{target_version}",
+    )
     pending_writes: list[tuple[Path, str, Path | None]] = []
     new_rev: CaseRevision | None = None
     try:
@@ -1431,7 +2273,7 @@ def rollback_case_to_version(
             and isinstance(snapshot.get("dataset_row"), dict)
         ):
             fname = _normalize_data_filename(snapshot["data_file"])
-            rows = read_project_data_file(
+            rows = _read_data_file_for_repair(
                 test_case.project_id,
                 fname,
                 db=db,

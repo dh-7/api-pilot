@@ -31,6 +31,8 @@ _MAX_SCHEMA_DEPTH = 6
 _MAX_SELECTION_DEPTH = 3
 _MAX_SELECTION_FIELDS = 12
 _MAX_DESCRIPTION_LEN = 2000
+_MAX_ENDPOINT_SUMMARY_LEN = 500
+_MAX_ENDPOINT_PATH_LEN = 500
 
 GRAPHQL_INTROSPECTION_QUERY = """query ApiPilotIntrospectionQuery {
   __schema {
@@ -176,13 +178,33 @@ def normalize_graphql_endpoint_path(endpoint_path: str | None) -> str:
         raw = "/" + raw
     if any(ch.isspace() for ch in raw):
         raise GraphQLParseError(f"Invalid GraphQL endpoint path: {endpoint_path!r}")
-    return raw[:300]
+    if any(ch == "\x00" or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise GraphQLParseError(
+            f"Invalid GraphQL endpoint path: {endpoint_path!r} contains control characters"
+        )
+    if len(raw) > 300:
+        raise GraphQLParseError(
+            f"Invalid GraphQL endpoint path: exceeds maximum length (300 chars): "
+            f"{endpoint_path!r}"
+        )
+    return raw
+
+
+def _strip_control_chars(raw: str) -> str:
+    """移除 NUL/DEL 等控制字符（保留换行与制表），避免写库触发 PostgreSQL DataError。"""
+    return "".join(
+        ch
+        for ch in raw
+        if ch != "\x00"
+        and ord(ch) != 127
+        and (ord(ch) >= 32 or ch in {"\n", "\r", "\t"})
+    )
 
 
 def _clean_desc(raw: Any) -> str | None:
     if not isinstance(raw, str):
         return None
-    cleaned = raw.strip()
+    cleaned = _strip_control_chars(raw).strip()
     return cleaned[:_MAX_DESCRIPTION_LEN] if cleaned else None
 
 
@@ -1138,6 +1160,17 @@ def _schema_to_parsed_endpoints(
                 raise GraphQLParseError(
                     f"GraphQL schema exceeds max operation count ({_MAX_GRAPHQL_OPERATIONS})"
                 )
+            if any(ch == "\x00" or ord(ch) < 32 for ch in fld.name):
+                raise GraphQLParseError(
+                    f"Invalid GraphQL field name {fld.name[:64]!r}: "
+                    "control characters are not allowed"
+                )
+            ep_path = f"{clean_path}#{op_type}.{fld.name}"
+            if len(ep_path) > _MAX_ENDPOINT_PATH_LEN:
+                raise GraphQLParseError(
+                    "GraphQL endpoint path exceeds maximum length "
+                    f"({_MAX_ENDPOINT_PATH_LEN})"
+                )
             var_props: dict[str, Any] = {}
             var_required: list[str] = []
             args_meta: dict[str, Any] = {}
@@ -1249,12 +1282,12 @@ def _schema_to_parsed_endpoints(
                 byte_count=len(serialized_payload.encode("utf-8")),
             )
 
-            ep_path = f"{clean_path}#{op_type}.{fld.name}"
             summary = f"GraphQL {op_type.capitalize()} {fld.name}"
             if fld.description:
                 first_line = fld.description.splitlines()[0].strip()
                 if first_line:
-                    summary = f"{summary} - {first_line}"[:500]
+                    summary = f"{summary} - {first_line}"
+            summary = _strip_control_chars(summary)[:_MAX_ENDPOINT_SUMMARY_LEN]
             endpoints.append(
                 ParsedEndpoint(
                     method="POST",

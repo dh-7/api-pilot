@@ -936,11 +936,7 @@ def _detect_domain_state_machine_2xx_violation(context: DiagnosisContext) -> str
             for match in _TRANSITION_PAIR_RE.finditer(ft_text):
                 src_state = match.group(1).strip().lower()
                 dst_state = match.group(2).strip().lower()
-                if dst_state == req_status_val and (
-                    src_state in case_signal
-                    or (entity and entity.lower() in case_signal)
-                    or "transition" in (context.endpoint_path or "").lower()
-                ):
+                if dst_state == req_status_val and src_state in case_signal:
                     return f"{entity or 'entity'}: {src_state} -> {dst_state}"
     return None
 

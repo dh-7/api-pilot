@@ -30,8 +30,10 @@ test.describe.serial('ApiPilot 阶段 3A 黄金路径冒烟', () => {
 
     await page.getByRole('button', { name: /新建项目|创建项目/ }).first().click();
     const projName = `E2E-Smoke-${Date.now()}`;
-    await page.getByPlaceholder(/电商|项目名称/).first().fill(projName);
-    await page.getByRole('button', { name: /创建并进入|创建|保存|确定/ }).last().click();
+    const createDialog = page.getByRole('dialog');
+    await expect(createDialog).toBeVisible();
+    await createDialog.getByPlaceholder(/电商|项目名称/).fill(projName);
+    await createDialog.getByRole('button', { name: /^创建并进入$/ }).click();
 
     await expect(page).toHaveURL(/\/projects\/\d+/);
     const token = await getAdminToken(request);
@@ -205,6 +207,14 @@ test.describe.serial('ApiPilot 阶段 3A 黄金路径冒烟', () => {
       data: {},
     });
     expect(diagResp.ok()).toBeTruthy();
+    const diagBody = (await diagResp.json()) as {
+      diagnosis_category?: string | null;
+      ai_diagnosis?: string | null;
+    };
+    const diagnosisCategory = (diagBody.diagnosis_category ?? '').trim();
+    const aiDiagnosis = (diagBody.ai_diagnosis ?? '').trim();
+    expect(diagnosisCategory.length).toBeGreaterThan(0);
+    expect(aiDiagnosis.length).toBeGreaterThan(0);
 
     await loginViaUi(page);
     await page.goto(`/projects/${projectId}/runs/${run.run_id}`);

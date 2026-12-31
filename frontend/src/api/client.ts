@@ -1,8 +1,15 @@
-import axios, { type AxiosError, type AxiosRequestConfig } from 'axios';
+import axios, {
+  type AxiosError,
+  type AxiosRequestConfig,
+  type InternalAxiosRequestConfig,
+} from 'axios';
 import { appendSsrfGuidance } from '@/utils/ssrfHint';
+import { safeGetItem, safeRemoveItem } from '@/utils/safeStorage';
 import type { PaginatedResult } from './types';
 
 export const AUTH_TOKEN_STORAGE_KEY = 'apipilot_access_token';
+
+type TokenAnnotatedRequestConfig = InternalAxiosRequestConfig & { _sentAuthToken?: string };
 
 let unauthorizedHandling = false;
 
@@ -95,12 +102,12 @@ export const apiClient = axios.create({
 });
 
 apiClient.interceptors.request.use((config) => {
-  if (typeof window !== 'undefined') {
-    const token = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
-    if (token && !config.headers.Authorization) {
-      config.headers.Authorization = `Bearer ${token}`;
-      unauthorizedHandling = false;
-    }
+  const token = safeGetItem('local', AUTH_TOKEN_STORAGE_KEY);
+  if (token && !config.headers.Authorization) {
+    config.headers.Authorization = `Bearer ${token}`;
+    // 记录本次请求实际携带的 token，供 401 拦截器识别迟到的旧会话响应
+    (config as TokenAnnotatedRequestConfig)._sentAuthToken = token;
+    unauthorizedHandling = false;
   }
   return config;
 });
@@ -110,9 +117,16 @@ apiClient.interceptors.response.use(
   (error: unknown) => {
     const status = axios.isAxiosError(error) ? (error.response?.status ?? 0) : 0;
     const reqUrl = axios.isAxiosError(error) ? (error.config?.url ?? '') : '';
+    const sentToken = axios.isAxiosError(error)
+      ? (error.config as TokenAnnotatedRequestConfig | undefined)?._sentAuthToken
+      : undefined;
+    const storedToken = safeGetItem('local', AUTH_TOKEN_STORAGE_KEY);
+    // 旧 token 发出的请求迟到返回 401 时不得误清当前新会话或触发全局登出
+    const isStaleSessionToken = Boolean(sentToken) && sentToken !== storedToken;
     if (
       status === 401 &&
       typeof window !== 'undefined' &&
+      !isStaleSessionToken &&
       !reqUrl.includes('/api/v1/auth/login') &&
       !reqUrl.includes('/api/v1/auth/status') &&
       !reqUrl.includes('/api/v1/auth/logout') &&
@@ -120,7 +134,7 @@ apiClient.interceptors.response.use(
       !unauthorizedHandling
     ) {
       unauthorizedHandling = true;
-      window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      safeRemoveItem('local', AUTH_TOKEN_STORAGE_KEY);
       window.dispatchEvent(new CustomEvent('apipilot:unauthorized'));
     }
     const rawDetail = axios.isAxiosError(error)

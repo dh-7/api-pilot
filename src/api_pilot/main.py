@@ -17,13 +17,13 @@ from typing import Annotated, Any, Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from sqlalchemy import func, select, text
+from sqlalchemy import Engine, func, select, text
 from sqlalchemy.orm import Session
 
 from api_pilot import __version__
 from api_pilot.api import api_router
 from api_pilot.core.config import Settings, get_settings
-from api_pilot.core.db import SessionLocal, get_db, init_db
+from api_pilot.core.db import SessionLocal, engine, get_db, init_db
 from api_pilot.core.llm_client import LLMQuotaExceededError, aclose_cached_llm_clients
 from api_pilot.core.migrations import get_migration_status
 from api_pilot.core.observability import (
@@ -32,7 +32,7 @@ from api_pilot.core.observability import (
     metrics_registry,
     request_id_ctx,
 )
-from api_pilot.core.redis_coord import get_coordinator
+from api_pilot.core.redis_coord import close_coordinator, get_coordinator
 from api_pilot.core.security import parse_csv_list
 from api_pilot.models import User
 from api_pilot.services import recover_interrupted_runs
@@ -110,7 +110,7 @@ def validate_production_baseline(
     db_has_superadmin: bool = False,
 ) -> None:
     """在生产环境下强制校验安全基线，不满足红线直接阻断启动（Fail-Fast）。"""
-    if settings.app_env.lower() not in {"prod", "production"}:
+    if not settings.is_production_env:
         return
     secret_key = settings.apipilot_secret_key.strip()
     if (
@@ -257,6 +257,61 @@ def validate_production_baseline(
         )
 
 
+def has_active_superadmin(db: Session) -> bool:
+    """仅统计活跃超管，停用超管不计入，防止绕过生产初始管理员密码基线。"""
+    return bool(
+        db.scalar(
+            select(func.count(User.id)).where(
+                User.is_superadmin.is_(True),
+                User.is_active.is_(True),
+            )
+        )
+        or 0
+    )
+
+
+def _is_in_memory_sqlite_engine(db_engine: Engine) -> bool:
+    """判断是否为 SQLite 内存库：此类库随连接存续，dispose 会销毁进程内库状态。"""
+    url = db_engine.url
+    if not url.drivername.startswith("sqlite"):
+        return False
+    database = url.database or ""
+    return not database or ":memory:" in database
+
+
+async def _drain_runtime(settings: Settings) -> None:
+    """在共享停机总预算内排干活跃任务，并释放 LLM 客户端、协同器与数据库引擎资源。"""
+    deadline = time.monotonic() + max(1.0, float(settings.graceful_shutdown_timeout_seconds))
+    remaining = max(0.5, deadline - time.monotonic())
+    terminated = await shutdown_active_runs(timeout_seconds=remaining)
+    if terminated > 0:
+        logger.warning(
+            "Graceful shutdown terminated %d still-running Pytest subprocess(es)",
+            terminated,
+        )
+    remaining = max(0.5, deadline - time.monotonic())
+    terminated_ai = await shutdown_active_ai_jobs(timeout_seconds=remaining)
+    if terminated_ai > 0:
+        logger.warning(
+            "Graceful shutdown cancelled %d still-running AI generation job(s)",
+            terminated_ai,
+        )
+    try:
+        await aclose_cached_llm_clients()
+    except Exception:
+        logger.warning("Failed to close LLM clients during shutdown", exc_info=True)
+    try:
+        close_coordinator()
+    except Exception:
+        logger.warning("Failed to close coordinator during shutdown", exc_info=True)
+    try:
+        # 仅释放非 SQLite :memory: 引擎；内存库跨 TestClient 共享，dispose 会清空其状态
+        if not _is_in_memory_sqlite_engine(engine):
+            engine.dispose()
+    except Exception:
+        logger.warning("Failed to dispose database engine during shutdown", exc_info=True)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Initialize DB + migrations, bootstrap admin, recover runs, and gracefully drain on exit."""
@@ -271,12 +326,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
         logger.info("Skipped startup DB migrations (AUTO_MIGRATE_ON_STARTUP=false)")
     with SessionLocal() as bootstrap_db:
-        has_superadmin = bool(
-            bootstrap_db.scalar(
-                select(func.count(User.id)).where(User.is_superadmin.is_(True))
-            )
-            or 0
-        )
+        has_superadmin = has_active_superadmin(bootstrap_db)
         validate_production_baseline(settings, db_has_superadmin=has_superadmin)
         ensure_initial_admin(bootstrap_db, settings=settings)
     recover_interrupted_runs(runs_dir=Path(settings.runs_dir), settings=settings)
@@ -295,28 +345,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             sched_task.cancel()
             with suppress(asyncio.CancelledError):
                 await sched_task
-        terminated = await shutdown_active_runs(
-            timeout_seconds=settings.graceful_shutdown_timeout_seconds
-        )
-        if terminated > 0:
-            logger.warning(
-                "Graceful shutdown terminated %d still-running Pytest subprocess(es)",
-                terminated,
-            )
-        terminated_ai = await shutdown_active_ai_jobs(
-            timeout_seconds=settings.graceful_shutdown_timeout_seconds
-        )
-        if terminated_ai > 0:
-            logger.warning(
-                "Graceful shutdown cancelled %d still-running AI generation job(s)",
-                terminated_ai,
-            )
-        await aclose_cached_llm_clients()
+        await _drain_runtime(settings)
 
 
 _initial_settings = get_settings()
 _hide_docs_at_boot = (
-    _initial_settings.app_env.lower() in {"prod", "production"}
+    _initial_settings.is_production_env
     and _initial_settings.disable_docs_in_prod
 )
 
@@ -449,7 +483,7 @@ async def observability_middleware(
     """Attach X-Request-ID, enforce prod docs hide & security headers, and record metrics."""
     active_settings = _active_runtime_settings()
     if (
-        active_settings.app_env.lower() in {"prod", "production"}
+        active_settings.is_production_env
         and active_settings.disable_docs_in_prod
         and request.url.path in _DOCS_PATHS
     ):
@@ -479,7 +513,7 @@ async def observability_middleware(
                 "camera=(), microphone=(), geolocation=()",
             )
             response.headers.setdefault("Content-Security-Policy", _GLOBAL_CSP)
-            if active_settings.app_env.lower() in {"prod", "production"}:
+            if active_settings.is_production_env:
                 response.headers.setdefault(
                     "Strict-Transport-Security",
                     "max-age=31536000; includeSubDomains",
@@ -562,7 +596,7 @@ def readiness_check(
     """Deep readiness probe checking DB connectivity, schema migrations, and storage dirs."""
     checks: dict[str, Any] = {}
     ready = True
-    is_prod = settings.app_env.lower() in {"prod", "production"}
+    is_prod = settings.is_production_env
 
     try:
         db.execute(text("SELECT 1"))
@@ -683,7 +717,7 @@ def prometheus_metrics(
         if needs_db_for_auth and bearer_token is not None:
             assert db is not None
             principal = resolve_bearer_principal(db, bearer_token, settings=settings)
-            if principal.auth_method == "jwt" and principal.must_change_password:
+            if principal.auth_method in {"jwt", "api_token"} and principal.must_change_password:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Password change required before accessing platform APIs",
@@ -768,7 +802,7 @@ async def _dispatch_mock_gateway(
                 headers={"WWW-Authenticate": "Bearer"},
             )
         principal = resolve_bearer_principal(db, parts[1].strip(), settings=settings)
-        if principal.auth_method == "jwt" and principal.must_change_password:
+        if principal.auth_method in {"jwt", "api_token"} and principal.must_change_password:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Password change required before accessing platform APIs",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
@@ -18,6 +19,7 @@ from sqlalchemy.engine.mock import MockConnection
 from alembic import command as alembic_command
 from api_pilot.core.security import encrypt_secret_value, is_encrypted_secret
 
+logger = logging.getLogger(__name__)
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _PG_MIGRATION_ADVISORY_LOCK_KEY = 6174202601
 _LOCAL_MIGRATION_LOCK = threading.RLock()
@@ -48,6 +50,7 @@ def migration_advisory_lock(target_engine: Engine) -> Iterator[None]:
     if target_engine.dialect.name == "postgresql":
         with target_engine.connect() as lock_conn:
             lock_conn = lock_conn.execution_options(isolation_level="AUTOCOMMIT")
+            lock_conn.execute(text("SET statement_timeout = 0"))
             lock_conn.execute(
                 text("SELECT pg_advisory_lock(:lock_key)"),
                 {"lock_key": _PG_MIGRATION_ADVISORY_LOCK_KEY},
@@ -62,8 +65,16 @@ def migration_advisory_lock(target_engine: Engine) -> Iterator[None]:
                         text("SELECT pg_advisory_unlock(:lock_key)"),
                         {"lock_key": _PG_MIGRATION_ADVISORY_LOCK_KEY},
                     )
+                    with suppress(Exception):
+                        lock_conn.execute(text("RESET statement_timeout"))
                 except Exception:
-                    pass
+                    logger.error(
+                        "Failed to unlock PostgreSQL migration advisory lock; "
+                        "invalidating lock connection to force server-side release",
+                        exc_info=True,
+                    )
+                    with suppress(Exception):
+                        lock_conn.invalidate()
         return
 
     with _LOCAL_MIGRATION_LOCK:

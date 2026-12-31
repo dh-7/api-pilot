@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
+
 ProjectRole = Literal["admin", "maintainer", "viewer"]
 
 
@@ -120,7 +122,7 @@ class UserUpdate(BaseModel):
 class ProjectMemberCreate(BaseModel):
     """Payload to add or update a project RBAC member."""
 
-    user_id: int | None = None
+    user_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
     username: str | None = Field(default=None, max_length=100)
     role: ProjectRole = "maintainer"
 

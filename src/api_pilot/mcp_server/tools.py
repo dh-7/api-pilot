@@ -247,7 +247,7 @@ async def tool_import_or_diff_openapi(
     try:
         pid = _resolve_project_id(client, params.project_id)
         if params.mode == "diff":
-            if params.spec_content is not None:
+            if params.spec_content and params.spec_content.strip():
                 raw = await client.diff_openapi_content(
                     pid,
                     params.spec_content,
@@ -277,7 +277,7 @@ async def tool_import_or_diff_openapi(
                 },
             )
 
-        if params.spec_content is not None:
+        if params.spec_content and params.spec_content.strip():
             raw = await client.import_openapi_content(
                 pid,
                 params.spec_content,

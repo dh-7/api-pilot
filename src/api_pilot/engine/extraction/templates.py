@@ -1313,23 +1313,35 @@ def render_request_spec(
 
 
 def _collect_unresolved(value: Any, seen: list[str]) -> None:
-    """Recursively collect distinct unresolved {{var}} or un-evaluated {{$fn}} placeholders."""
-    if isinstance(value, str):
-        pos = 0
-        while True:
-            span = _find_innermost_placeholder(value[pos:])
-            if span is None:
-                break
-            _rel_s, rel_e, token = span
-            if token and token not in seen:
-                seen.append(token)
-            pos += rel_e
-    elif isinstance(value, list):
-        for item in value:
-            _collect_unresolved(item, seen)
-    elif isinstance(value, dict):
-        for item in value.values():
-            _collect_unresolved(item, seen)
+    """使用显式迭代栈收集未解析的 {{var}}/{{$fn}} 占位符，避免深层嵌套触发 RecursionError。"""
+    stack: list[Any] = [value]
+    visited: set[int] = set()
+    seen_set: set[str] = set(seen)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            pos = 0
+            while True:
+                span = _find_innermost_placeholder(cur[pos:])
+                if span is None:
+                    break
+                _rel_s, rel_e, token = span
+                if token and token not in seen_set:
+                    seen_set.add(token)
+                    seen.append(token)
+                pos += rel_e
+        elif isinstance(cur, list):
+            obj_id = id(cur)
+            if obj_id in visited:
+                continue
+            visited.add(obj_id)
+            stack.extend(reversed(cur))
+        elif isinstance(cur, dict):
+            obj_id = id(cur)
+            if obj_id in visited:
+                continue
+            visited.add(obj_id)
+            stack.extend(reversed(list(cur.values())))
 
 
 def find_unresolved_placeholders(value: Any) -> list[str]:

@@ -116,13 +116,14 @@ def push_har_to_apipilot(
             f"ApiPilot 返回重定向 HTTP {resp.status_code}，为防止 Token 泄露已阻断跳转"
         )
     if resp.status_code >= 400:
+        # 先对完整响应体脱敏再截断，杜绝跨 600 截断边界的凭据前缀残留
         safe_body = str(
             redact_sensitive_payload(
-                resp.text[:600],
+                resp.text,
                 sensitive_values=secrets,
                 mask_sensitive_keys=True,
             )
-        )
+        )[:600]
         raise HarUploadError(f"ApiPilot 拒绝导入 HAR（HTTP {resp.status_code}）: {safe_body}")
 
     try:
@@ -225,13 +226,14 @@ def upload_har_as_mocks(
             f"ApiPilot 返回重定向 HTTP {resp.status_code}，为防止 Token 泄露已阻断跳转"
         )
     if resp.status_code >= 400:
+        # 先对完整响应体脱敏再截断，杜绝跨 600 截断边界的凭据前缀残留
         safe_body = str(
             redact_sensitive_payload(
-                resp.text[:600],
+                resp.text,
                 sensitive_values=secrets,
                 mask_sensitive_keys=True,
             )
-        )
+        )[:600]
         raise HarUploadError(
             f"ApiPilot 拒绝导入 HAR Mock 桩（HTTP {resp.status_code}）: {safe_body}"
         )

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from api_pilot.core.config import get_settings
-from api_pilot.engine.test_executor import execute_run
+from api_pilot.core.sec.redact import redact_inline_secret_text
+from api_pilot.engine.test_executor import execute_run  # noqa: F401  # 兼容既有 monkeypatch 探测
+from api_pilot.services.isolated_executor import run_isolated_executor
 from api_pilot.services.report_exporter import (
     export_run_html_report,
     export_run_junit_xml,
@@ -28,8 +32,54 @@ EXIT_CONFIG_ERROR = 2
 EXIT_TIMEOUT_OR_CANCELLED = 3
 
 
+_DEFAULT_ISOLATED_TIMEOUT_SECONDS = 3600.0
+
+
 class RunTimeoutError(TimeoutError):
     """CLI 本地执行超过 --timeout 时限。"""
+
+
+def _format_cli_error(
+    error: BaseException | str,
+    *,
+    secrets: tuple[str, ...] = (),
+    max_chars: int = 400,
+) -> str:
+    """将 CLI 异常转为简洁单行脱敏文本，避免泄露 traceback 与明文凭据。"""
+    if isinstance(error, BaseException):
+        raw = str(error) or type(error).__name__
+    else:
+        raw = error or "unknown error"
+    cleaned = raw
+    for secret in secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "***")
+    cleaned = redact_inline_secret_text(cleaned)
+    single_line = " ".join(cleaned.split())
+    if len(single_line) > max_chars:
+        single_line = single_line[: max_chars - 3] + "..."
+    return single_line
+
+
+def _run_isolated_sync(payload: dict[str, Any]) -> dict[str, Any]:
+    """同步调用异步隔离执行器，兼容当前线程已存在运行中事件循环的场景。"""
+
+    async def _runner() -> dict[str, Any]:
+        return await run_isolated_executor(
+            payload,
+            timeout_seconds=_DEFAULT_ISOLATED_TIMEOUT_SECONDS,
+        )
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_runner())
+
+    def _run_in_new_loop() -> dict[str, Any]:
+        return asyncio.run(_runner())
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(_run_in_new_loop).result()
 
 
 def _parse_cli_vars(raw_vars: list[str] | None) -> dict[str, Any]:
@@ -53,9 +103,9 @@ def _execute_run_with_timeout(
     *,
     timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """执行测试套件；当指定 --timeout 时在隔离子进程中运行并强杀超时任务。"""
+    """执行测试套件；默认与显式 --timeout 均在隔离子进程中运行，严禁主进程内执行。"""
     if timeout_seconds is None:
-        return execute_run(payload)
+        return _run_isolated_sync(payload)
     if timeout_seconds <= 0:
         raise ValueError("--timeout must be greater than 0")
 

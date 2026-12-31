@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -339,6 +340,42 @@ def validate_case_post_vars(steps: list[PreVarStep]) -> list[PreVarStep]:
         label="post_vars",
         max_steps=MAX_CASE_POST_VARS,
     )
+
+
+def _count_helper_steps(items: Sequence[Any] | None) -> int:
+    count = 0
+    for item in items or ():
+        if isinstance(item, PreVarHelperStep):
+            count += 1
+            continue
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "").strip().lower()
+        if not kind:
+            if "preset" in item and "expr" not in item and "helper" not in item:
+                kind = "preset"
+            elif "helper" in item and "expr" not in item:
+                kind = "helper"
+            else:
+                kind = "expr"
+        if kind == "helper":
+            count += 1
+    return count
+
+
+def validate_combined_case_helper_budget(
+    pre_vars: Sequence[Any] | None,
+    post_vars: Sequence[Any] | None,
+    *,
+    max_calls: int = MAX_HELPER_CALLS_PER_CASE,
+) -> None:
+    """校验单用例 pre_vars 与 post_vars 的 Helper 调用合计不超过单用例上限。"""
+    total_calls = _count_helper_steps(pre_vars) + _count_helper_steps(post_vars)
+    if total_calls > max_calls:
+        raise ValueError(
+            f"Combined pre_vars and post_vars helper calls ({total_calls}) "
+            f"exceeded maximum limit ({max_calls})"
+        )
 
 
 class PreVarPresetConfig(BaseModel):

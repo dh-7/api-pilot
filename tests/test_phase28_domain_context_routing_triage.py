@@ -7,6 +7,7 @@ import io
 import json
 import sqlite3
 import threading
+import time
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -826,14 +827,18 @@ async def test_async_repair_proposal_lifecycle_dedup_and_sync_compat(
     assert sub.json()["job_type"] == "repair_proposal"
 
     final_job: dict[str, Any] = {}
-    for _ in range(40):
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
         detail = await client.get(f"/api/v1/ai-jobs/{job_id}")
         assert detail.status_code == 200
         final_job = detail.json()
         if final_job["status"] in {"completed", "failed", "cancelled"}:
             break
         await asyncio.sleep(0.05)
-    assert final_job["status"] == "completed", final_job
+    assert final_job["status"] == "completed", (
+        f"异步自愈任务未在 15s 内完成，final_job status={final_job['status']}, "
+        f"payload={final_job}"
+    )
     proposal_id = final_job["result_summary"]["proposal_id"]
     assert isinstance(proposal_id, int) and proposal_id > 0
 

@@ -639,7 +639,8 @@ def test_phase15_clone_module_tree_rbac_idor_and_rate_limit(
             json={"env_id": env1["id"], "draft_case": {"request": {"method": "GET", "path": "/x"}}},
             headers=admin_h,
         )
-        assert r1.status_code in {200, 504}
+        assert r1.status_code == 504, r1.text
+        assert "超时" in str(r1.json().get("detail", ""))
         r2 = client.post(
             f"/api/v1/projects/{p1}/cases/debug",
             json={"env_id": env1["id"], "draft_case": {"request": {"method": "GET", "path": "/x"}}},

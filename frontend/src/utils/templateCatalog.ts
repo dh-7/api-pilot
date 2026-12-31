@@ -334,6 +334,7 @@ export interface AvailableVariableItem {
 export function collectPreVarProducedVars(
   steps: PreVarStep[] | undefined,
   env?: EnvironmentRead | null,
+  labelPrefix = '前置变量 (pre_vars)',
 ): Array<{ name: string; label: string }> {
   const out: Array<{ name: string; label: string }> = [];
   const presets = env?.pre_var_presets ?? {};
@@ -359,7 +360,7 @@ export function collectPreVarProducedVars(
       }
     }
   };
-  visitSteps(steps, '前置变量 (pre_vars)');
+  visitSteps(steps, labelPrefix);
   return out;
 }
 
@@ -368,6 +369,8 @@ export function collectAvailableVariables(
   prereqCases: TestCaseRead[] = [],
   currentExtract: ExtractRule[] = [],
   currentPreVars: PreVarStep[] = [],
+  currentPostVars: PreVarStep[] = [],
+  authProfile?: string | null,
 ): AvailableVariableItem[] {
   const seen = new Set<string>();
   const items: AvailableVariableItem[] = [];
@@ -397,6 +400,15 @@ export function collectAvailableVariables(
       const ev = env.auth_config.export_var.trim();
       pushVar(ev, `{{${ev}}}`, 'auth', '环境自动登录');
     }
+    const profileKey = (authProfile ?? '').trim();
+    if (profileKey && env.auth_profiles) {
+      const profileCfg = env.auth_profiles[profileKey];
+      const profileExport =
+        typeof profileCfg?.export_var === 'string' ? profileCfg.export_var.trim() : '';
+      if (profileExport) {
+        pushVar(profileExport, `{{${profileExport}}}`, 'auth', `环境鉴权槽位 (${profileKey})`);
+      }
+    }
     for (const [alias, svcUrl] of Object.entries(env.service_urls || {})) {
       pushVar(`@${alias}`, `@${alias}/`, 'service_url', `微服务路由 (${svcUrl})`);
     }
@@ -410,6 +422,10 @@ export function collectAvailableVariables(
   }
 
   for (const item of collectPreVarProducedVars(currentPreVars, env)) {
+    pushVar(item.name, `{{${item.name}}}`, 'pre_var', item.label);
+  }
+
+  for (const item of collectPreVarProducedVars(currentPostVars, env, '后置变量 (post_vars)')) {
     pushVar(item.name, `{{${item.name}}}`, 'pre_var', item.label);
   }
 

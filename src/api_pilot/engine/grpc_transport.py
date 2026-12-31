@@ -12,13 +12,17 @@ from api_pilot.core.sec.redact import (
     bounded_json_loads,
     redact_sensitive_payload,
 )
-from api_pilot.core.sec.ssrf import SSRFBlockedError, validate_outbound_url
+from api_pilot.core.sec.ssrf import SSRFBlockedError, resolve_and_pin_host_ips
 from api_pilot.specs import grpc_reflection as _grpc_reflection
 from api_pilot.specs.grpc_reflection import (
     GRPC_OPTIONAL_DEPENDENCY_HINT,
     GRPC_OPTIONAL_DEPENDENCY_MISSING,
     GrpcOptionalDependencyError,
 )
+
+
+class GrpcTransportError(ValueError):
+    """gRPC 传输配置错误（如 TLS channel 显式关闭证书校验）。"""
 
 
 def is_grpc_extra_installed() -> bool:
@@ -223,24 +227,40 @@ def execute_grpc_unary_call(
     service: str | None = None,
     payload: Any = None,
     verify_tls: bool = True,
+    use_tls: bool | None = None,
     allow_private_networks: bool = True,
     allowed_target_hosts: tuple[str, ...] = (),
     allowed_hosts: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """执行一次 gRPC Unary 调用；缺依赖时返回结构化错误而不抛出崩溃。"""
-    _ = verify_tls
     started = time.perf_counter()
     raw_metadata = dict(metadata or {})
     safe_metadata = _metadata_to_display(raw_metadata)
     sensitive_values = _sensitive_metadata_values(raw_metadata)
     effective_allowed_hosts = tuple(allowed_target_hosts) + tuple(allowed_hosts or ())
-    channel_target, secure, _host, _port, validation_url = (
+    _channel_target, secure, host, port, _validation_url = (
         _grpc_reflection._parse_grpc_target(target)
     )
-    validate_outbound_url(
-        validation_url,
+    if use_tls:
+        secure = True
+    if secure and not verify_tls:
+        raise GrpcTransportError(
+            "verify_tls=False is not supported with gRPC TLS channels; "
+            "disable TLS or provide trusted CA"
+        )
+    pinned_ips = resolve_and_pin_host_ips(
+        host,
+        port,
         allow_private_networks=allow_private_networks,
         allowed_hosts=effective_allowed_hosts,
+    )
+    pinned_ip = pinned_ips[0]
+    pinned_target = _grpc_reflection._format_pinned_grpc_target(pinned_ip, port)
+    channel_options = _grpc_reflection._build_grpc_channel_options(
+        host=host,
+        port=port,
+        pinned_ip=pinned_ip,
+        secure=secure,
     )
 
     if not is_grpc_extra_installed():
@@ -278,10 +298,12 @@ def execute_grpc_unary_call(
 
     channel: Any = None
     try:
-        if secure:
-            channel = grpc.secure_channel(channel_target, grpc.ssl_channel_credentials())
-        else:
-            channel = grpc.insecure_channel(channel_target)
+        channel = _grpc_reflection._create_grpc_channel(
+            grpc,
+            channel_target=pinned_target,
+            secure=secure,
+            options=channel_options,
+        )
         unary_rpc = channel.unary_unary(
             full_method,
             request_serializer=lambda raw: raw,
@@ -391,6 +413,7 @@ __all__ = [
     "GRPC_OPTIONAL_DEPENDENCY_HINT",
     "GRPC_OPTIONAL_DEPENDENCY_MISSING",
     "GrpcOptionalDependencyError",
+    "GrpcTransportError",
     "SSRFBlockedError",
     "execute_grpc_unary_call",
     "is_grpc_extra_installed",

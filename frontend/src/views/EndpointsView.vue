@@ -1,11 +1,13 @@
 <script lang="ts">
-import { computed as vueComputed, ref as vueRef } from 'vue';
+import { computed as vueComputed, ref as vueRef, type Ref } from 'vue';
 import { extractApiErrorMessage as extractEndpointDomainErrorMessage } from '@/api/client';
 import type {
   DomainContextBudgetPreview as DomainContextBudgetPreviewRecord,
   DomainContextSpec as DomainContextSpecRecord,
   EndpointDomainContextRead as EndpointDomainContextReadRecord,
   EndpointRead as EndpointReadRecord,
+  EnvironmentRead as EnvironmentReadRecord,
+  ProjectCoverageReport as ProjectCoverageReportRecord,
 } from '@/api/types';
 import {
   cloneDomainContext as cloneEndpointDomainContext,
@@ -137,6 +139,93 @@ export function createEndpointDomainDrawerGuard(deps: EndpointDomainDrawerDeps) 
     handleSaveEndpointDomainContext: handleSave,
   };
 }
+
+export interface EndpointsRequestControllerDeps {
+  getPid: () => number;
+  getProjectCoverage: (pid: number) => Promise<ProjectCoverageReportRecord>;
+  listEnvironments: (pid: number) => Promise<EnvironmentReadRecord[]>;
+  onCoverageError?: (error: unknown) => void;
+}
+
+export interface EndpointsRequestController {
+  coverageModalVisible: Ref<boolean>;
+  coverageLoading: Ref<boolean>;
+  projectCoverage: Ref<ProjectCoverageReportRecord | null>;
+  environments: Ref<EnvironmentReadRecord[]>;
+  openProjectCoverageModal: () => Promise<void>;
+  loadEnvironmentsData: () => Promise<void>;
+  resetForProjectChange: () => void;
+}
+
+/**
+ * 端点视图请求守卫控制器：覆盖率弹窗预加载与环境列表分别以递增序号 + 目标项目 ID 双重校验，
+ * 仅最新请求可写入数据、弹出错误或关闭 loading；切项目立即关闭弹窗并作废在途请求。
+ */
+export function createEndpointsRequestController(
+  deps: EndpointsRequestControllerDeps,
+): EndpointsRequestController {
+  const coverageModalVisible = vueRef(false);
+  const coverageLoading = vueRef(false);
+  const projectCoverage = vueRef<ProjectCoverageReportRecord | null>(null);
+  const environments = vueRef<EnvironmentReadRecord[]>([]);
+  let coverageReqSeq = 0;
+  let envReqSeq = 0;
+
+  async function openProjectCoverageModal(): Promise<void> {
+    const targetPid = deps.getPid();
+    const seq = ++coverageReqSeq;
+    coverageModalVisible.value = true;
+    coverageLoading.value = true;
+    try {
+      const report = await deps.getProjectCoverage(targetPid);
+      if (seq !== coverageReqSeq || deps.getPid() !== targetPid) return;
+      projectCoverage.value = report;
+    } catch (error) {
+      if (seq !== coverageReqSeq || deps.getPid() !== targetPid) return;
+      deps.onCoverageError?.(error);
+    } finally {
+      if (seq === coverageReqSeq && deps.getPid() === targetPid) {
+        coverageLoading.value = false;
+      }
+    }
+  }
+
+  async function loadEnvironmentsData(): Promise<void> {
+    const targetPid = deps.getPid();
+    if (!Number.isInteger(targetPid) || targetPid <= 0) {
+      environments.value = [];
+      return;
+    }
+    const seq = ++envReqSeq;
+    try {
+      const list = await deps.listEnvironments(targetPid);
+      if (seq !== envReqSeq || deps.getPid() !== targetPid) return;
+      environments.value = list;
+    } catch {
+      if (seq !== envReqSeq || deps.getPid() !== targetPid) return;
+      environments.value = [];
+    }
+  }
+
+  function resetForProjectChange(): void {
+    coverageReqSeq += 1;
+    envReqSeq += 1;
+    coverageModalVisible.value = false;
+    coverageLoading.value = false;
+    projectCoverage.value = null;
+    environments.value = [];
+  }
+
+  return {
+    coverageModalVisible,
+    coverageLoading,
+    projectCoverage,
+    environments,
+    openProjectCoverageModal,
+    loadEnvironmentsData,
+    resetForProjectChange,
+  };
+}
 </script>
 
 <script setup lang="ts">
@@ -188,9 +277,7 @@ import { listLlmConfigs } from '@/api/llmConfigs';
 import type {
   EndpointCoverageReport,
   EndpointRead,
-  EnvironmentRead,
   LLMConfigRead,
-  ProjectCoverageReport,
   TestCaseCreate,
 } from '@/api/types';
 import CaseFormDrawer from '@/components/cases/CaseFormDrawer.vue';
@@ -223,7 +310,20 @@ const endpoints = ref<EndpointRead[]>([]);
 const wizardEndpoints = ref<EndpointRead[]>([]);
 const checkedRowKeys = ref<number[]>([]);
 const llmConfigs = ref<LLMConfigRead[]>([]);
-const environments = ref<EnvironmentRead[]>([]);
+const {
+  coverageModalVisible,
+  coverageLoading,
+  projectCoverage,
+  environments,
+  openProjectCoverageModal,
+  loadEnvironmentsData,
+  resetForProjectChange: resetEndpointsRequestController,
+} = createEndpointsRequestController({
+  getPid: () => pid.value,
+  getProjectCoverage,
+  listEnvironments,
+  onCoverageError: (error) => message.error(extractApiErrorMessage(error)),
+});
 
 const { pagination, loading, offset, clampPageIfOutOfRange, bindHandlers } = useTablePage();
 const { runAction } = useAsyncAction(message);
@@ -280,10 +380,6 @@ const genModalVisible = ref(false);
 const genTargetEndpoint = ref<EndpointRead | null>(null);
 
 const batchModalVisible = ref(false);
-
-const coverageModalVisible = ref(false);
-const coverageLoading = ref(false);
-const projectCoverage = ref<ProjectCoverageReport | null>(null);
 const endpointCoveragePreview = ref<EndpointCoverageReport | null>(null);
 
 const flowWizardVisible = ref(false);
@@ -332,6 +428,8 @@ function handleToolSelect(key: string): void {
 
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
 let endpointsLoadSeq = 0;
+let coveragePreviewSeq = 0;
+let flowEndpointsSeq = 0;
 let suppressSearchWatch = false;
 
 function clearSearchDebounce(): void {
@@ -402,13 +500,18 @@ function resetFilters(): void {
 const { handlePageChange, handlePageSizeChange } = bindHandlers(loadEndpointsData);
 
 async function openFlowWizard(): Promise<void> {
+  const targetPid = pid.value;
+  const seq = ++flowEndpointsSeq;
   wizardEndpoints.value = endpoints.value;
   flowWizardVisible.value = true;
-  if (pagination.itemCount > endpoints.value.length && Number.isInteger(pid.value) && pid.value > 0) {
+  if (pagination.itemCount > endpoints.value.length && Number.isInteger(targetPid) && targetPid > 0) {
     try {
-      wizardEndpoints.value = await listEndpoints(pid.value);
+      const all = await listEndpoints(targetPid);
+      if (seq !== flowEndpointsSeq || pid.value !== targetPid) return;
+      wizardEndpoints.value = all;
     } catch {
-      // 回退当前页接口列表
+      if (seq !== flowEndpointsSeq || pid.value !== targetPid) return;
+      message.warning('全量接口加载失败，当前仅基于当前页接口生成串联流程');
     }
   }
 }
@@ -418,18 +521,6 @@ async function loadLlmList(): Promise<void> {
     llmConfigs.value = await listLlmConfigs();
   } catch {
     llmConfigs.value = [];
-  }
-}
-
-async function loadEnvironmentsData(): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) {
-    environments.value = [];
-    return;
-  }
-  try {
-    environments.value = await listEnvironments(pid.value);
-  } catch {
-    environments.value = [];
   }
 }
 
@@ -461,14 +552,22 @@ function openDetailDrawer(ep: EndpointRead): void {
 }
 
 function openGenerateModal(ep: EndpointRead): void {
+  const seq = ++coveragePreviewSeq;
+  const targetEndpointId = ep.id;
   genTargetEndpoint.value = ep;
   endpointCoveragePreview.value = null;
   genModalVisible.value = true;
+  const isCurrentPreviewTarget = (): boolean =>
+    seq === coveragePreviewSeq &&
+    genModalVisible.value &&
+    genTargetEndpoint.value?.id === targetEndpointId;
   void getEndpointCoveragePreview(ep.id)
     .then((rep) => {
+      if (!isCurrentPreviewTarget()) return;
       endpointCoveragePreview.value = rep;
     })
     .catch(() => {
+      if (!isCurrentPreviewTarget()) return;
       endpointCoveragePreview.value = null;
     });
 }
@@ -479,18 +578,6 @@ function openBatchModal(): void {
     return;
   }
   batchModalVisible.value = true;
-}
-
-async function openProjectCoverageModal(): Promise<void> {
-  coverageModalVisible.value = true;
-  coverageLoading.value = true;
-  try {
-    projectCoverage.value = await getProjectCoverage(pid.value);
-  } catch (error) {
-    message.error(extractApiErrorMessage(error));
-  } finally {
-    coverageLoading.value = false;
-  }
 }
 
 const columns = computed<DataTableColumns<EndpointRead>>(() => [
@@ -606,8 +693,16 @@ watch(
 
 watch(pid, () => {
   clearSearchDebounce();
-  checkedRowKeys.value = [];
+  resetEndpointsRequestController();
+  coveragePreviewSeq += 1;
+  flowEndpointsSeq += 1;
+  genModalVisible.value = false;
+  flowWizardVisible.value = false;
+  importCenterVisible.value = false;
   mockDrawerVisible.value = false;
+  endpointCoveragePreview.value = null;
+  wizardEndpoints.value = [];
+  checkedRowKeys.value = [];
   suppressSearchWatch = true;
   filterMethod.value = null;
   filterTag.value = '';

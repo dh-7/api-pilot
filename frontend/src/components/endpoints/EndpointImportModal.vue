@@ -1,3 +1,48 @@
+<script lang="ts">
+export interface DeprecatedImportOptions {
+  sync_deprecated: boolean;
+  remove_deprecated: boolean;
+}
+
+export type DeprecatedOptionField = 'sync_deprecated' | 'remove_deprecated';
+
+export const REMOVE_DEPRECATED_WARNING =
+  '直接删除已移除接口会导致关联用例的 endpoint_id 被置空且不可恢复';
+
+/** 废弃标记与破坏性删除互斥联动：开启任一开关时自动关闭另一个。 */
+export function resolveDeprecatedToggle(
+  current: DeprecatedImportOptions,
+  field: DeprecatedOptionField,
+  nextValue: boolean,
+): DeprecatedImportOptions {
+  if (field === 'remove_deprecated') {
+    return {
+      sync_deprecated: nextValue ? false : current.sync_deprecated,
+      remove_deprecated: nextValue,
+    };
+  }
+  return {
+    sync_deprecated: nextValue,
+    remove_deprecated: nextValue ? false : current.remove_deprecated,
+  };
+}
+
+/** 仅当开启直接删除已废弃接口时才需要二次确认。 */
+export function shouldConfirmRemoveDeprecated(options: DeprecatedImportOptions): boolean {
+  return options.remove_deprecated;
+}
+
+/** 弹窗开闭或导入完成后复位破坏性开关，同时恢复默认的安全同步标记。 */
+export function resetDeprecatedOptions(
+  options: DeprecatedImportOptions,
+): DeprecatedImportOptions {
+  return {
+    sync_deprecated: options.remove_deprecated ? true : options.sync_deprecated,
+    remove_deprecated: false,
+  };
+}
+</script>
+
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue';
 import {
@@ -13,6 +58,7 @@ import {
   NTabs,
   NTag,
   NUpload,
+  useDialog,
   useMessage,
   type UploadCustomRequestOptions,
 } from 'naive-ui';
@@ -45,7 +91,9 @@ const emit = defineEmits<{
 }>();
 
 const message = useMessage();
+const dialog = useDialog();
 const { runAction } = useAsyncAction(message);
+const removeDeprecatedWarning = REMOVE_DEPRECATED_WARNING;
 const activeTab = ref<'url' | 'graphql' | 'curl' | 'postman' | 'har'>('url');
 
 const urlForm = reactive({
@@ -63,6 +111,7 @@ watch(
     if (visible) {
       diffPreview.value = null;
     }
+    resetUrlDeprecatedOptions();
   },
 );
 
@@ -107,12 +156,64 @@ watch(
     if (visible) {
       graphqlDiffPreview.value = null;
     }
+    resetGraphqlDeprecatedOptions();
   },
 );
+
+function applyUrlDeprecatedToggle(field: DeprecatedOptionField, value: boolean): void {
+  const next = resolveDeprecatedToggle(urlForm, field, value);
+  urlForm.sync_deprecated = next.sync_deprecated;
+  urlForm.remove_deprecated = next.remove_deprecated;
+}
+
+function applyGraphqlDeprecatedToggle(field: DeprecatedOptionField, value: boolean): void {
+  const next = resolveDeprecatedToggle(graphqlForm, field, value);
+  graphqlForm.sync_deprecated = next.sync_deprecated;
+  graphqlForm.remove_deprecated = next.remove_deprecated;
+}
+
+function resetUrlDeprecatedOptions(): void {
+  const next = resetDeprecatedOptions(urlForm);
+  urlForm.sync_deprecated = next.sync_deprecated;
+  urlForm.remove_deprecated = false;
+}
+
+function resetGraphqlDeprecatedOptions(): void {
+  const next = resetDeprecatedOptions(graphqlForm);
+  graphqlForm.sync_deprecated = next.sync_deprecated;
+  graphqlForm.remove_deprecated = false;
+}
+
+async function confirmRemoveDeprecated(options: DeprecatedImportOptions): Promise<boolean> {
+  if (!shouldConfirmRemoveDeprecated(options)) return true;
+  return new Promise<boolean>((resolve) => {
+    dialog.warning({
+      title: '确认直接删除已废弃接口',
+      content: `${removeDeprecatedWarning}。此操作不可恢复，确认继续导入吗？`,
+      positiveText: '确认删除并导入',
+      negativeText: '取消',
+      onPositiveClick: () => {
+        resolve(true);
+      },
+      onNegativeClick: () => {
+        resolve(false);
+      },
+      onClose: () => {
+        resolve(false);
+      },
+      onMaskClick: () => {
+        resolve(false);
+      },
+    });
+  });
+}
 
 async function handleImportGraphqlUrl(): Promise<void> {
   if (!graphqlForm.url.trim()) {
     message.warning('请输入 GraphQL 端点 URL');
+    return;
+  }
+  if (!(await confirmRemoveDeprecated(graphqlForm))) {
     return;
   }
   await runAction(async () => {
@@ -125,6 +226,7 @@ async function handleImportGraphqlUrl(): Promise<void> {
     message.success(
       `GraphQL Introspection 导入完成：共 ${res.total} 个操作（新增 ${res.created}，更新 ${res.updated}）`,
     );
+    resetGraphqlDeprecatedOptions();
     emit('update:show', false);
     emit('imported');
   }, { loadingRef: graphqlImporting });
@@ -149,6 +251,9 @@ async function handleImportGraphqlText(): Promise<void> {
     message.warning('请粘贴 GraphQL Introspection JSON 或 SDL 文本');
     return;
   }
+  if (!(await confirmRemoveDeprecated(graphqlForm))) {
+    return;
+  }
   await runAction(async () => {
     const res = await importGraphQLText(props.projectId, {
       schema_text: graphqlForm.schema_text,
@@ -161,6 +266,7 @@ async function handleImportGraphqlText(): Promise<void> {
     );
     graphqlForm.schema_text = '';
     graphqlDiffPreview.value = null;
+    resetGraphqlDeprecatedOptions();
     emit('update:show', false);
     emit('imported');
   }, { loadingRef: graphqlImporting });
@@ -169,6 +275,10 @@ async function handleImportGraphqlText(): Promise<void> {
 async function handleGraphqlFileUpload(options: UploadCustomRequestOptions): Promise<void> {
   const file = options.file.file;
   if (!file) {
+    options.onError();
+    return;
+  }
+  if (!(await confirmRemoveDeprecated(graphqlForm))) {
     options.onError();
     return;
   }
@@ -181,6 +291,7 @@ async function handleGraphqlFileUpload(options: UploadCustomRequestOptions): Pro
     message.success(
       `GraphQL 文件导入完成：共 ${res.total} 个操作（新增 ${res.created}，更新 ${res.updated}）`,
     );
+    resetGraphqlDeprecatedOptions();
     emit('update:show', false);
     emit('imported');
     options.onFinish();
@@ -222,6 +333,9 @@ async function handleImportOpenApiUrl(): Promise<void> {
     message.warning('请输入 Swagger / OpenAPI URL');
     return;
   }
+  if (!(await confirmRemoveDeprecated(urlForm))) {
+    return;
+  }
   await runAction(async () => {
     const res = await importOpenApiUrl(props.projectId, {
       url: urlForm.url.trim(),
@@ -232,6 +346,7 @@ async function handleImportOpenApiUrl(): Promise<void> {
       `URL 同步完成：共 ${res.total} 个（新增 ${res.created}，更新 ${res.updated}，废弃 ${res.deprecated ?? 0}，删除 ${res.removed ?? 0}）`,
     );
     diffPreview.value = null;
+    resetUrlDeprecatedOptions();
     emit('update:show', false);
     emit('imported');
   }, { loadingRef: urlImporting });
@@ -325,11 +440,25 @@ async function handleHarUpload(options: UploadCustomRequestOptions): Promise<voi
             />
           </NFormItem>
           <NSpace :size="16" align="center" style="margin-bottom: 12px">
-            <NSwitch v-model:value="urlForm.sync_deprecated" />
+            <NSwitch
+              :value="urlForm.sync_deprecated"
+              @update:value="(value: boolean) => applyUrlDeprecatedToggle('sync_deprecated', value)"
+            />
             <span>标记文档中已移除的接口为「已废弃」</span>
-            <NSwitch v-model:value="urlForm.remove_deprecated" />
+            <NSwitch
+              :value="urlForm.remove_deprecated"
+              @update:value="(value: boolean) => applyUrlDeprecatedToggle('remove_deprecated', value)"
+            />
             <span>直接删除已废弃接口</span>
           </NSpace>
+          <NAlert
+            v-if="urlForm.remove_deprecated"
+            type="error"
+            title="高危操作：直接删除已废弃接口"
+            style="margin-bottom: 12px"
+          >
+            {{ removeDeprecatedWarning }}
+          </NAlert>
           <NSpace :size="8">
             <NButton :loading="urlDiffLoading" @click="handleDiffOpenApiUrl">差量对比预览</NButton>
             <NButton type="primary" :loading="urlImporting" @click="handleImportOpenApiUrl">
@@ -449,11 +578,25 @@ async function handleHarUpload(options: UploadCustomRequestOptions): Promise<voi
           </NFormItem>
 
           <NSpace :size="16" align="center" style="margin-bottom: 12px">
-            <NSwitch v-model:value="graphqlForm.sync_deprecated" />
+            <NSwitch
+              :value="graphqlForm.sync_deprecated"
+              @update:value="(value: boolean) => applyGraphqlDeprecatedToggle('sync_deprecated', value)"
+            />
             <span>标记已移除操作为「已废弃」</span>
-            <NSwitch v-model:value="graphqlForm.remove_deprecated" />
+            <NSwitch
+              :value="graphqlForm.remove_deprecated"
+              @update:value="(value: boolean) => applyGraphqlDeprecatedToggle('remove_deprecated', value)"
+            />
             <span>直接删除已废弃操作</span>
           </NSpace>
+          <NAlert
+            v-if="graphqlForm.remove_deprecated"
+            type="error"
+            title="高危操作：直接删除已废弃操作"
+            style="margin-bottom: 12px"
+          >
+            {{ removeDeprecatedWarning }}
+          </NAlert>
 
           <NSpace :size="8" wrap>
             <NButton :loading="graphqlDiffLoading" @click="handleDiffGraphqlText">

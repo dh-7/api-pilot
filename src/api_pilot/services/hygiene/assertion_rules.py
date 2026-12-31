@@ -449,9 +449,15 @@ def _apply_h13_no_body_status_guard(
             removed.append("json_schema")
             continue
         if rule.type in _BODY_JSONPATH_ASSERTION_TYPES:
-            if rule.type == "jsonpath_exists" and rule.expected is False:
-                kept.append(rule)
-                continue
+            if rule.type == "jsonpath_exists":
+                # 与 H14 共用解析口径，确保 "false"/"0"/0 不会被提前剥离（H14 随后规范为 bool）
+                try:
+                    expects_absent = _parse_exists_expected(rule.expected) is False
+                except ValueError:
+                    expects_absent = False
+                if expects_absent:
+                    kept.append(rule)
+                    continue
             removed.append(f"{rule.type}({rule.target})")
             continue
         if strictly_no_body and rule.type in {"body_contains", "repeat_consistent_jsonpath"}:
@@ -500,7 +506,12 @@ def _apply_h14_exists_expected_normalize(
             if isinstance(rule.expected, str) and "{{" in rule.expected:
                 new_assertions.append(rule)
                 continue
-            normalized = _parse_exists_expected(rule.expected)
+            try:
+                normalized = _parse_exists_expected(rule.expected)
+            except ValueError:
+                # 非法布尔字面量保留原值，交由后续校验阶段拦截，避免卫生管线崩溃
+                new_assertions.append(rule)
+                continue
             new_assertions.append(rule.model_copy(update={"expected": normalized}))
             changed = True
             warnings.append(
@@ -774,8 +785,14 @@ def _has_graphql_errors_absent_assertion(spec: TestCaseSpec) -> bool:
         tgt = (rule.target or "").strip()
         if tgt not in {"$.errors", "$['errors']", '$["errors"]'}:
             continue
-        if rule.type == "jsonpath_exists" and _parse_exists_expected(rule.expected) is False:
-            return True
+        if rule.type == "jsonpath_exists":
+            try:
+                expects_absent = _parse_exists_expected(rule.expected) is False
+            except ValueError:
+                # 模板/非法布尔值无法判定为“明确不存在”，视为已有守卫避免重复改写
+                return True
+            if expects_absent:
+                return True
         if rule.type == "jsonpath_len_eq" and rule.expected == 0:
             return True
     return False
@@ -785,10 +802,144 @@ def _has_graphql_errors_check_assertion(spec: TestCaseSpec) -> bool:
     for rule in spec.assertions:
         tgt = (rule.target or "").strip()
         if tgt.startswith(("$.errors", "$['errors']", '$["errors"]')):
-            if rule.type == "jsonpath_exists" and _parse_exists_expected(rule.expected) is False:
-                continue
+            if rule.type == "jsonpath_exists":
+                try:
+                    expects_absent = _parse_exists_expected(rule.expected) is False
+                except ValueError:
+                    # 模板/非法布尔值视为已有校验，避免追加重复断言或崩溃
+                    return True
+                if expects_absent:
+                    continue
             return True
     return False
+
+
+def _ddt_row_is_success_only(row: dict[str, Any]) -> bool:
+    raw_status = row.get("expected_status")
+    if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+        return 200 <= raw_status < 300
+    if isinstance(raw_status, list) and raw_status:
+        codes = [
+            int(c) for c in raw_status
+            if isinstance(c, int) and not isinstance(c, bool)
+        ]
+        return bool(codes) and all(200 <= code < 300 for code in codes)
+    return False
+
+
+def _ddt_has_normal_rows(spec: TestCaseSpec) -> bool:
+    """判断 DDT 用例是否混入正向/合法临界成功行（此类行不应统一断言 $.errors）。"""
+    probe_points: list[str] = []
+    for row in spec.parameters or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("probe_point") is not None:
+            probe_points.append(str(row.get("probe_point")))
+        row_name = str(row.get("row_name") or "")
+        if "OnPoint" in row_name or "合法" in row_name:
+            return True
+        if _ddt_row_is_success_only(row):
+            return True
+    probe_points.extend(str(pt) for pt in spec.coverage_points or [])
+    return any(
+        pp.startswith(("positive:", "boundary:on_point:")) or ":on_point:" in pp
+        for pp in probe_points
+    )
+
+
+def _ddt_status_200_compat(
+    spec: TestCaseSpec, expected_codes: list[int]
+) -> tuple[bool, bool]:
+    """返回 (任一行允许 200, 全部行均允许 200)；用于判断能否统一断言 $.errors。"""
+    if expected_codes:
+        allows = 200 in expected_codes
+        return allows, allows
+    row_lists: list[list[int]] = []
+    for row in spec.parameters or []:
+        if not isinstance(row, dict):
+            continue
+        raw_status = row.get("expected_status")
+        if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+            row_lists.append([raw_status])
+        elif isinstance(raw_status, list):
+            codes = [
+                int(c) for c in raw_status
+                if isinstance(c, int) and not isinstance(c, bool)
+            ]
+            if codes:
+                row_lists.append(codes)
+    if not row_lists:
+        return True, True
+    return (
+        any(200 in codes for codes in row_lists),
+        all(200 in codes for codes in row_lists),
+    )
+
+
+def _apply_h20_graphql_ddt_guard(
+    spec: TestCaseSpec,
+) -> tuple[TestCaseSpec, list[HygieneWarning]]:
+    """H20 DDT 分支：纯负向 GraphQL DDT 补齐 $.errors 校验，混合成功行仅给出引导告警。"""
+    expected_codes = _extract_expected_status_codes(spec)
+    any_200, all_allow_200 = _ddt_status_200_compat(spec, expected_codes)
+    if not any_200:
+        return spec, []
+    if _has_graphql_errors_check_assertion(spec):
+        return spec, []
+
+    warnings: list[HygieneWarning] = []
+    if _ddt_has_normal_rows(spec) or not all_allow_200:
+        warnings.append(
+            HygieneWarning(
+                rule="H20_graphql_errors_guard",
+                case_code=spec.case_code,
+                case_name=spec.name,
+                message=(
+                    "GraphQL 异常/边界 DDT 用例混入正常成功行或状态码非全量兼容 200，"
+                    "无法统一断言 $.errors；建议拆分纯负向 DDT 并补充 $.errors 校验"
+                ),
+                auto_fixed=False,
+            )
+        )
+        return spec, warnings
+
+    base_assertions: list[AssertionRule] = []
+    for rule in spec.assertions:
+        if (
+            rule.type == "jsonpath_exists"
+            and (rule.target or "").strip() in {"$.errors", "$['errors']", '$["errors"]'}
+        ):
+            try:
+                expects_absent = _parse_exists_expected(rule.expected) is False
+            except ValueError:
+                # 模板/非法布尔值保留原断言，交由校验阶段拦截
+                expects_absent = False
+            if expects_absent:
+                continue
+        base_assertions.append(rule)
+    new_assertions = [
+        *base_assertions,
+        AssertionRule(type="jsonpath_exists", target="$.errors", expected=True),
+    ]
+    candidate = spec.model_copy(update={"assertions": new_assertions})
+    checked, ok = _validate_or_rollback(
+        spec, candidate, rule="H20_graphql_errors_guard", warnings=warnings
+    )
+    if not ok:
+        return spec, warnings
+    warnings.append(
+        HygieneWarning(
+            rule="H20_graphql_errors_guard",
+            case_code=spec.case_code,
+            case_name=spec.name,
+            message=(
+                "GraphQL 纯负向 DDT 用例允许 HTTP 200 但缺失 $.errors 校验，"
+                "已自动补充 jsonpath_exists($.errors, true)"
+            ),
+            auto_fixed=True,
+        )
+    )
+    return checked, warnings
 
 
 def _apply_h20_graphql_errors_guard(
@@ -796,7 +947,12 @@ def _apply_h20_graphql_errors_guard(
     endpoint: ApiEndpoint | None,
 ) -> tuple[TestCaseSpec, list[HygieneWarning]]:
     """H20：GraphQL 正向用例自动补齐 $.errors 不存在校验，负向/安全 200 用例校验错误结构。"""
-    if spec.parameters or spec.data_file:
+    is_ddt = bool(spec.parameters or spec.data_file)
+    if is_ddt:
+        if not _is_graphql_case(spec, endpoint):
+            return spec, []
+        if spec.case_type in {"negative", "boundary", "security"}:
+            return _apply_h20_graphql_ddt_guard(spec)
         return spec, []
     if not _is_graphql_case(spec, endpoint):
         return spec, []

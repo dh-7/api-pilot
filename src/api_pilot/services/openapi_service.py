@@ -1,15 +1,17 @@
 """Service layer for importing OpenAPI/Swagger specs, diff sync, and querying endpoint assets."""
 
 import asyncio
+import json
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
-from sqlalchemy import func, or_, select
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from api_pilot.core.config import get_settings
+from api_pilot.core.sec.redact import mask_url_userinfo, redact_inline_secret_text
 from api_pilot.core.security import (
     SSRFBlockedError,
     UploadSizeExceededError,
@@ -45,6 +47,24 @@ class OpenAPIUrlFetchError(RuntimeError):
     """Raised when fetching an OpenAPI/Swagger document from a remote URL fails."""
 
 
+def _sanitize_url_for_error(raw_url: str) -> str:
+    """剥离报错信息中的 URL userinfo 并脱敏内联查询凭据，防止通过 400 detail 回显。"""
+    parsed = urlsplit(raw_url)
+    if parsed.scheme and parsed.hostname:
+        host = parsed.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        netloc = f"{host}:{port}" if port is not None else host
+        stripped = urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, ""))
+    else:
+        stripped = mask_url_userinfo(raw_url) or ""
+    return redact_inline_secret_text(stripped)
+
+
 @dataclass(slots=True)
 class EndpointUpsertSummary:
     """Result returned after idempotently upserting parsed OpenAPI endpoints."""
@@ -67,6 +87,7 @@ async def fetch_openapi_from_url(
 ) -> bytes:
     """Fetch a remote OpenAPI/Swagger JSON or YAML document over HTTP(S) with SSRF guards."""
     cleaned = url.strip()
+    safe_url = _sanitize_url_for_error(cleaned)
     effective_hosts = (
         allowed_hosts
         if allowed_hosts is not None
@@ -82,16 +103,19 @@ async def fetch_openapi_from_url(
             max_response_bytes=max_response_bytes,
         )
     except (SSRFBlockedError, UploadSizeExceededError) as exc:
-        raise OpenAPIUrlFetchError(str(exc)) from exc
+        raise OpenAPIUrlFetchError(redact_inline_secret_text(str(exc))) from exc
     except httpx.HTTPError as exc:
-        raise OpenAPIUrlFetchError(f"Failed to fetch OpenAPI URL '{cleaned}': {exc}") from exc
+        safe_exc = redact_inline_secret_text(str(exc))
+        raise OpenAPIUrlFetchError(
+            f"Failed to fetch OpenAPI URL '{safe_url}': {safe_exc}"
+        ) from exc
 
     if status_code >= 400:
         raise OpenAPIUrlFetchError(
-            f"OpenAPI URL '{cleaned}' returned HTTP {status_code}"
+            f"OpenAPI URL '{safe_url}' returned HTTP {status_code}"
         )
     if not content or not content.strip():
-        raise OpenAPIUrlFetchError(f"OpenAPI URL '{cleaned}' returned an empty body")
+        raise OpenAPIUrlFetchError(f"OpenAPI URL '{safe_url}' returned an empty body")
     return content
 
 
@@ -320,11 +344,14 @@ async def fetch_graphql_introspection_from_url(
 ) -> bytes:
     """通过 SSRF IP Pinning 向远端 GraphQL 端点发送标准 Introspection POST 查询。"""
     cleaned = url.strip()
+    safe_url = _sanitize_url_for_error(cleaned)
     effective_hosts = (
         allowed_hosts
         if allowed_hosts is not None
         else parse_csv_list(get_settings().allowed_target_hosts)
     )
+    status_code: int | None = None
+    content: bytes = b""
     try:
         current_url = await validate_outbound_url_async(
             cleaned,
@@ -357,7 +384,10 @@ async def fetch_graphql_introspection_from_url(
                     if resp.status_code in {307, 308}:
                         location = resp.headers.get("location")
                         if not location:
-                            break
+                            raise OpenAPIUrlFetchError(
+                                f"Upstream returned HTTP {resp.status_code} redirect "
+                                "without Location header"
+                            )
                         next_url = await validate_outbound_url_async(
                             urljoin(current_url, location.strip()),
                             allow_private_networks=allow_private_networks,
@@ -384,20 +414,23 @@ async def fetch_graphql_introspection_from_url(
                     content = b"".join(chunks)
                     break
             else:
-                raise SSRFBlockedError(f"Too many redirects while introspecting {cleaned!r}")
+                raise SSRFBlockedError(f"Too many redirects while introspecting {safe_url!r}")
     except (SSRFBlockedError, UploadSizeExceededError) as exc:
-        raise OpenAPIUrlFetchError(str(exc)) from exc
+        raise OpenAPIUrlFetchError(redact_inline_secret_text(str(exc))) from exc
     except httpx.HTTPError as exc:
+        safe_exc = redact_inline_secret_text(str(exc))
         raise OpenAPIUrlFetchError(
-            f"Failed to fetch GraphQL Introspection from '{cleaned}': {exc}"
+            f"Failed to fetch GraphQL Introspection from '{safe_url}': {safe_exc}"
         ) from exc
 
+    if status_code is None:
+        raise OpenAPIUrlFetchError("Failed to fetch GraphQL introspection response")
     if status_code >= 400:
         raise OpenAPIUrlFetchError(
-            f"GraphQL endpoint '{cleaned}' returned HTTP {status_code}"
+            f"GraphQL endpoint '{safe_url}' returned HTTP {status_code}"
         )
     if not content or not content.strip():
-        raise OpenAPIUrlFetchError(f"GraphQL endpoint '{cleaned}' returned an empty body")
+        raise OpenAPIUrlFetchError(f"GraphQL endpoint '{safe_url}' returned an empty body")
     return content
 
 
@@ -560,8 +593,8 @@ def upsert_parsed_endpoints(
                 existing.response_schema = item.response_schema
                 existing.contract_hash = item.contract_hash
                 existing.contract_version = item.contract_version
-            existing.is_deprecated = False
-            existing.is_spec_deprecated = item.is_spec_deprecated
+                existing.is_deprecated = False
+                existing.is_spec_deprecated = item.is_spec_deprecated
             if key not in processed_by_key:
                 updated += 1
             processed_by_key[key] = existing
@@ -637,6 +670,24 @@ def list_project_endpoints(
     return items
 
 
+def _escape_like(value: str, *, escape_char: str = "\\") -> str:
+    """转义 LIKE 通配符，防止用户输入放大模糊匹配扫描范围。"""
+    return (
+        value.replace(escape_char, escape_char * 2)
+        .replace("%", f"{escape_char}%")
+        .replace("_", f"{escape_char}_")
+    )
+
+
+def _tag_coarse_patterns(target_tag: str) -> list[tuple[str, str]]:
+    """生成标签粗筛 LIKE 模式，兼容 SQLite JSON 序列化对非 ASCII 的 \\uXXXX 转义。"""
+    patterns: list[tuple[str, str]] = [(f"%{_escape_like(target_tag)}%", "\\")]
+    json_escaped = json.dumps(target_tag, ensure_ascii=True)[1:-1]
+    if json_escaped != target_tag:
+        patterns.append((f"%{_escape_like(json_escaped, escape_char='!')}%", "!"))
+    return patterns
+
+
 def list_project_endpoints_paginated(
     db: Session,
     project_id: int,
@@ -652,12 +703,12 @@ def list_project_endpoints_paginated(
     if method is not None and method.strip():
         filters.append(ApiEndpoint.method == method.strip().upper())
     if keyword is not None and keyword.strip():
-        pattern = f"%{keyword.strip()}%"
+        pattern = f"%{_escape_like(keyword.strip())}%"
         filters.append(
             or_(
-                ApiEndpoint.path.ilike(pattern),
-                ApiEndpoint.summary.ilike(pattern),
-                ApiEndpoint.description.ilike(pattern),
+                ApiEndpoint.path.ilike(pattern, escape="\\"),
+                ApiEndpoint.summary.ilike(pattern, escape="\\"),
+                ApiEndpoint.description.ilike(pattern, escape="\\"),
             )
         )
 
@@ -665,8 +716,15 @@ def list_project_endpoints_paginated(
 
     if tag is not None and tag.strip():
         target_tag = tag.strip()
+        tags_text = cast(ApiEndpoint.tags, String)
+        coarse_filters = [
+            tags_text.ilike(pattern, escape=escape_char)
+            for pattern, escape_char in _tag_coarse_patterns(target_tag)
+        ]
         matched = [
-            ep for ep in db.scalars(stmt).all() if target_tag in (ep.tags or [])
+            ep
+            for ep in db.scalars(stmt.where(or_(*coarse_filters))).all()
+            if target_tag in (ep.tags or [])
         ]
         total_count = len(matched)
         sliced = matched[offset:] if offset > 0 else matched

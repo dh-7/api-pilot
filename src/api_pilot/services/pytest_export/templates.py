@@ -98,6 +98,8 @@ except ImportError:
 _FUNC_RE = re.compile(r"^\\$([a-zA-Z_][a-zA-Z0-9_]*)(?:\\((.*)\\))?$", re.DOTALL)
 _MAX_HELPER_TIMEOUT_SECONDS = 10.0
 _MAX_HELPER_RESPONSE_BYTES = 262_144
+_MAX_COMBINED_CASE_HELPER_STEPS = 8
+MAX_COMBINED_CASE_HELPER_STEPS = _MAX_COMBINED_CASE_HELPER_STEPS
 _MAX_ARG_LEN = 1_048_576
 _MAX_CALC_EXPR_LEN = 500
 _MAX_CALC_AST_NODES = 64
@@ -109,6 +111,7 @@ _MAX_JSON_DEPTH = 64
 _MAX_SCHEMA_NORMALIZE_DEPTH = 32
 _MAX_SCHEMA_DEPTH = 32
 _MAX_SCHEMA_NODES = 2000
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 _JWT_ALLOWED_ALGS = frozenset(
     {
         "HS256",
@@ -2303,6 +2306,45 @@ def render(value: Any, ctx: dict[str, Any]) -> Any:
     return rendered
 
 
+def _collect_unresolved(value: Any, seen: list[str]) -> None:
+    """使用显式迭代栈收集未解析的 {{var}}/{{$fn}} 占位符，避免递归爆栈。"""
+    stack: list[Any] = [value]
+    visited: set[int] = set()
+    seen_set: set[str] = set(seen)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            pos = 0
+            while True:
+                span = _find_innermost_placeholder(cur[pos:])
+                if span is None:
+                    break
+                _rel_s, rel_e, token = span
+                if token and token not in seen_set:
+                    seen_set.add(token)
+                    seen.append(token)
+                pos += rel_e
+        elif isinstance(cur, list):
+            obj_id = id(cur)
+            if obj_id in visited:
+                continue
+            visited.add(obj_id)
+            stack.extend(reversed(cur))
+        elif isinstance(cur, dict):
+            obj_id = id(cur)
+            if obj_id in visited:
+                continue
+            visited.add(obj_id)
+            stack.extend(reversed(list(cur.values())))
+
+
+def find_unresolved_placeholders(value: Any) -> list[str]:
+    """返回渲染后仍残留 {{...}} 的变量/函数 token（保序去重）。"""
+    seen: list[str] = []
+    _collect_unresolved(value, seen)
+    return seen
+
+
 def resolve_url(base_url: str, service_urls: dict[str, str], raw_path: str) -> str:
     if raw_path.startswith(("http://", "https://")):
         return raw_path
@@ -3062,13 +3104,45 @@ def _parse_exists_expected(expected: Any) -> bool:
     if isinstance(expected, bool):
         return expected
     if isinstance(expected, str):
+        unresolved = find_unresolved_placeholders(expected)
+        if unresolved:
+            raise ValueError(
+                "Unresolved template variable(s) in assertion: "
+                + ", ".join(unresolved[:6])
+            )
         norm = expected.strip().lower()
         if norm in {"", "true", "1", "yes"}:
             return True
         if norm in {"false", "0", "no"}:
             return False
-        return True
+        raise ValueError(
+            f"Invalid boolean expected value for exists assertion: {expected!r}"
+        )
     return bool(expected)
+
+
+def _resolve_var_path(ctx: dict[str, Any], raw_expr: str) -> tuple[bool, Any]:
+    """支持扁平变量名与点路径（dict 键/list 下标）查找。"""
+    key = str(raw_expr or "").strip()
+    if key in ctx:
+        return True, ctx[key]
+    if "." in key:
+        curr: Any = ctx
+        for part in key.split("."):
+            if isinstance(curr, dict) and part in curr:
+                curr = curr[part]
+            elif isinstance(curr, (list, tuple)):
+                try:
+                    idx = int(part)
+                except ValueError:
+                    return False, None
+                if idx < -len(curr) or idx >= len(curr):
+                    return False, None
+                curr = curr[idx]
+            else:
+                return False, None
+        return True, curr
+    return False, None
 
 
 def _jsonpath_values(data: Any, expr: str) -> list[Any]:
@@ -3315,6 +3389,14 @@ def check_assertions(
         a_type = rule.get("type")
         target = str(render(rule.get("target", ""), ctx))
         expected = render(rule.get("expected"), ctx)
+        unresolved_tokens = find_unresolved_placeholders(
+            {"target": target, "expected": expected}
+        )
+        if unresolved_tokens:
+            raise AssertionError(
+                "Unresolved template variable(s) in assertion: "
+                + ", ".join(str(tok) for tok in unresolved_tokens[:6])
+            )
         if a_type == "status_code":
             norm_exp: Any = expected
             if isinstance(expected, str) and expected.strip().startswith("["):
@@ -3377,7 +3459,10 @@ def check_assertions(
                 f"JSONPath '{target}' value {actual!r} does not contain {expected!r}"
             )
         elif a_type == "jsonpath_exists":
-            want_exists = _parse_exists_expected(expected)
+            try:
+                want_exists = _parse_exists_expected(expected)
+            except ValueError as exc:
+                raise AssertionError(str(exc)) from None
             if resp_json is None:
                 passed = not want_exists
                 assert passed, "Response body is not valid JSON"
@@ -3459,7 +3544,10 @@ def check_assertions(
             header_name = target.strip()
             assert header_name, "Assertion target header name is empty"
             if a_type == "header_exists":
-                want_exists = _parse_exists_expected(expected)
+                try:
+                    want_exists = _parse_exists_expected(expected)
+                except ValueError as exc:
+                    raise AssertionError(str(exc)) from None
                 has_hdr = target.lower() in {k.lower() for k in resp.headers}
                 assert has_hdr == want_exists, (
                     f"Header '{header_name}' existence expected {want_exists}, "
@@ -4141,11 +4229,59 @@ def acquire_auth_token(
     return inject_header, header_val
 
 
+_APIPILOT_HELPER_CALLS_KEY = "_apipilot_helper_calls_used"
+
+
+def _helper_steps_count(steps: list[dict[str, Any]]) -> int:
+    count = 0
+    for st in steps:
+        inferred = (
+            "preset" if "preset" in st else "helper" if "helper" in st else "expr"
+        )
+        kind = str(st.get("kind") or inferred)
+        if kind == "helper":
+            count += 1
+    return count
+
+
+def _check_combined_helper_budget(
+    helper_budget: dict[str, int],
+    phase: str,
+    step_count: int,
+) -> None:
+    prior = int(helper_budget.get(phase) or 0)
+    if step_count > prior:
+        helper_budget[phase] = step_count
+    combined = int(helper_budget.get("pre") or 0) + int(
+        helper_budget.get("post") or 0
+    )
+    if combined > _MAX_COMBINED_CASE_HELPER_STEPS:
+        raise RuntimeError(
+            f"Combined pre_vars and post_vars helper hook calls ({combined}) "
+            f"exceeded maximum limit ({_MAX_COMBINED_CASE_HELPER_STEPS})"
+        )
+
+
+def _resolve_helper_budget(
+    helper_budget: dict[str, int] | None,
+    ctx: dict[str, Any],
+    phase: str,
+) -> tuple[dict[str, int], bool]:
+    if isinstance(helper_budget, dict):
+        return helper_budget, False
+    budget: dict[str, int] = {"pre": 0, "post": 0}
+    prior = ctx.pop(_APIPILOT_HELPER_CALLS_KEY, 0)
+    if phase == "post" and isinstance(prior, int) and not isinstance(prior, bool):
+        budget["pre"] = max(0, prior)
+    return budget, True
+
+
 def eval_pre_vars(
     client: httpx.Client,
     case_def: dict[str, Any],
     bundle_config: dict[str, Any],
     ctx: dict[str, Any],
+    helper_budget: dict[str, int] | None = None,
 ) -> None:
     presets = bundle_config.get("pre_var_presets") or {}
     hooks_cfg = bundle_config.get("helper_hooks") or {}
@@ -4175,8 +4311,14 @@ def eval_pre_vars(
                     steps.append(st)
         else:
             steps.append(raw_st)
+    shared_budget, owns_ctx_budget = _resolve_helper_budget(
+        helper_budget, ctx, "pre"
+    )
     if not steps:
         return
+    _check_combined_helper_budget(
+        shared_budget, "pre", _helper_steps_count(steps)
+    )
     req = case_def.get("request") or {}
     step_ctx = {
         **ctx,
@@ -4234,6 +4376,10 @@ def eval_pre_vars(
                 h_json = None
             extract_vars(st.get("extract") or [], h_resp, h_json, ctx)
             step_ctx.update(ctx)
+    if owns_ctx_budget:
+        pre_used = int(shared_budget.get("pre") or 0)
+        if pre_used > 0:
+            ctx[_APIPILOT_HELPER_CALLS_KEY] = pre_used
 
 
 def eval_post_vars(
@@ -4243,6 +4389,7 @@ def eval_post_vars(
     ctx: dict[str, Any],
     resp: httpx.Response,
     resp_json: Any,
+    helper_budget: dict[str, int] | None = None,
 ) -> None:
     presets = bundle_config.get("pre_var_presets") or {}
     hooks_cfg = bundle_config.get("helper_hooks") or {}
@@ -4266,6 +4413,12 @@ def eval_post_vars(
                     steps.append(st)
         else:
             steps.append(raw_st)
+    shared_budget, _ = _resolve_helper_budget(
+        helper_budget, ctx, "post"
+    )
+    _check_combined_helper_budget(
+        shared_budget, "post", _helper_steps_count(steps)
+    )
     if not steps:
         return
     headers_json = json.dumps(
@@ -4350,7 +4503,12 @@ def run_case(
     ctx: dict[str, Any],
     auth_header: tuple[str, str] | None = None,
     bundle_config: dict[str, Any] | None = None,
+    _clear_cookies: bool = True,
 ) -> None:
+    active_cfg = bundle_config or {}
+    persist_cookies = bool(active_cfg.get("persist_cookies", False))
+    if not persist_cookies:
+        client.cookies.clear()
     skip_reason = _should_skip(case_def.get("skip_if"), ctx)
     if skip_reason:
         import pytest
@@ -4358,12 +4516,29 @@ def run_case(
         pytest.skip(skip_reason)
 
     for_each = case_def.get("for_each")
-    if isinstance(for_each, dict) and for_each.get("items_var"):
-        items = ctx.get(str(for_each["items_var"])) or []
-        item_var = str(for_each.get("item_var") or for_each.get("item_alias") or "item")
-        for entry in items:
-            local_ctx = {**ctx, item_var: entry}
-            sub = {k: v for k, v in case_def.items() if k != "for_each"}
+    if isinstance(for_each, dict):
+        items_var = str(for_each.get("items_var") or "").strip()
+        if not items_var:
+            raise AssertionError("for_each items_var must not be empty")
+        found_items, items = _resolve_var_path(ctx, items_var)
+        if not found_items or items is None or items == []:
+            import pytest
+
+            pytest.skip(f"for_each items_var '{items_var}' is empty")
+        if not isinstance(items, list):
+            raise AssertionError(
+                f"for_each items_var '{items_var}' must resolve to a list"
+            )
+        item_alias = str(
+            for_each.get("item_alias") or for_each.get("item_var") or "item"
+        ).strip() or "item"
+        index_alias = str(for_each.get("index_alias") or "loop_index").strip()
+        max_iter = max(1, min(50, int(for_each.get("max_iterations") or 20)))
+        sub = {k: v for k, v in case_def.items() if k != "for_each"}
+        for idx, entry in enumerate(items[:max_iter]):
+            local_ctx = {**ctx, item_alias: entry}
+            if index_alias:
+                local_ctx[index_alias] = idx
             run_case(
                 client,
                 sub,
@@ -4373,42 +4548,148 @@ def run_case(
                 ctx=local_ctx,
                 auth_header=auth_header,
                 bundle_config=bundle_config,
+                _clear_cookies=False,
             )
-            ctx.update({k: v for k, v in local_ctx.items() if k != item_var})
+            excluded = {item_alias, index_alias} if index_alias else {item_alias}
+            ctx.update(
+                {k: v for k, v in local_ctx.items() if k not in excluded}
+            )
         return
 
-    active_cfg = bundle_config or {}
     endpoint_schema = case_def.get("endpoint_response_schema")
     if not isinstance(endpoint_schema, dict):
         endpoint_schema = None
+    helper_budget: dict[str, int] = {"pre": 0, "post": 0}
     if _user_hooks is not None and hasattr(_user_hooks, "before_case"):
         _user_hooks.before_case(case_def, ctx, active_cfg)
-    eval_pre_vars(client, case_def, active_cfg, ctx)
+    eval_pre_vars(
+        client, case_def, active_cfg, ctx, helper_budget=helper_budget
+    )
 
     req = case_def.get("request") or {}
     method = str(req.get("method") or "GET").upper()
-    path = str(render(req.get("path") or "/", ctx))
-    url = resolve_url(base_url, service_urls, path)
-    rendered_headers = render(req.get("headers") or {}, ctx)
-    headers = {**default_headers, **{k: str(v) for k, v in rendered_headers.items()}}
-    if auth_header is not None and not any(k.lower() == auth_header[0].lower() for k in headers):
-        headers[auth_header[0]] = auth_header[1]
-    query = render(req.get("query") or {}, ctx)
-    cookies = render(req.get("cookies") or {}, ctx)
     timeout_s = float(req["timeout_ms"]) / 1000.0 if req.get("timeout_ms") else 30.0
     repeat_n = max(1, int(req.get("repeat") or 1))
-    retry_cfg = req.get("retry") or {}
-    max_retries = max(0, int(retry_cfg.get("max_retries") or 0))
+    repeat_rerender = bool(req.get("repeat_rerender", False))
+    retry_cfg = req.get("retry") if isinstance(req.get("retry"), dict) else {}
     poll_cfg = req.get("poll_until")
-
     is_sse = str(req.get("stream_mode") or "").strip().lower() == "sse"
-    if is_sse and not any(k.lower() == "accept" for k in headers):
-        headers["Accept"] = "text/event-stream"
+
+    def _render_request() -> dict[str, Any]:
+        rendered_path = str(render(req.get("path") or "/", ctx))
+        rendered_default_headers = render(default_headers or {}, ctx)
+        raw_headers = render(req.get("headers") or {}, ctx)
+        headers = {
+            **{k: str(v) for k, v in rendered_default_headers.items()},
+            **{k: str(v) for k, v in raw_headers.items()},
+        }
+        if auth_header is not None and not any(
+            k.lower() == auth_header[0].lower() for k in headers
+        ):
+            headers[auth_header[0]] = auth_header[1]
+        if is_sse and not any(k.lower() == "accept" for k in headers):
+            headers["Accept"] = "text/event-stream"
+        return {
+            "path": rendered_path,
+            "url": resolve_url(base_url, service_urls, rendered_path),
+            "headers": headers,
+            "query": render(req.get("query") or {}, ctx),
+            "cookies": render(req.get("cookies") or {}, ctx),
+        }
+
+    def _render_body() -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if req.get("multipart_body") is not None:
+            mp_data, mp_files = _build_multipart_payload(
+                req["multipart_body"], ctx
+            )
+            if mp_data:
+                body["data"] = mp_data
+            if mp_files:
+                body["files"] = mp_files
+            elif not mp_data:
+                body["files"] = {}
+        elif req.get("raw_body") is not None:
+            body["content"] = str(render(req["raw_body"], ctx)).encode("utf-8")
+        elif req.get("form_body") is not None:
+            body["data"] = render(req["form_body"], ctx)
+        elif isinstance(req.get("graphql"), dict):
+            gql = render(req["graphql"], ctx)
+            gql_payload: dict[str, Any] = {
+                "query": str(gql.get("query") or ""),
+                "variables": dict(gql.get("variables") or {}),
+            }
+            if gql.get("operation_name"):
+                gql_payload["operationName"] = str(gql["operation_name"])
+            body["json"] = gql_payload
+        elif req.get("json_body") is not None:
+            body["json"] = render(req["json_body"], ctx)
+        return body
+
+    rendered_req = _render_request()
+    delay_before_ms = req.get("delay_before_ms")
+    if isinstance(delay_before_ms, (int, float)) and delay_before_ms > 0:
+        time.sleep(float(delay_before_ms) / 1000.0)
+
+    max_retries = 0
+    backoff_ms = 200
+    backoff_multiplier = 2.0
+    retry_on_network = True
+    retry_statuses: set[int] = {502, 503, 504}
+    if isinstance(retry_cfg, dict) and int(retry_cfg.get("max_retries") or 0) > 0:
+        allow_non_idempotent = bool(
+            retry_cfg.get("allow_non_idempotent", False)
+        )
+        if method in _IDEMPOTENT_METHODS or allow_non_idempotent:
+            max_retries = min(5, max(0, int(retry_cfg.get("max_retries") or 0)))
+            raw_backoff = retry_cfg.get("backoff_ms")
+            backoff_ms = max(
+                0, int(raw_backoff if raw_backoff is not None else 200)
+            )
+            raw_mult = retry_cfg.get("backoff_multiplier")
+            backoff_multiplier = max(
+                1.0,
+                min(5.0, float(2.0 if raw_mult is None else raw_mult)),
+            )
+            retry_on_network = bool(
+                retry_cfg.get("retry_on_network_error", True)
+            )
+            raw_codes = retry_cfg.get("retry_on_status_codes")
+            if isinstance(raw_codes, list):
+                retry_statuses = {
+                    int(c) for c in raw_codes if isinstance(c, int)
+                }
+
+    def _backoff_delay(attempt: int) -> float:
+        return backoff_ms * (backoff_multiplier**attempt) / 1000.0
+
+    def _build_kwargs(
+        cur_req: dict[str, Any],
+        cur_body: dict[str, Any],
+        timeout_val: Any,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "headers": dict(cur_req["headers"]),
+            "params": cur_req["query"] or None,
+            "cookies": cur_req["cookies"] or None,
+            "timeout": timeout_val,
+        }
+        kwargs.update(cur_body)
+        if _user_hooks is not None and hasattr(_user_hooks, "before_request"):
+            _user_hooks.before_request(kwargs, case_def, ctx)
+        return kwargs
 
     ws_cfg = req.get("websocket")
     if isinstance(ws_cfg, dict) and ws_cfg:
-        ws_url = _resolve_ws_url(base_url, service_urls, path, query)
-        ws_result = _execute_ws_session(ws_url, ws_cfg, headers, ctx)
+        ws_url = _resolve_ws_url(
+            base_url,
+            service_urls,
+            rendered_req["path"],
+            rendered_req["query"],
+        )
+        ws_result = _execute_ws_session(
+            ws_url, ws_cfg, rendered_req["headers"], ctx
+        )
         ws_metrics = ws_result.get("websocket")
         if not isinstance(ws_metrics, dict):
             ws_metrics = {}
@@ -4419,7 +4700,15 @@ def run_case(
             content=str(ws_result.get("text") or "").encode("utf-8"),
         )
         ws_duration = float(ws_result.get("duration_ms") or 0)
-        eval_post_vars(client, case_def, active_cfg, ctx, ws_resp, ws_result.get("json"))
+        eval_post_vars(
+            client,
+            case_def,
+            active_cfg,
+            ctx,
+            ws_resp,
+            ws_result.get("json"),
+            helper_budget=helper_budget,
+        )
         extract_vars(
             case_def.get("extract") or [],
             ws_resp,
@@ -4442,7 +4731,10 @@ def run_case(
             pytest.skip("Requires external data_source configuration for data_checks")
         return
 
-    def _send_sse_once() -> tuple[httpx.Response, dict[str, Any], float]:
+    def _send_sse_once(
+        cur_req: dict[str, Any],
+        cur_body: dict[str, Any],
+    ) -> tuple[httpx.Response, dict[str, Any], float]:
         max_events = max(1, min(500, int(req.get("max_events") or 100)))
         stream_to_s = (
             float(req["stream_timeout_ms"]) / 1000.0
@@ -4451,192 +4743,182 @@ def run_case(
         )
         stop_raw = render(req.get("stop_on_data"), ctx) if req.get("stop_on_data") else None
         sentinel = str(stop_raw).strip() if stop_raw else None
-        kwargs: dict[str, Any] = {
-            "headers": dict(headers),
-            "params": query or None,
-            "cookies": cookies or None,
-            "timeout": httpx.Timeout(
+        for attempt in range(max_retries + 1):
+            t0 = time.perf_counter()
+            stream_timeout = httpx.Timeout(
                 connect=min(10.0, stream_to_s),
                 read=stream_to_s,
                 write=min(10.0, stream_to_s),
                 pool=min(10.0, stream_to_s),
-            ),
-        }
-        if req.get("multipart_body") is not None:
-            mp_data, mp_files = _build_multipart_payload(
-                req["multipart_body"], ctx
             )
-            if mp_data:
-                kwargs["data"] = mp_data
-            if mp_files:
-                kwargs["files"] = mp_files
-            elif not mp_data:
-                kwargs["files"] = {}
-        elif req.get("raw_body") is not None:
-            kwargs["content"] = str(render(req["raw_body"], ctx)).encode("utf-8")
-        elif req.get("form_body") is not None:
-            kwargs["data"] = render(req["form_body"], ctx)
-        elif isinstance(req.get("graphql"), dict):
-            gql = render(req["graphql"], ctx)
-            gql_payload: dict[str, Any] = {
-                "query": str(gql.get("query") or ""),
-                "variables": dict(gql.get("variables") or {}),
-            }
-            if gql.get("operation_name"):
-                gql_payload["operationName"] = str(gql["operation_name"])
-            kwargs["json"] = gql_payload
-        elif req.get("json_body") is not None:
-            kwargs["json"] = render(req["json_body"], ctx)
-        if _user_hooks is not None and hasattr(_user_hooks, "before_request"):
-            _user_hooks.before_request(kwargs, case_def, ctx)
-        t0 = time.perf_counter()
-        deadline = time.monotonic() + stream_to_s
-        events: list[dict[str, Any]] = []
-        concat_parts: list[str] = []
-        raw_lines: list[str] = []
-        last_json: Any = None
-        ttfb_ms: float | None = None
-        ev_type = "message"
-        data_lines: list[str] = []
-        ev_id: str | None = None
-
-        def _flush_frame() -> bool:
-            nonlocal ev_type, data_lines, last_json
-            if not data_lines:
-                ev_type = "message"
-                return False
-            data_str = "\\n".join(data_lines)
-            data_lines = []
-            cur_ev = ev_type or "message"
-            ev_type = "message"
-            if sentinel is not None and data_str.strip() == sentinel:
-                events.append({"event": cur_ev, "id": ev_id, "data": data_str, "is_sentinel": True})
-                return True
-            parsed = None
-            if data_str.strip().startswith(("{", "[")):
-                try:
-                    parsed = json.loads(data_str)
-                    last_json = parsed
-                except ValueError:
-                    parsed = None
-            concat_parts.append(data_str)
-            events.append(
-                {
-                    "event": cur_ev,
-                    "id": ev_id,
-                    "data": data_str,
-                    "json": parsed,
-                    "is_sentinel": False,
-                }
-            )
-            return len([e for e in events if not e.get("is_sentinel")]) >= max_events
-
-        with client.stream(method, url, **kwargs) as r:
-            hdr_ms = (time.perf_counter() - t0) * 1000.0
+            kwargs = _build_kwargs(cur_req, cur_body, stream_timeout)
+            retry_status_hit = False
+            if not persist_cookies:
+                client.cookies.clear()
             try:
-                for line in r.iter_lines():
-                    if ttfb_ms is None:
-                        ttfb_ms = (time.perf_counter() - t0) * 1000.0
-                    raw_lines.append(line)
-                    if line == "":
-                        if _flush_frame():
-                            break
-                    elif not line.startswith(":"):
-                        fld, sep, val = line.partition(":")
-                        if sep == ":" and val.startswith(" "):
-                            val = val[1:]
-                        if fld == "event":
-                            ev_type = val or "message"
-                        elif fld == "data":
-                            data_lines.append(val)
-                        elif fld == "id":
-                            ev_id = val
-                    if time.monotonic() >= deadline:
-                        break
-                else:
-                    _flush_frame()
-            except httpx.ReadTimeout:
-                pass
-            resp_out = httpx.Response(
-                status_code=r.status_code,
-                headers=list(r.headers.multi_items()),
-                content="\\n".join(raw_lines).encode("utf-8"),
-                request=r.request,
-            )
-        if _user_hooks is not None and hasattr(_user_hooks, "after_response"):
-            _user_hooks.after_response(resp_out, case_def, ctx)
-        non_sentinel = [e for e in events if not e.get("is_sentinel")]
-        metrics = {
-            "ttfb_ms": hdr_ms if ttfb_ms is None else ttfb_ms,
-            "event_count": len(non_sentinel),
-            "concat_text": "".join(concat_parts),
-            "full_concat_text": "".join(concat_parts),
-            "last_event_json": last_json,
-            "events": events,
-        }
-        return resp_out, metrics, (time.perf_counter() - t0) * 1000.0
+                with client.stream(
+                    cur_req.get("method", method), cur_req["url"], **kwargs
+                ) as r:
+                    if attempt < max_retries and r.status_code in retry_statuses:
+                        retry_status_hit = True
+                    else:
+                        deadline = time.monotonic() + stream_to_s
+                        events: list[dict[str, Any]] = []
+                        concat_parts: list[str] = []
+                        raw_lines: list[str] = []
+                        last_json: Any = None
+                        ttfb_ms: float | None = None
+                        ev_type = "message"
+                        data_lines: list[str] = []
+                        ev_id: str | None = None
 
-    def _send_once() -> tuple[httpx.Response, float]:
-        kwargs: dict[str, Any] = {
-            "headers": dict(headers),
-            "params": query or None,
-            "cookies": cookies or None,
-            "timeout": timeout_s,
-        }
-        if req.get("multipart_body") is not None:
-            mp_data, mp_files = _build_multipart_payload(
-                req["multipart_body"], ctx
-            )
-            if mp_data:
-                kwargs["data"] = mp_data
-            if mp_files:
-                kwargs["files"] = mp_files
-            elif not mp_data:
-                kwargs["files"] = {}
-        elif req.get("raw_body") is not None:
-            kwargs["content"] = str(render(req["raw_body"], ctx)).encode("utf-8")
-        elif req.get("form_body") is not None:
-            kwargs["data"] = render(req["form_body"], ctx)
-        elif isinstance(req.get("graphql"), dict):
-            gql = render(req["graphql"], ctx)
-            gql_payload: dict[str, Any] = {
-                "query": str(gql.get("query") or ""),
-                "variables": dict(gql.get("variables") or {}),
+                        def _flush_frame() -> bool:
+                            nonlocal ev_type, data_lines, last_json
+                            if not data_lines:
+                                ev_type = "message"
+                                return False
+                            data_str = "\\n".join(data_lines)
+                            data_lines = []
+                            cur_ev = ev_type or "message"
+                            ev_type = "message"
+                            if sentinel is not None and data_str.strip() == sentinel:
+                                events.append(
+                                    {
+                                        "event": cur_ev,
+                                        "id": ev_id,
+                                        "data": data_str,
+                                        "is_sentinel": True,
+                                    }
+                                )
+                                return True
+                            parsed = None
+                            if data_str.strip().startswith(("{", "[")):
+                                try:
+                                    parsed = json.loads(data_str)
+                                    last_json = parsed
+                                except ValueError:
+                                    parsed = None
+                            concat_parts.append(data_str)
+                            events.append(
+                                {
+                                    "event": cur_ev,
+                                    "id": ev_id,
+                                    "data": data_str,
+                                    "json": parsed,
+                                    "is_sentinel": False,
+                                }
+                            )
+                            current = [
+                                e for e in events if not e.get("is_sentinel")
+                            ]
+                            return len(current) >= max_events
+
+                        hdr_ms = (time.perf_counter() - t0) * 1000.0
+                        try:
+                            for line in r.iter_lines():
+                                if ttfb_ms is None:
+                                    ttfb_ms = (
+                                        (time.perf_counter() - t0) * 1000.0
+                                    )
+                                raw_lines.append(line)
+                                if line == "":
+                                    if _flush_frame():
+                                        break
+                                elif not line.startswith(":"):
+                                    fld, sep, val = line.partition(":")
+                                    if sep == ":" and val.startswith(" "):
+                                        val = val[1:]
+                                    if fld == "event":
+                                        ev_type = val or "message"
+                                    elif fld == "data":
+                                        data_lines.append(val)
+                                    elif fld == "id":
+                                        ev_id = val
+                                if time.monotonic() >= deadline:
+                                    break
+                            else:
+                                _flush_frame()
+                        except httpx.ReadTimeout:
+                            pass
+                        resp_out = httpx.Response(
+                            status_code=r.status_code,
+                            headers=list(r.headers.multi_items()),
+                            content="\\n".join(raw_lines).encode("utf-8"),
+                            request=r.request,
+                        )
+            except httpx.HTTPError:
+                if attempt < max_retries and retry_on_network:
+                    time.sleep(_backoff_delay(attempt))
+                    continue
+                raise
+            finally:
+                if not persist_cookies:
+                    client.cookies.clear()
+            if retry_status_hit:
+                time.sleep(_backoff_delay(attempt))
+                continue
+            if _user_hooks is not None and hasattr(_user_hooks, "after_response"):
+                _user_hooks.after_response(resp_out, case_def, ctx)
+            non_sentinel = [e for e in events if not e.get("is_sentinel")]
+            metrics = {
+                "ttfb_ms": hdr_ms if ttfb_ms is None else ttfb_ms,
+                "event_count": len(non_sentinel),
+                "concat_text": "".join(concat_parts),
+                "full_concat_text": "".join(concat_parts),
+                "last_event_json": last_json,
+                "events": events,
             }
-            if gql.get("operation_name"):
-                gql_payload["operationName"] = str(gql["operation_name"])
-            kwargs["json"] = gql_payload
-        elif req.get("json_body") is not None:
-            kwargs["json"] = render(req["json_body"], ctx)
-        if _user_hooks is not None and hasattr(_user_hooks, "before_request"):
-            _user_hooks.before_request(kwargs, case_def, ctx)
+            return resp_out, metrics, (time.perf_counter() - t0) * 1000.0
+        raise RuntimeError("SSE retry loop exhausted")
+
+    def _send_once(
+        cur_req: dict[str, Any],
+        cur_body: dict[str, Any],
+    ) -> tuple[httpx.Response, float]:
         t0 = time.perf_counter()
         last_exc: Exception | None = None
         for attempt in range(max_retries + 1):
+            if not persist_cookies:
+                client.cookies.clear()
+            kwargs = _build_kwargs(cur_req, cur_body, timeout_s)
             try:
-                r = client.request(method, url, **kwargs)
-                if _user_hooks is not None and hasattr(_user_hooks, "after_response"):
-                    _user_hooks.after_response(r, case_def, ctx)
-                return r, (time.perf_counter() - t0) * 1000.0
+                r = client.request(
+                    cur_req.get("method", method), cur_req["url"], **kwargs
+                )
             except httpx.HTTPError as exc:
                 last_exc = exc
-                if attempt >= max_retries:
-                    raise
-                time.sleep(float(retry_cfg.get("backoff_ms") or 200) / 1000.0)
+                if attempt < max_retries and retry_on_network:
+                    time.sleep(_backoff_delay(attempt))
+                    continue
+                raise
+            finally:
+                if not persist_cookies:
+                    client.cookies.clear()
+            if attempt < max_retries and r.status_code in retry_statuses:
+                time.sleep(_backoff_delay(attempt))
+                continue
+            if _user_hooks is not None and hasattr(_user_hooks, "after_response"):
+                _user_hooks.after_response(r, case_def, ctx)
+            return r, (time.perf_counter() - t0) * 1000.0
         assert last_exc is not None
         raise last_exc
 
     sse_metrics: dict[str, Any] | None = None
     repeat_responses_json: list[Any] = []
+    cached_body: dict[str, Any] | None = (
+        None if repeat_rerender else _render_body()
+    )
     if is_sse:
-        resp, sse_metrics, duration_ms = _send_sse_once()
+        cur_body = cached_body if cached_body is not None else _render_body()
+        resp, sse_metrics, duration_ms = _send_sse_once(rendered_req, cur_body)
         resp_json = sse_metrics.get("last_event_json")
         repeat_statuses = [resp.status_code]
     elif isinstance(poll_cfg, dict) and poll_cfg.get("until_assertions"):
         deadline = time.monotonic() + float(poll_cfg.get("timeout_ms") or 10000) / 1000.0
         interval_s = float(poll_cfg.get("interval_ms") or 500) / 1000.0
         while True:
-            resp, duration_ms = _send_once()
+            cur_body = cached_body if cached_body is not None else _render_body()
+            resp, duration_ms = _send_once(rendered_req, cur_body)
             try:
                 resp_json = resp.json()
             except ValueError:
@@ -4661,8 +4943,19 @@ def run_case(
         repeat_responses_json = []
         resp = None  # type: ignore[assignment]
         duration_ms = 0.0
-        for _ in range(repeat_n):
-            resp, duration_ms = _send_once()
+        for rep_idx in range(repeat_n):
+            if repeat_rerender:
+                if rep_idx > 0:
+                    eval_pre_vars(
+                        client, case_def, active_cfg, ctx, helper_budget=helper_budget
+                    )
+                    rendered_req = _render_request()
+                cur_body = _render_body()
+            else:
+                cur_body = (
+                    cached_body if cached_body is not None else _render_body()
+                )
+            resp, duration_ms = _send_once(rendered_req, cur_body)
             repeat_statuses.append(resp.status_code)
             try:
                 repeat_responses_json.append(resp.json())
@@ -4673,7 +4966,9 @@ def run_case(
         except ValueError:
             resp_json = None
 
-    eval_post_vars(client, case_def, active_cfg, ctx, resp, resp_json)
+    eval_post_vars(
+        client, case_def, active_cfg, ctx, resp, resp_json, helper_budget=helper_budget
+    )
     extract_vars(
         case_def.get("extract") or [],
         resp,
@@ -4717,6 +5012,37 @@ import pytest
 from helpers import acquire_auth_token
 
 _BUNDLE_DIR = Path(__file__).resolve().parent
+
+
+def _load_dotenv_if_present() -> None:
+    env_path = _BUNDLE_DIR / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        raw_lines = env_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for raw_line in raw_lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if (
+            len(value) >= 2
+            and value[0] == value[-1]
+            and value[0] in {"'", '"'}
+        ):
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
+_load_dotenv_if_present()
 
 
 @pytest.fixture(scope="session")

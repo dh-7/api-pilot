@@ -28,6 +28,8 @@ export function collectApprovableSafeCaseIds(resp: DraftTriageResponse | null): 
       item.bucket === 'ready_to_approve' &&
       item.risk_level !== 'high' &&
       item.review_status !== 'approved' &&
+      item.trial_status === 'passed' &&
+      !(item.quality_warnings ?? []).some((warning) => warning.severity === 'severe') &&
       !seen.has(item.case_id)
     ) {
       seen.add(item.case_id);

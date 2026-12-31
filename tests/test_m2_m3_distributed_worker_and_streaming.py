@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 import pytest
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from helpers import start_uvicorn_server
 from httpx import ASGITransport
@@ -37,6 +37,8 @@ from api_pilot.services.worker_service import (
     reap_expired_leases,
 )
 
+_EXPECTED_WORKER_SECRET = "super-secret-worker-token-999"
+
 
 def _start_slow_echo_server() -> tuple[str, uvicorn.Server, threading.Thread]:
     srv_app = FastAPI()
@@ -44,7 +46,14 @@ def _start_slow_echo_server() -> tuple[str, uvicorn.Server, threading.Thread]:
     state = {"active": 0, "peak": 0}
 
     @srv_app.get("/fast")
-    def fast_ep(idx: int = 0) -> dict[str, Any]:
+    def fast_ep(request: Request, idx: int = 0, require_token: bool = False) -> Any:
+        token = request.headers.get("x-token")
+        if require_token or token is not None:
+            if token != _EXPECTED_WORKER_SECRET:
+                return JSONResponse(
+                    status_code=403,
+                    content={"code": 403, "msg": "invalid worker token"},
+                )
         return {"code": 0, "idx": idx}
 
     @srv_app.get("/slow")
@@ -250,7 +259,7 @@ async def test_worker_claim_stdin_secret_isolation_and_rerun_incomplete(
     """验证 worker 模式入队、并发互斥抢占、stdin 零明文落盘与失败/跳过局部重跑。"""
     settings, factory, _engine = worker_env
     pid = (await worker_client.post("/api/v1/projects", json={"name": "WorkerQueue"})).json()["id"]
-    secret_val = "super-secret-worker-token-999"
+    secret_val = _EXPECTED_WORKER_SECRET
     env_id = (
         await worker_client.post(
             f"/api/v1/projects/{pid}/environments",
@@ -286,7 +295,7 @@ async def test_worker_claim_stdin_secret_isolation_and_rerun_incomplete(
                 "case_type": "positive",
                 "request": {
                     "method": "GET",
-                    "path": "/fast?idx={{init_idx}}",
+                    "path": "/fast?idx={{init_idx}}&require_token=1",
                     "headers": {"X-Token": "{{API_SECRET}}"},
                 },
                 "assertions": [{"type": "status_code", "expected": 200}],
@@ -341,15 +350,51 @@ async def test_worker_claim_stdin_secret_isolation_and_rerun_incomplete(
         wid = str(claimed_run.worker_id)
     await execute_claimed_run(factory, rid, worker_id=wid, settings=settings)
 
-    input_disk = (Path(settings.runs_dir) / str(rid) / "input.json").read_text(encoding="utf-8")
+    run_dir = Path(settings.runs_dir) / str(rid)
+    input_disk = (run_dir / "input.json").read_text(encoding="utf-8")
     assert secret_val not in input_disk
     assert json.loads(input_disk)["global_vars"]["API_SECRET"] == "***"
-    assert (Path(settings.runs_dir) / str(rid) / "stream.ndjson").is_file()
+    assert (run_dir / "stream.ndjson").is_file()
+    assert (run_dir / "result.json").is_file()
+
+    # 遍历所有产物文件，确认全链路零明文落盘
+    artifact_files = sorted(path for path in run_dir.rglob("*") if path.is_file())
+    artifact_names = {path.name for path in artifact_files}
+    assert artifact_files, "未生成任何运行产物文件"
+    assert {"input.json", "stream.ndjson", "result.json"}.issubset(artifact_names)
+    for artifact in artifact_files:
+        artifact_text = artifact.read_text(encoding="utf-8")
+        assert secret_val not in artifact_text, f"产物文件 {artifact.name} 泄露明文密钥"
 
     detail = (await worker_client.get(f"/api/v1/runs/{rid}")).json()
     assert detail["status"] == "completed"
     assert detail["passed"] == 2
     assert detail["failed"] == 1
+    assert secret_val not in json.dumps(detail, ensure_ascii=False)
+
+    with factory() as db:
+        result_rows = (
+            db.query(CaseResult).filter_by(run_id=rid).order_by(CaseResult.id).all()
+        )
+        assert len(result_rows) == 3
+        pass_row = next(row for row in result_rows if row.case_name == "独立通过用例")
+        assert pass_row.status == "passed"
+        for row in result_rows:
+            snapshot = json.dumps(
+                {
+                    "case_name": row.case_name,
+                    "actual_request": row.actual_request,
+                    "actual_response": row.actual_response,
+                    "assertion_results": row.assertion_results,
+                    "coverage_points": row.coverage_points,
+                    "error_msg": row.error_msg,
+                    "ai_diagnosis": row.ai_diagnosis,
+                    "diagnosis_category": row.diagnosis_category,
+                },
+                ensure_ascii=False,
+                default=str,
+            )
+            assert secret_val not in snapshot, f"CaseResult {row.case_name} 快照泄露明文密钥"
 
     # 4) 调用 /rerun-incomplete：重跑失败项并自动纳入 setup 与 depends_on 前置用例
     rerun_resp = await worker_client.post(f"/api/v1/runs/{rid}/rerun-incomplete")
@@ -502,6 +547,8 @@ def test_cross_node_cancel_signal_and_safe_parallelism(
 
     # 独立探测服务隔离统计：验证 4 路并发峰值与纯 depends_on 下游拓扑保序
     with _running_probe_server() as probe_url:
+        reset_resp = httpx.post(f"{probe_url}/probe/reset", timeout=5.0)
+        assert reset_resp.status_code == 200
         stream_file = tmp_path / "parallel_stream.ndjson"
         cases = [
             *[
@@ -539,6 +586,7 @@ def test_cross_node_cancel_signal_and_safe_parallelism(
                 "assertions": [{"type": "status_code", "expected": 200}],
             },
         ]
+        started_at = time.perf_counter()
         res = execute_run(
             {
                 "run_id": 999,
@@ -549,12 +597,15 @@ def test_cross_node_cancel_signal_and_safe_parallelism(
             },
             stream_path=stream_file,
         )
+        elapsed = time.perf_counter() - started_at
+        # 墙钟仅作防死锁上限，并发性以服务端实测峰值与事件时间线因果顺序为主断言
+        assert elapsed < 10.0, f"并行批次执行耗时 {elapsed:.2f}s，疑似阻塞或死锁"
         assert res["passed"] == 6
         assert res["failed"] == 0
         assert res["skipped"] == 0
         stats = httpx.get(f"{probe_url}/probe/stats", timeout=5.0).json()
         assert stats["group_peak"]["par"] == 4
-        assert stats["peak"] >= 4
+        assert stats["peak"] >= max(2, stats["group_peak"]["par"])
         assert stats["hits"] == {
             "par_0": 1,
             "par_1": 1,
@@ -565,6 +616,14 @@ def test_cross_node_cancel_signal_and_safe_parallelism(
         }
         event_keys = [key for key, _ts in stats["events"]]
         event_ts = {key: ts for key, ts in stats["events"]}
+        for label in ("par_0", "par_1", "par_2", "par_3", "upstream", "dep_pure"):
+            assert event_keys.index(f"start:{label}") < event_keys.index(f"end:{label}")
+            assert event_ts[f"start:{label}"] < event_ts[f"end:{label}"]
+        earliest_parallel_end = min(
+            event_keys.index(f"end:par_{i}") for i in range(4)
+        )
+        for i in range(4):
+            assert event_keys.index(f"start:par_{i}") < earliest_parallel_end
         assert event_keys.index("end:upstream") < event_keys.index("start:dep_pure")
         assert event_ts["start:dep_pure"] >= event_ts["end:upstream"]
         assert [c["case_name"] for c in res["case_results"]] == [

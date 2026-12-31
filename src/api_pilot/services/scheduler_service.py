@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +20,7 @@ from api_pilot.core.redis_coord import CoordinatorBackend, get_coordinator
 from api_pilot.core.security import parse_csv_list
 from api_pilot.models import Environment, RegressionSchedule, TestRun, TestSuite
 from api_pilot.models.base import utc_now
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
 from api_pilot.services.case_storage import resolve_cases_dir
 from api_pilot.services.cron_utils import next_run_time, parse_cron_expr, validate_timezone
 from api_pilot.services.maintenance_service import cleanup_expired_runs, create_online_backup
@@ -40,6 +43,15 @@ class ScheduleValidationError(ValueError):
     """Raised when Cron expression, cross-project reference, or webhook URL is invalid."""
 
 
+def _is_valid_db_id(value: object) -> bool:
+    """校验主键位于 DB Integer 正数范围内，防止越界值进入 SQLite/PostgreSQL 绑定。"""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= MAX_DB_INT32_ID
+    )
+
+
 def _validate_schedule_targets(
     db: Session,
     *,
@@ -57,10 +69,18 @@ def _validate_schedule_targets(
     except ValueError as exc:
         raise ScheduleValidationError(str(exc)) from exc
 
+    if not _is_valid_db_id(project_id) or not _is_valid_db_id(suite_id):
+        raise ScheduleNotFoundError(
+            f"Test suite {suite_id} not found in project {project_id}"
+        )
     suite = db.get(TestSuite, suite_id)
     if suite is None or suite.project_id != project_id:
         raise ScheduleValidationError(
             f"Test suite {suite_id} not found in project {project_id}"
+        )
+    if not _is_valid_db_id(env_id):
+        raise ScheduleNotFoundError(
+            f"Environment {env_id} not found in project {project_id}"
         )
     env = db.get(Environment, env_id)
     if env is None or env.project_id != project_id:
@@ -143,6 +163,8 @@ def update_schedule(
     settings: Settings | None = None,
 ) -> RegressionSchedule:
     """更新定时回归配置并重新计算 next_run_at。"""
+    if not _is_valid_db_id(schedule_id):
+        raise ScheduleNotFoundError(f"Regression schedule {schedule_id} not found")
     sched = db.get(RegressionSchedule, schedule_id)
     if sched is None:
         raise ScheduleNotFoundError(f"Regression schedule {schedule_id} not found")
@@ -199,9 +221,13 @@ def update_schedule(
 def _prepare_schedule_trigger(
     db: Session, schedule_id: int, settings: Settings | None
 ) -> tuple[RegressionSchedule, TestSuite, Environment, Settings, dict[str, Any]]:
+    if not _is_valid_db_id(schedule_id):
+        raise ScheduleNotFoundError(f"Regression schedule {schedule_id} not found")
     sched = db.get(RegressionSchedule, schedule_id)
     if sched is None:
         raise ScheduleNotFoundError(f"Regression schedule {schedule_id} not found")
+    if not _is_valid_db_id(sched.suite_id) or not _is_valid_db_id(sched.env_id):
+        raise ScheduleValidationError("Schedule references missing suite or environment")
     suite = db.get(TestSuite, sched.suite_id)
     env = db.get(Environment, sched.env_id)
     if suite is None or env is None:
@@ -381,6 +407,8 @@ def _dispatch_due_schedules_locked(
             rowcount = int(getattr(claim, "rowcount", 0) or 0)
             if rowcount != 1:
                 continue
+            if not _is_valid_db_id(sched.suite_id) or not _is_valid_db_id(sched.env_id):
+                continue
 
             # 若同 suite 仍有在途执行批次，跳过本次以防任务堆积
             active_run = db.scalars(
@@ -455,6 +483,37 @@ def run_with_renewed_lock(
     )
 
 
+def _renew_lock_supports_raise_on_error(coord: CoordinatorBackend) -> bool:
+    """检测协调器 renew_lock 是否支持 raise_on_error（兼容旧自定义/mock 实现）。"""
+    try:
+        params = inspect.signature(coord.renew_lock).parameters
+    except (TypeError, ValueError):
+        return False
+    if "raise_on_error" in params:
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
+def _renew_lock_call(
+    coord: CoordinatorBackend,
+    lock_key: str,
+    token: str,
+    *,
+    ttl_seconds: int,
+    supports_raise_on_error: bool,
+) -> bool:
+    if supports_raise_on_error:
+        return bool(
+            coord.renew_lock(
+                lock_key,
+                token,
+                ttl_seconds=ttl_seconds,
+                raise_on_error=True,
+            )
+        )
+    return bool(coord.renew_lock(lock_key, token, ttl_seconds=ttl_seconds))
+
+
 def _run_with_renewed_lock(
     coord: CoordinatorBackend,
     exec_lock_key: str,
@@ -469,18 +528,62 @@ def _run_with_renewed_lock(
 
     stop_event = threading.Event()
     renew_interval = max(0.05, float(ttl_seconds) / 3.0)
+    backoff_cap = max(0.05, min(5.0, renew_interval))
 
     def _renew_loop() -> None:
-        while not stop_event.wait(renew_interval):
+        supports_raise_on_error = _renew_lock_supports_raise_on_error(coord)
+        consecutive_errors = 0
+        first_error_at: float | None = None
+        wait_seconds = renew_interval
+        while not stop_event.wait(wait_seconds):
+            wait_seconds = renew_interval
             try:
-                if not coord.renew_lock(exec_lock_key, lock_token, ttl_seconds=ttl_seconds):
-                    logger.warning(
-                        "Failed to renew maintenance lock %s; stopping renewer",
+                renewed = _renew_lock_call(
+                    coord,
+                    exec_lock_key,
+                    lock_token,
+                    ttl_seconds=ttl_seconds,
+                    supports_raise_on_error=supports_raise_on_error,
+                )
+            except Exception as exc:
+                # 区分瞬时通信异常与真实失锁：在完整 TTL 时间窗内持续退避重试
+                now = time.monotonic()
+                if first_error_at is None:
+                    first_error_at = now
+                consecutive_errors += 1
+                elapsed = max(0.0, now - first_error_at)
+                logger.warning(
+                    "Transient error renewing maintenance lock %s "
+                    "(attempt %d, elapsed %.2fs/%.2fs): %s",
+                    exec_lock_key,
+                    consecutive_errors,
+                    elapsed,
+                    float(ttl_seconds),
+                    exc,
+                )
+                if elapsed >= float(ttl_seconds):
+                    logger.error(
+                        "Giving up renewing maintenance lock %s after %.2fs "
+                        "of consecutive errors",
                         exec_lock_key,
+                        elapsed,
                     )
                     break
-            except Exception:
-                logger.debug("Maintenance lock renewal error for %s", exec_lock_key)
+                backoff = min(
+                    backoff_cap,
+                    0.5 * (2 ** min(consecutive_errors, 6)),
+                )
+                remaining = max(0.0, float(ttl_seconds) - elapsed)
+                wait_seconds = min(backoff, remaining)
+                continue
+            if not renewed:
+                logger.error(
+                    "Maintenance lock %s lost (renew returned False); stopping renewer",
+                    exec_lock_key,
+                )
+                break
+            consecutive_errors = 0
+            first_error_at = None
 
     renewer = threading.Thread(
         target=_renew_loop,

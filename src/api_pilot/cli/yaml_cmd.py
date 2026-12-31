@@ -23,6 +23,7 @@ from api_pilot.cli.common import (
     _write_optional_outputs,
 )
 from api_pilot.core.config import get_settings
+from api_pilot.core.sec.redact import is_pure_placeholder, is_sensitive_key_name
 from api_pilot.core.security import parse_csv_list, safe_load_yaml_bounded
 from api_pilot.models.base import utc_now
 from api_pilot.schemas.pre_vars import dump_pre_var_step
@@ -161,6 +162,64 @@ def _resolve_contract_response_schema(
     return None
 
 
+def _collect_sensitive_override_values(
+    override_vars: dict[str, Any],
+    existing_secret_keys: set[str],
+) -> tuple[list[str], list[str]]:
+    """收集覆写变量中敏感键或既有密钥键的新明文值，防止覆盖后脱敏集合遗漏。"""
+    secret_key_names: list[str] = []
+    sensitive_vals: list[str] = []
+    seen_values: set[str] = set()
+
+    def _append_scalar(value: Any) -> None:
+        if isinstance(value, bool) or value is None:
+            return
+        if isinstance(value, (str, int, float)):
+            raw = str(value).strip()
+        else:
+            return
+        if len(raw) < 4 or is_pure_placeholder(raw):
+            return
+        if raw not in seen_values:
+            seen_values.add(raw)
+            sensitive_vals.append(raw)
+
+    def _collect_scalars(node: Any) -> None:
+        if isinstance(node, (str, int, float)) and not isinstance(node, bool):
+            _append_scalar(node)
+        elif isinstance(node, dict):
+            for child in node.values():
+                _collect_scalars(child)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                _collect_scalars(child)
+
+    def _walk_nested(node: Any) -> None:
+        if isinstance(node, dict):
+            for child_key, child_val in node.items():
+                child_key_str = str(child_key)
+                if (
+                    child_key_str in existing_secret_keys
+                    or is_sensitive_key_name(child_key_str)
+                ):
+                    _collect_scalars(child_val)
+                else:
+                    _walk_nested(child_val)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                _walk_nested(child)
+
+    for raw_key, raw_value in override_vars.items():
+        key_str = str(raw_key)
+        if key_str in existing_secret_keys or is_sensitive_key_name(key_str):
+            if key_str not in secret_key_names:
+                secret_key_names.append(key_str)
+            _collect_scalars(raw_value)
+        else:
+            _walk_nested(raw_value)
+    return secret_key_names, sensitive_vals
+
+
 def _run_project_yaml_dir(
     project_dir: Path,
     *,
@@ -247,12 +306,26 @@ def _run_project_yaml_dir(
             for sk, sv in matched_env["secret_vars"].items():
                 sk_s = str(sk).strip()
                 sv_s = "" if sv is None else str(sv)
-                if sk_s and sv_s not in {"", "***", "****"}:
-                    global_vars[sk_s] = sv_s
+                if not sk_s:
+                    continue
+                if sk_s not in secret_keys:
                     secret_keys.append(sk_s)
+                if sv_s not in {"", "***", "****"}:
+                    global_vars[sk_s] = sv_s
                     sensitive_values.append(sv_s)
 
     global_vars.update(cli_vars)
+    if cli_vars:
+        override_secret_keys, override_sensitive_values = _collect_sensitive_override_values(
+            cli_vars,
+            set(secret_keys),
+        )
+        for override_key in override_secret_keys:
+            if override_key not in secret_keys:
+                secret_keys.append(override_key)
+        for override_value in override_sensitive_values:
+            if override_value not in sensitive_values:
+                sensitive_values.append(override_value)
     if not base_url:
         raise ValueError("Provide --base-url or --env matching environments.yaml")
 

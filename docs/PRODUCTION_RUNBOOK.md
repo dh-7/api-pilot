@@ -36,25 +36,36 @@
 
 ## 二、生产配置与安全前置清单
 
-### 1. `APP_ENV=prod` 启动 Fail-Fast 强校验项
-任一项不满足都会直接阻断进程启动：
+### 1. `APP_ENV=prod` 启动安全基线（硬阻断 + 启动期告警）
+
+#### 1.1 硬阻断（Fail-Fast 拒绝启动）
+以下任一项不满足时，`validate_production_baseline()` 会抛出 `RuntimeError` 直接阻断进程启动：
 
 | 环境变量 | 生产要求 | 生成 / 配置建议 |
 |---|---|---|
 | `AUTH_ENABLED` | 必须为 `true` | 禁止生产关闭鉴权 |
-| `AUTO_MIGRATE_ON_STARTUP` | 多副本必须为 `false` | 交由独立 `migrate` 服务/Job 串行执行 |
-| `APIPILOT_SECRET_KEY` | 独立高熵随机串（禁止默认/占位符） | `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
-| `APIPILOT_ENCRYPTION_KEY` | 必须非空、`>= 32` 位且与 `APIPILOT_SECRET_KEY` 不同 | `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
-| `REDIS_URL` | `RUN_DISPATCH_MODE=worker` 时必须非空 | 指向高可用 Redis 7 实例 |
-| `OIDC_CLIENT_ID` / `OIDC_DISCOVERY_URL` / `OIDC_REDIRECT_URI` | `OIDC_ENABLED=true` 时非空且 URL 必须为 `https://` | 接入企业 OIDC IdP |
+| `APIPILOT_SECRET_KEY` | 独立高熵随机串（`>= 32` 位，禁止默认/占位符 `CHANGE_ME*`） | `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
+| `APIPILOT_ENCRYPTION_KEY` | 必须非空、`>= 32` 位且与 `APIPILOT_SECRET_KEY` 不同（禁默认/占位符） | `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
+| `INITIAL_ADMIN_PASSWORD` | 库内尚无活跃超管时，强口令（`>= 8` 位且含字母与数字，禁默认/占位符） | 使用默认密码或管理员重置时强制触发 `must_change_password` 改密；自定义强口令初始化时为 `false` |
+| `METRICS_AUTH_TOKEN` | **非空时**须 `>= 16` 位且禁止 `CHANGE_ME*` 占位符；留空时允许启动（见 1.2 回退策略） | 建议配置随机 Bearer 令牌供 Prometheus 抓取 `/metrics` |
+| `WEBHOOK_SECRET` | **建议留空**；若启用（非空）须 `>= 32` 位且禁占位符 | 全局共享密钥会跳过单项目 RBAC，生产优先签发项目级 CI `ApiToken` |
+| `CORS_ALLOWED_ORIGINS` | 禁止包含 `*` 通配符；留空时允许启动且不注册 CORS 中间件（仅同源访问）；如需跨域，生产强烈建议显式配置 HTTPS 源 | 例：`https://apipilot.example.com` |
+| `DATABASE_URL` | 禁止包含未替换的 `CHANGE_ME` 占位符 | 真实 PG16 认证连接串 |
+| `REDIS_URL` | 禁止包含未替换的 `CHANGE_ME` 占位符；`RUN_DISPATCH_MODE=worker` 时必须非空 | 指向高可用 Redis 7 实例 |
+| `RUN_DISPATCH_MODE=worker` + `DATABASE_URL` | 必须使用 PostgreSQL 16，禁止 SQLite | `RUN_DISPATCH_MODE=worker` 时不可用 SQLite 启动 |
+| `OIDC_ENABLED=true` | `OIDC_CLIENT_ID` 非空且非占位符；`OIDC_DISCOVERY_URL` / `OIDC_REDIRECT_URI` 必须为 `https://` 且非占位符；`OIDC_CLIENT_SECRET` 非空时禁占位符 | 接入企业 OIDC IdP |
 | `MOCK_GATEWAY_ALLOW_ANONYMOUS` | 必须为 `false`（生产硬阻断） | 禁止匿名访问 Mock 网关 |
-| `INITIAL_ADMIN_PASSWORD` | 强口令（`>= 8` 位含字母与数字，禁默认/占位符） | 使用默认密码或管理员重置时强制触发 `must_change_password` 改密；自定义强口令初始化时为 `false` |
-| `METRICS_AUTH_TOKEN` | 非占位符随机 Bearer 令牌 | 供 Prometheus 抓取 `/metrics` |
-| `WEBHOOK_SECRET` | **建议留空**（若启用须 `>= 32` 位且禁占位符） | 全局共享密钥会跳过单项目 RBAC，生产优先签发项目级 CI `ApiToken` |
-| `CORS_ALLOWED_ORIGINS` | 显式 HTTPS 源（禁 `*`） | 例：`https://apipilot.example.com` |
-| `DATABASE_URL` / `REDIS_URL` | 禁止包含未替换的 `CHANGE_ME` 占位符 | 真实 PG16 与 Redis7 认证连接串 |
-| `LLM_API_KEY` | `LLM_MODE=openai_compatible` 下禁止 `CHANGE_ME*` 或模板 `sk-*` 占位符 | 留空时允许仅通过 Web UI 加密 `llm_configs` 管理（启动期打告警） |
-| `ALLOW_PRIVATE_NETWORK_URLS` | 默认 `false`（强安全边界） | 内部靶机走下述 `ALLOWED_TARGET_HOSTS` 白名单 |
+| `LLM_MODE=openai_compatible` + `LLM_API_KEY` | 禁止 `CHANGE_ME*` 或模板 `sk-*` 占位符；留空允许启动（见 1.2 告警） | 可通过 Web UI 加密 `llm_configs` 管理模型密钥 |
+
+#### 1.2 启动期安全告警（WARNING，仍允许启动）与回退策略
+以下场景不会阻断启动，但会记录 `WARNING` 日志，生产部署须监控并遵循推荐配置：
+
+- **`METRICS_AUTH_TOKEN` 留空**：允许进程启动；此时 `/metrics` 仍强制要求 `Authorization: Bearer <token>` 鉴权并回退为仅 `is_superadmin` 超级管理员 JWT 可访问（API Token 永不授予 `superadmin` 权限，持 API Token 访问 `/metrics` 将返回 403；不存在匿名暴露）。生产仍建议配置 `>= 16` 位随机令牌供 Prometheus 抓取。
+- **`AUTO_MIGRATE_ON_STARTUP=true`（`RUN_DISPATCH_MODE=worker`）**：仅记录 `WARNING`，但启动流程仍会执行数据库迁移；多副本部署务必设为 `false`，由独立 `migrate` 服务 / K8s Job 串行执行 DDL。
+- **`ALLOW_PRIVATE_NETWORK_URLS=true`**：记录 `WARNING`（允许启动但削弱默认 SSRF 边界）。生产强建议保持 `false`，仅通过精确 `ALLOWED_TARGET_HOSTS` 白名单放行内网靶机；云元数据等硬拦截地址不受该开关影响。
+- **`RUN_DISPATCH_MODE=embedded` 且使用 SQLite 或未配置 `REDIS_URL`**：记录拓扑 `WARNING`，仅适用于单副本部署。
+- **`WEBHOOK_SECRET` 配置为非空合法值**：记录安全 `WARNING`（全局共享密钥会绕过单项目 RBAC），建议留空并改用项目级 CI `ApiToken`。
+- **`LLM_MODE=openai_compatible` 且 `LLM_API_KEY` 留空**：记录安全提示 `WARNING`，表示仅依赖数据库加密 `llm_configs` 提供模型密钥。
 
 ### 2. 内网靶机白名单与代理 Fake-IP 避坑
 - **测试内网服务**：保持 `ALLOW_PRIVATE_NETWORK_URLS=false`，通过 `ALLOWED_TARGET_HOSTS` 逗号分隔精确放行目标域名、IP 或 CIDR（云元数据地址 `169.254.169.254` / `100.100.100.200` / `fd00:ec2::254` 始终硬拦截）。

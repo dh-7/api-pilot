@@ -125,6 +125,16 @@ export function evaluateAuthModeSwitch(
     notice: '',
   };
 }
+
+/** 仅当请求序号仍为最新且鉴权模式与发起时一致，才允许应用自检结果。 */
+export function shouldApplyAuthTestResult(
+  seq: number,
+  currentSeq: number,
+  snapshotMode: AuthEditorMode,
+  currentMode: AuthEditorMode,
+): boolean {
+  return seq === currentSeq && snapshotMode === currentMode;
+}
 </script>
 
 <script setup lang="ts">
@@ -194,7 +204,16 @@ const httpLoginJsonError = ref('');
 const rawJsonError = ref('');
 const testing = ref(false);
 const testResult = ref<EnvironmentAuthTestResponse | null>(null);
+let testReqSeq = 0;
 let syncingFromProps = false;
+
+function invalidateAuthTest(): void {
+  testReqSeq += 1;
+  testResult.value = null;
+  if (testing.value) {
+    testing.value = false;
+  }
+}
 
 const oauth2 = reactive<OAuth2ClientCredentialsAuthConfig>({
   type: 'oauth2_client_credentials',
@@ -259,7 +278,7 @@ const extractSourceOptions: SelectOption[] = [
 
 function hydrateFromProps(cfg: EnvironmentAuthConfig | null): void {
   syncingFromProps = true;
-  testResult.value = null;
+  invalidateAuthTest();
   httpLoginJsonError.value = '';
   rawJsonError.value = '';
   if (!cfg) {
@@ -317,6 +336,13 @@ watch(
   () => props.envId,
   () => {
     hydrateFromProps(props.modelValue);
+  },
+);
+
+watch(
+  () => props.baseUrl,
+  () => {
+    invalidateAuthTest();
   },
 );
 
@@ -391,6 +417,7 @@ function buildCurrentValue(): EnvironmentAuthConfig | null {
 
 function emitUpdate(): void {
   if (syncingFromProps) return;
+  invalidateAuthTest();
   const val = buildCurrentValue();
   if (mode.value !== 'json') {
     jsonRaw.value = val ? JSON.stringify(val, null, 2) : '';
@@ -407,6 +434,7 @@ function handleModeChange(nextMode: AuthEditorMode): void {
   }
   httpLoginJsonError.value = '';
   rawJsonError.value = '';
+  invalidateAuthTest();
   if (decision.hydrate && decision.parsed) {
     hydrateFromProps(decision.parsed);
   } else if (nextMode === 'json') {
@@ -418,6 +446,7 @@ function handleModeChange(nextMode: AuthEditorMode): void {
 }
 
 function handleJsonRawInput(raw: string): void {
+  invalidateAuthTest();
   jsonRaw.value = raw;
   if (!raw.trim()) {
     rawJsonError.value = '';
@@ -511,10 +540,12 @@ async function handleTestAuth(): Promise<void> {
     message.warning('请先启用并填写 OAuth2 或 HTTP 登录配置');
     return;
   }
+  const seq = ++testReqSeq;
+  const modeSnapshot = mode.value;
   testing.value = true;
   testResult.value = null;
   try {
-    testResult.value = await testEnvironmentAuth(props.projectId, {
+    const result = await testEnvironmentAuth(props.projectId, {
       env_id: props.envId ?? null,
       base_url: props.baseUrl.trim(),
       verify_tls: props.verifyTls,
@@ -524,10 +555,19 @@ async function handleTestAuth(): Promise<void> {
       auth_config: authPayload,
       ...(props.profileName ? { profile_name: props.profileName } : {}),
     });
+    if (!shouldApplyAuthTestResult(seq, testReqSeq, modeSnapshot, mode.value)) {
+      return;
+    }
+    testResult.value = result;
   } catch (error) {
+    if (!shouldApplyAuthTestResult(seq, testReqSeq, modeSnapshot, mode.value)) {
+      return;
+    }
     message.error(extractApiErrorMessage(error));
   } finally {
-    testing.value = false;
+    if (seq === testReqSeq) {
+      testing.value = false;
+    }
   }
 }
 </script>
@@ -535,7 +575,7 @@ async function handleTestAuth(): Promise<void> {
 <template>
   <div class="auth-editor-box">
     <div class="auth-toolbar">
-      <NRadioGroup :value="mode" size="small" @update:value="handleModeChange">
+      <NRadioGroup :value="mode" :disabled="testing" size="small" @update:value="handleModeChange">
         <NRadioButton value="none">关闭</NRadioButton>
         <NRadioButton value="oauth2_client_credentials">OAuth2 凭据</NRadioButton>
         <NRadioButton value="http_login">HTTP 登录接口</NRadioButton>

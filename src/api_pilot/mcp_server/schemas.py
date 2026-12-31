@@ -115,11 +115,16 @@ class ImportOrDiffOpenApiInput(_BaseToolInput):
 
     @model_validator(mode="after")
     def _validate_single_source(self) -> ImportOrDiffOpenApiInput:
-        has_content = bool(self.spec_content and self.spec_content.strip())
-        has_url = bool(self.spec_url and self.spec_url.strip())
+        # 纯空白归一为 None，避免下游按 is not None 误判走内联内容分支
+        if self.spec_content is not None and not self.spec_content.strip():
+            self.spec_content = None
+        if self.spec_url is not None and not self.spec_url.strip():
+            self.spec_url = None
+        has_content = self.spec_content is not None
+        has_url = self.spec_url is not None
         if has_content == has_url:
             raise ValueError("必须且仅能提供 spec_content 或 spec_url 之一")
-        if has_content and self.spec_content is not None:
+        if self.spec_content is not None:
             if len(self.spec_content.encode("utf-8")) > _MAX_SPEC_CONTENT_BYTES:
                 raise ValueError(f"spec_content 体积超过上限（{_MAX_SPEC_CONTENT_BYTES} bytes）")
         return self

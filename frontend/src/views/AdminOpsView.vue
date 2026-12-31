@@ -37,6 +37,41 @@ export function readAdminOpsErrorMessage(error: unknown): string {
   return extractApiErrorMessage(error);
 }
 
+export interface RetentionCleanupParams {
+  max_days: number;
+  max_runs_per_suite: number;
+}
+
+/** 对齐后端 UserCreate：用户名 trim 后至少 2 字符，密码至少 8 位且同时含 ASCII 字母与数字。 */
+export function validateCreateUserForm(username: string, password: string): string | null {
+  if (username.trim().length < 2) {
+    return '用户名至少需要 2 个字符';
+  }
+  if (password.length < 8) {
+    return '密码至少需要 8 位';
+  }
+  if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+    return '密码必须同时包含至少 1 个字母和 1 个数字';
+  }
+  return null;
+}
+
+/** 生成历史运行产物清理二次确认文案；max_days=0 时追加不可恢复高危警告。 */
+export function buildRetentionCleanupConfirmContent(params: RetentionCleanupParams): string {
+  const base =
+    '本次清理将永久删除超期/超量运行批次及其 runs/ 磁盘目录，并按系统全局策略清理过期审计日志与 LLM 用量记录。';
+  if (params.max_days === 0) {
+    return (
+      `${base}\n\n高危警告：max_days=0 将对所有终态运行按每套件上限截断清理且不可恢复` +
+      `（每套件最多保留 ${params.max_runs_per_suite} 条）。`
+    );
+  }
+  return (
+    `${base}\n\n本次策略：仅保留最近 ${params.max_days} 天内且每套件最多 ` +
+    `${params.max_runs_per_suite} 条运行记录。`
+  );
+}
+
 /**
  * 管理后台 5 个区块独立加载：任一区块（如 worker + 非共享盘下 backups 503）
  * 失败仅收敛到对应 errors 字段，其余区块照常返回数据。
@@ -108,6 +143,7 @@ import {
   NTabs,
   NTag,
   NText,
+  useDialog,
   useMessage,
   type DataTableColumns,
 } from 'naive-ui';
@@ -137,6 +173,7 @@ import type {
 import { downloadBlobFile, formatDateTime } from '@/utils/format';
 
 const message = useMessage();
+const dialog = useDialog();
 const loading = ref(false);
 const { runAction } = useAsyncAction(message);
 const activeTab = ref('users');
@@ -233,8 +270,9 @@ async function retrySection(key: AdminOpsSectionKey): Promise<void> {
 }
 
 async function handleCreateUser(): Promise<void> {
-  if (!userForm.username.trim() || userForm.password.length < 6) {
-    message.warning('用户名不能为空且密码不少于 6 位');
+  const validationError = validateCreateUserForm(userForm.username, userForm.password);
+  if (validationError) {
+    message.warning(validationError);
     return;
   }
   await runAction(async () => {
@@ -281,12 +319,16 @@ async function handleDownloadBackup(filename: string): Promise<void> {
   });
 }
 
-async function handleRetentionCleanup(): Promise<void> {
+async function handleRetentionCleanup(
+  maxDays = cleanupForm.max_days,
+  maxRunsPerSuite = cleanupForm.max_runs_per_suite,
+): Promise<void> {
+  if (cleaning.value) return;
   await runAction(
     async () => {
       const res = await runRetentionCleanup({
-        max_days: cleanupForm.max_days,
-        max_runs_per_suite: cleanupForm.max_runs_per_suite,
+        max_days: maxDays,
+        max_runs_per_suite: maxRunsPerSuite,
       });
       message.success(
         `清理完成：移除 ${res.deleted_runs} 条批次、${res.deleted_run_dirs} 个运行目录、` +
@@ -296,6 +338,24 @@ async function handleRetentionCleanup(): Promise<void> {
     },
     { loadingRef: cleaning },
   );
+}
+
+function confirmRetentionCleanup(): void {
+  if (cleaning.value) return;
+  const maxDays = cleanupForm.max_days ?? 0;
+  const maxRunsPerSuite = cleanupForm.max_runs_per_suite ?? 1;
+  dialog.warning({
+    title: maxDays === 0 ? '高危：确认执行全量截断清理' : '确认执行历史运行产物清理',
+    content: buildRetentionCleanupConfirmContent({
+      max_days: maxDays,
+      max_runs_per_suite: maxRunsPerSuite,
+    }),
+    positiveText: maxDays === 0 ? '确认永久清理（不可恢复）' : '确认清理',
+    negativeText: '取消',
+    onPositiveClick: () => {
+      void handleRetentionCleanup(maxDays, maxRunsPerSuite);
+    },
+  });
 }
 
 const userColumns: DataTableColumns<UserRead> = [
@@ -458,7 +518,7 @@ onMounted(() => void loadAll());
                     <NInputNumber v-model:value="cleanupForm.max_runs_per_suite" :min="1" :max="10000" size="small" style="width: 155px">
                       <template #suffix>条/集</template>
                     </NInputNumber>
-                    <NButton type="warning" size="small" :loading="cleaning" @click="handleRetentionCleanup">
+                    <NButton type="warning" size="small" :loading="cleaning" :disabled="cleaning" @click="confirmRetentionCleanup">
                       <template #icon><ShieldAlert :size="14" /></template>
                       执行清理
                     </NButton>
@@ -538,13 +598,13 @@ onMounted(() => void loadAll());
     <NModal v-model:show="userModalOpen" preset="card" title="新建平台用户" style="width: 440px">
       <NForm>
         <NFormItem label="用户名">
-          <NInput v-model:value="userForm.username" placeholder="至少 2 位字符" />
+          <NInput v-model:value="userForm.username" placeholder="至少 2 个字符" />
         </NFormItem>
         <NFormItem label="邮箱（可选）">
           <NInput v-model:value="userForm.email" placeholder="name@example.com" />
         </NFormItem>
         <NFormItem label="初始密码">
-          <NInput v-model:value="userForm.password" type="password" show-password-on="click" placeholder="至少 6 位密码" />
+          <NInput v-model:value="userForm.password" type="password" show-password-on="click" placeholder="至少 8 位，须同时包含字母和数字" />
         </NFormItem>
         <NFormItem label="授予超级管理员权限">
           <NSwitch v-model:value="userForm.is_superadmin" />

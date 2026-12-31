@@ -271,11 +271,11 @@
         "type": "datasource"
       },
       {
-        "current": { "selected": true, "text": "apipilot-api-process-monitor", "value": "apipilot-api-process-monitor" },
+        "current": { "selected": true, "text": "apipilot-api-process", "value": "apipilot-api-process" },
         "hide": 0,
         "label": "Process Job",
         "name": "job_process",
-        "query": "apipilot-api-process-monitor",
+        "query": "apipilot-api-process",
         "type": "textbox"
       },
       {

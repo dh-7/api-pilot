@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
+import math
 import posixpath
 import re
 import stat
@@ -12,7 +14,7 @@ import zlib
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, cast
 from urllib.parse import unquote
 
 import yaml
@@ -31,16 +33,47 @@ class OpenAPIParseError(ValueError):
 
 
 _MAX_ENDPOINT_DESCRIPTION_LEN = 4000
+_MAX_ENDPOINT_SUMMARY_LEN = 500
+_MAX_ENDPOINT_PATH_LEN = 500
+
+
+def _strip_control_chars(raw: str) -> str:
+    """移除 NUL/DEL 等控制字符（保留换行与制表），避免写库触发 PostgreSQL DataError。"""
+    return "".join(
+        ch
+        for ch in raw
+        if ch != "\x00"
+        and ord(ch) != 127
+        and (ord(ch) >= 32 or ch in {"\n", "\r", "\t"})
+    )
 
 
 def _clean_description(raw: Any) -> str | None:
     """规范化并截断 OpenAPI operation/path description，避免超长文本撑爆提示词。"""
     if not isinstance(raw, str):
         return None
-    cleaned = raw.strip()
+    cleaned = _strip_control_chars(raw).strip()
     if not cleaned:
         return None
     return cleaned[:_MAX_ENDPOINT_DESCRIPTION_LEN]
+
+
+def _clean_summary(raw: Any) -> str | None:
+    """移除摘要中的 NUL/控制字符并截断至数据库列长度上限。"""
+    if not isinstance(raw, str):
+        return None
+    return _strip_control_chars(raw)[:_MAX_ENDPOINT_SUMMARY_LEN]
+
+
+def _validate_openapi_path(path: str) -> None:
+    """拦截超长或含 NUL/控制字符的路径，避免写库触发 PostgreSQL DataError。"""
+    if len(path) > _MAX_ENDPOINT_PATH_LEN or any(
+        ch == "\x00" or ord(ch) < 32 for ch in path
+    ):
+        raise OpenAPIParseError(
+            f"Invalid OpenAPI path {path[:64]!r}: must be <= "
+            f"{_MAX_ENDPOINT_PATH_LEN} chars and contain no control characters"
+        )
 
 
 @dataclass(slots=True)
@@ -92,6 +125,7 @@ class OpenAPIParser:
         for path, raw_path_item in raw_paths.items():
             if not isinstance(path, str):
                 raise OpenAPIParseError(f"Invalid path key in OpenAPI paths: {path!r}")
+            _validate_openapi_path(path)
             if not isinstance(raw_path_item, dict):
                 raise OpenAPIParseError(f"Path item for {path!r} must be a JSON object")
 
@@ -186,7 +220,9 @@ class OpenAPIParser:
     ) -> ParsedEndpoint:
         self._operation_resolved_nodes = 0
         summary_val = operation.get("summary")
-        summary = summary_val if isinstance(summary_val, str) else path_summary
+        summary = _clean_summary(
+            summary_val if isinstance(summary_val, str) else path_summary
+        )
         description = _clean_description(operation.get("description")) or path_description
 
         raw_tags = operation.get("tags")
@@ -211,7 +247,10 @@ class OpenAPIParser:
             else None
         )
         is_spec_deprecated = bool(operation.get("deprecated") is True)
-        contract_hash = compute_contract_hash(request_schema, response_schema)
+        try:
+            contract_hash = compute_contract_hash(request_schema, response_schema)
+        except (TypeError, ValueError) as exc:
+            raise OpenAPIParseError(f"Invalid OpenAPI contract schema: {exc}") from exc
 
         return ParsedEndpoint(
             method=method,
@@ -630,14 +669,34 @@ def parse_openapi_dict(document: dict[str, Any], *, max_depth: int = 64) -> list
 
 
 def _normalize_yaml_value(value: Any) -> Any:
-    """Convert YAML-specific scalar/key types (e.g. date, int keys) into JSON-safe values."""
+    """将 YAML 特有标量/容器类型归一化为 JSON 安全值，阻断后续写库 500。"""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise OpenAPIParseError(
+                "Non-finite float value is not permitted in OpenAPI spec"
+            )
+        return value
     if isinstance(value, dict):
         return {str(k): _normalize_yaml_value(v) for k, v in value.items()}
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_normalize_yaml_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        normalized_items = [_normalize_yaml_value(item) for item in value]
+        return sorted(
+            normalized_items,
+            key=lambda item: (type(item).__name__, str(item)),
+        )
     if isinstance(value, (datetime, date)):
         return value.isoformat()
-    return value
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return base64.b64encode(raw).decode("ascii")
+    return str(value)
 
 
 def parse_openapi_json(raw_json: str, *, max_depth: int = 64) -> list[ParsedEndpoint]:
@@ -714,6 +773,73 @@ def _rewrite_swagger2_refs(node: Any) -> Any:
     return node
 
 
+_SWAGGER2_PARAM_SCHEMA_KEYS: tuple[str, ...] = (
+    "type",
+    "format",
+    "enum",
+    "default",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "items",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "collectionFormat",
+    "allowEmptyValue",
+)
+
+
+def _convert_swagger2_param(param: dict[str, Any]) -> dict[str, Any] | None:
+    """将 Swagger 2.0 非 body/formData 参数约束迁移到 OpenAPI 3 schema。"""
+    location = str(param.get("in", "")).lower()
+    if location in {"body", "formdata"}:
+        return None
+    param_copy = dict(param)
+    if "schema" not in param_copy:
+        param_schema: dict[str, Any] = {}
+        for schema_key in _SWAGGER2_PARAM_SCHEMA_KEYS:
+            if schema_key in param_copy:
+                param_schema[schema_key] = param_copy.pop(schema_key)
+        if param_schema:
+            param_copy["schema"] = param_schema
+    return cast(dict[str, Any], _rewrite_swagger2_refs(param_copy))
+
+
+def _resolve_swagger2_param(
+    raw_param: dict[str, Any],
+    global_params: dict[str, Any],
+) -> dict[str, Any]:
+    """解析 Swagger 2.0 本地 #/parameters/* 引用链（含循环保护），返回合并后的参数定义。"""
+    current: dict[str, Any] = raw_param
+    seen: set[str] = set()
+    for _ in range(32):
+        ref = current.get("$ref")
+        if not isinstance(ref, str) or not ref.startswith("#/parameters/"):
+            return current
+        token = ref[len("#/parameters/") :]
+        name = unquote(token).replace("~1", "/").replace("~0", "~")
+        if name in seen:
+            raise OpenAPIParseError(
+                f"Circular Swagger 2.0 parameter $ref detected: {ref!r}"
+            )
+        target = global_params.get(name)
+        if not isinstance(target, dict):
+            return current
+        seen.add(name)
+        merged = dict(target)
+        for key, value in current.items():
+            if key != "$ref":
+                merged[key] = value
+        current = merged
+    return current
+
+
 def _convert_swagger2_to_openapi3(doc: dict[str, Any]) -> dict[str, Any]:
     """Convert a Swagger 2.0 specification dict into an OpenAPI 3.0.3 dict."""
     base_path = str(doc.get("basePath") or "").rstrip("/")
@@ -725,6 +851,11 @@ def _convert_swagger2_to_openapi3(doc: dict[str, Any]) -> dict[str, Any]:
     default_produces = [
         str(p) for p in (doc.get("produces") or []) if isinstance(p, str)
     ] or ["application/json"]
+
+    global_params_raw = doc.get("parameters")
+    global_params: dict[str, Any] = (
+        global_params_raw if isinstance(global_params_raw, dict) else {}
+    )
 
     converted_paths: dict[str, Any] = {}
     raw_paths = doc.get("paths")
@@ -743,12 +874,21 @@ def _convert_swagger2_to_openapi3(doc: dict[str, Any]) -> dict[str, Any]:
         if isinstance(raw_path_item.get("description"), str):
             new_path_item["description"] = raw_path_item["description"]
 
+        path_level_request_params: list[dict[str, Any]] = []
         if "parameters" in raw_path_item and isinstance(raw_path_item["parameters"], list):
-            new_path_item["parameters"] = [
-                _rewrite_swagger2_refs(p)
-                for p in raw_path_item["parameters"]
-                if isinstance(p, dict) and p.get("in") not in {"body", "formData"}
-            ]
+            converted_path_params: list[dict[str, Any]] = []
+            for raw_param in raw_path_item["parameters"]:
+                if not isinstance(raw_param, dict):
+                    continue
+                resolved_param = _resolve_swagger2_param(raw_param, global_params)
+                location = str(resolved_param.get("in", "")).lower()
+                if location in {"body", "formdata"}:
+                    path_level_request_params.append(resolved_param)
+                    continue
+                converted_param = _convert_swagger2_param(raw_param)
+                if converted_param is not None:
+                    converted_path_params.append(converted_param)
+            new_path_item["parameters"] = converted_path_params
 
         for method_key, raw_op in raw_path_item.items():
             if method_key.lower() not in HTTP_METHODS or not isinstance(raw_op, dict):
@@ -773,32 +913,19 @@ def _convert_swagger2_to_openapi3(doc: dict[str, Any]) -> dict[str, Any]:
             body_param: dict[str, Any] | None = None
             form_params: list[dict[str, Any]] = []
 
-            for param in raw_params:
+            for param in [*path_level_request_params, *raw_params]:
                 if not isinstance(param, dict):
                     continue
-                location = str(param.get("in", "")).lower()
+                resolved_param = _resolve_swagger2_param(param, global_params)
+                location = str(resolved_param.get("in", "")).lower()
                 if location == "body":
-                    body_param = param
+                    body_param = resolved_param
                 elif location == "formdata":
-                    form_params.append(param)
+                    form_params.append(resolved_param)
                 else:
-                    param_copy = dict(param)
-                    if "schema" not in param_copy:
-                        param_schema: dict[str, Any] = {}
-                        for schema_key in (
-                            "type",
-                            "format",
-                            "enum",
-                            "default",
-                            "minimum",
-                            "maximum",
-                            "items",
-                        ):
-                            if schema_key in param_copy:
-                                param_schema[schema_key] = param_copy.pop(schema_key)
-                        if param_schema:
-                            param_copy["schema"] = param_schema
-                    kept_params.append(_rewrite_swagger2_refs(param_copy))
+                    converted_param = _convert_swagger2_param(param)
+                    if converted_param is not None:
+                        kept_params.append(converted_param)
 
             if kept_params:
                 op["parameters"] = kept_params
@@ -827,11 +954,21 @@ def _convert_swagger2_to_openapi3(doc: dict[str, Any]) -> dict[str, Any]:
                     if not fname:
                         continue
                     ftype = str(fp.get("type", "string"))
-                    props[fname] = (
-                        {"type": "string", "format": "binary"}
-                        if ftype == "file"
-                        else {"type": ftype}
-                    )
+                    if ftype == "file":
+                        prop_schema: dict[str, Any] = {
+                            "type": "string",
+                            "format": "binary",
+                        }
+                    else:
+                        prop_schema = {"type": ftype}
+                    for schema_key in _SWAGGER2_PARAM_SCHEMA_KEYS:
+                        if schema_key == "type":
+                            continue
+                        if ftype == "file" and schema_key == "format":
+                            continue
+                        if schema_key in fp:
+                            prop_schema[schema_key] = _rewrite_swagger2_refs(fp[schema_key])
+                    props[fname] = prop_schema
                     if fp.get("required"):
                         required_fields.append(fname)
                 schema_obj: dict[str, Any] = {"type": "object", "properties": props}
@@ -867,7 +1004,15 @@ def _convert_swagger2_to_openapi3(doc: dict[str, Any]) -> dict[str, Any]:
     if isinstance(doc.get("definitions"), dict):
         components["schemas"] = _rewrite_swagger2_refs(doc["definitions"])
     if isinstance(doc.get("parameters"), dict):
-        components["parameters"] = _rewrite_swagger2_refs(doc["parameters"])
+        converted_parameters: dict[str, Any] = {}
+        for name, raw_param in doc["parameters"].items():
+            if not isinstance(raw_param, dict):
+                continue
+            converted_param = _convert_swagger2_param(raw_param)
+            if converted_param is None:
+                converted_param = _rewrite_swagger2_refs(dict(raw_param))
+            converted_parameters[str(name)] = converted_param
+        components["parameters"] = converted_parameters
     if isinstance(doc.get("responses"), dict):
         components["responses"] = _rewrite_swagger2_refs(doc["responses"])
     if isinstance(doc.get("securityDefinitions"), dict):

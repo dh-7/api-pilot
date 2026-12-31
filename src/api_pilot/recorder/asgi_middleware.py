@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
 import threading
 import time
@@ -154,7 +155,7 @@ class ApiPilotRecorderMiddleware:
         finally:
             duration_ms = (time.monotonic() - t0) * 1000.0
             if response_started:
-                self._record_safely(
+                await self._record_safely_async(
                     method=method,
                     path=path,
                     query_string=query_string,
@@ -166,6 +167,33 @@ class ApiPilotRecorderMiddleware:
                     duration_ms=duration_ms,
                     started_datetime_iso=started_iso,
                 )
+
+    def _record_exchange(
+        self,
+        *,
+        method: str,
+        path: str,
+        query_string: str,
+        request_headers: list[tuple[str, str]],
+        request_body: bytes,
+        status_code: int,
+        response_headers: list[tuple[str, str]],
+        response_body: bytes,
+        duration_ms: float,
+        started_datetime_iso: str,
+    ) -> bool:
+        return self.store.record(
+            method=method,
+            path=path,
+            query_string=query_string,
+            request_headers=request_headers,
+            request_body=request_body,
+            status_code=status_code,
+            response_headers=response_headers,
+            response_body=response_body,
+            duration_ms=duration_ms,
+            started_datetime_iso=started_datetime_iso,
+        )
 
     def _record_safely(
         self,
@@ -181,9 +209,9 @@ class ApiPilotRecorderMiddleware:
         duration_ms: float,
         started_datetime_iso: str,
     ) -> None:
-        """录制与自动落盘异常全部吞掉，绝不破坏被测业务请求。"""
+        """同步兼容路径：录制与自动落盘异常全部吞掉，绝不破坏被测业务请求。"""
         with suppress(Exception):
-            changed = self.store.record(
+            changed = self._record_exchange(
                 method=method,
                 path=path,
                 query_string=query_string,
@@ -197,6 +225,37 @@ class ApiPilotRecorderMiddleware:
             )
             if changed and self._har_out is not None:
                 self.flush_har()
+
+    async def _record_safely_async(
+        self,
+        *,
+        method: str,
+        path: str,
+        query_string: str,
+        request_headers: list[tuple[str, str]],
+        request_body: bytes,
+        status_code: int,
+        response_headers: list[tuple[str, str]],
+        response_body: bytes,
+        duration_ms: float,
+        started_datetime_iso: str,
+    ) -> None:
+        """异步请求路径：通过线程承载原子落盘，避免 JSON 序列化与 fsync 阻塞事件循环。"""
+        with suppress(Exception):
+            changed = self._record_exchange(
+                method=method,
+                path=path,
+                query_string=query_string,
+                request_headers=request_headers,
+                request_body=request_body,
+                status_code=status_code,
+                response_headers=response_headers,
+                response_body=response_body,
+                duration_ms=duration_ms,
+                started_datetime_iso=started_datetime_iso,
+            )
+            if changed and self._har_out is not None:
+                await asyncio.to_thread(self.flush_har)
 
     def export_har_dict(self, *, title: str | None = None) -> dict[str, Any]:
         """按当前存储导出标准 HAR 1.2 字典（已去重、已脱敏）。"""
@@ -215,6 +274,7 @@ class ApiPilotRecorderMiddleware:
         target = Path(path) if path is not None else self._har_out
         if target is None:
             return None
-        har_doc = self.export_har_dict(title=title)
         with self._flush_lock:
+            # 快照导出与原子替换必须同处锁内，杜绝旧快照在并发下覆盖新快照
+            har_doc = self.export_har_dict(title=title)
             return write_har_file_atomic(har_doc, target)

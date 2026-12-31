@@ -302,6 +302,7 @@ class ParsedCurlRequest:
     headers: dict[str, str] = field(default_factory=dict)
     query: dict[str, Any] = field(default_factory=dict)
     json_body: Any = None
+    raw_body: str | None = None
     form_body: dict[str, Any] | None = None
     multipart_body: dict[str, Any] | None = None
     timeout_ms: int | None = None
@@ -314,6 +315,7 @@ class ParsedCurlRequest:
             headers=dict(self.headers),
             query=dict(self.query),
             json_body=self.json_body,
+            raw_body=self.raw_body,
             form_body=dict(self.form_body) if self.form_body is not None else None,
             multipart_body=(
                 dict(self.multipart_body) if self.multipart_body is not None else None
@@ -540,6 +542,7 @@ def parse_curl_command(command: str) -> ParsedCurlRequest:
             query[q_key] = q_vals[0] if len(q_vals) == 1 else q_vals
 
     json_body: Any = None
+    raw_body: str | None = None
     form_body: dict[str, Any] | None = None
     multipart_body: dict[str, Any] | None = dict(form_parts) if form_parts else None
 
@@ -580,18 +583,29 @@ def parse_curl_command(command: str) -> ParsedCurlRequest:
                             "Invalid JSON payload in cURL -d/--data"
                         ) from exc
             if not parsed_as_json:
-                if "x-www-form-urlencoded" in content_type or "=" in combined_data:
+                is_form_content_type = "x-www-form-urlencoded" in content_type
+                looks_like_markup = stripped_data.startswith("<")
+                if is_form_content_type or (
+                    not content_type
+                    and "=" in combined_data
+                    and not looks_like_markup
+                ):
                     form_body = {}
                     for fk, fvs in parse_qs(combined_data, keep_blank_values=True).items():
                         form_body[fk] = fvs[0] if len(fvs) == 1 else fvs
                 else:
-                    json_body = combined_data
+                    raw_body = combined_data
 
     if force_get:
         method = "GET"
     elif explicit_method:
         method = explicit_method
-    elif json_body is not None or form_body is not None or multipart_body is not None:
+    elif (
+        json_body is not None
+        or raw_body is not None
+        or form_body is not None
+        or multipart_body is not None
+    ):
         method = "POST"
     else:
         method = "GET"
@@ -609,6 +623,8 @@ def parse_curl_command(command: str) -> ParsedCurlRequest:
     query = _sanitize_har_payload_secrets(query)
     if json_body is not None:
         json_body = _sanitize_har_payload_secrets(json_body)
+    if raw_body is not None:
+        raw_body = _sanitize_har_payload_secrets(raw_body)
     if form_body is not None:
         form_body = _sanitize_har_payload_secrets(form_body)
     if multipart_body is not None:
@@ -628,6 +644,7 @@ def parse_curl_command(command: str) -> ParsedCurlRequest:
         headers=headers,
         query=query,
         json_body=json_body,
+        raw_body=raw_body,
         form_body=form_body,
         multipart_body=multipart_body,
         timeout_ms=timeout_ms,

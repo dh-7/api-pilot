@@ -159,6 +159,181 @@ export function parseExpectedValue(raw: string, type: AssertionType): unknown {
   return raw;
 }
 
+export interface ExpectedResultAssertionInput {
+  type: AssertionType;
+  target?: string;
+  expected?: unknown;
+}
+
+const MAX_DERIVED_EXPECTED_RESULT_CHARS = 4000;
+export const FALLBACK_EXPECTED_RESULT = '请求返回符合预期';
+
+function formatExpectedRepr(value: unknown): string {
+  if (typeof value === 'string') return `'${value}'`;
+  if (value === undefined) return 'null';
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function wantsExists(expected: unknown): boolean {
+  if (expected === false || expected === 0) return false;
+  if (typeof expected === 'string') {
+    return !['false', '0', 'no'].includes(expected.trim().toLowerCase());
+  }
+  return true;
+}
+
+function describeAssertionForExpectedResult(
+  assertion: ExpectedResultAssertionInput,
+): string | null {
+  const target = (assertion.target ?? '').trim();
+  const expected = assertion.expected;
+  const expectedText = expected === undefined || expected === null ? '' : String(expected);
+  switch (assertion.type) {
+    case 'status_code':
+      return `HTTP 状态码为 ${expectedText}`;
+    case 'jsonpath_eq':
+      return `${target} 等于 ${formatExpectedRepr(expected)}`;
+    case 'jsonpath_contains':
+      return `${target} 包含 ${formatExpectedRepr(expected)}`;
+    case 'jsonpath_exists':
+      return `${target} ${wantsExists(expected) ? '存在' : '不存在'}`;
+    case 'response_time_lt':
+      return `响应耗时小于 ${expectedText}ms`;
+    case 'json_schema':
+      return `${target || '响应体'} 符合 JSON Schema 契约`;
+    case 'header_eq':
+      return `响应头 ${target} 等于 ${formatExpectedRepr(expected)}`;
+    case 'header_exists':
+      return `响应头 ${target} ${wantsExists(expected) ? '存在' : '不存在'}`;
+    case 'header_contains':
+      return `响应头 ${target} 包含 ${formatExpectedRepr(expected)}`;
+    case 'body_contains':
+      return `响应体包含 ${formatExpectedRepr(expected)}`;
+    case 'body_not_contains':
+      return `响应体不包含敏感或堆栈特征 ${formatExpectedRepr(expected)}`;
+    case 'jsonpath_ne':
+      return `${target} 不等于 ${formatExpectedRepr(expected)}`;
+    case 'jsonpath_all_eq':
+      return `${target} 全部元素等于 ${formatExpectedRepr(expected)}`;
+    case 'jsonpath_any_eq':
+      return `${target} 存在元素等于 ${formatExpectedRepr(expected)}`;
+    case 'jsonpath_in':
+      return `${target} 取值属于 ${formatExpectedRepr(expected)}`;
+    case 'jsonpath_len_eq':
+      return `${target} 长度等于 ${expectedText}`;
+    case 'jsonpath_len_gte':
+      return `${target} 长度大于等于 ${expectedText}`;
+    case 'jsonpath_len_lte':
+      return `${target} 长度小于等于 ${expectedText}`;
+    case 'jsonpath_regex':
+      return `${target} 匹配正则 ${formatExpectedRepr(expected)}`;
+    case 'jsonpath_type':
+      return `${target} 类型为 ${formatExpectedRepr(expected)}`;
+    case 'binary_sha256_eq':
+      return `响应二进制 SHA-256 等于 ${formatExpectedRepr(expected)}`;
+    case 'binary_size_gte':
+      return `响应字节大小不小于 ${expectedText}`;
+    case 'jsonpath_gt':
+      return `${target} 大于 ${formatExpectedRepr(expected)}`;
+    case 'jsonpath_gte':
+      return `${target} 大于等于 ${formatExpectedRepr(expected)}`;
+    case 'jsonpath_lt':
+      return `${target} 小于 ${formatExpectedRepr(expected)}`;
+    case 'jsonpath_lte':
+      return `${target} 小于等于 ${formatExpectedRepr(expected)}`;
+    case 'p95_latency_lt':
+      return `并发 P95 响应耗时小于 ${expectedText}ms`;
+    case 'p99_latency_lt':
+      return `并发 P99 响应耗时小于 ${expectedText}ms`;
+    case 'error_rate_lt':
+      return `并发错误率小于 ${expectedText}`;
+    case 'rps_gt':
+      return `吞吐量 RPS 大于 ${expectedText}`;
+    case 'success_count_lte':
+      return `并发成功请求数不超过 ${expectedText}`;
+    case 'repeat_statuses_eq':
+      return `重放状态码序列匹配 ${formatExpectedRepr(expected)}`;
+    case 'repeat_consistent_jsonpath':
+      return `重放响应 ${target} 保持幂等一致`;
+    case 'ttfb_lt':
+      return `流式首字节耗时 TTFB 小于 ${expectedText}ms`;
+    case 'sse_event_count_gte':
+      return `SSE 有效事件数不少于 ${expectedText}`;
+    case 'sse_any_data_contains':
+      return `SSE ${target ? `事件 ${target} ` : '任一事件 '}data 包含 ${formatExpectedRepr(expected)}`;
+    case 'sse_concat_contains':
+      return `SSE 聚合文本包含 ${formatExpectedRepr(expected)}`;
+    case 'sse_last_jsonpath_eq':
+      return `SSE 末帧 JSONPath ${target} 等于 ${formatExpectedRepr(expected)}`;
+    case 'ws_message_count_gte':
+      return `WebSocket 消息数不少于 ${expectedText}`;
+    case 'ws_any_message_contains':
+      return `WebSocket 任一条消息包含 ${formatExpectedRepr(expected)}`;
+    case 'ws_last_jsonpath_eq':
+      return `WebSocket 末帧 JSONPath ${target} 等于 ${formatExpectedRepr(expected)}`;
+    case 'ws_close_code_eq':
+      return `WebSocket 关闭码为 ${expectedText}`;
+    case 'var_eq':
+      return `变量 ${target} 等于 ${formatExpectedRepr(expected)}`;
+    case 'var_contains':
+      return `变量 ${target} 包含 ${formatExpectedRepr(expected)}`;
+    case 'var_jsonpath_eq':
+      return `变量 ${target} JSONPath 等于 ${formatExpectedRepr(expected)}`;
+    default:
+      return null;
+  }
+}
+
+/**
+ * 与后端 TestCaseSpec 的 expected_result 自动推导口径保持一致：
+ * 用户清空预期结果时按当前断言重新生成中文摘要，无断言则回退默认文案。
+ */
+export function deriveExpectedResultFromAssertions(
+  assertions: ReadonlyArray<ExpectedResultAssertionInput> | null | undefined,
+): string {
+  const parts: string[] = [];
+  for (const assertion of assertions ?? []) {
+    const description = describeAssertionForExpectedResult(assertion);
+    if (description) parts.push(description);
+  }
+  if (parts.length === 0) return FALLBACK_EXPECTED_RESULT;
+  return parts.join('；').slice(0, MAX_DERIVED_EXPECTED_RESULT_CHARS);
+}
+
+export const BINARY_EXTRACT_MODES: ReadonlyArray<'sha256' | 'byte_length' | 'filename'> = [
+  'sha256',
+  'byte_length',
+  'filename',
+];
+const BINARY_EXTRACT_MODE_SET: ReadonlySet<string> = new Set(BINARY_EXTRACT_MODES);
+
+/**
+ * 提取来源切换归一化：切入 binary 时非法表达式回落 sha256，
+ * 从 binary 切回 json 时若仍为 binary 枚举值则恢复 JSONPath 默认表达式 '$.'。
+ */
+export function normalizeExtractSourceSwitch(
+  rule: Pick<ExtractRule, 'source' | 'expression'>,
+  nextSource: ExtractSource,
+): Partial<ExtractRule> {
+  const rawExpr = (rule.expression ?? '').trim();
+  if (nextSource === 'binary') {
+    return {
+      source: nextSource,
+      expression: BINARY_EXTRACT_MODE_SET.has(rawExpr) ? rawExpr : 'sha256',
+    };
+  }
+  if (nextSource === 'json' && (rule.source ?? 'json') === 'binary') {
+    if (BINARY_EXTRACT_MODE_SET.has(rawExpr)) {
+      return { source: nextSource, expression: '$.', jsonpath: '$.' };
+    }
+  }
+  return { source: nextSource };
+}
+
 export function sanitizeExtractRules(rules: ExtractRule[]): ExtractRule[] {
   const cleaned: ExtractRule[] = [];
   for (const item of rules) {
@@ -169,11 +344,16 @@ export function sanitizeExtractRules(rules: ExtractRule[]): ExtractRule[] {
     const rawJsonpath = (item.jsonpath ?? '').trim();
     const expr = rawExpr || rawJsonpath;
 
-    // text 允许留空；binary 留空时默认回填为 'sha256'（与后端 ExtractRule 默认行为一致）
+    // text 允许留空；binary 仅接受 sha256/byte_length/filename，其余一律归一为 sha256
     if (source !== 'text' && source !== 'binary' && !expr) {
       continue;
     }
-    const effectiveExpr = source === 'binary' && !expr ? 'sha256' : expr;
+    const effectiveExpr =
+      source === 'binary'
+        ? BINARY_EXTRACT_MODE_SET.has(expr)
+          ? expr
+          : 'sha256'
+        : expr;
 
     const matchMode: ExtractMatchMode = item.match_mode ?? 'first';
     const normalized: ExtractRule = {

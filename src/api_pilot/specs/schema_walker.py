@@ -9,7 +9,7 @@ from typing import Any, Literal
 from api_pilot.specs.schema_utils import resolve_schema_type
 
 ParamLocation = Literal["path", "query", "header", "cookie", "body"]
-BodyKind = Literal["json", "form", "multipart"]
+BodyKind = Literal["json", "form", "multipart", "raw"]
 
 
 @dataclass(slots=True)
@@ -64,13 +64,17 @@ class SchemaWalkResult:
 
 
 def detect_body_kind(content_type: str | None) -> BodyKind:
-    """Classify OpenAPI requestBody content_type into json, form, or multipart."""
-    ct = (content_type or "").lower()
+    """Classify OpenAPI requestBody content_type into json, form, multipart, or raw."""
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if not ct:
+        return "json"
     if "multipart/form-data" in ct:
         return "multipart"
     if "application/x-www-form-urlencoded" in ct:
         return "form"
-    return "json"
+    if "json" in ct or ct in {"*/*", "application/*"}:
+        return "json"
+    return "raw"
 
 
 def _is_file_schema(schema: dict[str, Any]) -> bool:
@@ -184,7 +188,7 @@ def walk_request_schema(
                 )
             )
 
-    # 2) Body schema (JSON / Form / Multipart)
+    # 2) Body schema (JSON / Form / Multipart / Raw)
     body = req.get("body") or {}
     if not isinstance(body, dict):
         return result

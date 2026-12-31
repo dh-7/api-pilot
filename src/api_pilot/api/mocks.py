@@ -4,7 +4,16 @@ from __future__ import annotations
 
 from typing import Annotated, Any, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from sqlalchemy.orm import Session
 
 from api_pilot.api.deps import (
@@ -26,6 +35,7 @@ from api_pilot.schemas import (
     MockTokenRead,
     MockTokenRotateResponse,
 )
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
 from api_pilot.services.auth_service import AuthPrincipal, record_audit_log
 from api_pilot.services.mock_service import (
     create_mock_stub,
@@ -42,6 +52,15 @@ from api_pilot.specs import HarParseError
 router = APIRouter(prefix="/projects/{pid}/mocks", tags=["mocks"])
 import_router = APIRouter(prefix="/projects/{pid}/import", tags=["mocks"])
 _MULTIPART_OVERHEAD_BYTES = 65_536
+
+
+def _ensure_valid_db_id(value: int) -> None:
+    """越界主键直接返回防枚举 404，杜绝超大整型进入 SQLite/PostgreSQL 绑定。"""
+    if value < 1 or value > MAX_DB_INT32_ID:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
 
 
 def _build_replay_request(request: Request, body: bytes) -> Request:
@@ -210,10 +229,17 @@ def list_mock_stubs(
     pid: int,
     db: Annotated[Session, Depends(get_db)],
     principal: Annotated[AuthPrincipal, Depends(get_current_principal)],
+    endpoint_id: Annotated[
+        int | None,
+        Query(ge=1, le=MAX_DB_INT32_ID, description="Filter by endpoint ID"),
+    ] = None,
 ) -> list[MockStub]:
-    """列出项目下所有契约与规则 Mock 桩。"""
+    """列出项目下所有契约与规则 Mock 桩（可按 endpoint_id 精确过滤）。"""
     require_project_access(db, principal, pid, min_role="viewer")
-    return list_project_mock_stubs(db, pid)
+    stubs = list_project_mock_stubs(db, pid)
+    if endpoint_id is not None:
+        return [stub for stub in stubs if stub.endpoint_id == endpoint_id]
+    return stubs
 
 
 @router.post("", response_model=MockStubRead, status_code=status.HTTP_201_CREATED)
@@ -338,6 +364,8 @@ def update_mock_stub_route(
 ) -> MockStub:
     """更新指定的项目 Mock Stub 规则。"""
     require_project_access(db, principal, pid, min_role="maintainer")
+    _ensure_valid_db_id(pid)
+    _ensure_valid_db_id(stub_id)
     stub = update_mock_stub(db, pid, stub_id, payload)
     record_audit_log(
         db,
@@ -362,6 +390,8 @@ def delete_mock_stub_route(
 ) -> DeleteResponse:
     """删除指定项目 Mock Stub 规则。"""
     require_project_access(db, principal, pid, min_role="maintainer")
+    _ensure_valid_db_id(pid)
+    _ensure_valid_db_id(stub_id)
     delete_mock_stub(db, pid, stub_id)
     record_audit_log(
         db,

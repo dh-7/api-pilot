@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
+import contextlib
 import json
 import socket
 import sys
@@ -25,7 +25,7 @@ from api_pilot.core.llm_client import (
     LLMConfigNotFoundError,
     resolve_llm_config,
 )
-from api_pilot.engine.test_executor import execute_run
+from api_pilot.engine.test_executor import execute_run  # noqa: F401  # 兼容既有 monkeypatch 探测
 from api_pilot.models import (
     CaseResult,
     Environment,
@@ -42,12 +42,49 @@ from api_pilot.services.ai_generator import (
     generate_test_cases_for_endpoint,
 )
 from api_pilot.services.case_storage import load_case_execution_payload
+from api_pilot.services.isolated_executor import run_isolated_executor
 from api_pilot.services.openapi_service import import_openapi_for_project
 
 SEEDED_DEFECT_CATALOG: dict[str, str] = {
     "D1_order_quantity_stock": "POST /orders 缺少数量 <= 0 与超库存校验",
     "D2_order_idor": "GET /orders 或 /orders/{order_id} 缺少归属校验（越权读取）",
 }
+
+_EVAL_ALLOWED_TARGET_HOSTS = ("127.0.0.1", "localhost")
+_EVAL_EXECUTOR_TIMEOUT_SECONDS = 180.0
+
+
+def _build_eval_execution_payload(
+    *,
+    run_id: int,
+    base_url: str,
+    global_vars: dict[str, Any],
+    auth_payload: dict[str, Any],
+    cases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """构建仅允许访问本地评测靶场的隔离执行载荷，阻止模型越界探测内网主机。"""
+    return {
+        "run_id": run_id,
+        "base_url": base_url,
+        "global_vars": dict(global_vars),
+        **auth_payload,
+        "allow_private_network_urls": False,
+        "allowed_target_hosts": list(_EVAL_ALLOWED_TARGET_HOSTS),
+        "strict_base_origin": True,
+        "cases": cases,
+    }
+
+
+async def _run_eval_executor(
+    payload: dict[str, Any],
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """在最小环境变量隔离的子进程中执行评测用例，避免主进程直接发起业务请求。"""
+    return await run_isolated_executor(
+        payload,
+        timeout_seconds=_EVAL_EXECUTOR_TIMEOUT_SECONDS,
+        settings=settings,
+    )
 
 
 def _start_uvicorn_target(
@@ -75,6 +112,12 @@ def _start_uvicorn_target(
         raise RuntimeError(f"{label} server failed to start for LLM evaluation")
 
     return f"http://127.0.0.1:{port}", server, thread
+
+
+def _stop_uvicorn_target(server: uvicorn.Server, thread: threading.Thread) -> None:
+    """停止后台评测靶场 Uvicorn 线程并等待退出，确保端口与线程零泄漏。"""
+    server.should_exit = True
+    thread.join(timeout=5.0)
 
 
 def _is_unexecutable_result(item: dict[str, Any]) -> bool:
@@ -463,7 +506,11 @@ async def _run_ticketing_f3_diagnosis_ablation(
     with tempfile.TemporaryDirectory(prefix="apipilot-eval-f3-") as tmp_dir:
         db_file = Path(tmp_dir) / "ablation.db"
         engine = create_db_engine(f"sqlite:///{db_file}")
-        init_db(engine)
+        try:
+            init_db(engine)
+        except Exception:
+            engine.dispose()
+            raise
         factory = sessionmaker(
             bind=engine,
             autocommit=False,
@@ -695,11 +742,15 @@ async def _run_single_scenario_eval(
         reset_fn=reset_fn,
         label=normalized_scenario,
     )
-    with tempfile.TemporaryDirectory(prefix="apipilot-eval-") as tmp_dir:
+    with contextlib.ExitStack() as stack:
+        stack.callback(reset_fn, defects_enabled=True)
+        stack.callback(_stop_uvicorn_target, server, thread)
+        tmp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="apipilot-eval-"))
         tmp_root = Path(tmp_dir)
         db_file = tmp_root / "eval.db"
         cases_dir = tmp_root / "cases"
         engine = create_db_engine(f"sqlite:///{db_file}")
+        stack.callback(engine.dispose)
         init_db(engine)
         factory = sessionmaker(
             bind=engine,
@@ -722,31 +773,25 @@ async def _run_single_scenario_eval(
                 )
                 seed_db.commit()
 
-        try:
-            return await _execute_golden_eval_session(
-                factory,
-                base_url=base_url,
-                cases_dir=cases_dir,
-                llm_client=llm_client,
-                llm_config_id=llm_config_id,
-                eval_settings=eval_settings,
-                scenario=normalized_scenario,
-                target_app=target_asgi,
-                reset_fn=reset_fn,
-                target_keys=target_keys,
-                defect_catalog=defect_catalog,
-                flow_scenario_desc=flow_scenario_desc,
-                env_auth_config=env_auth_config,
-                env_auth_profiles=env_auth_profiles,
-                env_global_vars=env_global_vars,
-                project_domain_context=project_domain_context,
-                endpoint_domain_contexts=endpoint_domain_contexts,
-            )
-        finally:
-            engine.dispose()
-            server.should_exit = True
-            thread.join(timeout=5.0)
-            reset_fn(defects_enabled=True)
+        return await _execute_golden_eval_session(
+            factory,
+            base_url=base_url,
+            cases_dir=cases_dir,
+            llm_client=llm_client,
+            llm_config_id=llm_config_id,
+            eval_settings=eval_settings,
+            scenario=normalized_scenario,
+            target_app=target_asgi,
+            reset_fn=reset_fn,
+            target_keys=target_keys,
+            defect_catalog=defect_catalog,
+            flow_scenario_desc=flow_scenario_desc,
+            env_auth_config=env_auth_config,
+            env_auth_profiles=env_auth_profiles,
+            env_global_vars=env_global_vars,
+            project_domain_context=project_domain_context,
+            endpoint_domain_contexts=endpoint_domain_contexts,
+        )
 
 
 def _aggregate_multi_scenario_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
@@ -754,6 +799,8 @@ def _aggregate_multi_scenario_reports(reports: list[dict[str, Any]]) -> dict[str
     first = reports[0]
     total_gen = sum(int(r.get("total_generation_tasks", 0)) for r in reports)
     total_eval = sum(int(r.get("evaluated_cases_total", 0)) for r in reports)
+    generated_total = sum(int(r.get("generated_cases_total", 0)) for r in reports)
+    unselected_total = sum(int(r.get("unselected_cases_total", 0)) for r in reports)
     exec_cases = sum(int(r.get("executable_cases", 0)) for r in reports)
     unexec_cases = sum(int(r.get("unexecutable_cases", 0)) for r in reports)
     fp_cases = sum(int(r.get("false_positive_cases", 0)) for r in reports)
@@ -809,6 +856,8 @@ def _aggregate_multi_scenario_reports(reports: list[dict[str, Any]]) -> dict[str
         "schema_first_pass_rate": schema_first,
         "schema_final_pass_rate": schema_final,
         "evaluated_cases_total": total_eval,
+        "generated_cases_total": generated_total,
+        "unselected_cases_total": unselected_total,
         "executable_cases": exec_cases,
         "unexecutable_cases": unexec_cases,
         "executable_rate": executable_rate,
@@ -1091,36 +1140,24 @@ async def _execute_golden_eval_session(
             run_auth_payload["auth_config"] = dict(env.auth_config)
         if env.auth_profiles:
             run_auth_payload["auth_profiles"] = dict(env.auth_profiles)
-        reset_target_state(defects_enabled=False)
-        fixed_exec = await asyncio.to_thread(
-            execute_run,
-            {
-                "run_id": 1,
-                "base_url": base_url,
-                "global_vars": dict(env.global_vars or {}),
-                "allow_private_networks": True,
-                "allow_private_network_urls": True,
-                **run_auth_payload,
-                "cases": exec_payloads,
-            },
+        base_exec_payload = _build_eval_execution_payload(
+            run_id=1,
+            base_url=base_url,
+            global_vars=dict(env.global_vars or {}),
+            auth_payload=run_auth_payload,
+            cases=exec_payloads,
         )
+        reset_target_state(defects_enabled=False)
+        fixed_exec = await _run_eval_executor(base_exec_payload, eval_settings)
         _fixed_run, fixed_crs = _persist_eval_run(
             db, suite_id=suite.id, env_id=env.id, exec_result=fixed_exec
         )
 
         # 第 2 轮：有缺陷版靶场（用于差分识别真实缺陷检出）
         reset_target_state(defects_enabled=True)
-        buggy_exec = await asyncio.to_thread(
-            execute_run,
-            {
-                "run_id": 2,
-                "base_url": base_url,
-                "global_vars": dict(env.global_vars or {}),
-                "allow_private_networks": True,
-                "allow_private_network_urls": True,
-                **run_auth_payload,
-                "cases": exec_payloads,
-            },
+        buggy_exec = await _run_eval_executor(
+            {**base_exec_payload, "run_id": 2},
+            eval_settings,
         )
         _buggy_run, buggy_crs = _persist_eval_run(
             db, suite_id=suite.id, env_id=env.id, exec_result=buggy_exec
@@ -1233,16 +1270,29 @@ async def _execute_golden_eval_session(
             except Exception:
                 pass
 
-        pos_results = [cr for cr in fixed_crs if cr.case_id in positive_flow_case_ids]
-        pos_passed = sum(1 for cr in pos_results if cr.status == "passed")
+        positive_case_diffs = [
+            diff for diff in case_diffs if diff["case_id"] in positive_flow_case_ids
+        ]
+        pos_passed = sum(
+            1
+            for diff in positive_case_diffs
+            if diff["fixed_status"] == "passed"
+            and diff["classification"] != "unexecutable"
+        )
         defect_probe_results = [cr for cr in buggy_crs if cr.case_id in defect_probe_case_ids]
 
     total_eval_cases = len(ordered_cases)
+    generated_cases_total = len(all_cases)
+    unselected_cases_total = max(0, generated_cases_total - total_eval_cases)
     executable_cases = max(0, total_eval_cases - unexecutable_count)
 
     schema_first_pass_rate = round(first_pass_tasks / max(1, total_gen_tasks), 4)
     schema_final_pass_rate = round(final_pass_tasks / max(1, total_gen_tasks), 4)
-    positive_pass_rate = round(pos_passed / max(1, len(pos_results)), 4) if pos_results else 0.0
+    positive_pass_rate = (
+        round(pos_passed / max(1, len(positive_case_diffs)), 4)
+        if positive_case_diffs
+        else 0.0
+    )
     executable_rate = (
         round(executable_cases / max(1, total_eval_cases), 4) if total_eval_cases else 0.0
     )
@@ -1280,12 +1330,14 @@ async def _execute_golden_eval_session(
         "schema_first_pass_rate": schema_first_pass_rate,
         "schema_final_pass_rate": schema_final_pass_rate,
         "evaluated_cases_total": total_eval_cases,
+        "generated_cases_total": generated_cases_total,
+        "unselected_cases_total": unselected_cases_total,
         "executable_cases": executable_cases,
         "unexecutable_cases": unexecutable_count,
         "executable_rate": executable_rate,
         "false_positive_cases": len(false_positive_crs),
         "false_positive_rate": false_positive_rate,
-        "positive_cases_total": len(pos_results),
+        "positive_cases_total": len(positive_case_diffs),
         "positive_cases_passed": pos_passed,
         "positive_pass_rate": positive_pass_rate,
         "defect_probes_total": len(defect_probe_results),

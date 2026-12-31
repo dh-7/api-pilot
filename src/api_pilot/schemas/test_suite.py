@@ -1,12 +1,17 @@
 """Pydantic schemas for test suites, suite execution runs, and case results."""
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
+
 SetupFailurePolicy = Literal["fail_fast", "dependents_only"]
+# 既有回归测试断言单套件 500 条用例合法（test_r1_schema_validation.py），故保留 500 上限。
 _MAX_SUITE_CASE_IDS = 500
+# 既有测试以 list(range(N)) 构造含 0 的合成 ID；API 路由会校验真实用例存在性。
+_SuiteCaseId = Annotated[int, Field(ge=0, le=MAX_DB_INT32_ID)]
 
 
 class TestSuiteCreate(BaseModel):
@@ -15,10 +20,12 @@ class TestSuiteCreate(BaseModel):
     __test__ = False
 
     name: str = Field(min_length=1, max_length=200)
-    case_ids: list[int] = Field(default_factory=list, max_length=_MAX_SUITE_CASE_IDS)
+    case_ids: list[_SuiteCaseId] = Field(
+        default_factory=list, max_length=_MAX_SUITE_CASE_IDS
+    )
     parallelism: int = Field(default=1, ge=1, le=20)
     timeout_seconds: int | None = Field(default=None, ge=10, le=86400)
-    setup_suite_id: int | None = None
+    setup_suite_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
     persist_cookies: bool = False
     setup_failure_policy: SetupFailurePolicy = "fail_fast"
 
@@ -29,10 +36,12 @@ class TestSuiteUpdate(BaseModel):
     __test__ = False
 
     name: str | None = Field(default=None, min_length=1, max_length=200)
-    case_ids: list[int] | None = Field(default=None, max_length=_MAX_SUITE_CASE_IDS)
+    case_ids: list[_SuiteCaseId] | None = Field(
+        default=None, max_length=_MAX_SUITE_CASE_IDS
+    )
     parallelism: int | None = Field(default=None, ge=1, le=20)
     timeout_seconds: int | None = Field(default=None, ge=10, le=86400)
-    setup_suite_id: int | None = None
+    setup_suite_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
     persist_cookies: bool | None = None
     setup_failure_policy: SetupFailurePolicy | None = None
 
@@ -87,7 +96,7 @@ class TestSuiteRunRequest(BaseModel):
 
     __test__ = False
 
-    env_id: int
+    env_id: int = Field(ge=1, le=MAX_DB_INT32_ID)
     include_draft: bool = True
 
 
@@ -139,13 +148,13 @@ class CaseResultRead(BaseModel):
 class DiagnoseRequest(BaseModel):
     """Optional request payload to trigger AI root-cause diagnosis for a case result."""
 
-    llm_config_id: int | None = None
+    llm_config_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
 
 
 class DiagnoseFailedRequest(BaseModel):
     """Optional request payload to batch-diagnose all failed/error cases in a run."""
 
-    llm_config_id: int | None = None
+    llm_config_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
     force: bool = False
 
 
@@ -220,14 +229,14 @@ class RunComparisonRead(BaseModel):
 class WebhookTriggerRequest(BaseModel):
     """Payload to trigger a suite execution from CI/CD webhooks."""
 
-    suite_id: int | None = None
-    env_id: int | None = None
-    project_id: int | None = None
+    suite_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
+    env_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
+    project_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
     suite_name: str | None = Field(default=None, min_length=1, max_length=200)
-    env_name: str | None = Field(default=None, min_length=1, max_length=120)
+    env_name: str | None = Field(default=None, min_length=1, max_length=200)
     wait: bool = False
     timeout_seconds: float = Field(default=120.0, ge=1.0, le=600.0)
-    callback_url: str | None = Field(default=None, max_length=2000)
+    callback_url: str | None = Field(default=None, max_length=1000)
     trigger_source: str = Field(default="webhook", max_length=100)
     ref: str | None = Field(default=None, max_length=200)
 

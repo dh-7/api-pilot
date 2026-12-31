@@ -6,10 +6,10 @@ from collections import defaultdict
 from datetime import UTC, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, literal_column, select
 from sqlalchemy.orm import Session
 
-from api_pilot.models import CaseResult, TestRun, TestSuite
+from api_pilot.models import CaseResult, TestCase, TestRun, TestSuite
 from api_pilot.models.base import utc_now
 from api_pilot.schemas.schedule import (
     DailyTrendBucket,
@@ -174,31 +174,83 @@ def get_project_flaky_cases(
     """分析项目历史结果中的 Flaky 用例（状态翻转率 + 重试恢复率综合评分）。"""
     safe_limit = max(1, min(limit, 100))
     safe_min_runs = max(1, min(min_runs, 20))
+    safe_window = max(1, int(window_per_case))
 
-    # 仅投影 Flaky 计算所需的 4 个轻标量列，避免加载大体积 actual_request/actual_response JSON
-    rows = db.execute(
+    # SQL 窗口函数按组仅取最近 window_per_case 条，避免无界全表加载到 Python 内存；
+    # 同一 case_id 改名后仍归入同一分组，仅当 case_id 为空（用例已删）时回退按 case_name 区分。
+    partition_cols: list[Any] = [
+        CaseResult.case_id,
+        case(
+            (CaseResult.case_id.is_(None), CaseResult.case_name),
+            else_=literal_column("''"),
+        ),
+    ]
+    windowed = (
         select(
-            CaseResult.case_id,
-            CaseResult.case_name,
-            CaseResult.status,
-            CaseResult.attempts,
+            CaseResult.id.label("result_id"),
+            CaseResult.case_id.label("case_id"),
+            CaseResult.case_name.label("case_name"),
+            CaseResult.status.label("status"),
+            CaseResult.attempts.label("attempts"),
+            func.row_number()
+            .over(partition_by=partition_cols, order_by=CaseResult.id.desc())
+            .label("rn"),
         )
         .join(TestRun, CaseResult.run_id == TestRun.id)
         .join(TestSuite, TestRun.suite_id == TestSuite.id)
         .where(TestSuite.project_id == project_id)
-        .order_by(CaseResult.id.asc())
+        .subquery()
+    )
+    rows = db.execute(
+        select(
+            windowed.c.result_id,
+            windowed.c.case_id,
+            windowed.c.case_name,
+            windowed.c.status,
+            windowed.c.attempts,
+        )
+        .where(windowed.c.rn <= safe_window)
+        .order_by(windowed.c.result_id.asc())
     ).all()
 
-    grouped: dict[tuple[int | None, str], list[tuple[str, int]]] = defaultdict(list)
+    grouped: dict[tuple[int | None, str | None], list[tuple[str, int, str]]] = defaultdict(list)
     for row in rows:
-        key = (row.case_id, str(row.case_name))
-        grouped[key].append((str(row.status), int(row.attempts or 1)))
+        row_name = str(row.case_name or "")
+        group_key: tuple[int | None, str | None] = (
+            (None, row_name) if row.case_id is None else (row.case_id, None)
+        )
+        grouped[group_key].append(
+            (str(row.status), int(row.attempts or 1), row_name)
+        )
+
+    case_ids_needing_name = {
+        case_id
+        for (case_id, _fallback), history in grouped.items()
+        if case_id is not None and not (history and history[-1][2])
+    }
+    case_names_by_id: dict[int, str] = {}
+    if case_ids_needing_name:
+        case_names_by_id = {
+            int(cid): str(name or "")
+            for cid, name in db.execute(
+                select(TestCase.id, TestCase.name).where(
+                    TestCase.id.in_(case_ids_needing_name)
+                )
+            ).all()
+        }
 
     items: list[FlakyCaseItem] = []
-    for (case_id, case_name), history in grouped.items():
-        window = history[-window_per_case:]
+    for (case_id, fallback_name), history in grouped.items():
+        window = history[-safe_window:]
         if len(window) < safe_min_runs:
             continue
+        latest_name = window[-1][2]
+        if case_id is None:
+            case_name = latest_name or fallback_name or ""
+        else:
+            case_name = latest_name or case_names_by_id.get(case_id, "")
+        if not case_name:
+            case_name = f"Case #{case_id}" if case_id is not None else "Unknown Case"
 
         # 仅对非 skipped 的实质执行计算翻转率（避免上游 Fail-Fast 干扰稳定度）
         non_skipped = [r for r in window if r[0] != "skipped"]

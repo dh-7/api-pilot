@@ -4,17 +4,26 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
+import os
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
-from api_pilot.cli.common import EXIT_CONFIG_ERROR, EXIT_SUCCESS, EXIT_TEST_FAILED
+from api_pilot.cli.common import (
+    EXIT_CONFIG_ERROR,
+    EXIT_SUCCESS,
+    EXIT_TEST_FAILED,
+    _format_cli_error,
+)
 from api_pilot.core.config import get_settings
 from api_pilot.core.db import create_db_engine, init_db
 from api_pilot.core.migrations import MIGRATIONS, get_migration_status
@@ -71,8 +80,9 @@ def _cmd_backup(args: argparse.Namespace) -> int:
         RuntimeError,
         subprocess.SubprocessError,
         SQLAlchemyError,
+        tarfile.TarError,
     ) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {_format_cli_error(exc)}", file=sys.stderr)
         return EXIT_CONFIG_ERROR
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return EXIT_SUCCESS
@@ -98,31 +108,121 @@ def _cmd_restore_backup(args: argparse.Namespace) -> int:
         RuntimeError,
         subprocess.SubprocessError,
         SQLAlchemyError,
+        tarfile.TarError,
     ) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {_format_cli_error(exc)}", file=sys.stderr)
         return EXIT_CONFIG_ERROR
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return EXIT_SUCCESS
 
 
+_ROTATE_OLD_KEY_ENV = "APIPILOT_OLD_ENCRYPTION_KEY"
+_ROTATE_NEW_KEY_ENV = "APIPILOT_NEW_ENCRYPTION_KEY"
+
+
+def _clean_rotate_key(value: Any) -> str | None:
+    """将密钥输入收敛为非空原始字符串，保持密钥内容不被静默改写。"""
+    if not isinstance(value, str):
+        return None
+    return value if value.strip() else None
+
+
+def _stdin_is_interactive() -> bool:
+    stdin = getattr(sys, "stdin", None)
+    isatty = getattr(stdin, "isatty", None)
+    if not callable(isatty):
+        return False
+    try:
+        return bool(isatty())
+    except (OSError, ValueError):
+        return False
+
+
+def _read_stdin_key_pair() -> tuple[str | None, str | None]:
+    stdin = getattr(sys, "stdin", None)
+    readline = getattr(stdin, "readline", None)
+    if not callable(readline):
+        return None, None
+    raw_old = readline()
+    raw_new = readline()
+    old_line = raw_old.rstrip("\r\n") if isinstance(raw_old, str) else ""
+    new_line = raw_new.rstrip("\r\n") if isinstance(raw_new, str) else ""
+    return _clean_rotate_key(old_line), _clean_rotate_key(new_line)
+
+
+def _resolve_rotate_key_pair(args: argparse.Namespace) -> tuple[str, str]:
+    """按 argv > --stdin > 环境变量 > 交互式 getpass 顺序解析轮转密钥。"""
+    raw_old_arg = getattr(args, "old_key", None)
+    raw_new_arg = getattr(args, "new_key", None)
+    old_key = _clean_rotate_key(raw_old_arg)
+    new_key = _clean_rotate_key(raw_new_arg)
+    if raw_old_arg is not None or raw_new_arg is not None:
+        print(
+            "Security notice: passing encryption keys via command-line arguments is "
+            "discouraged; prefer --stdin or APIPILOT_OLD_ENCRYPTION_KEY / "
+            "APIPILOT_NEW_ENCRYPTION_KEY environment variables.",
+            file=sys.stderr,
+        )
+
+    if getattr(args, "stdin", False):
+        stdin_old, stdin_new = _read_stdin_key_pair()
+        if old_key is None:
+            old_key = stdin_old
+        if new_key is None:
+            new_key = stdin_new
+
+    if old_key is None:
+        old_key = _clean_rotate_key(os.environ.get(_ROTATE_OLD_KEY_ENV))
+    if new_key is None:
+        new_key = _clean_rotate_key(os.environ.get(_ROTATE_NEW_KEY_ENV))
+
+    if (old_key is None or new_key is None) and _stdin_is_interactive():
+        if old_key is None:
+            old_key = _clean_rotate_key(getpass.getpass("Old encryption key: "))
+        if new_key is None:
+            new_key = _clean_rotate_key(getpass.getpass("New encryption key: "))
+
+    if old_key is None or new_key is None:
+        raise ValueError(
+            "Both old and new encryption keys are required via --old-key/--new-key, "
+            "--stdin, APIPILOT_OLD_ENCRYPTION_KEY/APIPILOT_NEW_ENCRYPTION_KEY, "
+            "or an interactive prompt"
+        )
+    return old_key, new_key
+
+
 def _cmd_rotate_key(args: argparse.Namespace) -> int:
     settings = get_settings()
     db_url = args.database_url or settings.database_url
-    engine = create_db_engine(db_url)
-    init_db(engine)
-    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
     try:
+        old_key, new_key = _resolve_rotate_key_pair(args)
+    except (ValueError, OSError) as exc:
+        print(f"Error: {_format_cli_error(exc)}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+
+    key_secrets = (old_key, new_key)
+    engine: Engine | None = None
+    try:
+        engine = create_db_engine(db_url)
+        init_db(engine)
+        factory = sessionmaker(
+            bind=engine,
+            autocommit=False,
+            autoflush=False,
+            expire_on_commit=False,
+        )
         with factory() as db:
             summary = rotate_encrypted_secrets(
                 db,
-                old_key=str(args.old_key),
-                new_key=str(args.new_key),
+                old_key=old_key,
+                new_key=new_key,
             )
     except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {_format_cli_error(exc, secrets=key_secrets)}", file=sys.stderr)
         return EXIT_CONFIG_ERROR
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
     print(json.dumps({"rotated": True, **summary}, ensure_ascii=False, indent=2))
     return EXIT_SUCCESS
 
@@ -288,8 +388,9 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
     """检查或执行数据库版本化迁移（默认迁移前自动备份已有数据库）。"""
     settings = get_settings()
     db_url = (args.database_url or settings.database_url).strip()
-    engine = create_db_engine(db_url, apply_statement_timeout=False)
+    engine: Engine | None = None
     try:
+        engine = create_db_engine(db_url, apply_statement_timeout=False)
         if args.status:
             status = get_migration_status(engine)
             applied_set = {item["version"] for item in status["applied"]}
@@ -332,38 +433,43 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
         print(json.dumps(result_payload, ensure_ascii=False, indent=2))
         return EXIT_SUCCESS
     except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {_format_cli_error(exc)}", file=sys.stderr)
         return EXIT_CONFIG_ERROR
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
 
 
 def _cmd_eval_llm(args: argparse.Namespace) -> int:
-    settings = get_settings()
-    report = asyncio.run(
-        run_llm_golden_evaluation(
-            llm_mode=args.llm_mode,
-            llm_config_id=args.llm_config_id,
-            llm_timeout_seconds=args.timeout,
-            scenario=args.scenario,
-            domain_context_mode=getattr(args, "domain_context_mode", "none"),
-            settings=settings,
+    try:
+        settings = get_settings()
+        report = asyncio.run(
+            run_llm_golden_evaluation(
+                llm_mode=args.llm_mode,
+                llm_config_id=args.llm_config_id,
+                llm_timeout_seconds=args.timeout,
+                scenario=args.scenario,
+                domain_context_mode=getattr(args, "domain_context_mode", "none"),
+                settings=settings,
+            )
         )
-    )
-    rendered = json.dumps(report, ensure_ascii=False, indent=2)
-    if args.report_out:
-        out_path = Path(args.report_out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(rendered + "\n", encoding="utf-8")
-    if args.report_md:
-        md_path = Path(args.report_md)
-        md_path.parent.mkdir(parents=True, exist_ok=True)
-        md_path.write_text(render_eval_markdown_report(report), encoding="utf-8")
-    print(rendered)
-    min_score = float(args.min_score)
-    if float(report["overall_score"]) < min_score:
-        return EXIT_TEST_FAILED
-    return EXIT_SUCCESS
+        rendered = json.dumps(report, ensure_ascii=False, indent=2)
+        if args.report_out:
+            out_path = Path(args.report_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered + "\n", encoding="utf-8")
+        if args.report_md:
+            md_path = Path(args.report_md)
+            md_path.parent.mkdir(parents=True, exist_ok=True)
+            md_path.write_text(render_eval_markdown_report(report), encoding="utf-8")
+        print(rendered)
+        min_score = float(args.min_score)
+        if float(report["overall_score"]) < min_score:
+            return EXIT_TEST_FAILED
+        return EXIT_SUCCESS
+    except Exception as exc:
+        print(f"Error: {_format_cli_error(exc)}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
 
 
 def _cmd_export_pytest(args: argparse.Namespace) -> int:

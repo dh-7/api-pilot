@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
+import httpx
+
 from api_pilot.core.security import mask_webhook_url, validate_outbound_url
 
 logger = logging.getLogger(__name__)
@@ -276,35 +278,83 @@ def build_notification_payload(
     }
 
 
+_NOTIFICATION_MAX_RESPONSE_BYTES = 64 * 1024
+_IM_CHANNEL_LABELS: dict[str, str] = {
+    "feishu": "飞书",
+    "dingtalk": "钉钉",
+    "wecom": "企业微信",
+}
+
+
+def _coerce_body_and_truncation(
+    raw: bytes | httpx.Response | None,
+    *,
+    truncated: bool,
+) -> tuple[bytes, bool]:
+    """提取响应正文并识别截断标记（兼容 httpx.Response 与原始 bytes）。"""
+    if isinstance(raw, httpx.Response):
+        body = raw.content
+        header_mark = raw.headers.get("x-apipilot-truncated", "").strip().lower()
+        marked = bool(raw.extensions.get("apipilot_truncated")) or header_mark in {
+            "1",
+            "true",
+            "yes",
+        }
+        return body, truncated or marked or len(body) >= _NOTIFICATION_MAX_RESPONSE_BYTES
+    body = raw or b""
+    # 生产调用方统一按 64 KiB 上限流式截断，达到上限即视为可能被截断
+    return body, truncated or len(body) >= _NOTIFICATION_MAX_RESPONSE_BYTES
+
+
 def evaluate_provider_response(
     channel: NotificationChannel,
     status_code: int,
-    body_bytes: bytes,
+    body_bytes: bytes | httpx.Response | None = None,
+    truncated: bool = False,
 ) -> tuple[bool, str | None, str | None]:
-    """解析上游 Webhook 响应（识别飞书/钉钉/企微 HTTP 200 业务错误码），不泄露原始正文。"""
-    if status_code >= 400:
-        return False, str(status_code), f"目标服务返回 HTTP {status_code}"
+    """严格校验 Webhook 响应：仅接受 2xx、未截断，且 IM 通道须为业务码 0 的 JSON 对象。"""
+    if status_code < 200 or status_code >= 300:
+        if 300 <= status_code < 400:
+            return (
+                False,
+                str(status_code),
+                f"目标服务返回重定向 HTTP {status_code}（拒绝跟随重定向）",
+            )
+        return False, str(status_code), f"目标服务返回 HTTP {status_code}（仅接受 2xx 响应）"
+
+    body, is_truncated = _coerce_body_and_truncation(body_bytes, truncated=truncated)
+    if is_truncated:
+        return False, None, "目标服务响应体超过大小上限被截断"
+
     if channel == "generic":
         return True, None, None
-    if not body_bytes:
-        return True, None, None
+
+    label = _IM_CHANNEL_LABELS.get(channel, channel)
+    if not body:
+        return False, None, f"{label}机器人返回空响应体"
     try:
-        data = json.loads(body_bytes.decode("utf-8", errors="ignore"))
-    except ValueError:
-        return True, None, None
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False, None, f"{label}机器人返回非法的 JSON 响应"
     if not isinstance(data, dict):
-        return True, None, None
+        return False, None, f"{label}机器人返回的 JSON 响应不是对象"
 
     if channel == "feishu":
-        raw_code = data.get("code", data.get("StatusCode", 0))
+        if "code" in data and data["code"] is not None:
+            raw_code = data["code"]
+        elif "StatusCode" in data and data["StatusCode"] is not None:
+            raw_code = data["StatusCode"]
+        else:
+            return False, None, "Feishu response missing code/StatusCode"
         if str(raw_code) != "0":
-            return False, str(raw_code), f"飞书机器人返回业务错误码 {raw_code}"
+            return False, str(raw_code), f"{label}机器人返回业务错误码 {raw_code}"
         return True, "0", None
 
     # dingtalk / wecom
-    raw_errcode = data.get("errcode", 0)
+    if "errcode" not in data or data["errcode"] is None:
+        return False, None, f"{channel} response missing errcode"
+    raw_errcode = data["errcode"]
     if str(raw_errcode) != "0":
-        label = "钉钉" if channel == "dingtalk" else "企业微信"
         return False, str(raw_errcode), f"{label}机器人返回业务错误码 {raw_errcode}"
     return True, "0", None
 

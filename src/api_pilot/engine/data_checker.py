@@ -70,6 +70,7 @@ _DISALLOWED_SQLITE_FUNCTIONS_RE = re.compile(
 )
 _DISALLOWED_SQLITE_FUNCTIONS = frozenset({"randomblob", "zeroblob"})
 _NAMED_PARAM_RE = re.compile(r"(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)")
+_DOLLAR_QUOTE_TAG_RE = re.compile(r"\$([a-zA-Z_][a-zA-Z0-9_]*)?\$")
 _SQL_ALLOWED_AUTHORIZER_ACTIONS = frozenset(
     {
         sqlite3.SQLITE_SELECT,
@@ -421,26 +422,98 @@ def _validate_and_parse_pg_dsn(
 def _convert_named_params_for_psycopg(
     sql: str, params: dict[str, Any]
 ) -> tuple[str, dict[str, Any]]:
-    """将 ':name' 占位符安全转换为 psycopg3 的 '%(name)s'（避开单引号字面量内部）。"""
+    """将 ':name' 占位符转为 psycopg3 的 '%(name)s'，仅在存在绑定参数时双写字面 '%'。
+
+    单引号字面量、双引号标识符、SQL 注释与美元引号内不解析命名参数；当 params
+    非空（实际传 dict 给 psycopg）时其中每个非占位符 '%' 均双写为 '%%'，避免
+    psycopg3 将 '%foo' 误判为非法占位符；空 params 时原样执行无参 SQL。
+    """
     out: list[str] = []
+    escape_percent = bool(params)
+
+    def _emit(ch: str) -> None:
+        out.append("%%" if escape_percent and ch == "%" else ch)
+
     i = 0
     n = len(sql)
     while i < n:
         ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        # 单行注释 -- ...：原样复制到行尾（有绑定参数时 % 双写，不解析命名参数）
+        if ch == "-" and nxt == "-":
+            while i < n and sql[i] not in ("\n", "\r"):
+                _emit(sql[i])
+                i += 1
+            if i < n:
+                _emit(sql[i])
+                i += 1
+            continue
+        # 块注释 /* ... */：支持 PostgreSQL 嵌套块注释，有绑定参数时 % 双写
+        if ch == "/" and nxt == "*":
+            depth = 1
+            out.append("/*")
+            i += 2
+            while i < n and depth > 0:
+                if sql.startswith("/*", i):
+                    depth += 1
+                    out.append("/*")
+                    i += 2
+                elif sql.startswith("*/", i):
+                    depth -= 1
+                    out.append("*/")
+                    i += 2
+                else:
+                    _emit(sql[i])
+                    i += 1
+            continue
+        # 单引号字符串字面量（标准 '' 转义）：有绑定参数时 % 双写，不解析命名参数
         if ch == "'":
             out.append(ch)
             i += 1
             while i < n:
-                out.append(sql[i])
                 if sql[i] == "'":
                     if i + 1 < n and sql[i + 1] == "'":
-                        out.append(sql[i + 1])
+                        out.append("''")
                         i += 2
                         continue
+                    out.append("'")
                     i += 1
                     break
+                _emit(sql[i])
                 i += 1
             continue
+        # 双引号标识符（"" 转义）：有绑定参数时 % 双写，不解析命名参数
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        out.append('""')
+                        i += 2
+                        continue
+                    out.append('"')
+                    i += 1
+                    break
+                _emit(sql[i])
+                i += 1
+            continue
+        # 美元引号 $$...$$ / $tag$...$tag$：有绑定参数时 % 双写，不解析命名参数
+        if ch == "$":
+            dollar_match = _DOLLAR_QUOTE_TAG_RE.match(sql, i)
+            if dollar_match:
+                tag = dollar_match.group(0)
+                out.append(tag)
+                i = dollar_match.end()
+                close_idx = sql.find(tag, i)
+                end_idx = n if close_idx == -1 else close_idx
+                while i < end_idx:
+                    _emit(sql[i])
+                    i += 1
+                if close_idx != -1:
+                    out.append(tag)
+                    i = close_idx + len(tag)
+                continue
         if ch == ":" and (i == 0 or sql[i - 1] != ":"):
             m = _NAMED_PARAM_RE.match(sql, i)
             if m:
@@ -451,7 +524,7 @@ def _convert_named_params_for_psycopg(
                 i = m.end()
                 continue
         if ch == "%":
-            out.append("%%")
+            _emit(ch)
             i += 1
             continue
         out.append(ch)

@@ -61,6 +61,18 @@ _SUBPROCESS_ENV_ALLOWLIST = frozenset(
 )
 
 
+def _consume_future_exception(future: asyncio.Future[Any]) -> None:
+    """消费后台终止 Future 异常，避免未取回异常触发事件循环告警。"""
+    if not future.cancelled():
+        with suppress(Exception):
+            future.exception()
+
+
+def _is_loop_closed(loop: asyncio.AbstractEventLoop) -> bool:
+    is_closed = getattr(loop, "is_closed", None)
+    return bool(is_closed()) if callable(is_closed) else False
+
+
 @dataclass(slots=True)
 class _ActiveRunHandle:
     """In-memory handle used to terminate an active suite subprocess on cancellation."""
@@ -71,30 +83,89 @@ class _ActiveRunHandle:
     async_proc: asyncio.subprocess.Process | None = None
     sync_proc: subprocess.Popen[str] | None = None
     task: asyncio.Task[None] | None = None
+    loop: asyncio.AbstractEventLoop | None = None
+
+    def __post_init__(self) -> None:
+        if self.loop is None:
+            with suppress(RuntimeError):
+                self.loop = asyncio.get_running_loop()
+
+    def bind_task(self, task: asyncio.Task[None]) -> None:
+        """绑定所属任务并记录事件循环，供跨线程安全投递取消。"""
+        self.task = task
+        with suppress(RuntimeError):
+            self.loop = asyncio.get_running_loop()
+        if self.loop is None:
+            with suppress(Exception):
+                self.loop = task.get_loop()
+
+    def _terminate_procs_now(
+        self,
+        *,
+        on_loop: bool,
+        loop: asyncio.AbstractEventLoop | None,
+    ) -> None:
+        procs = [proc for proc in (self.async_proc, self.sync_proc) if proc is not None]
+        if not procs:
+            return
+        if os.name == "nt" and on_loop and loop is not None and not _is_loop_closed(loop):
+            executor_fn = getattr(loop, "run_in_executor", None)
+            if callable(executor_fn):
+                for proc in procs:
+                    with suppress(RuntimeError):
+                        future = executor_fn(None, _terminate_subprocess_tree, proc)
+                        future.add_done_callback(_consume_future_exception)
+                return
+        for proc in procs:
+            with suppress(Exception):
+                _terminate_subprocess_tree(proc)
+
+    def _cancel_task_if_idle(self) -> None:
+        if (
+            self.task is not None
+            and not self.task.done()
+            and self.async_proc is None
+            and self.sync_proc is None
+        ):
+            with suppress(RuntimeError):
+                self.task.cancel()
+
+    def _dispatch_on_loop(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        target_loop = loop or self.loop
+        self._terminate_procs_now(on_loop=True, loop=target_loop)
+        self._cancel_task_if_idle()
+
+    def _request_stop(self, *, cancel: bool) -> None:
+        if cancel:
+            self.cancel_requested = True
+        else:
+            self.shutdown_requested = True
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        target_loop = self.loop
+        if target_loop is None and self.task is not None:
+            with suppress(Exception):
+                target_loop = self.task.get_loop()
+            if target_loop is not None:
+                self.loop = target_loop
+        if target_loop is not None and running_loop is target_loop:
+            self._dispatch_on_loop(target_loop)
+            return
+        if target_loop is not None and not _is_loop_closed(target_loop):
+            with suppress(RuntimeError):
+                target_loop.call_soon_threadsafe(self._dispatch_on_loop, target_loop)
+                return
+        self._terminate_procs_now(on_loop=False, loop=target_loop)
+        self._cancel_task_if_idle()
 
     def request_cancel(self) -> None:
-        self.cancel_requested = True
-        _terminate_subprocess_tree(self.async_proc)
-        _terminate_subprocess_tree(self.sync_proc)
-        if (
-            self.task is not None
-            and not self.task.done()
-            and self.async_proc is None
-            and self.sync_proc is None
-        ):
-            self.task.cancel()
+        self._request_stop(cancel=True)
 
     def request_shutdown(self) -> None:
-        self.shutdown_requested = True
-        _terminate_subprocess_tree(self.async_proc)
-        _terminate_subprocess_tree(self.sync_proc)
-        if (
-            self.task is not None
-            and not self.task.done()
-            and self.async_proc is None
-            and self.sync_proc is None
-        ):
-            self.task.cancel()
+        self._request_stop(cancel=False)
+
 
 def _subprocess_group_kwargs() -> dict[str, Any]:
     """Return platform-specific Popen/create_subprocess_exec kwargs for isolated process groups."""

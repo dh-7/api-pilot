@@ -1,3 +1,77 @@
+<script lang="ts">
+import type {
+  AssertionRule as AssertionRuleSpec,
+  ExtractRule as ExtractRuleSpec,
+} from '@/api/types';
+
+/** 与后端 schemas/test_case.py 中 DataCheckRule 的列表长度上限保持一致。 */
+export const MAX_REDIS_ARGS = 20;
+export const MAX_SUB_ASSERTIONS = 20;
+export const MAX_SUB_EXTRACTS = 10;
+
+export function canAddRedisArg(argsLen: number): boolean {
+  return argsLen < MAX_REDIS_ARGS;
+}
+
+export function canRemoveRedisArg(argsLen: number): boolean {
+  return argsLen > 1;
+}
+
+export function canAddSubAssertion(count: number): boolean {
+  return count < MAX_SUB_ASSERTIONS;
+}
+
+export function canAddExtract(count: number): boolean {
+  return count < MAX_SUB_EXTRACTS;
+}
+
+export function appendRedisArg(
+  args: readonly string[] | null | undefined,
+  nextArg = '',
+): string[] | null {
+  const list = Array.isArray(args) ? [...args] : [];
+  if (!canAddRedisArg(list.length)) return null;
+  list.push(nextArg);
+  return list;
+}
+
+export function removeRedisArgAt(
+  args: readonly string[] | null | undefined,
+  argIdx: number,
+): string[] | null {
+  if (!Array.isArray(args) || !canRemoveRedisArg(args.length)) return null;
+  if (!Number.isInteger(argIdx) || argIdx < 0 || argIdx >= args.length) return null;
+  const list = [...args];
+  list.splice(argIdx, 1);
+  return list;
+}
+
+export function appendSubAssertion(
+  assertions: readonly AssertionRuleSpec[] | null | undefined,
+  defaultTarget = '$.rows[0].id',
+): AssertionRuleSpec[] | null {
+  const list = Array.isArray(assertions) ? [...assertions] : [];
+  if (!canAddSubAssertion(list.length)) return null;
+  list.push({ type: 'jsonpath_exists', target: defaultTarget, expected: true });
+  return list;
+}
+
+export function appendExtractRule(
+  rules: readonly ExtractRuleSpec[] | null | undefined,
+  defaultExpr = '$.rows[0].id',
+  defaultVarName?: string,
+): ExtractRuleSpec[] | null {
+  const list = Array.isArray(rules) ? [...rules] : [];
+  if (!canAddExtract(list.length)) return null;
+  list.push({
+    var_name: defaultVarName ?? `dc_var_${list.length + 1}`,
+    source: 'json',
+    expression: defaultExpr,
+  });
+  return list;
+}
+</script>
+
 <script setup lang="ts">
 import {
   NButton,
@@ -9,6 +83,7 @@ import {
   NRadioGroup,
   NSelect,
   NSpace,
+  useMessage,
   type SelectOption,
 } from 'naive-ui';
 import { Plus, Trash2 } from 'lucide-vue-next';
@@ -19,6 +94,15 @@ import { formatExpectedForInput, parseExpectedValue } from '@/utils/caseFormHelp
 import type { AvailableVariableItem } from '@/utils/templateCatalog';
 
 const MAX_DATA_CHECKS = 10;
+const REDIS_ARGS_LIMIT = MAX_REDIS_ARGS;
+const SUB_ASSERTIONS_LIMIT = MAX_SUB_ASSERTIONS;
+const SUB_EXTRACTS_LIMIT = MAX_SUB_EXTRACTS;
+const dataCheckGuards = {
+  canAddRedisArg,
+  canRemoveRedisArg,
+  canAddSubAssertion,
+  canAddExtract,
+} as const;
 const REDIS_CMD_OPTIONS: SelectOption[] = [
   'GET',
   'MGET',
@@ -41,6 +125,7 @@ const props = defineProps<Props>();
 const emit = defineEmits<{
   'update:modelValue': [value: DataCheckRule[]];
 }>();
+const message = useMessage();
 
 function cloneRules(): DataCheckRule[] {
   return JSON.parse(JSON.stringify(props.modelValue || [])) as DataCheckRule[];
@@ -104,8 +189,8 @@ function switchMode(idx: number, mode: 'sql' | 'redis'): void {
 function addRedisArg(idx: number): void {
   const next = cloneRules();
   if (!next[idx]) return;
-  const args = Array.isArray(next[idx].redis_args) ? [...next[idx].redis_args!] : [];
-  args.push('');
+  const args = appendRedisArg(next[idx].redis_args);
+  if (!args) return;
   next[idx].redis_args = args;
   emit('update:modelValue', next);
 }
@@ -121,17 +206,24 @@ function updateRedisArg(idx: number, argIdx: number, val: string): void {
 
 function removeRedisArg(idx: number, argIdx: number): void {
   const next = cloneRules();
-  if (!next[idx] || !Array.isArray(next[idx].redis_args)) return;
-  next[idx].redis_args!.splice(argIdx, 1);
+  if (!next[idx]) return;
+  const currentArgs = Array.isArray(next[idx].redis_args) ? next[idx].redis_args : [];
+  if (!canRemoveRedisArg(currentArgs.length)) {
+    message.warning('Redis 命令至少需要保留 1 个参数');
+    return;
+  }
+  const args = removeRedisArgAt(currentArgs, argIdx);
+  if (!args) return;
+  next[idx].redis_args = args;
   emit('update:modelValue', next);
 }
 
 function addSubAssertion(idx: number): void {
   const next = cloneRules();
   if (!next[idx]) return;
-  const list = Array.isArray(next[idx].assertions) ? [...next[idx].assertions!] : [];
   const defaultTarget = next[idx].redis_cmd ? '$.value' : '$.rows[0].id';
-  list.push({ type: 'jsonpath_exists', target: defaultTarget, expected: true });
+  const list = appendSubAssertion(next[idx].assertions, defaultTarget);
+  if (!list) return;
   next[idx].assertions = list;
   emit('update:modelValue', next);
 }
@@ -159,12 +251,9 @@ function removeSubAssertion(idx: number, aIdx: number): void {
 function addExtract(idx: number): void {
   const next = cloneRules();
   if (!next[idx]) return;
-  const list: ExtractRule[] = Array.isArray(next[idx].extract) ? [...next[idx].extract!] : [];
-  list.push({
-    var_name: `dc_var_${list.length + 1}`,
-    source: 'json',
-    expression: next[idx].redis_cmd ? '$.value' : '$.rows[0].id',
-  });
+  const defaultExpr = next[idx].redis_cmd ? '$.value' : '$.rows[0].id';
+  const list = appendExtractRule(next[idx].extract, defaultExpr);
+  if (!list) return;
   next[idx].extract = list;
   emit('update:modelValue', next);
 }
@@ -281,13 +370,25 @@ function removeExtract(idx: number, eIdx: number): void {
                   :placeholder="argIdx === 0 ? 'Key，如 order:{{order_id}}' : '附加参数（如 Hash field）'"
                   @update:value="(v) => updateRedisArg(idx, argIdx, v)"
                 />
-                <NButton size="small" type="error" quaternary @click="removeRedisArg(idx, argIdx)">
+                <NButton
+                  size="small"
+                  type="error"
+                  quaternary
+                  :disabled="!dataCheckGuards.canRemoveRedisArg(rule.redis_args?.length ?? 0)"
+                  title="Redis 命令至少需要保留 1 个参数"
+                  @click="removeRedisArg(idx, argIdx)"
+                >
                   <template #icon><Trash2 :size="13" /></template>
                 </NButton>
               </div>
-              <NButton size="tiny" dashed @click="addRedisArg(idx)">
+              <NButton
+                size="tiny"
+                dashed
+                :disabled="!dataCheckGuards.canAddRedisArg(rule.redis_args?.length ?? 0)"
+                @click="addRedisArg(idx)"
+              >
                 <template #icon><Plus :size="12" /></template>
-                添加参数
+                添加参数 ({{ rule.redis_args?.length ?? 0 }}/{{ REDIS_ARGS_LIMIT }})
               </NButton>
             </NSpace>
           </NFormItem>
@@ -312,9 +413,14 @@ function removeExtract(idx: number, eIdx: number): void {
                 <template #icon><Trash2 :size="13" /></template>
               </NButton>
             </div>
-            <NButton size="tiny" dashed @click="addExtract(idx)">
+            <NButton
+              size="tiny"
+              dashed
+              :disabled="!dataCheckGuards.canAddExtract(rule.extract?.length ?? 0)"
+              @click="addExtract(idx)"
+            >
               <template #icon><Plus :size="12" /></template>
-              添加提取规则
+              添加提取规则 ({{ rule.extract?.length ?? 0 }}/{{ SUB_EXTRACTS_LIMIT }})
             </NButton>
           </NSpace>
         </NFormItem>
@@ -344,9 +450,14 @@ function removeExtract(idx: number, eIdx: number): void {
                 <template #icon><Trash2 :size="13" /></template>
               </NButton>
             </div>
-            <NButton size="tiny" dashed @click="addSubAssertion(idx)">
+            <NButton
+              size="tiny"
+              dashed
+              :disabled="!dataCheckGuards.canAddSubAssertion(rule.assertions?.length ?? 0)"
+              @click="addSubAssertion(idx)"
+            >
               <template #icon><Plus :size="12" /></template>
-              添加子断言
+              添加子断言 ({{ rule.assertions?.length ?? 0 }}/{{ SUB_ASSERTIONS_LIMIT }})
             </NButton>
           </NSpace>
         </NFormItem>

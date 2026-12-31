@@ -7,6 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from api_pilot.schemas.test_case import MAX_DB_INT32_ID
+
 ALLOWED_HTTP_METHODS: tuple[str, ...] = (
     "GET",
     "POST",
@@ -39,7 +41,7 @@ def _normalize_path_pattern(value: str) -> str:
 class MockStubBase(BaseModel):
     """Mock 规则公共字段与校验逻辑。"""
 
-    endpoint_id: int | None = None
+    endpoint_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
     name: str = Field(min_length=1, max_length=200)
     method: str = Field(default="GET", max_length=16)
     path_pattern: str = Field(min_length=1, max_length=1000)
@@ -56,9 +58,12 @@ class MockStubBase(BaseModel):
     def validate_method(cls, value: str) -> str:
         return _normalize_http_method(value)
 
-    @field_validator("path_pattern")
+    @field_validator("path_pattern", mode="before")
     @classmethod
-    def validate_path_pattern(cls, value: str) -> str:
+    def validate_path_pattern(cls, value: Any) -> Any:
+        # 先补前导 "/" 再执行 max_length=1000 校验，防止规范化后超长放行进数据库。
+        if not isinstance(value, str):
+            return value
         return _normalize_path_pattern(value)
 
 
@@ -69,7 +74,7 @@ class MockStubCreate(MockStubBase):
 class MockStubUpdate(BaseModel):
     """更新项目 Mock Stub 请求体。"""
 
-    endpoint_id: int | None = None
+    endpoint_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
     name: str | None = Field(default=None, min_length=1, max_length=200)
     method: str | None = Field(default=None, max_length=16)
     path_pattern: str | None = Field(default=None, min_length=1, max_length=1000)
@@ -88,11 +93,12 @@ class MockStubUpdate(BaseModel):
             return None
         return _normalize_http_method(value)
 
-    @field_validator("path_pattern")
+    @field_validator("path_pattern", mode="before")
     @classmethod
-    def validate_optional_path_pattern(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
+    def validate_optional_path_pattern(cls, value: Any) -> Any:
+        # 先补前导 "/" 再执行 max_length=1000 校验，防止规范化后超长放行进数据库。
+        if not isinstance(value, str):
+            return value
         return _normalize_path_pattern(value)
 
 
@@ -123,7 +129,7 @@ class MockStubRead(BaseModel):
 
     id: int
     project_id: int
-    endpoint_id: int | None = None
+    endpoint_id: int | None = Field(default=None, ge=1, le=MAX_DB_INT32_ID)
     name: str
     method: str
     path_pattern: str

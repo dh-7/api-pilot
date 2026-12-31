@@ -190,32 +190,69 @@ async def execute_claimed_run(
             encoding="utf-8",
         )
 
-    await asyncio.to_thread(_write_sanitized_input)
-    stdin_payload_json = json.dumps(input_payload, ensure_ascii=False)
-
-    handle = _ActiveRunHandle(run_id=run_id)
-    _active_runs[run_id] = handle
-    await _execute_run_in_background(
-        run_id=run_id,
-        input_path=input_path,
-        output_path=output_path,
-        session_factory=session_factory,
-        handle=handle,
-        timeout_seconds=float(run.timeout_seconds or active_settings.max_run_timeout_seconds),
-        callback_url=run.callback_url,
-        callback_meta=run.callback_meta,
-        max_concurrent_runs=active_settings.max_concurrent_runs,
-        allow_private_network_urls=active_settings.allow_private_network_urls,
-        secret_keys=secret_keys,
-        stdin_payload_json=stdin_payload_json,
-        stream_path=stream_path,
-        planned_items=planned_items,
-        worker_id=worker_id,
-        lease_seconds=active_settings.worker_lease_seconds,
-        heartbeat_interval_seconds=active_settings.worker_heartbeat_interval_seconds,
-        use_local_semaphore=False,
-        settings=active_settings,
-    )
+    handle: _ActiveRunHandle | None = None
+    try:
+        await asyncio.to_thread(_write_sanitized_input)
+        stdin_payload_json = json.dumps(input_payload, ensure_ascii=False)
+        handle = _ActiveRunHandle(run_id=run_id)
+        _active_runs[run_id] = handle
+        await _execute_run_in_background(
+            run_id=run_id,
+            input_path=input_path,
+            output_path=output_path,
+            session_factory=session_factory,
+            handle=handle,
+            timeout_seconds=float(run.timeout_seconds or active_settings.max_run_timeout_seconds),
+            callback_url=run.callback_url,
+            callback_meta=run.callback_meta,
+            max_concurrent_runs=active_settings.max_concurrent_runs,
+            allow_private_network_urls=active_settings.allow_private_network_urls,
+            secret_keys=secret_keys,
+            stdin_payload_json=stdin_payload_json,
+            stream_path=stream_path,
+            planned_items=planned_items,
+            worker_id=worker_id,
+            lease_seconds=active_settings.worker_lease_seconds,
+            heartbeat_interval_seconds=active_settings.worker_heartbeat_interval_seconds,
+            use_local_semaphore=False,
+            settings=active_settings,
+        )
+    except BaseException as exc:
+        if handle is not None and _active_runs.get(run_id) is handle:
+            _active_runs.pop(run_id, None)
+        if isinstance(exc, asyncio.CancelledError):
+            with suppress(Exception):
+                await asyncio.shield(
+                    asyncio.to_thread(
+                        finalize_incomplete_run,
+                        session_factory,
+                        run_id,
+                        terminal_status="interrupted",
+                        skip_reason_msg="Skipped: worker shutting down",
+                        planned_items=planned_items,
+                        expected_status=("pending", "running"),
+                        expected_worker_id=worker_id,
+                    )
+                )
+            raise
+        if isinstance(exc, Exception):
+            with suppress(Exception):
+                await asyncio.to_thread(
+                    _mark_run_failed,
+                    session_factory,
+                    run_id,
+                    worker_id=worker_id,
+                    planned_items=planned_items,
+                    skip_reason_msg="Skipped: worker execution failed before background run",
+                )
+            logger.error(
+                "Worker failed to execute run %s: %s",
+                run_id,
+                exc,
+                exc_info=exc,
+            )
+            return
+        raise
 
 
 async def reap_expired_leases(
@@ -227,10 +264,12 @@ async def reap_expired_leases(
     active_settings = settings or get_settings()
     active_cases_dir = resolve_cases_dir(active_settings)
     coord = get_coordinator(active_settings)
-    lock_token = await asyncio.to_thread(coord.acquire_lock, "reaper:test_runs", ttl_seconds=15)
+    lock_token = await asyncio.to_thread(coord.acquire_lock, "reaper:test_runs", ttl_seconds=30)
     if lock_token is None:
         return 0
     now = utc_now()
+    reaped = 0
+    pending_callbacks: list[tuple[int, str, dict[str, Any] | None]] = []
 
     try:
         def _find_expired() -> list[
@@ -273,7 +312,6 @@ async def reap_expired_leases(
             return expired_items
 
         expired_runs = await asyncio.to_thread(_find_expired)
-        reaped = 0
         for run_id, planned, cb_url, cb_meta in expired_runs:
             did_reap = await asyncio.to_thread(
                 finalize_incomplete_run,
@@ -289,19 +327,22 @@ async def reap_expired_leases(
                 continue
             reaped += 1
             if cb_url:
-                await _dispatch_run_callback(
-                    session_factory,
-                    run_id,
-                    cb_url,
-                    callback_meta=cb_meta,
-                    allow_private_networks=active_settings.allow_private_network_urls,
-                    settings=active_settings,
-                )
+                pending_callbacks.append((run_id, cb_url, cb_meta))
         if reaped > 0:
             logger.warning("Reaped %d expired-lease test run(s) as interrupted", reaped)
-        return reaped
     finally:
         await asyncio.to_thread(coord.release_lock, "reaper:test_runs", lock_token)
+
+    for run_id, cb_url, cb_meta in pending_callbacks:
+        await _dispatch_run_callback(
+            session_factory,
+            run_id,
+            cb_url,
+            callback_meta=cb_meta,
+            allow_private_networks=active_settings.allow_private_network_urls,
+            settings=active_settings,
+        )
+    return reaped
 
 
 async def run_worker_loop(
@@ -481,12 +522,25 @@ async def run_worker_loop(
                     )
                 )
                 in_flight.add(task)
-                task.add_done_callback(in_flight.discard)
 
-                def _discard_claimed(_t: asyncio.Task[None], rid: int = claimed_id) -> None:
+                def _on_run_task_done(
+                    done_task: asyncio.Task[None],
+                    rid: int = claimed_id,
+                ) -> None:
+                    in_flight.discard(done_task)
                     claimed_run_ids.discard(rid)
+                    if done_task.cancelled():
+                        return
+                    exc = done_task.exception()
+                    if exc is not None:
+                        logger.error(
+                            "Worker run task %s failed with unhandled exception: %s",
+                            rid,
+                            exc,
+                            exc_info=exc,
+                        )
 
-                task.add_done_callback(_discard_claimed)
+                task.add_done_callback(_on_run_task_done)
 
             while len(ai_in_flight) < max_ai_slots:
                 try:
@@ -520,15 +574,25 @@ async def run_worker_loop(
                     )
                 )
                 ai_in_flight.add(ai_task)
-                ai_task.add_done_callback(ai_in_flight.discard)
 
-                def _discard_claimed_ai(
-                    _t: asyncio.Task[None],
+                def _on_ai_task_done(
+                    done_task: asyncio.Task[None],
                     jid: int = claimed_ai_id,
                 ) -> None:
+                    ai_in_flight.discard(done_task)
                     claimed_ai_job_ids.discard(jid)
+                    if done_task.cancelled():
+                        return
+                    exc = done_task.exception()
+                    if exc is not None:
+                        logger.error(
+                            "Worker AI job task %s failed with unhandled exception: %s",
+                            jid,
+                            exc,
+                            exc_info=exc,
+                        )
 
-                ai_task.add_done_callback(_discard_claimed_ai)
+                ai_task.add_done_callback(_on_ai_task_done)
 
             if consecutive_errors > 0:
                 sleep_seconds = min(5.0, poll_s * (2 ** min(consecutive_errors, 4)))

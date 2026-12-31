@@ -113,7 +113,7 @@ async def require_bearer_token(request: Request, call_next: Any) -> Any:
             status_code=503,
             content={"detail": "__AUTH_TOKEN_ENV__ 未配置，拒绝处理敏感请求"},
         )
-    if not hmac.compare_digest(provided.strip(), expected):
+    if not hmac.compare_digest(provided.strip().encode("utf-8"), expected.encode("utf-8")):
         return JSONResponse(status_code=401, content={"detail": "Bearer Token 无效"})
     return await call_next(request)
 

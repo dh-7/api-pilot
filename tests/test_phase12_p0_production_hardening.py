@@ -9,6 +9,7 @@ import socket
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,11 +21,13 @@ import pytest
 import redis
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from helpers import make_test_settings, start_uvicorn_server
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from api_pilot.api import cases as cases_api, endpoints as endpoints_api
 from api_pilot.api.deps import get_db
 from api_pilot.core.config import Settings, get_settings
 from api_pilot.core.db import create_db_engine, init_db
@@ -765,17 +768,14 @@ async def test_p0_b2_api_token_revoked_and_downgraded_on_member_change(tmp_path:
 
 def test_p0_b3_secret_redaction_cross_origin_strip_and_prompt_mask() -> None:
     """P0-B3: 响应/断言/报错敏感凭据脱敏、跨源重定向剥头与 LLM Prompt 二次脱敏。"""
-    target_app = FastAPI()
+    final_app = FastAPI()
     captured_headers: dict[str, str] = {}
+    final_hits: list[str] = []
+    redirect_hits: list[str] = []
 
-    @target_app.get("/redir")
-    def _redir(request: Request) -> RedirectResponse:
-        # 跳转到 localhost（与 127.0.0.1 不同 Origin）
-        port = request.url.port
-        return RedirectResponse(url=f"http://localhost:{port}/final", status_code=302)
-
-    @target_app.get("/final")
+    @final_app.get("/final")
     def _final(request: Request) -> JSONResponse:
+        final_hits.append(str(request.url))
         captured_headers.clear()
         captured_headers.update({k.lower(): v for k, v in request.headers.items()})
         return JSONResponse(
@@ -783,12 +783,30 @@ def test_p0_b3_secret_redaction_cross_origin_strip_and_prompt_mask() -> None:
             headers={"Set-Cookie": "sid=super-secret-value-99; HttpOnly"},
         )
 
-    with _temp_http_server(target_app) as base_url:
+    with ExitStack() as stack:
+        final_base = stack.enter_context(_temp_http_server(final_app))
+        final_parsed = urlparse(final_base)
+        redirect_app = FastAPI()
+
+        @redirect_app.get("/redir")
+        def _redir(request: Request) -> RedirectResponse:
+            redirect_hits.append(str(request.url))
+            return RedirectResponse(url=f"{final_base}/final", status_code=302)
+
+        redirect_base = stack.enter_context(_temp_http_server(redirect_app))
+        redirect_parsed = urlparse(redirect_base)
+        assert redirect_parsed.hostname == "127.0.0.1"
+        assert final_parsed.hostname == "127.0.0.1"
+        assert redirect_parsed.port is not None
+        assert final_parsed.port is not None
+        assert redirect_parsed.port != final_parsed.port
+        assert redirect_parsed.netloc != final_parsed.netloc
+
         secret = "super-secret-value-99"
         result = execute_run(
             {
                 "run_id": 101,
-                "base_url": base_url,
+                "base_url": redirect_base,
                 "global_vars": {"MY_SECRET": secret},
                 "sensitive_values": [secret],
                 "mask_request_headers": True,
@@ -817,8 +835,26 @@ def test_p0_b3_secret_redaction_cross_origin_strip_and_prompt_mask() -> None:
         cr = result["case_results"][0]
         serialized = json.dumps(cr, ensure_ascii=False)
         assert secret not in serialized
+        assert len(redirect_hits) == 1
+        assert urlparse(redirect_hits[0]).port == redirect_parsed.port
+        assert final_hits == [f"{final_base}/final"]
+        assert captured_headers, "跨源重定向后 /final 未收到请求或未捕获任何请求头"
+        assert "host" in captured_headers
+        assert captured_headers["host"] == final_parsed.netloc
         assert "authorization" not in captured_headers
         assert "cookie" not in captured_headers
+        assert cr["status"] == "failed"
+        assert cr["actual_response"]["status_code"] == 200
+        assert cr["actual_response"]["json"] == {"echo_secret": "***", "ok": True}
+        assert len(cr["assertion_results"]) == 1
+        assertion_detail = cr["assertion_results"][0]
+        assert assertion_detail["type"] == "jsonpath_eq"
+        assert assertion_detail["target"] == "$.echo_secret"
+        assert assertion_detail["passed"] is False
+        assert assertion_detail["expected"] == "wrong-expected-value"
+        assert assertion_detail["actual"] == "***"
+        assert "wrong-expected-value" in (assertion_detail["error"] or "")
+        assert secret not in (assertion_detail["error"] or "")
 
     # 外部 LLM 诊断/自愈上下文二次键名脱敏
     ctx = ai_diagnoser.DiagnosisContext(
@@ -1013,6 +1049,136 @@ async def test_p0_b4_oidc_alg_redirect_uri_csrf_and_exchange_code(
         engine.dispose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overrides", "discovery_doc", "expect_callback"),
+    [
+        (
+            {
+                "oidc_discovery_url": "http://169.254.169.254/latest/meta-data/",
+                "allow_private_network_urls": True,
+            },
+            {},
+            False,
+        ),
+        (
+            {
+                "oidc_discovery_url": "http://10.0.0.1/.well-known/openid-configuration",
+                "allow_private_network_urls": False,
+            },
+            {},
+            False,
+        ),
+        (
+            {
+                "oidc_discovery_url": "http://127.0.0.1:18080/.well-known/openid-configuration",
+                "allow_private_network_urls": True,
+            },
+            {
+                "issuer": "http://127.0.0.1:18080",
+                "authorization_endpoint": "http://127.0.0.1:18080/oauth2/authorize",
+                "token_endpoint": "http://169.254.169.254/latest/meta-data/",
+                "jwks_uri": "http://127.0.0.1:18080/oauth2/jwks",
+            },
+            True,
+        ),
+        (
+            {
+                "oidc_discovery_url": "http://127.0.0.1:18080/.well-known/openid-configuration",
+                "allow_private_network_urls": False,
+                "allowed_target_hosts": "127.0.0.1",
+            },
+            {
+                "issuer": "http://127.0.0.1:18080",
+                "authorization_endpoint": "http://127.0.0.1:18080/oauth2/authorize",
+                "token_endpoint": "http://127.0.0.1:18080/oauth2/token",
+                "jwks_uri": "http://10.0.0.1/oauth2/jwks",
+            },
+            True,
+        ),
+    ],
+)
+async def test_p0_b4_oidc_ssrf_blocks_metadata_and_private_targets(
+    overrides: dict[str, Any],
+    discovery_doc: dict[str, Any],
+    expect_callback: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-B4 负例：真实 SSRF 校验阻断元数据/私网 OIDC 目标且不发起外发请求。"""
+    oidc_service.clear_oidc_caches()
+    outbound_requests: list[str] = []
+    client_builds: list[bool] = []
+    real_async_client = httpx.AsyncClient
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        outbound_requests.append(str(request.url))
+        return httpx.Response(200, json=discovery_doc)
+
+    def _patched_async_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        client_builds.append(True)
+        if kwargs.get("transport") is None:
+            kwargs["transport"] = httpx.MockTransport(_handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(oidc_service.httpx, "AsyncClient", _patched_async_client)
+    settings = _make_settings(
+        tmp_path,
+        oidc_enabled=True,
+        oidc_client_id="apipilot-ssrf-test",
+        oidc_redirect_uri="http://testserver/api/v1/auth/oidc/callback",
+        **overrides,
+    )
+    get_coordinator(settings).reset()
+    engine = create_db_engine(settings.database_url)
+    init_db(engine)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
+    with factory() as db:
+        ensure_initial_admin(db, settings=settings)
+
+    def _override_db() -> Iterator[Session]:
+        s = factory()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_settings] = lambda: settings
+
+    try:
+        async with real_async_client(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            auth_resp = await client.get("/api/v1/auth/oidc/authorize")
+            if not expect_callback:
+                assert auth_resp.status_code == 400, auth_resp.text
+                assert "Blocked OIDC" in auth_resp.json()["detail"]
+                assert outbound_requests == []
+                assert client_builds == []
+            else:
+                assert auth_resp.status_code == 200, auth_resp.text
+                assert outbound_requests == [str(overrides["oidc_discovery_url"])]
+                assert len(client_builds) == 1
+                outbound_requests.clear()
+                client_builds.clear()
+                state = parse_qs(urlparse(auth_resp.json()["authorize_url"]).query)["state"][0]
+                callback_resp = await client.get(
+                    f"/api/v1/auth/oidc/callback?code=ssrf-code&state={state}",
+                    follow_redirects=False,
+                )
+                assert callback_resp.status_code == 400, callback_resp.text
+                assert "Blocked OIDC" in callback_resp.json()["detail"]
+                assert outbound_requests == []
+                assert client_builds == []
+    finally:
+        app.dependency_overrides.clear()
+        oidc_service.clear_oidc_caches()
+        get_coordinator(settings).reset()
+        engine.dispose()
+
+
 def test_p0_c1_pg_env_password_self_ref_restore_and_atomic_cases_dir(tmp_path: Path) -> None:
     """P0-C1: pg_dump/pg_restore 密码不进命令行、自引用外键链恢复及 cases/ 原子切换回滚。"""
     safe_url, env = _build_pg_cli_args_and_env(
@@ -1165,6 +1331,89 @@ async def test_p0_d2_sql_pagination_filters_and_cors_expose_headers(tmp_path: Pa
             assert case_page.json()[0]["case_code"] == "TC_NEG_AUTH_2"
     finally:
         app.dependency_overrides.clear()
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_p0_d2_cors_middleware_exposes_headers_for_allowed_origin(
+    tmp_path: Path,
+) -> None:
+    """P0-D2 补强：真实 CORSMiddleware 仅对白名单 Origin 暴露 X-Total-Count 等响应头。"""
+    settings = _make_settings(
+        tmp_path,
+        auth_enabled=False,
+        cors_allowed_origins="https://ui.example.com",
+    )
+    metrics_registry.reset()
+    engine = create_db_engine(settings.database_url)
+    init_db(engine)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False, expire_on_commit=False)
+
+    cors_app = FastAPI()
+    cors_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["https://ui.example.com"],
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "X-Request-ID",
+            "X-Webhook-Token",
+            "X-ApiPilot-Mock-Token",
+        ],
+        expose_headers=["X-Total-Count", "X-Request-ID"],
+    )
+    cors_app.include_router(endpoints_api.router, prefix="/api/v1")
+    cors_app.include_router(cases_api.router, prefix="/api/v1")
+
+    def _override_db() -> Iterator[Session]:
+        s = factory()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    cors_app.dependency_overrides[get_db] = _override_db
+    cors_app.dependency_overrides[get_settings] = lambda: settings
+
+    try:
+        with factory() as db:
+            proj = Project(name="CORS Middleware Proj")
+            db.add(proj)
+            db.commit()
+            pid = proj.id
+
+        allowed_origin = "https://ui.example.com"
+        blocked_origin = "https://evil.example.com"
+        paths = [
+            f"/api/v1/projects/{pid}/endpoints",
+            f"/api/v1/projects/{pid}/cases?hydrate_yaml=false",
+        ]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=cors_app),
+            base_url="http://testserver",
+        ) as client:
+            for path in paths:
+                allowed = await client.get(path, headers={"Origin": allowed_origin})
+                assert allowed.status_code == 200, allowed.text
+                assert allowed.headers.get("X-Total-Count") == "0"
+                assert (
+                    allowed.headers.get("Access-Control-Allow-Origin")
+                    == allowed_origin
+                )
+                expose = allowed.headers.get("Access-Control-Expose-Headers", "")
+                exposed_names = {
+                    item.strip().lower() for item in expose.split(",") if item.strip()
+                }
+                assert "x-total-count" in exposed_names
+                assert "x-request-id" in exposed_names
+
+                blocked = await client.get(path, headers={"Origin": blocked_origin})
+                assert blocked.status_code == 200, blocked.text
+                assert "Access-Control-Allow-Origin" not in blocked.headers
+    finally:
         engine.dispose()
 
 

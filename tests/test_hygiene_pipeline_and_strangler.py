@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -262,9 +263,17 @@ def test_executor_strangler_line_budget_and_facade_exports() -> None:
     assert len(exec_path.read_text(encoding="utf-8").splitlines()) < 600
     assert case_path.is_file()
     assert suite_path.is_file()
-    for p in (exec_path, case_path, suite_path):
-        src = p.read_text(encoding="utf-8")
-        assert "\nfrom ." not in src and not src.startswith("from .")
+    engine_files = sorted((repo_root / "src/api_pilot/engine").rglob("*.py"))
+    assert len(engine_files) >= 19
+    for p in engine_files:
+        rel_path = p.relative_to(repo_root).as_posix()
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=rel_path)
+        relative_imports = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.level > 0
+        ]
+        assert relative_imports == [], f"{rel_path} 存在相对导入行号：{relative_imports}"
 
     assert test_executor_mod._DATA_CHECK_RUNTIME_VAR is case_runner._DATA_CHECK_RUNTIME_VAR
     assert test_executor_mod._extract_referenced_vars is suite_runner._extract_referenced_vars

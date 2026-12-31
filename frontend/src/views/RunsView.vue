@@ -1,15 +1,137 @@
+<script lang="ts">
+import { ref as vueRef, type Ref } from 'vue';
+import type {
+  EnvironmentRead as EnvironmentReadRecord,
+  PaginatedResult as PaginatedResultRecord,
+  TestRunRead as TestRunReadRecord,
+  TestSuiteRead as TestSuiteReadRecord,
+} from '@/api/types';
+
+export interface RunsLoadControllerDeps {
+  getPid: () => number;
+  listRuns: (
+    pid: number,
+    params: { limit: number; offset: number },
+  ) => Promise<PaginatedResultRecord<TestRunReadRecord>>;
+  listSuites: (
+    pid: number,
+    params: { limit: number; offset: number },
+  ) => Promise<PaginatedResultRecord<TestSuiteReadRecord>>;
+  listEnvironments: (pid: number) => Promise<EnvironmentReadRecord[]>;
+  getPageSize: () => number;
+  getOffset: () => number;
+  clampPageIfOutOfRange: (total: number, returnedLength: number) => boolean;
+  onTotalChange?: (total: number) => void;
+  onError?: (error: unknown) => void;
+}
+
+export interface RunsLoadController {
+  loading: Ref<boolean>;
+  loadError: Ref<boolean>;
+  runs: Ref<TestRunReadRecord[]>;
+  suites: Ref<TestSuiteReadRecord[]>;
+  environments: Ref<EnvironmentReadRecord[]>;
+  total: Ref<number>;
+  loadRuns: () => Promise<void>;
+  resetForProjectChange: () => void;
+}
+
+/**
+ * 运行历史加载控制器：loading、loadError、runs、total 全部按递增序号 + 目标项目 ID 守卫，
+ * 过期请求的成功/失败均静默丢弃，既不熄灭新项目 loading 也不弹出过期错误提示。
+ */
+export function createRunsLoadController(deps: RunsLoadControllerDeps): RunsLoadController {
+  const loading = vueRef(false);
+  const loadError = vueRef(false);
+  const runs = vueRef<TestRunReadRecord[]>([]);
+  const suites = vueRef<TestSuiteReadRecord[]>([]);
+  const environments = vueRef<EnvironmentReadRecord[]>([]);
+  const total = vueRef(0);
+  let runsLoadSeq = 0;
+  let targetPid: number | null = null;
+
+  function isCurrent(seq: number, pid: number): boolean {
+    return seq === runsLoadSeq && targetPid === pid && deps.getPid() === pid;
+  }
+
+  async function fetchRuns(allowFallback: boolean): Promise<void> {
+    const pid = deps.getPid();
+    if (!Number.isInteger(pid) || pid <= 0) return;
+    const seq = ++runsLoadSeq;
+    targetPid = pid;
+    loading.value = true;
+    let needRefetch = false;
+    try {
+      const [runRes, suiteRes, envRes] = await Promise.all([
+        deps.listRuns(pid, { limit: deps.getPageSize(), offset: deps.getOffset() }),
+        deps.listSuites(pid, { limit: 500, offset: 0 }),
+        deps.listEnvironments(pid),
+      ]);
+      if (!isCurrent(seq, pid)) return;
+      if (allowFallback && deps.clampPageIfOutOfRange(runRes.total, runRes.items.length)) {
+        needRefetch = true;
+      } else {
+        runs.value = runRes.items;
+        total.value = runRes.total;
+        deps.onTotalChange?.(runRes.total);
+        suites.value = suiteRes.items;
+        environments.value = envRes;
+      }
+      loadError.value = false;
+    } catch (error) {
+      if (!isCurrent(seq, pid)) return;
+      loadError.value = true;
+      deps.onError?.(error);
+    } finally {
+      if (isCurrent(seq, pid)) {
+        loading.value = false;
+      }
+    }
+    if (!isCurrent(seq, pid) || !needRefetch) return;
+    await fetchRuns(false);
+  }
+
+  async function loadRuns(): Promise<void> {
+    await fetchRuns(true);
+  }
+
+  function resetForProjectChange(): void {
+    runsLoadSeq += 1;
+    targetPid = null;
+    loading.value = false;
+    loadError.value = false;
+    runs.value = [];
+    suites.value = [];
+    environments.value = [];
+    total.value = 0;
+    deps.onTotalChange?.(0);
+  }
+
+  return {
+    loading,
+    loadError,
+    runs,
+    suites,
+    environments,
+    total,
+    loadRuns,
+    resetForProjectChange,
+  };
+}
+</script>
+
 <script setup lang="ts">
-import { computed, h, onMounted, ref, watch } from 'vue';
+import { computed, h, onMounted, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { NButton, NDataTable, NTag, useMessage, type DataTableColumns } from 'naive-ui';
+import { NAlert, NButton, NDataTable, NTag, useMessage, type DataTableColumns } from 'naive-ui';
 import { Activity, RefreshCw } from 'lucide-vue-next';
+import { extractApiErrorMessage } from '@/api/client';
 import { listEnvironments } from '@/api/environments';
 import { listProjectRunsPaged } from '@/api/runs';
 import { listSuitesPaged } from '@/api/suites';
-import type { EnvironmentRead, TestRunRead, TestSuiteRead } from '@/api/types';
+import type { TestRunRead } from '@/api/types';
 import EmptyState from '@/components/common/EmptyState.vue';
 import PageHeader from '@/components/common/PageHeader.vue';
-import { useAsyncAction } from '@/composables/useAsyncAction';
 import { useTablePage } from '@/composables/useTablePage';
 import { useWindowWidth } from '@/composables/useWindowWidth';
 import { formatDateTime, formatRunStatusLabel, getRunStatusTagType } from '@/utils/format';
@@ -19,14 +141,28 @@ const router = useRouter();
 const message = useMessage();
 
 const pid = computed(() => Number(route.params.pid));
-const runs = ref<TestRunRead[]>([]);
-const suites = ref<TestSuiteRead[]>([]);
-const environments = ref<EnvironmentRead[]>([]);
-
-const { pagination, loading, offset, clampPageIfOutOfRange, bindHandlers } = useTablePage();
-const { runAction } = useAsyncAction(message);
-const loadError = ref(false);
-let runsLoadSeq = 0;
+const { pagination, offset, clampPageIfOutOfRange, bindHandlers } = useTablePage();
+const {
+  loading,
+  loadError,
+  runs,
+  suites,
+  environments,
+  loadRuns,
+  resetForProjectChange: resetRunsLoadController,
+} = createRunsLoadController({
+  getPid: () => pid.value,
+  listRuns: listProjectRunsPaged,
+  listSuites: listSuitesPaged,
+  listEnvironments,
+  getPageSize: () => pagination.pageSize,
+  getOffset: offset,
+  clampPageIfOutOfRange,
+  onTotalChange: (total) => {
+    pagination.itemCount = total;
+  },
+  onError: (error) => message.error(extractApiErrorMessage(error)),
+});
 const windowWidth = useWindowWidth();
 const isActionsFixed = computed(() => windowWidth.value >= 768);
 
@@ -41,46 +177,6 @@ const envMap = computed<Record<number, string>>(() => {
   for (const e of environments.value) map[e.id] = e.name;
   return map;
 });
-
-async function _fetchRuns(allowFallback: boolean): Promise<void> {
-  if (!Number.isInteger(pid.value) || pid.value <= 0) return;
-  const seq = ++runsLoadSeq;
-  const targetPid = pid.value;
-  let needRefetch = false;
-  const ok = await runAction(
-    async () => {
-      const [runRes, suiteRes, envRes] = await Promise.all([
-        listProjectRunsPaged(targetPid, { limit: pagination.pageSize, offset: offset() }),
-        listSuitesPaged(targetPid, { limit: 500, offset: 0 }),
-        listEnvironments(targetPid),
-      ]);
-      if (seq !== runsLoadSeq || pid.value !== targetPid) {
-        return true;
-      }
-      if (allowFallback && clampPageIfOutOfRange(runRes.total, runRes.items.length)) {
-        needRefetch = true;
-        return true;
-      }
-      runs.value = runRes.items;
-      pagination.itemCount = runRes.total;
-      suites.value = suiteRes.items;
-      environments.value = envRes;
-      return true;
-    },
-    { loadingRef: loading },
-  );
-  if (seq !== runsLoadSeq || pid.value !== targetPid) {
-    return;
-  }
-  loadError.value = ok === undefined;
-  if (needRefetch) {
-    await _fetchRuns(false);
-  }
-}
-
-async function loadRuns(): Promise<void> {
-  await _fetchRuns(true);
-}
 
 const { handlePageChange, handlePageSizeChange } = bindHandlers(loadRuns);
 
@@ -162,6 +258,7 @@ const columns = computed<DataTableColumns<TestRunRead>>(() => [
 
 watch(pid, () => {
   pagination.page = 1;
+  resetRunsLoadController();
   void loadRuns();
 });
 
@@ -190,6 +287,13 @@ onMounted(() => {
     </PageHeader>
 
     <div class="ap-surface">
+      <NAlert v-if="loadError" type="error" style="margin-bottom: 12px">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap">
+          <span>运行历史加载失败，请检查网络或后端服务状态后重试。</span>
+          <NButton size="tiny" secondary :loading="loading" @click="loadRuns">重新加载</NButton>
+        </div>
+      </NAlert>
+
       <EmptyState
         v-if="!loading && !loadError && runs.length === 0 && pagination.itemCount === 0"
         :icon="Activity"

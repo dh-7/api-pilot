@@ -1,3 +1,35 @@
+<script lang="ts">
+function isJsonValueEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, idx) => isJsonValueEqual(item, b[idx]));
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every(
+    (key) =>
+      Object.prototype.hasOwnProperty.call(objB, key) && isJsonValueEqual(objA[key], objB[key]),
+  );
+}
+
+/** 判断 JSON 源码文本解析后的语义是否与目标对象一致（忽略空白与键顺序差异）。 */
+export function isJsonTextSemanticallyEqual(rawText: string, obj: unknown): boolean {
+  try {
+    const parsed = JSON.parse(rawText || '{}') as unknown;
+    return isJsonValueEqual(parsed, obj);
+  } catch {
+    return false;
+  }
+}
+</script>
+
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import {
@@ -65,16 +97,7 @@ function canRepresentAsSimpleRows(obj: Record<string, unknown>): boolean {
   return true;
 }
 
-function hydrateFromObject(obj: Record<string, unknown>): void {
-  syncing = true;
-  jsonRaw.value = JSON.stringify(obj || {}, null, 2);
-  if (!canRepresentAsSimpleRows(obj)) {
-    hasComplexArray.value = true;
-    editMode.value = 'json';
-    syncing = false;
-    return;
-  }
-  hasComplexArray.value = false;
+function buildRowsFromObject(obj: Record<string, unknown>): MultipartFormRow[] {
   const nextRows: MultipartFormRow[] = [];
   for (const [k, rawVal] of Object.entries(obj || {})) {
     if (rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)) {
@@ -106,17 +129,54 @@ function hydrateFromObject(obj: Record<string, unknown>): void {
       });
     }
   }
-  rows.value = nextRows;
+  return nextRows;
+}
+
+function hydrateFromObject(obj: Record<string, unknown>): void {
+  syncing = true;
+  const safe = obj || {};
+  jsonRaw.value = JSON.stringify(safe, null, 2);
+  if (!canRepresentAsSimpleRows(safe)) {
+    hasComplexArray.value = true;
+    editMode.value = 'json';
+    syncing = false;
+    return;
+  }
+  hasComplexArray.value = false;
+  rows.value = buildRowsFromObject(safe);
   syncing = false;
 }
 
+/** 仅同步结构化行，不触碰 jsonRaw，避免覆盖用户正在编辑的 JSON 文本与光标。 */
+function syncRowsFromObject(obj: Record<string, unknown>): void {
+  if (!canRepresentAsSimpleRows(obj)) {
+    hasComplexArray.value = true;
+    return;
+  }
+  syncing = true;
+  hasComplexArray.value = false;
+  rows.value = buildRowsFromObject(obj);
+  syncing = false;
+}
+
+let initialized = false;
 watch(
   () => props.modelValue,
   (next) => {
-    const incomingJson = JSON.stringify(next || {}, null, 2);
-    if (incomingJson !== jsonRaw.value) {
-      hydrateFromObject(next || {});
+    const incoming = next || {};
+    if (!initialized) {
+      initialized = true;
+      hydrateFromObject(incoming);
+      return;
     }
+    if (isJsonTextSemanticallyEqual(jsonRaw.value, incoming)) {
+      // 自身合法 emit 的回写：保留用户输入格式与光标，仅按需同步结构化行
+      if (editMode.value === 'json') {
+        syncRowsFromObject(incoming);
+      }
+      return;
+    }
+    hydrateFromObject(incoming);
   },
   { immediate: true, deep: true },
 );

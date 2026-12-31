@@ -8,8 +8,9 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
+from api_pilot.core.sec.redact import is_pure_placeholder
 from api_pilot.core.sec.ssrf import (
     SSRFBlockedError,
     parse_csv_list,
@@ -29,6 +30,10 @@ _ENV_SECRET_KEYS: tuple[str, ...] = (
     "WEBHOOK_SECRET",
     "METRICS_AUTH_TOKEN",
     "OIDC_CLIENT_SECRET",
+    "INITIAL_ADMIN_PASSWORD",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "HELPER_AUTH_TOKEN",
 )
 
 
@@ -65,15 +70,27 @@ class SecretToken:
         return "<redacted>"
 
 
+def _is_loopback_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """判断 IP 本身或其内嵌 IPv4（mapped/6to4/Teredo）是否为回环地址。"""
+    if ip.is_loopback:
+        return True
+    if not isinstance(ip, ipaddress.IPv6Address):
+        return False
+    embedded = [sub for sub in (ip.ipv4_mapped, ip.sixtofour) if sub is not None]
+    if ip.teredo is not None:
+        embedded.extend(ip.teredo)
+    return any(sub.is_loopback for sub in embedded)
+
+
 def is_loopback_host(host: str) -> bool:
-    """判断监听主机名是否为本机回环地址。"""
-    cleaned = (host or "").strip().lower()
+    """判断监听主机名是否为本机回环地址（兼容尾点与 IPv4-mapped 回环）。"""
+    cleaned = (host or "").strip().lower().rstrip(".")
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1]
     if cleaned in _LOOPBACK_HOSTS:
         return True
     try:
-        return ipaddress.ip_address(cleaned).is_loopback
+        return _is_loopback_ip(ipaddress.ip_address(cleaned))
     except ValueError:
         return False
 
@@ -156,6 +173,32 @@ def validate_apipilot_server_url(
     return urlunsplit((parsed.scheme.lower(), parsed.netloc, normalized_path, "", ""))
 
 
+def _extract_dsn_secret_values(raw_value: str) -> tuple[str, ...]:
+    """从 URL/DSN 中拆出密码（或裸用户名）片段，防止仅回显凭据片段时绕过整串擦除。"""
+    if "://" not in raw_value:
+        return ()
+    try:
+        parsed = urlsplit(raw_value)
+        password = parsed.password
+        username = parsed.username
+    except ValueError:
+        return ()
+    candidates: list[str] = []
+    if password:
+        candidates.append(password)
+    elif username:
+        candidates.append(username)
+    values: list[str] = []
+    for candidate in candidates:
+        for variant in (candidate, unquote(candidate)):
+            cleaned = variant.strip()
+            if len(cleaned) < 4 or is_pure_placeholder(cleaned):
+                continue
+            if cleaned not in values:
+                values.append(cleaned)
+    return tuple(values)
+
+
 def collect_process_secret_values(
     api_token: SecretToken | None = None,
     *,
@@ -168,8 +211,9 @@ def collect_process_secret_values(
         secrets.append(api_token.get_secret_value())
     for key in _ENV_SECRET_KEYS:
         val = str(env_map.get(key) or "").strip()
-        if len(val) >= 4:
+        if len(val) >= 4 and not is_pure_placeholder(val):
             secrets.append(val)
+        secrets.extend(_extract_dsn_secret_values(val))
     return tuple(dict.fromkeys(secrets))
 
 

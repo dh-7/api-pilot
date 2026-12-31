@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -41,6 +42,7 @@ from api_pilot.models import (
     LLMUsageLog,
     TestRun,
 )
+from api_pilot.models.base import UTCDateTime
 from api_pilot.schemas.auth import BackupRecordRead, RetentionCleanupResponse
 
 _TERMINAL_STATUSES = ("completed", "failed", "cancelled", "timed_out", "interrupted")
@@ -51,6 +53,12 @@ _AI_JOB_TERMINAL_STATUSES = (
     "cancelled",
     "interrupted",
 )
+MAX_BACKUP_TAR_MEMBERS = 10_000
+MAX_BACKUP_SINGLE_FILE_BYTES = 512 * 1024 * 1024
+MAX_BACKUP_TOTAL_EXTRACTED_BYTES = 1024 * 1024 * 1024
+MAX_BACKUP_MANIFEST_BYTES = 1024 * 1024
+MAX_BACKUP_LOGICAL_SNAPSHOT_BYTES = 256 * 1024 * 1024
+_SCHEMA_VERSION_RE = re.compile(r"^[Vv](\d+)$")
 
 
 def _resolve_sqlite_db_path(database_url: str) -> Path:
@@ -662,10 +670,82 @@ def resolve_backup_file_path(
     return candidate
 
 
-def _validate_tar_members_safe(tar: tarfile.TarFile) -> list[tarfile.TarInfo]:
-    """校验 tar 归档所有成员路径安全，阻断绝对路径、.. 路径穿越及符号/硬链接。"""
-    members = tar.getmembers()
-    for member in members:
+def _ensure_file_size_bounded(path: Path, *, max_bytes: int, label: str) -> None:
+    """在加载 JSON 前校验文件字节上限，防止超大归档文件拖垮进程内存。"""
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise ValueError(f"Unable to inspect {label}: {exc}") from exc
+    if size > max_bytes:
+        raise ValueError(f"{label} exceeds size limit ({max_bytes} bytes): got {size} bytes")
+
+
+def _load_json_file_bounded(path: Path, *, max_bytes: int, label: str) -> Any:
+    """校验字节上限后解析 JSON 文件。"""
+    _ensure_file_size_bounded(path, max_bytes=max_bytes, label=label)
+    with path.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _parse_schema_version(raw_version: Any) -> int | None:
+    if not isinstance(raw_version, str):
+        return None
+    match = _SCHEMA_VERSION_RE.match(raw_version.strip())
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def _validate_backup_schema_version(
+    schema_version: Any,
+    *,
+    allow_schema_mismatch: bool = False,
+) -> None:
+    """拒绝高于当前代码支持版本或格式不兼容的备份恢复，防止跨版本静默损坏。"""
+    if schema_version is None:
+        return
+    if isinstance(schema_version, str) and not schema_version.strip():
+        return
+    if allow_schema_mismatch:
+        return
+    backup_num = _parse_schema_version(schema_version)
+    head_num = _parse_schema_version(HEAD_MIGRATION_VERSION)
+    if backup_num is None or head_num is None:
+        raise ValueError(
+            f"Backup schema_version {schema_version!r} is incompatible with current "
+            f"HEAD_MIGRATION_VERSION {HEAD_MIGRATION_VERSION!r}: unsupported version format"
+        )
+    if backup_num > head_num:
+        raise ValueError(
+            f"Backup schema_version {schema_version!r} is incompatible with current "
+            f"HEAD_MIGRATION_VERSION {HEAD_MIGRATION_VERSION!r}: backup schema is newer"
+        )
+
+
+def _validate_tar_members_safe(
+    tar: tarfile.TarFile,
+    *,
+    max_members: int | None = None,
+    max_single_file_bytes: int | None = None,
+    max_total_extracted_bytes: int | None = None,
+) -> list[tarfile.TarInfo]:
+    """校验 tar 归档路径安全与解压体积配额，阻断路径穿越、链接及解压炸弹。"""
+    member_limit = MAX_BACKUP_TAR_MEMBERS if max_members is None else int(max_members)
+    single_limit = (
+        MAX_BACKUP_SINGLE_FILE_BYTES
+        if max_single_file_bytes is None
+        else int(max_single_file_bytes)
+    )
+    total_limit = (
+        MAX_BACKUP_TOTAL_EXTRACTED_BYTES
+        if max_total_extracted_bytes is None
+        else int(max_total_extracted_bytes)
+    )
+    members: list[tarfile.TarInfo] = []
+    total_bytes = 0
+    for member in tar:
+        if len(members) >= member_limit:
+            raise ValueError(f"Backup archive contains too many entries (limit {member_limit})")
         if member.issym() or member.islnk():
             raise ValueError(f"Unsafe link entry in backup archive: {member.name!r}")
         raw_name = member.name.replace("\\", "/")
@@ -674,6 +754,19 @@ def _validate_tar_members_safe(tar: tarfile.TarFile) -> list[tarfile.TarInfo]:
         parts = [p for p in raw_name.split("/") if p not in {"", "."}]
         if ".." in parts:
             raise ValueError(f"Path traversal detected in backup archive: {member.name!r}")
+        entry_size = max(0, int(member.size or 0))
+        if not member.isdir():
+            if entry_size > single_limit:
+                raise ValueError(
+                    f"Backup archive entry {member.name!r} exceeds single-file size limit "
+                    f"({single_limit} bytes): got {entry_size} bytes"
+                )
+            total_bytes += entry_size
+            if total_bytes > total_limit:
+                raise ValueError(
+                    f"Backup archive extracted size exceeds limit ({total_limit} bytes)"
+                )
+        members.append(member)
     return members
 
 
@@ -700,7 +793,11 @@ def verify_backup_archive(archive_path: Path) -> dict[str, Any]:
                 )
             tar.extractall(path=tmp_dir, members=members, filter="data")
 
-        manifest = json.loads((tmp_dir / "manifest.json").read_text(encoding="utf-8"))
+        manifest = _load_json_file_bounded(
+            tmp_dir / "manifest.json",
+            max_bytes=MAX_BACKUP_MANIFEST_BYTES,
+            label="manifest.json",
+        )
         if not isinstance(manifest, dict):
             raise ValueError("Invalid manifest.json in backup archive")
 
@@ -711,7 +808,7 @@ def verify_backup_archive(archive_path: Path) -> dict[str, Any]:
         integrity = "ok"
         if has_sqlite:
             payload_file = tmp_dir / "api_pilot.db"
-            actual_sha256 = hashlib.sha256(payload_file.read_bytes()).hexdigest()
+            actual_sha256 = _sha256_file(payload_file)
             expected_sha256 = manifest.get("db_sha256")
             if expected_sha256 and actual_sha256 != str(expected_sha256):
                 raise ValueError(
@@ -741,8 +838,11 @@ def verify_backup_archive(archive_path: Path) -> dict[str, Any]:
                 raise ValueError(
                     f"Backup DB checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
                 )
-            with payload_file.open("r", encoding="utf-8") as snap_fh:
-                snap_obj = json.load(snap_fh)
+            snap_obj = _load_json_file_bounded(
+                payload_file,
+                max_bytes=MAX_BACKUP_LOGICAL_SNAPSHOT_BYTES,
+                label="logical_snapshot.json",
+            )
             if not isinstance(snap_obj, dict) or not isinstance(snap_obj.get("tables"), dict):
                 raise ValueError("Invalid logical_snapshot.json payload")
 
@@ -897,11 +997,16 @@ def restore_logical_snapshot_backup(
     *,
     cases_dir: Path | None = None,
     dry_run: bool = False,
+    allow_schema_mismatch: bool = False,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
     """从跨方言 logical_snapshot.tar.gz 恢复全部数据表并自动对齐自增序列。"""
     active_settings = settings or get_settings()
     report = verify_backup_archive(archive_path)
+    _validate_backup_schema_version(
+        report.get("schema_version"),
+        allow_schema_mismatch=allow_schema_mismatch,
+    )
     if report.get("backup_format") != "logical_snapshot":
         raise ValueError(
             f"Archive is {report.get('backup_format')}, not logical_snapshot"
@@ -924,7 +1029,11 @@ def restore_logical_snapshot_backup(
             members = _validate_tar_members_safe(tar)
             tar.extractall(path=tmp_dir, members=members, filter="data")
 
-        snap_doc = json.loads((tmp_dir / "logical_snapshot.json").read_text(encoding="utf-8"))
+        snap_doc = _load_json_file_bounded(
+            tmp_dir / "logical_snapshot.json",
+            max_bytes=MAX_BACKUP_LOGICAL_SNAPSHOT_BYTES,
+            label="logical_snapshot.json",
+        )
         tables_data: dict[str, list[dict[str, Any]]] = dict(snap_doc.get("tables") or {})
 
         for table in reversed(Base.metadata.sorted_tables):
@@ -948,7 +1057,11 @@ def restore_logical_snapshot_backup(
                     if col.name not in raw_row:
                         continue
                     val = raw_row[col.name]
-                    if val is not None and isinstance(col.type, DateTime) and isinstance(val, str):
+                    if (
+                        val is not None
+                        and isinstance(col.type, (DateTime, UTCDateTime))
+                        and isinstance(val, str)
+                    ):
                         dt = datetime.fromisoformat(val)
                         if db.get_bind().dialect.name == "sqlite" and dt.tzinfo is not None:
                             dt = dt.astimezone(UTC).replace(tzinfo=None)
@@ -1015,11 +1128,16 @@ def restore_from_backup(
     database_url: str | None = None,
     cases_dir: Path | None = None,
     dry_run: bool = False,
+    allow_schema_mismatch: bool = False,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
     """校验并从在线热备份归档恢复数据库（SQLite/PG）与 cases/ 目录。"""
     active_settings = settings or get_settings()
     report = verify_backup_archive(archive_path)
+    _validate_backup_schema_version(
+        report.get("schema_version"),
+        allow_schema_mismatch=allow_schema_mismatch,
+    )
     raw_url = (database_url or active_settings.database_url).strip()
     normalized_url = normalize_database_url(raw_url)
     target_cases_dir = (
@@ -1035,6 +1153,7 @@ def restore_from_backup(
                     archive_path,
                     cases_dir=target_cases_dir,
                     dry_run=dry_run,
+                    allow_schema_mismatch=allow_schema_mismatch,
                     settings=active_settings,
                 )
         finally:

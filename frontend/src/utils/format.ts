@@ -17,11 +17,15 @@ export function downloadTextFile(
   downloadBlobFile(filename, new Blob([content], { type: mimeType }));
 }
 
+// 后端 SQLite 返回无时区偏移的 UTC 时间串，需要补 'Z' 按 UTC 而非本地时间解析
+const NAIVE_ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+
 export function formatDateTime(value: string | null | undefined): string {
   if (!value) {
     return '-';
   }
-  const parsed = new Date(value);
+  const normalized = NAIVE_ISO_DATETIME_RE.test(value) ? `${value.replace(' ', 'T')}Z` : value;
+  const parsed = new Date(normalized);
   if (Number.isNaN(parsed.getTime())) {
     return value;
   }

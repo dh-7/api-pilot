@@ -19,6 +19,7 @@ from api_pilot.engine.extraction.templates import (
     _MAX_REGEX_EXPRESSION_LEN,
     _MAX_REGEX_INPUT_CHARS,
     _is_unsafe_regex_pattern,
+    find_unresolved_placeholders,
     render_template,
 )
 
@@ -379,12 +380,20 @@ def _parse_exists_expected(expected: Any) -> bool:
     if isinstance(expected, bool):
         return expected
     if isinstance(expected, str):
+        unresolved = find_unresolved_placeholders(expected)
+        if unresolved:
+            raise ValueError(
+                "Unresolved template variable(s) in assertion: "
+                + ", ".join(unresolved[:6])
+            )
         norm = expected.strip().lower()
         if norm in {"", "true", "1", "yes"}:
             return True
         if norm in {"false", "0", "no"}:
             return False
-        return True
+        raise ValueError(
+            f"Invalid boolean expected value for exists assertion: {expected!r}"
+        )
     return bool(expected)
 
 
@@ -468,15 +477,49 @@ def evaluate_assertions(
         assertion_type = str(rule.get("type", ""))
         raw_target = str(rule.get("target", ""))
         raw_expected = rule.get("expected")
+        rule_render_errors: list[str] = []
+        unresolved_tokens: list[str] = []
         if should_render:
-            target = str(render_template(
-                raw_target, context_vars=context_vars, global_vars=global_vars
-            ))
+            target = str(
+                render_template(
+                    raw_target,
+                    context_vars=context_vars,
+                    global_vars=global_vars,
+                    render_errors=rule_render_errors,
+                )
+            )
             expected = render_template(
-                raw_expected, context_vars=context_vars, global_vars=global_vars
+                raw_expected,
+                context_vars=context_vars,
+                global_vars=global_vars,
+                render_errors=rule_render_errors,
             )
         else:
             target, expected = raw_target, raw_expected
+        unresolved_tokens = find_unresolved_placeholders(
+            {"target": target, "expected": expected}
+        )
+        if rule_render_errors or unresolved_tokens:
+            failure_parts: list[str] = []
+            if unresolved_tokens:
+                failure_parts.append(
+                    "Unresolved template variable(s) in assertion: "
+                    + ", ".join(str(tok) for tok in unresolved_tokens[:6])
+                )
+            if rule_render_errors:
+                failure_parts.append(
+                    "Assertion template render failed: "
+                    + "; ".join(rule_render_errors[:3])
+                )
+            results.append({
+                "type": assertion_type,
+                "target": target,
+                "expected": expected,
+                "actual": None,
+                "passed": False,
+                "error": "; ".join(failure_parts),
+            })
+            continue
         actual: Any = None
         passed = False
         error: str | None = None
@@ -550,21 +593,28 @@ def evaluate_assertions(
                     error = f"JSONPath '{target}' value {actual!r} does not contain {expected!r}"
 
         elif assertion_type == "jsonpath_exists":
-            exp_bool = _parse_exists_expected(expected)
-            if response_json is None:
-                actual, passed = False, not exp_bool
-                if not passed:
-                    error = "Response body is not valid JSON"
-            elif not target:
-                actual, error = False, "Assertion target JSONPath is empty"
+            try:
+                exp_bool = _parse_exists_expected(expected)
+            except ValueError as exc:
+                actual, error = None, str(exc)
             else:
-                try:
-                    actual = bool(parse_jsonpath(target).find(response_json))
-                    passed = actual is exp_bool
+                if response_json is None:
+                    actual, passed = False, not exp_bool
                     if not passed:
-                        error = f"JSONPath '{target}' existence expected {exp_bool}, got {actual}"
-                except Exception as exc:
-                    actual, error = False, f"Invalid JSONPath '{target}': {exc}"
+                        error = "Response body is not valid JSON"
+                elif not target:
+                    actual, error = False, "Assertion target JSONPath is empty"
+                else:
+                    try:
+                        actual = bool(parse_jsonpath(target).find(response_json))
+                        passed = actual is exp_bool
+                        if not passed:
+                            error = (
+                                f"JSONPath '{target}' existence expected {exp_bool}, "
+                                f"got {actual}"
+                            )
+                    except Exception as exc:
+                        actual, error = False, f"Invalid JSONPath '{target}': {exc}"
 
         elif assertion_type == "response_time_lt":
             actual = duration_ms
@@ -631,11 +681,18 @@ def evaluate_assertions(
             if not header_name:
                 error = "Assertion target header name is empty"
             elif assertion_type == "header_exists":
-                exp_bool = _parse_exists_expected(expected)
-                actual = header_name.lower() in headers_lower
-                passed = actual is exp_bool
-                if not passed:
-                    error = f"Header '{header_name}' existence expected {exp_bool}, got {actual}"
+                try:
+                    exp_bool = _parse_exists_expected(expected)
+                except ValueError as exc:
+                    error = str(exc)
+                else:
+                    actual = header_name.lower() in headers_lower
+                    passed = actual is exp_bool
+                    if not passed:
+                        error = (
+                            f"Header '{header_name}' existence expected {exp_bool}, "
+                            f"got {actual}"
+                        )
             elif header_name.lower() not in headers_lower:
                 error = f"Response header '{header_name}' not found"
             else:

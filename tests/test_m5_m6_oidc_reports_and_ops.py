@@ -274,6 +274,161 @@ async def test_oidc_pkce_rs256_sso_login_and_status(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overrides", "discovery_doc", "expect_callback"),
+    [
+        (
+            {
+                "oidc_discovery_url": "http://169.254.169.254/latest/meta-data/",
+                "allow_private_network_urls": True,
+            },
+            {},
+            False,
+        ),
+        (
+            {
+                "oidc_discovery_url": "http://127.0.0.1:18090/.well-known/openid-configuration",
+                "allow_private_network_urls": False,
+                "allowed_target_hosts": "127.0.0.1",
+            },
+            {
+                "issuer": "http://127.0.0.1:18090",
+                "authorization_endpoint": "http://127.0.0.1:18090/oauth2/authorize",
+                "token_endpoint": "http://10.0.0.1/oauth2/token",
+                "jwks_uri": "http://127.0.0.1:18090/oauth2/jwks",
+            },
+            True,
+        ),
+        (
+            {
+                "oidc_discovery_url": "http://127.0.0.1:18090/.well-known/openid-configuration",
+                "allow_private_network_urls": True,
+            },
+            {
+                "issuer": "http://127.0.0.1:18090",
+                "authorization_endpoint": "http://127.0.0.1:18090/oauth2/authorize",
+                "token_endpoint": "http://127.0.0.1:18090/oauth2/token",
+                "jwks_uri": "http://169.254.169.254/latest/meta-data/",
+            },
+            True,
+        ),
+        (
+            {
+                "oidc_discovery_url": "http://127.0.0.1:18090/.well-known/openid-configuration",
+                "allow_private_network_urls": True,
+            },
+            {
+                "issuer": "http://127.0.0.1:18090",
+                "authorization_endpoint": "http://127.0.0.1:18090/oauth2/authorize",
+                "token_endpoint": "http://169.254.169.254/latest/meta-data/",
+                "jwks_uri": "http://127.0.0.1:18090/oauth2/jwks",
+            },
+            True,
+        ),
+        (
+            {
+                "oidc_discovery_url": "http://127.0.0.1:18090/.well-known/openid-configuration",
+                "allow_private_network_urls": False,
+                "allowed_target_hosts": "127.0.0.1",
+            },
+            {
+                "issuer": "http://127.0.0.1:18090",
+                "authorization_endpoint": "http://127.0.0.1:18090/oauth2/authorize",
+                "token_endpoint": "http://127.0.0.1:18090/oauth2/token",
+                "jwks_uri": "http://10.0.0.1/oauth2/jwks",
+            },
+            True,
+        ),
+    ],
+)
+async def test_oidc_ssrf_blocks_metadata_and_private_targets(
+    overrides: dict[str, Any],
+    discovery_doc: dict[str, Any],
+    expect_callback: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """不旁路 validate_outbound_url：阻断元数据/私网 OIDC discovery 与 token/JWKS 目标。"""
+    oidc_service.clear_oidc_caches()
+    outbound_requests: list[str] = []
+    client_builds: list[bool] = []
+    real_async_client = httpx.AsyncClient
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        outbound_requests.append(str(request.url))
+        return httpx.Response(200, json=discovery_doc)
+
+    def _patched_async_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        client_builds.append(True)
+        if kwargs.get("transport") is None:
+            kwargs["transport"] = httpx.MockTransport(_handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(oidc_service.httpx, "AsyncClient", _patched_async_client)
+    settings = _make_settings(
+        tmp_path,
+        oidc_enabled=True,
+        oidc_client_id="apipilot-enterprise-web",
+        oidc_redirect_uri="http://testserver/api/v1/auth/oidc/callback",
+        **overrides,
+    )
+    get_coordinator(settings).reset()
+    db_engine = create_db_engine(settings.database_url)
+    init_db(db_engine)
+    factory = sessionmaker(
+        bind=db_engine,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    with factory() as db:
+        ensure_initial_admin(db, settings=settings)
+
+    def _override_db() -> Iterator[Session]:
+        session = factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_settings] = lambda: settings
+
+    try:
+        async with real_async_client(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as test_client:
+            auth_resp = await test_client.get("/api/v1/auth/oidc/authorize")
+            if not expect_callback:
+                assert auth_resp.status_code == 400, auth_resp.text
+                assert "Blocked OIDC" in auth_resp.json()["detail"]
+                assert outbound_requests == []
+                assert client_builds == []
+            else:
+                assert auth_resp.status_code == 200, auth_resp.text
+                assert outbound_requests == [str(overrides["oidc_discovery_url"])]
+                assert len(client_builds) == 1
+                outbound_requests.clear()
+                client_builds.clear()
+                auth_qs = parse_qs(urlparse(auth_resp.json()["authorize_url"]).query)
+                state_val = auth_qs["state"][0]
+                cb_resp = await test_client.get(
+                    f"/api/v1/auth/oidc/callback?code=ssrf-code&state={state_val}",
+                    follow_redirects=False,
+                )
+                assert cb_resp.status_code == 400, cb_resp.text
+                assert "Blocked OIDC" in cb_resp.json()["detail"]
+                assert outbound_requests == []
+                assert client_builds == []
+    finally:
+        app.dependency_overrides.clear()
+        oidc_service.clear_oidc_caches()
+        get_coordinator(settings).reset()
+        db_engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_chinese_html_report_with_coverage_and_regression_diff(
     client: httpx.AsyncClient,
     isolated_env: tuple[Settings, sessionmaker[Session], Path],

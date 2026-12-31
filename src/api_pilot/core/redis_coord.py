@@ -99,7 +99,14 @@ class CoordinatorBackend(Protocol):
 
     def is_lock_held(self, lock_key: str, token: str) -> bool: ...
 
-    def renew_lock(self, lock_key: str, token: str, *, ttl_seconds: int = 30) -> bool: ...
+    def renew_lock(
+        self,
+        lock_key: str,
+        token: str,
+        *,
+        ttl_seconds: int = 30,
+        raise_on_error: bool = False,
+    ) -> bool: ...
 
     def release_lock(self, lock_key: str, token: str) -> None: ...
 
@@ -259,7 +266,16 @@ class InMemoryCoordinator:
             existing = self._locks.get(lock_key)
             return existing is not None and existing[0] == token and existing[1] > now
 
-    def renew_lock(self, lock_key: str, token: str, *, ttl_seconds: int = 30) -> bool:
+    def renew_lock(
+        self,
+        lock_key: str,
+        token: str,
+        *,
+        ttl_seconds: int = 30,
+        raise_on_error: bool = False,
+    ) -> bool:
+        # 内存实现无网络故障可能，raise_on_error 仅为与 Redis 实现保持签名兼容
+        _ = raise_on_error
         now = time.monotonic()
         with self._lock:
             existing = self._locks.get(lock_key)
@@ -520,7 +536,14 @@ class RedisCoordinator:
             raw = raw.decode("utf-8", errors="replace")
         return bool(raw) and str(raw) == token
 
-    def renew_lock(self, lock_key: str, token: str, *, ttl_seconds: int = 30) -> bool:
+    def renew_lock(
+        self,
+        lock_key: str,
+        token: str,
+        *,
+        ttl_seconds: int = 30,
+        raise_on_error: bool = False,
+    ) -> bool:
         ttl_ms = max(1, int(ttl_seconds)) * 1000
         try:
             res = self._client.eval(  # type: ignore[arg-type]
@@ -533,6 +556,10 @@ class RedisCoordinator:
             return int(res or 0) == 1
         except self._redis_error_cls as exc:
             self._log_redis_error("renew_lock", exc)
+            if raise_on_error:
+                raise CoordinatorUnavailableError(
+                    f"Redis unavailable while renewing lock {lock_key}"
+                ) from exc
             return False
 
     def release_lock(self, lock_key: str, token: str) -> None:
@@ -651,6 +678,25 @@ class RedisCoordinator:
         except Exception:
             return False, None
 
+    def close(self) -> None:
+        """关闭底层 Redis 客户端并断开连接池，释放网络连接资源。"""
+        client = getattr(self, "_client", None)
+        if client is None:
+            return
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                logger.debug("Ignoring Redis client close failure", exc_info=True)
+        pool = getattr(client, "connection_pool", None)
+        disconnect_fn = getattr(pool, "disconnect", None)
+        if callable(disconnect_fn):
+            try:
+                disconnect_fn()
+            except Exception:
+                logger.debug("Ignoring Redis connection pool disconnect failure", exc_info=True)
+
     def reset(self) -> None:
         self._fallback.reset()
         prefixes = (
@@ -689,6 +735,19 @@ def get_coordinator(settings: Settings | None = None) -> CoordinatorBackend:
         return existing
 
 
-def reset_coordinator() -> None:
-    """清理默认内存协同器状态（供单元测试隔离使用）。"""
+def close_coordinator() -> None:
+    """关闭并清理已缓存的 Redis 协同器单例，同时重置内存协同器状态。"""
+    with _coord_lock:
+        singletons = list(_redis_singletons.values())
+        _redis_singletons.clear()
+    for coord in singletons:
+        try:
+            coord.close()
+        except Exception:
+            logger.debug("Ignoring Redis coordinator close failure", exc_info=True)
     _in_memory_singleton.reset()
+
+
+def reset_coordinator() -> None:
+    """清理协同器状态与缓存单例（供单元测试隔离与停机资源回收使用）。"""
+    close_coordinator()

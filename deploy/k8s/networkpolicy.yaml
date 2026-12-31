@@ -12,8 +12,9 @@ spec:
     - Ingress
     - Egress
   ingress:
+    # 仅允许 Ingress Controller 与监控命名空间访问；如确需同命名空间互访，须限定
+    # app.kubernetes.io/part-of: apipilot 精确 Pod，禁止使用空 podSelector 放行全命名空间
     - from:
-        - podSelector: {}
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: ingress-nginx
@@ -38,6 +39,27 @@ spec:
           port: 5353
         - protocol: TCP
           port: 5353
+    # 数据库/Redis 仅放行本命名空间对应 Pod；外部托管 RDS/Redis 时替换为精确单 IP /32 CIDR
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: apipilot
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: apipilot
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: redis
+      ports:
+        - protocol: TCP
+          port: 6379
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -51,10 +73,6 @@ spec:
               - fe80::/10
               - fd00:ec2::254/128
       ports:
-        - protocol: TCP
-          port: 5432
-        - protocol: TCP
-          port: 6379
         - protocol: TCP
           port: 443
         - protocol: TCP
@@ -92,6 +110,27 @@ spec:
           port: 5353
         - protocol: TCP
           port: 5353
+    # 数据库/Redis 仅放行本命名空间对应 Pod；外部托管 RDS/Redis 时替换为精确单 IP /32 CIDR
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: apipilot
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: apipilot
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: redis
+      ports:
+        - protocol: TCP
+          port: 6379
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -105,10 +144,6 @@ spec:
               - fe80::/10
               - fd00:ec2::254/128
       ports:
-        - protocol: TCP
-          port: 5432
-        - protocol: TCP
-          port: 6379
         - protocol: TCP
           port: 443
         - protocol: TCP
@@ -146,18 +181,14 @@ spec:
           port: 5353
         - protocol: TCP
           port: 5353
+    # 数据库仅放行本命名空间对应 Pod；外部托管 RDS 时替换为精确单 IP /32 CIDR
     - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              - 169.254.0.0/16
-              - 100.100.100.200/32
-        # 双栈集群防护 IPv6 链路本地与元数据地址；纯 IPv4 集群可按需移除此段
-        - ipBlock:
-            cidr: ::/0
-            except:
-              - fe80::/10
-              - fd00:ec2::254/128
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: apipilot
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
       ports:
         - protocol: TCP
           port: 5432
@@ -191,21 +222,15 @@ spec:
           port: 5353
         - protocol: TCP
           port: 5353
+    # 数据库仅放行本命名空间对应 Pod；外部托管 RDS 时替换为精确单 IP /32 CIDR
     - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              - 169.254.0.0/16
-              - 100.100.100.200/32
-        # 双栈集群防护 IPv6 链路本地与元数据地址；纯 IPv4 集群可按需移除此段
-        - ipBlock:
-            cidr: ::/0
-            except:
-              - fe80::/10
-              - fd00:ec2::254/128
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: apipilot
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
       ports:
         - protocol: TCP
           port: 5432
-        # 若备份 CronJob 需同步归档至外部 S3/MinIO 对象存储，可按需取消注释放行 443：
-        # - protocol: TCP
-        #   port: 443
+    # 若备份 CronJob 需同步归档至外部 S3/MinIO 对象存储，请新增精确目标单 IP /32 的 443 出站规则

@@ -296,7 +296,7 @@ def _schedule_embedded_run_task_with_factory(
         _active_runs.pop(test_run_id, None)
         _mark_run_failed(session_factory, test_run_id, worker_id="embedded")
         raise
-    handle.task = task
+    handle.bind_task(task)
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
 
@@ -612,31 +612,33 @@ def get_active_run_count() -> int:
     return len(_active_runs)
 
 
-async def shutdown_active_runs(
-    *,
-    timeout_seconds: float = 10.0,
-) -> int:
-    """Gracefully wait for in-flight Pytest runs on shutdown, killing leftovers after timeout."""
-    pending_tasks = [task for task in list(_background_tasks) if not task.done()]
+async def shutdown_active_runs(*, timeout_seconds: float = 10.0) -> int:
+    """Gracefully wait for in-flight and queued Pytest runs, killing leftovers after timeout."""
+    pending_tasks: set[asyncio.Task[None]] = {
+        task for task in _background_tasks if not task.done()
+    }
+    for handle in _active_runs.values():
+        handle_task = handle.task
+        if handle_task is not None and not handle_task.done():
+            pending_tasks.add(handle_task)
     active_handles = list(_active_runs.values())
     if not pending_tasks and not active_handles:
         return 0
-
-    wait_budget = max(0.1, float(timeout_seconds))
+    still_pending: set[asyncio.Task[None]] = set()
     if pending_tasks:
-        _done, still_pending = await asyncio.wait(pending_tasks, timeout=wait_budget)
-    else:
-        still_pending = set()
-
+        _done, still_pending = await asyncio.wait(
+            pending_tasks, timeout=max(0.1, float(timeout_seconds))
+        )
     terminated = 0
     for handle in list(_active_runs.values()):
         handle.request_shutdown()
         terminated += 1
-
+        handle_task = handle.task
+        if handle_task is not None and not handle_task.done():
+            still_pending.add(handle_task)
     if still_pending:
         for task in still_pending:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*still_pending, return_exceptions=True)
-
     return terminated
